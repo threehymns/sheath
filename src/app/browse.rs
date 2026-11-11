@@ -400,6 +400,13 @@ impl App {
                     self.stop_bouncing();
                 }
             }
+            Setting::Nautilus => {
+                if on {
+                    self.check_nautilus();
+                } else {
+                    self.nautilus.clear();
+                }
+            }
             Setting::ConfirmTrash
             | Setting::ConfirmDelete
             | Setting::ShowKind

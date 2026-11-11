@@ -89,6 +89,7 @@ settings! {
         Overscroll => overscroll: "overscroll", "overscroll", true;
         ShowThumbnails => show_thumbnails: "show-thumbnails", "thumbnails", true;
         SystemIcons => system_icons: "system-icons", "system-icons", false;
+        Nautilus => nautilus_extensions: "nautilus-extensions", "nautilus-extensions", false;
     }
 }
 

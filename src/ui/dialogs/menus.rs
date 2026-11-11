@@ -104,7 +104,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
         return;
     };
     let any = !s.visible.is_empty();
-    context_menu("empty-menu", el(), Some(at))
+    let menu = context_menu("empty-menu", el(), Some(at))
         .min_width(220.0)
         .item(
             MenuItem::new("New Folder")
@@ -185,8 +185,24 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                     s.close_empty_menu();
                     s.open_settings();
                 }),
-        )
-        .on_close(|s: &mut App| s.close_empty_menu())
+        );
+    let menu = if !s.config.nautilus_extensions || s.nautilus.items().is_empty() {
+        menu
+    } else {
+        let mut menu = menu.separator();
+        for (index, item) in s.nautilus.items().iter().enumerate() {
+            menu = menu.item(
+                MenuItem::new(item.label.clone())
+                    .icon(&glyphs::FILE)
+                    .on_select(move |s: &mut App| {
+                        s.close_empty_menu();
+                        s.activate_nautilus(index);
+                    }),
+            );
+        }
+        menu
+    };
+    menu.on_close(|s: &mut App| s.close_empty_menu())
         .build(k, layers);
 }
 
@@ -198,7 +214,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
         .as_ref()
         .and_then(|id| s.entries.iter().find(|entry| &entry.id == id))
         .is_some_and(|entry| s.entry_hidden(entry));
-    context_menu("row-menu", el(), Some(at))
+    let menu = context_menu("row-menu", el(), Some(at))
         .min_width(240.0)
         .item(
             MenuItem::new(if many {
@@ -368,7 +384,22 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                 s.close_menu();
                 s.pin_entry(!hidden);
             }),
-        )
-        .on_close(|s: &mut App| s.close_menu())
-        .build(k, layers);
+        );
+    let menu = if !s.config.nautilus_extensions || s.nautilus.items().is_empty() {
+        menu
+    } else {
+        let mut menu = menu.separator();
+        for (index, item) in s.nautilus.items().iter().enumerate() {
+            menu = menu.item(
+                MenuItem::new(item.label.clone())
+                    .icon(&glyphs::FILE)
+                    .on_select(move |s: &mut App| {
+                        s.close_menu();
+                        s.activate_nautilus(index);
+                    }),
+            );
+        }
+        menu
+    };
+    menu.on_close(|s: &mut App| s.close_menu()).build(k, layers);
 }

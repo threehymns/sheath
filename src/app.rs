@@ -109,6 +109,8 @@ pub struct App {
     thumbs: thumbs::Thumbs,
     // The desktop icon theme, read the first time a row asks for a picture from it.
     system_icons: SystemIcons,
+    // The items the user's Nautilus extensions offer for the menu that is open.
+    pub nautilus: crate::nautilus::Menu,
     // Only a folder on demand: walking a tree costs too much to do for every row. The walk runs
     // on a worker, so the frame that asks for it never waits.
     pub folder_size: Option<(u64, usize)>,
@@ -273,6 +275,7 @@ impl App {
             previews: preview::Previewer::default(),
             thumbs: thumbs::Thumbs::default(),
             system_icons: SystemIcons::default(),
+            nautilus: crate::nautilus::Menu::default(),
             folder_size: None,
             sizer: size::Sizer::default(),
             finder: find::Finder::default(),

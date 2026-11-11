@@ -150,6 +150,12 @@ pub static X: Icon = Icon {
     body: r#"<path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static EXTENSION: Icon = Icon {
+    name: "sheath-extension",
+    view: 16.0,
+    body: r#"<path d="M5.25 1.75v2.5M10.75 1.75v2.5" stroke="currentColor" stroke-linecap="round"/><path d="M3.25 4.25h9.5v3.25a4.75 4.75 0 0 1-4.75 4.75 4.75 4.75 0 0 1-4.75-4.75V4.25Z" stroke="currentColor" stroke-linejoin="round"/><path d="M8 12.25v2" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
 pub static FOLDER_PLUS: Icon = Icon {
     name: "sheath-folder-plus",
     view: 16.0,

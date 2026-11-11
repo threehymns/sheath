@@ -467,6 +467,7 @@ impl App {
         self.anchor = Some(id.clone());
         self.focus_id(&id);
         self.menu = Some(at);
+        self.load_nautilus_files();
     }
 
     pub fn row_menu_at(&mut self, at: PointerPress) {
@@ -484,6 +485,7 @@ impl App {
             None if inside => {
                 self.menu = None;
                 self.empty_menu = Some(at);
+                self.load_nautilus_folder();
             }
             None => {
                 self.menu = None;
@@ -498,6 +500,72 @@ impl App {
 
     pub fn close_empty_menu(&mut self) {
         self.empty_menu = None;
+    }
+
+    /// Fills the row menu with the user's Nautilus extension items for the chosen files.
+    fn load_nautilus_files(&mut self) {
+        self.nautilus.clear();
+        if !self.config.nautilus_extensions || self.in_archive() {
+            return;
+        }
+        let targets: Vec<PathBuf> = self
+            .selected_ids()
+            .iter()
+            .filter_map(|id| self.entry_snapshot(id).map(|(path, _, _)| path))
+            .collect();
+        if let Err(err) = self.nautilus.load_files(&targets) {
+            self.report_nautilus(err);
+        }
+    }
+
+    /// Fills the folder menu with the extension items that act on the folder itself.
+    fn load_nautilus_folder(&mut self) {
+        self.nautilus.clear();
+        if !self.config.nautilus_extensions || self.in_archive() {
+            return;
+        }
+        let folder = self.cwd.clone();
+        if let Err(err) = self.nautilus.load_folder(&folder) {
+            self.report_nautilus(err);
+        }
+    }
+
+    pub fn activate_nautilus(&mut self, index: usize) {
+        let result = self.nautilus.activate(index);
+        self.nautilus.clear();
+        if let Err(err) = result {
+            self.report_nautilus(err);
+        }
+    }
+
+    /// Says why turning the setting on cannot help yet, so the switch is not silently inert.
+    pub fn check_nautilus(&mut self) {
+        if !crate::nautilus::supported() {
+            self.report_nautilus("Nautilus extensions are only available on Linux.".into());
+        } else if crate::nautilus::python().is_none() {
+            self.report_nautilus("Nautilus extensions need python3 on the PATH.".into());
+        } else if crate::nautilus::installed() == 0 {
+            self.report_nautilus(
+                "No Python Nautilus extensions were found in the usual extension folders.".into(),
+            );
+        }
+    }
+
+    /// One toast per kind of problem, refreshed rather than stacked.
+    fn report_nautilus(&mut self, detail: String) {
+        const FILE: &str = "nautilus-extensions";
+        if let Some(notice) = self.notices.iter_mut().find(|notice| notice.file == FILE) {
+            notice.detail = detail.clone();
+            notice.report = detail;
+            notice.shown = Instant::now();
+            return;
+        }
+        self.notices.push(Notice::new(
+            FILE,
+            "Nautilus extensions".into(),
+            detail.clone(),
+            detail,
+        ));
     }
 
     pub(super) fn entry_snapshot(&self, id: &str) -> Option<(PathBuf, String, bool)> {

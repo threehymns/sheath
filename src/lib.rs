@@ -4,6 +4,7 @@ mod config;
 mod format;
 mod icons;
 mod keybinds;
+mod nautilus;
 mod notice;
 mod places;
 mod rules;

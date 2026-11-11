@@ -25,6 +25,7 @@ settings {
     show-modified #true
     show-thumbnails #true
     system-icons #false
+    nautilus-extensions #false
     scroll-inertia #true
     overscroll #true
 }
@@ -35,6 +36,11 @@ bar of the header's height, and is also the toolbar's layout button. `zebra-stri
 row backgrounds in the list layout. `show-thumbnails` draws a
 picture for each image, falling back to the file icon. `system-icons` draws folders and files
 with the desktop's own icons.
+`nautilus-extensions` (Linux only, off by default) offers the menu items of the Python Nautilus
+extensions the machine already has, read from the folders GNOME Files loads them from:
+`$XDG_DATA_HOME/nautilus/extensions-4` (usually `~/.local/share/nautilus/extensions-4`) and each
+`$XDG_DATA_DIRS` entry, then the `extensions-3` folders older releases used. It needs `python3`;
+a compiled extension cannot be loaded outside a Nautilus process, so only Python ones appear.
 `folders-first` keeps folders
 above files, `confirm-trash` asks before trashing, and `confirm-delete` asks
 before deleting something for good. `show-kind`, `show-size` and `show-modified` keep or drop
