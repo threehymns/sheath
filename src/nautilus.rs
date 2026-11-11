@@ -39,6 +39,8 @@ pub struct Item {
     /// The name the extension gave the item; what `activate` looks it up by.
     pub name: String,
     pub label: String,
+    /// Whether the extension left the item enabled. A disabled item is shown but cannot run.
+    pub sensitive: bool,
 }
 
 /// What the extension host was asked about: the chosen files, or the folder whose background a
@@ -220,9 +222,9 @@ pub fn supported() -> bool {
     cfg!(target_os = "linux")
 }
 
-/// The folders Nautilus itself loads extensions from, in the order it tries them: the user's
-/// data folder first, then each system data folder. The current ABI folder wins over the one
-/// older Nautilus releases used.
+/// The folders nautilus-python loads Python extensions from, in the order it tries them: the
+/// user's data folder first, then each system data folder. Nautilus's own `extensions-4` folder
+/// holds the nautilus-python bridge and compiled extensions, not the Python modules.
 pub fn dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let data_home = std::env::var_os("XDG_DATA_HOME")
@@ -249,13 +251,10 @@ fn dirs_in(home: Option<&Path>, data_home: Option<&Path>, data_dirs: &str) -> Ve
             roots.push(path);
         }
     }
-    let mut dirs = Vec::new();
-    for abi in ["extensions-4", "extensions-3"] {
-        for root in &roots {
-            dirs.push(root.join("nautilus").join(abi));
-        }
-    }
-    dirs
+    roots
+        .into_iter()
+        .map(|root| root.join("nautilus-python").join("extensions"))
+        .collect()
 }
 
 /// The Python extension files Nautilus would load, in folder order with the first copy of a
@@ -425,22 +424,25 @@ fn run(dirs: &[PathBuf], args: &[&OsStr]) -> Result<String, String> {
     Ok(stdout)
 }
 
-/// One `extension TAB name TAB label` line per item.
+/// One `extension TAB name TAB label TAB sensitive` line per item. The last field is `0` for an
+/// item the extension disabled; an older host leaves it out, and those items are enabled.
 #[cfg(not(target_arch = "wasm32"))]
 fn parse(text: &str) -> Vec<Item> {
     text.lines()
         .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
+            let mut fields = line.splitn(4, '\t');
             let extension = fields.next()?.trim();
             let name = fields.next()?.trim();
             let label = fields.next()?.trim();
             if extension.is_empty() || name.is_empty() || label.is_empty() {
                 return None;
             }
+            let sensitive = fields.next().is_none_or(|field| field.trim() != "0");
             Some(Item {
                 extension: PathBuf::from(extension),
                 name: name.to_owned(),
                 label: label.to_owned(),
+                sensitive,
             })
         })
         .collect()
@@ -460,14 +462,11 @@ mod tests {
         assert_eq!(
             dirs,
             vec![
-                PathBuf::from("/home/me/.local/share/nautilus/extensions-4"),
-                PathBuf::from("/usr/local/share/nautilus/extensions-4"),
-                PathBuf::from("/usr/share/nautilus/extensions-4"),
-                PathBuf::from("/home/me/.local/share/nautilus/extensions-3"),
-                PathBuf::from("/usr/local/share/nautilus/extensions-3"),
-                PathBuf::from("/usr/share/nautilus/extensions-3"),
+                PathBuf::from("/home/me/.local/share/nautilus-python/extensions"),
+                PathBuf::from("/usr/local/share/nautilus-python/extensions"),
+                PathBuf::from("/usr/share/nautilus-python/extensions"),
             ],
-            "the newer ABI folder comes first, and a relative data folder is ignored"
+            "the user's folder comes first, and a relative data folder is ignored"
         );
 
         let dirs = dirs_in(
@@ -477,7 +476,7 @@ mod tests {
         );
         assert_eq!(
             dirs.first(),
-            Some(&PathBuf::from("/data/nautilus/extensions-4")),
+            Some(&PathBuf::from("/data/nautilus-python/extensions")),
             "XDG_DATA_HOME replaces the home fallback"
         );
     }
@@ -503,6 +502,18 @@ mod tests {
                 system.join("nautilus-open.py"),
             ],
             "the user's copy beats the system's, and only Python modules are loadable"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn items_default_to_enabled_when_the_host_leaves_the_field_out() {
+        let items = parse("/ext/a.py\ta\tA\t1\n/ext/a.py\tb\tB\t0\n/ext/a.py\tc\tC\n");
+        assert!(items[0].sensitive);
+        assert!(!items[1].sensitive);
+        assert!(
+            items[2].sensitive,
+            "an older host has no field, so the item is enabled"
         );
     }
 
@@ -542,6 +553,57 @@ class Test(GObject.GObject, Nautilus.MenuProvider):
             )
             .unwrap();
             dir
+        }
+
+        /// An extension that also implements the providers Sheath does not render, plus one
+        /// item in each state a menu can put an item in.
+        fn states() -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("nautilus-states.py"),
+                r#"
+from gi.repository import Nautilus, GObject
+
+class States(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items_full(self, provider, files):
+        shown = Nautilus.MenuItem(name="States::shown", label="Shown " + files[0].get_name())
+        hidden = Nautilus.MenuItem(name="States::hidden", label="Hidden")
+        hidden.set_visible(False)
+        disabled = Nautilus.MenuItem(name="States::disabled", label="Disabled")
+        disabled.set_sensitive(False)
+        return [shown, hidden, disabled]
+
+class Mixed(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProvider, Nautilus.PropertiesModelProvider):
+    def update_file_info(self, file):
+        file.add_string_attribute("state", "ready")
+
+    def get_columns(self):
+        return [Nautilus.Column(name="Mixed::state", attribute="state", label="State")]
+
+    def get_models(self, files):
+        return [Nautilus.PropertiesModel(title="Mixed", model=[])]
+"#,
+            )
+            .unwrap();
+            dir
+        }
+
+        #[test]
+        fn mixed_providers_load_and_a_menu_item_keeps_its_state() {
+            if python().is_none() {
+                return;
+            }
+            let dir = states();
+            let target = dir.path().join("notes.txt");
+            std::fs::write(&target, "").unwrap();
+            let items =
+                file_items_in(&[dir.path().to_path_buf()], std::slice::from_ref(&target)).unwrap();
+            assert_eq!(items.len(), 2, "hidden items are not offered: {items:?}");
+            assert_eq!(items[0].name, "States::shown", "the _full method is used");
+            assert_eq!(items[0].label, "Shown notes.txt");
+            assert!(items[0].sensitive);
+            assert_eq!(items[1].name, "States::disabled");
+            assert!(!items[1].sensitive, "a disabled item stays disabled");
         }
 
         #[test]
