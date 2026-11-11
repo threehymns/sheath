@@ -585,3 +585,48 @@ fn the_zebra_stripes_setting_is_on_by_default_and_toggles_stripes() {
         "stripes return after resetting the setting"
     );
 }
+
+#[test]
+fn the_nautilus_extension_setting_is_off_by_default_and_saves_its_switch() {
+    assert!(
+        !Settings::default().nautilus_extensions,
+        "before the switch is on, the menus are Sheath's own"
+    );
+    assert!(!Setting::Nautilus.default_on());
+    assert_eq!(Setting::Nautilus.name(), "nautilus-extensions");
+    assert_eq!(Setting::Nautilus.id(), "nautilus-extensions");
+    assert_eq!(
+        crate::nautilus::supported(),
+        cfg!(target_os = "linux"),
+        "only Linux has Nautilus to read extensions from"
+    );
+    if !crate::nautilus::supported() {
+        return;
+    }
+
+    let dir = fixture();
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "open-settings");
+    scroll_settings_into_view(&mut rt, "setting-nautilus-extensions");
+    click(&mut rt, "setting-nautilus-extensions");
+    assert!(
+        rt.state.config.nautilus_extensions,
+        "the switch offers the extensions' items"
+    );
+
+    let config = fs::read_to_string(dir.path().join("config.kdl")).unwrap();
+    assert!(config.contains("nautilus-extensions #true"), "{config}");
+    assert!(saved_settings(&dir).nautilus_extensions);
+
+    click(&mut rt, "setting-nautilus-extensions");
+    assert!(!rt.state.config.nautilus_extensions);
+    assert!(
+        fs::read_to_string(dir.path().join("config.kdl"))
+            .unwrap()
+            .contains("nautilus-extensions #false"),
+        "turning it off is still written, as off"
+    );
+}
