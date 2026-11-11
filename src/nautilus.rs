@@ -6,14 +6,20 @@
 //! nautilus-python and reports the items they would add to a menu. Only Linux has Nautilus,
 //! only Python extensions can be hosted (a compiled `.so` needs a Nautilus process), and the
 //! feature stays off until the user turns it on.
+//!
+//! Starting the host costs more than a frame, so the items are listed on a background request
+//! for the selection the window is on. A menu that opens then reads what has already landed;
+//! it never waits on Python.
 
+use rune::{Latest, Waker};
 #[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
+use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The extension host. It is Python because the extensions it loads are Python: it has to
 /// import their modules and hand them the Nautilus objects their menu providers expect.
@@ -35,57 +41,177 @@ pub struct Item {
     pub label: String,
 }
 
-/// The items for the menu that is open, and the files they were asked about. The paths are
-/// kept beside the items so choosing one can run it on the same selection without rebuilding
-/// the menu's context.
-#[derive(Default)]
+/// What the extension host was asked about: the chosen files, or the folder whose background a
+/// menu is for. It doubles as the request's key, so an answer shows only for the menu that
+/// asked for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ask {
+    Files(Vec<PathBuf>),
+    Folder(PathBuf),
+}
+
+impl Ask {
+    fn targets(&self) -> &[PathBuf] {
+        match self {
+            Ask::Files(files) => files,
+            Ask::Folder(folder) => std::slice::from_ref(folder),
+        }
+    }
+
+    /// The items this menu would offer, from the host.
+    fn run(&self, dirs: &[PathBuf]) -> Result<Vec<Item>, String> {
+        match self {
+            Ask::Files(files) => file_items_in(dirs, files),
+            Ask::Folder(folder) => background_items_in(dirs, folder),
+        }
+    }
+}
+
+/// One host answer, with what it answered, so a late answer cannot label another menu.
+struct Answer {
+    ask: Ask,
+    result: Result<Vec<Item>, String>,
+}
+
+/// How long a selection has to hold still before the host is started for it. Arrow-keying down
+/// a folder changes the selection every few milliseconds, and one host start per pause is
+/// enough to have the menu ready.
+const PRELOAD_DELAY: Duration = Duration::from_millis(120);
+
+/// The items the open menu shows, and the background request that fills them.
+///
+/// Listing an extension's items starts a Python host, so it runs on `Latest` rather than in the
+/// frame that opens the menu. The poll asks for the current menu's items every frame; a run of
+/// selection changes debounces to one start, and an answer only shows for the menu that asked
+/// for it. Opening the menu reads the cache and never waits on the host.
 pub struct Menu {
+    /// The extension folders, read once: Nautilus reads them at startup too.
+    dirs: Vec<PathBuf>,
     items: Vec<Item>,
-    targets: Vec<PathBuf>,
+    /// What `items` are for.
+    loaded: Option<Ask>,
+    /// The menu on screen, when one is; items show only while this matches `loaded`.
+    shown: Option<Ask>,
+    jobs: Latest<Answer>,
+}
+
+impl Default for Menu {
+    fn default() -> Menu {
+        Menu::at(dirs())
+    }
 }
 
 impl Menu {
-    pub fn items(&self) -> &[Item] {
-        &self.items
-    }
-
-    pub fn clear(&mut self) {
-        self.items.clear();
-        self.targets.clear();
-    }
-
-    /// The items the extension menu providers offer for these files.
-    pub fn load_files(&mut self, targets: &[PathBuf]) -> Result<(), String> {
-        self.load(targets, |dirs| file_items_in(dirs, targets))
-    }
-
-    /// The items the extension menu providers offer for a folder's own background.
-    pub fn load_folder(&mut self, folder: &Path) -> Result<(), String> {
-        let targets = [folder.to_path_buf()];
-        self.load(&targets, |dirs| background_items_in(dirs, folder))
-    }
-
-    fn load(
-        &mut self,
-        targets: &[PathBuf],
-        ask: impl FnOnce(&[PathBuf]) -> Result<Vec<Item>, String>,
-    ) -> Result<(), String> {
-        self.clear();
-        if !supported() || targets.is_empty() {
-            return Ok(());
+    fn at(dirs: Vec<PathBuf>) -> Menu {
+        Menu {
+            dirs,
+            items: Vec::new(),
+            loaded: None,
+            shown: None,
+            jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
-        let items = ask(&dirs())?;
-        self.items = items;
-        self.targets = targets.to_vec();
-        Ok(())
+    }
+
+    pub fn set_waker(&self, waker: Waker) {
+        self.jobs.set_waker(waker);
+    }
+
+    /// Keeps the items the window is about to offer ready before a menu asks for them. A menu
+    /// that is already open asks for what it is showing, so polling cannot pull it away.
+    pub fn preload(&mut self, targets: &[PathBuf], folder: &Path) {
+        if !supported() {
+            self.stop();
+            return;
+        }
+        let ask = match &self.shown {
+            Some(shown) => shown.clone(),
+            None if targets.is_empty() => Ask::Folder(folder.to_path_buf()),
+            None => Ask::Files(targets.to_vec()),
+        };
+        self.request(ask);
+    }
+
+    /// Shows the items for these files in the row menu that is opening.
+    pub fn open_files(&mut self, targets: &[PathBuf]) {
+        let ask = Ask::Files(targets.to_vec());
+        self.shown = Some(ask.clone());
+        self.request(ask);
+    }
+
+    /// Shows the items that act on this folder in the folder menu that is opening.
+    pub fn open_folder(&mut self, folder: &Path) {
+        let ask = Ask::Folder(folder.to_path_buf());
+        self.shown = Some(ask.clone());
+        self.request(ask);
+    }
+
+    /// The open menu is gone; its items stay cached for the next one over the same selection.
+    pub fn close(&mut self) {
+        self.shown = None;
+    }
+
+    /// The setting went off, or the folder is an archive: nothing to offer and nothing to ask.
+    pub fn stop(&mut self) {
+        if self.items.is_empty()
+            && self.loaded.is_none()
+            && self.shown.is_none()
+            && !self.jobs.is_pending()
+        {
+            return;
+        }
+        self.jobs.cancel();
+        self.items.clear();
+        self.loaded = None;
+        self.shown = None;
+    }
+
+    fn request(&self, ask: Ask) {
+        if self.loaded.as_ref() == Some(&ask) {
+            return;
+        }
+        let dirs = self.dirs.clone();
+        self.jobs.request_if_changed(&ask, move |ask| Answer {
+            result: ask.run(&dirs),
+            ask,
+        });
+    }
+
+    /// The items the open menu offers. Empty while the host is still answering, so a menu never
+    /// shows another selection's items.
+    pub fn items(&self) -> &[Item] {
+        if self.shown.is_some() && self.shown == self.loaded {
+            &self.items
+        } else {
+            &[]
+        }
+    }
+
+    /// One answer from the host, for the poll that runs every frame.
+    pub fn land(&mut self) -> Option<Result<(), String>> {
+        let answer = self.jobs.take()?;
+        self.loaded = Some(answer.ask.clone());
+        match answer.result {
+            Ok(items) => {
+                self.items = items;
+                Some(Ok(()))
+            }
+            Err(err) => {
+                self.items.clear();
+                Some(Err(err))
+            }
+        }
     }
 
     /// Runs the callback behind one of the items, on the files the menu was opened for.
     pub fn activate(&self, index: usize) -> Result<(), String> {
+        if self.shown.is_none() || self.shown != self.loaded {
+            return Ok(());
+        }
         let Some(item) = self.items.get(index) else {
             return Ok(());
         };
-        activate_item(item, &self.targets)
+        let targets = self.loaded.as_ref().map(Ask::targets).unwrap_or(&[]);
+        activate_item(item, targets)
     }
 }
 
@@ -465,6 +591,71 @@ class Test(GObject.GObject, Nautilus.MenuProvider):
                 std::fs::read_to_string(&marker).unwrap(),
                 "Test::hello\n",
                 "the extension's own callback wrote its marker"
+            );
+        }
+
+        /// Waits for the background request to land, as the window's poll would.
+        fn land(menu: &mut Menu) {
+            for _ in 0..2_000 {
+                if let Some(result) = menu.land() {
+                    result.expect("the host listed the items");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("the host did not answer");
+        }
+
+        #[test]
+        fn the_menu_caches_preloaded_items_and_never_shows_another_selections() {
+            if python().is_none() {
+                return;
+            }
+            let dir = extension();
+            let notes = dir.path().join("notes.txt");
+            let other = dir.path().join("other.txt");
+            std::fs::write(&notes, "").unwrap();
+            std::fs::write(&other, "").unwrap();
+
+            let mut menu = Menu::at(vec![dir.path().to_path_buf()]);
+
+            // Preloading is what makes the menu open with its items already there.
+            menu.preload(std::slice::from_ref(&notes), dir.path());
+            land(&mut menu);
+            menu.open_files(std::slice::from_ref(&notes));
+            assert_eq!(menu.items().len(), 1, "the preloaded items show at once");
+            assert_eq!(menu.items()[0].label, "Hello notes.txt");
+
+            // Another selection shows nothing while its own items are being listed.
+            menu.open_files(std::slice::from_ref(&other));
+            assert!(
+                menu.items().is_empty(),
+                "the previous selection's items are not shown"
+            );
+            land(&mut menu);
+            assert_eq!(menu.items()[0].label, "Hello other.txt");
+
+            menu.close();
+            assert!(menu.items().is_empty(), "a closed menu shows nothing");
+        }
+
+        #[test]
+        fn the_folder_menu_gets_the_background_items_from_the_cache() {
+            if python().is_none() {
+                return;
+            }
+            let dir = extension();
+            let mut menu = Menu::at(vec![dir.path().to_path_buf()]);
+            menu.open_folder(dir.path());
+            assert!(
+                menu.items().is_empty(),
+                "opening does not wait for the host"
+            );
+            land(&mut menu);
+            assert_eq!(menu.items().len(), 1);
+            assert!(
+                menu.items()[0].label.starts_with("Work here "),
+                "the extension's background item names the folder"
             );
         }
     }

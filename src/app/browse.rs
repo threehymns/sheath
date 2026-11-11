@@ -404,7 +404,7 @@ impl App {
                 if on {
                     self.check_nautilus();
                 } else {
-                    self.nautilus.clear();
+                    self.nautilus.stop();
                 }
             }
             Setting::ConfirmTrash

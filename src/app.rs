@@ -541,5 +541,6 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.scan.set_waker(wake.clone());
     s.finder.set_waker(wake.clone());
     s.store.watch(wake.clone());
+    s.nautilus.set_waker(wake.clone());
     s.watch(wake);
 }

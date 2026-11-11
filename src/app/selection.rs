@@ -467,7 +467,16 @@ impl App {
         self.anchor = Some(id.clone());
         self.focus_id(&id);
         self.menu = Some(at);
-        self.load_nautilus_files();
+        if self.config.nautilus_extensions && !self.in_archive() {
+            let targets: Vec<PathBuf> = self
+                .selected_ids()
+                .iter()
+                .filter_map(|id| self.entry_snapshot(id).map(|(path, _, _)| path))
+                .collect();
+            self.nautilus.open_files(&targets);
+        } else {
+            self.nautilus.close();
+        }
     }
 
     pub fn row_menu_at(&mut self, at: PointerPress) {
@@ -485,7 +494,11 @@ impl App {
             None if inside => {
                 self.menu = None;
                 self.empty_menu = Some(at);
-                self.load_nautilus_folder();
+                if self.config.nautilus_extensions && !self.in_archive() {
+                    self.nautilus.open_folder(&self.cwd);
+                } else {
+                    self.nautilus.close();
+                }
             }
             None => {
                 self.menu = None;
@@ -496,45 +509,39 @@ impl App {
 
     pub fn close_menu(&mut self) {
         self.menu = None;
+        self.nautilus.close();
     }
 
     pub fn close_empty_menu(&mut self) {
         self.empty_menu = None;
-    }
-
-    /// Fills the row menu with the user's Nautilus extension items for the chosen files.
-    fn load_nautilus_files(&mut self) {
-        self.nautilus.clear();
-        if !self.config.nautilus_extensions || self.in_archive() {
-            return;
-        }
-        let targets: Vec<PathBuf> = self
-            .selected_ids()
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id).map(|(path, _, _)| path))
-            .collect();
-        if let Err(err) = self.nautilus.load_files(&targets) {
-            self.report_nautilus(err);
-        }
-    }
-
-    /// Fills the folder menu with the extension items that act on the folder itself.
-    fn load_nautilus_folder(&mut self) {
-        self.nautilus.clear();
-        if !self.config.nautilus_extensions || self.in_archive() {
-            return;
-        }
-        let folder = self.cwd.clone();
-        if let Err(err) = self.nautilus.load_folder(&folder) {
-            self.report_nautilus(err);
-        }
+        self.nautilus.close();
     }
 
     pub fn activate_nautilus(&mut self, index: usize) {
-        let result = self.nautilus.activate(index);
-        self.nautilus.clear();
-        if let Err(err) = result {
+        if let Err(err) = self.nautilus.activate(index) {
             self.report_nautilus(err);
+        }
+    }
+
+    /// Keeps the extension menu's items ready for what is on screen and lands the host's answer.
+    pub(super) fn poll_nautilus(&mut self) -> bool {
+        if self.config.nautilus_extensions && !self.in_archive() {
+            let targets: Vec<PathBuf> = self
+                .selected_ids()
+                .iter()
+                .filter_map(|id| self.entry_snapshot(id).map(|(path, _, _)| path))
+                .collect();
+            self.nautilus.preload(&targets, &self.cwd);
+        } else {
+            self.nautilus.stop();
+        }
+        match self.nautilus.land() {
+            Some(Ok(())) => true,
+            Some(Err(err)) => {
+                self.report_nautilus(err);
+                true
+            }
+            None => false,
         }
     }
 
