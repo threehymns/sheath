@@ -2,7 +2,7 @@
 
 Sheath cannot load a Nautilus extension into its own process: the Python ones are written
 against libnautilus-extension and are normally imported by nautilus-python inside GNOME Files.
-This script stands in for that loader. It imports each extension from the standard Nautilus
+This script stands in for that loader. It imports each extension from the nautilus-python
 extension folders, asks it for its items, and prints them one per line as
 
     <extension path> TAB <item name> TAB <label>
@@ -107,6 +107,37 @@ class FileInfo:
 
     def get_icon_name(self):
         return "folder" if self.is_directory() else "text-x-generic"
+
+    def get_display_name(self):
+        return self.get_name()
+
+    def get_edit_name(self):
+        return self.get_name()
+
+    def get_uri_scheme(self):
+        return "file"
+
+    def is_local(self):
+        return True
+
+    def is_hidden(self):
+        return self.get_name().startswith(".")
+
+    def can_write(self):
+        return os.access(self._path, os.W_OK)
+
+    def can_execute(self):
+        return os.access(self._path, os.X_OK)
+
+    def can_delete(self):
+        parent = os.path.dirname(self._path) or os.sep
+        return os.access(parent, os.W_OK | os.X_OK)
+
+    def is_symbolic_link(self):
+        return os.path.islink(self._path)
+
+    def get_activation_uri(self):
+        return self.get_uri()
 
     def get_string_attribute(self, _name):
         return ""
@@ -236,6 +267,122 @@ class MenuProvider:
         return self.__class__.__name__
 
 
+class InfoProvider:
+    """Files call this per entry to add attributes and emblems, which menu items then read."""
+
+    def update_file_info(self, _file):
+        pass
+
+    def update_file_info_full(self, _provider, _handle, _file):
+        return OperationResult.COMPLETE
+
+    def cancel_update(self, _handle):
+        pass
+
+
+class Column:
+    """A list view column an extension adds: a name and the attribute it displays."""
+
+    def __init__(self, name=None, attribute=None, label=None, description=None, **kwargs):
+        self._name = name if name is not None else kwargs.get("name") or ""
+        self._attribute = attribute if attribute is not None else kwargs.get("attribute") or ""
+        self._label = label if label is not None else kwargs.get("label") or ""
+        self._description = (
+            description if description is not None else kwargs.get("description") or ""
+        )
+
+    def get_name(self):
+        return self._name
+
+    def get_attribute(self):
+        return self._attribute
+
+    def get_label(self):
+        return self._label
+
+    def get_description(self):
+        return self._description
+
+
+class ColumnProvider:
+    def get_columns(self):
+        return []
+
+
+class OperationResult:
+    COMPLETE = 0
+    IN_PROGRESS = 1
+    FAILED = 2
+
+
+class OperationHandle:
+    def complete(self):
+        pass
+
+    def fail(self):
+        pass
+
+
+class PropertiesItem:
+    """A name and value row in a properties model."""
+
+    def __init__(self, name=None, value=None, **kwargs):
+        self._name = name if name is not None else kwargs.get("name") or ""
+        self._value = value if value is not None else kwargs.get("value") or ""
+
+    def get_name(self):
+        return self._name
+
+    def get_value(self):
+        return self._value
+
+
+class PropertiesModel:
+    """One page of custom properties an extension adds to the Properties dialog."""
+
+    def __init__(self, title=None, model=None, **kwargs):
+        self._title = title if title is not None else kwargs.get("title") or ""
+        self._model = model if model is not None else kwargs.get("model")
+
+    def get_title(self):
+        return self._title
+
+    def set_title(self, title):
+        self._title = title
+
+    def get_model(self):
+        return self._model
+
+
+class PropertiesModelProvider:
+    def get_models(self, _files):
+        return []
+
+
+class PropertyPage:
+    """The GTK property page older extensions built; only its identity survives here."""
+
+    def __init__(self, **kwargs):
+        self._name = kwargs.get("name") or ""
+        self._label = kwargs.get("label") or ""
+
+    def get_name(self):
+        return self._name
+
+    def get_label(self):
+        return self._label
+
+
+class PropertyPageProvider:
+    def get_pages(self, _files):
+        return []
+
+
+class LocationWidgetProvider:
+    def get_widget(self, _uri):
+        return None
+
+
 class _GObject:
     """The base class a provider inherits beside MenuProvider, with GObject's signal calls."""
 
@@ -273,6 +420,17 @@ def _nautilus():
     module.MenuItem = MenuItem
     module.Menu = Menu
     module.FileInfo = FileInfo
+    module.InfoProvider = InfoProvider
+    module.Column = Column
+    module.ColumnProvider = ColumnProvider
+    module.OperationResult = OperationResult
+    module.OperationHandle = OperationHandle
+    module.PropertiesItem = PropertiesItem
+    module.PropertiesModel = PropertiesModel
+    module.PropertiesModelProvider = PropertiesModelProvider
+    module.PropertyPage = PropertyPage
+    module.PropertyPageProvider = PropertyPageProvider
+    module.LocationWidgetProvider = LocationWidgetProvider
     return module
 
 
@@ -370,18 +528,26 @@ def _providers(path):
 
 
 def _items(path, provider, method, argument):
-    """The items one provider returns for one menu, flattening its submenus."""
-    handler = getattr(provider, method, None)
-    if handler is None:
-        return []
-    # GNOME 43 dropped the window from these calls; extensions written for both take `*args`.
-    for args in ((argument,), (None, argument)):
+    """The items one provider returns for one menu, flattening its submenus.
+
+    The ``*_full`` variants pass the provider itself, so an extension can emit
+    ``items-updated``; GNOME 43 dropped the window from the plain calls, so both
+    the current and the older signature are tried.
+    """
+    for name, args in (
+        (method + "_full", (provider, argument)),
+        (method, (argument,)),
+        (method, (None, argument)),
+    ):
+        handler = getattr(provider, name, None)
+        if handler is None:
+            continue
         try:
             returned = handler(*args)
         except TypeError:
             continue
         except Exception as exc:
-            _warn(path, "%s: %s" % (method, exc))
+            _warn(path, "%s: %s" % (name, exc))
             return []
         if returned is None:
             return []
@@ -397,16 +563,21 @@ def _items(path, provider, method, argument):
 
 
 def _walk(item, prefix, found):
+    if not item.get_visible():
+        return
     label = _field(item.get_label() or item.get_name())
-    found.append((item, prefix + label))
+    found.append((item, prefix + label, item.get_sensitive()))
     submenu = item.get_submenu()
     if submenu is not None:
         for child in submenu.get_items():
             _walk(child, prefix + label + " › ", found)
 
 
-def _emit(path, item, label):
-    sys.stdout.write("%s\t%s\t%s\n" % (path, _field(item.get_name()), label))
+def _emit(path, item, label, sensitive):
+    sys.stdout.write(
+        "%s\t%s\t%s\t%s\n"
+        % (path, _field(item.get_name()), label, "1" if sensitive else "0")
+    )
 
 
 def _list(dirs, method, argument):
@@ -417,8 +588,8 @@ def _list(dirs, method, argument):
             _warn(path, exc)
             continue
         for provider in providers:
-            for item, label in _items(path, provider, method, argument):
-                _emit(path, item, label)
+            for item, label, sensitive in _items(path, provider, method, argument):
+                _emit(path, item, label, sensitive)
 
 
 def _activate(path, name, targets):
@@ -433,7 +604,7 @@ def _activate(path, name, targets):
             ("get_file_items", targets),
             ("get_background_items", folder),
         ):
-            for item, _label in _items(path, provider, method, argument):
+            for item, _label, _sensitive in _items(path, provider, method, argument):
                 if item.get_name() != name:
                     continue
                 handlers = item._handlers.get("activate", [])

@@ -194,6 +194,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
             menu = menu.item(
                 MenuItem::new(item.label.clone())
                     .icon(&glyphs::FILE)
+                    .disabled(!item.sensitive)
                     .on_select(move |s: &mut App| {
                         s.close_empty_menu();
                         s.activate_nautilus(index);
@@ -393,6 +394,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
             menu = menu.item(
                 MenuItem::new(item.label.clone())
                     .icon(&glyphs::FILE)
+                    .disabled(!item.sensitive)
                     .on_select(move |s: &mut App| {
                         s.close_menu();
                         s.activate_nautilus(index);
