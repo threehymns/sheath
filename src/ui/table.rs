@@ -124,7 +124,27 @@ fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
             direction,
         ));
     }
+    for column in s.nautilus_columns.columns() {
+        header = header.child(extension_header_cell(style, column));
+    }
     header
+}
+
+fn extension_header_cell(style: &TableStyle, column: &crate::nautilus::Column) -> El {
+    row()
+        .role("columnheader")
+        .label(column.label.clone())
+        .w(crate::nautilus::COLUMN_WIDTH)
+        .h_full()
+        .px(style.cell_pad)
+        .center_y()
+        .child(
+            text(column.label.clone())
+                .font(style.header_font)
+                .color(style.header_text)
+                .truncate()
+                .shrink(),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -286,6 +306,7 @@ struct RowVersion<'a> {
     relative: Option<&'a str>,
     row_height: u32,
     thumb: bool,
+    ext: u64,
 }
 
 fn row_version<'a>(
@@ -325,7 +346,25 @@ fn row_version<'a>(
         relative: entry.relative.as_deref(),
         row_height: style.row_height.to_bits(),
         thumb: s.config.show_thumbnails && s.has_thumbnail(entry),
+        ext: extension_version(s, entry),
     }
+}
+
+fn extension_version(s: &App, entry: &crate::app::Entry) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let columns = s.nautilus_columns.columns();
+    if columns.is_empty() {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    columns.len().hash(&mut hasher);
+    for column in columns {
+        column.attribute.hash(&mut hasher);
+        s.nautilus_attributes
+            .get(&entry.path, &column.attribute)
+            .hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn file_row_body(
@@ -371,7 +410,31 @@ fn file_row_body(
     if s.config.show_modified {
         line = line.child(modified_cell(s, i, style, s.date_width, now));
     }
+    for column in s.nautilus_columns.columns() {
+        line = line.child(extension_cell(s, i, style, column));
+    }
     line
+}
+
+fn extension_cell(s: &App, i: usize, style: TableStyle, column: &crate::nautilus::Column) -> El {
+    let Some(&index) = s.visible.get(i) else {
+        return row();
+    };
+    let value = s
+        .nautilus_attributes
+        .get(&s.entries[index].path, &column.attribute);
+    row()
+        .w(crate::nautilus::COLUMN_WIDTH)
+        .h_full()
+        .px(style.cell_pad)
+        .center_y()
+        .child(
+            text(value.to_owned())
+                .font(style.font)
+                .color(style.muted)
+                .truncate()
+                .shrink(),
+        )
 }
 
 fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle) -> El {

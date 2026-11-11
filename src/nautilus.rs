@@ -12,6 +12,7 @@
 //! it never waits on Python.
 
 use rune::{Latest, Waker};
+use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -41,6 +42,10 @@ pub struct Item {
     pub label: String,
     /// Whether the extension left the item enabled. A disabled item is shown but cannot run.
     pub sensitive: bool,
+    /// The item's place in the host's preorder, which is what `activate` is given.
+    pub index: usize,
+    /// The items of its submenu, empty for a leaf.
+    pub children: Vec<Item>,
 }
 
 /// What the extension host was asked about: the chosen files, or the folder whose background a
@@ -178,8 +183,8 @@ impl Menu {
         });
     }
 
-    /// The items the open menu offers. Empty while the host is still answering, so a menu never
-    /// shows another selection's items.
+    /// The items the open menu offers, each with its submenu. Empty while the host is still
+    /// answering, so a menu never shows another selection's items.
     pub fn items(&self) -> &[Item] {
         if self.shown.is_some() && self.shown == self.loaded {
             &self.items
@@ -209,13 +214,181 @@ impl Menu {
         if self.shown.is_none() || self.shown != self.loaded {
             return Ok(());
         }
-        let Some(item) = self.items.get(index) else {
+        let Some(item) = find_item(&self.items, index) else {
             return Ok(());
         };
         let targets = self.loaded.as_ref().map(Ask::targets).unwrap_or(&[]);
         activate_item(item, targets)
     }
 }
+
+/// The item at one of the host's preorder positions, submenus included.
+fn find_item(items: &[Item], index: usize) -> Option<&Item> {
+    for item in items {
+        if item.index == index {
+            return Some(item);
+        }
+        if let Some(found) = find_item(&item.children, index) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// A list column an extension adds, fed by an attribute its InfoProvider sets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub name: String,
+    pub label: String,
+    pub attribute: String,
+}
+
+/// The columns the extensions offer, loaded once with the rest of a session.
+pub struct Columns {
+    columns: Vec<Column>,
+    loaded: bool,
+    jobs: Latest<Result<Vec<Column>, String>>,
+}
+
+impl Default for Columns {
+    fn default() -> Columns {
+        Columns {
+            columns: Vec::new(),
+            loaded: false,
+            jobs: Latest::default().debounce(PRELOAD_DELAY),
+        }
+    }
+}
+
+impl Columns {
+    pub fn set_waker(&self, waker: Waker) {
+        self.jobs.set_waker(waker);
+    }
+
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// Asks the host once for every column the installed extensions add.
+    pub fn preload(&mut self) {
+        if !supported() || self.loaded {
+            return;
+        }
+        let dirs = dirs();
+        self.jobs
+            .request_if_changed(&(), move |()| columns_in(&dirs));
+    }
+
+    pub fn land(&mut self) -> Option<Result<(), String>> {
+        let result = self.jobs.take()?;
+        self.loaded = true;
+        match result {
+            Ok(columns) => {
+                self.columns = columns;
+                Some(Ok(()))
+            }
+            Err(err) => {
+                self.columns.clear();
+                Some(Err(err))
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if !self.loaded && self.columns.is_empty() && !self.jobs.is_pending() {
+            return;
+        }
+        self.jobs.cancel();
+        self.columns.clear();
+        self.loaded = false;
+    }
+}
+
+/// What `Attributes` was asked for: the columns' attributes and the rows that need them.
+#[derive(Clone, PartialEq, Eq)]
+struct AttributeAsk {
+    attributes: Vec<String>,
+    paths: Vec<PathBuf>,
+}
+
+struct AttributeAnswer {
+    result: Result<HashMap<PathBuf, HashMap<String, String>>, String>,
+}
+
+/// The attribute values the extension columns need, for the rows in the view.
+///
+/// InfoProviders fill these per file, so the list asks for a whole view at once rather than a
+/// process per row. Without extension columns nothing is asked for.
+pub struct Attributes {
+    values: HashMap<PathBuf, HashMap<String, String>>,
+    jobs: Latest<AttributeAnswer>,
+}
+
+impl Default for Attributes {
+    fn default() -> Attributes {
+        Attributes {
+            values: HashMap::new(),
+            jobs: Latest::default().debounce(PRELOAD_DELAY),
+        }
+    }
+}
+
+impl Attributes {
+    pub fn set_waker(&self, waker: Waker) {
+        self.jobs.set_waker(waker);
+    }
+
+    /// One attribute of one row, or nothing when the extension did not set it.
+    pub fn get(&self, path: &Path, attribute: &str) -> &str {
+        self.values
+            .get(path)
+            .and_then(|attributes| attributes.get(attribute))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn preload(&mut self, attributes: &[String], paths: &[PathBuf]) {
+        if !supported() || attributes.is_empty() || paths.is_empty() {
+            self.stop();
+            return;
+        }
+        let ask = AttributeAsk {
+            attributes: attributes.to_vec(),
+            paths: paths.to_vec(),
+        };
+        let dirs = dirs();
+        self.jobs
+            .request_if_changed(&ask, move |ask| AttributeAnswer {
+                result: attributes_in(&dirs, &ask.attributes, &ask.paths),
+            });
+    }
+
+    pub fn land(&mut self) -> Option<Result<(), String>> {
+        let answer = self.jobs.take()?;
+        match answer.result {
+            Ok(values) => {
+                self.values = values;
+                Some(Ok(()))
+            }
+            Err(err) => {
+                self.values.clear();
+                Some(Err(err))
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if self.values.is_empty() && !self.jobs.is_pending() {
+            return;
+        }
+        self.jobs.cancel();
+        self.values.clear();
+    }
+}
+
+/// How wide one extension column is drawn; they are static, so a folder's rows line up without
+/// a per-folder width that the user would have to resize again elsewhere.
+pub const COLUMN_WIDTH: f32 = 140.0;
 
 /// Whether this build has Nautilus to read extensions from.
 pub fn supported() -> bool {
@@ -338,6 +511,44 @@ fn background_items_in(_dirs: &[PathBuf], _folder: &Path) -> Result<Vec<Item>, S
     Ok(Vec::new())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn columns_in(dirs: &[PathBuf]) -> Result<Vec<Column>, String> {
+    if python_extensions(dirs).is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(parse_columns(&run(dirs, &[OsStr::new("list-columns")])?))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn columns_in(_dirs: &[PathBuf]) -> Result<Vec<Column>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn attributes_in(
+    dirs: &[PathBuf],
+    attributes: &[String],
+    paths: &[PathBuf],
+) -> Result<HashMap<PathBuf, HashMap<String, String>>, String> {
+    if python_extensions(dirs).is_empty() || attributes.is_empty() || paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut args: Vec<&OsStr> = vec![OsStr::new("attributes")];
+    args.extend(attributes.iter().map(|attribute| OsStr::new(attribute)));
+    args.push(OsStr::new("--"));
+    args.extend(paths.iter().map(|path| path.as_os_str()));
+    Ok(parse_attributes(&run(dirs, &args)?))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn attributes_in(
+    _dirs: &[PathBuf],
+    _attributes: &[String],
+    _paths: &[PathBuf],
+) -> Result<HashMap<PathBuf, HashMap<String, String>>, String> {
+    Ok(HashMap::new())
+}
+
 /// Runs one of an extension's items. The host is started detached: an extension's callback may
 /// open a program, talk to a service, or take longer than a frame, and none of that belongs in
 /// the window's process.
@@ -424,28 +635,105 @@ fn run(dirs: &[PathBuf], args: &[&OsStr]) -> Result<String, String> {
     Ok(stdout)
 }
 
-/// One `extension TAB name TAB label TAB sensitive` line per item. The last field is `0` for an
-/// item the extension disabled; an older host leaves it out, and those items are enabled.
+/// One line per item, in preorder: `extension TAB depth TAB name TAB label TAB sensitive`.
+/// The last field is `0` for an item the extension disabled; an older host leaves it out, and
+/// those items are enabled. Deeper lines belong to the item before them.
 #[cfg(not(target_arch = "wasm32"))]
 fn parse(text: &str) -> Vec<Item> {
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.splitn(4, '\t');
-            let extension = fields.next()?.trim();
-            let name = fields.next()?.trim();
-            let label = fields.next()?.trim();
-            if extension.is_empty() || name.is_empty() || label.is_empty() {
-                return None;
-            }
-            let sensitive = fields.next().is_none_or(|field| field.trim() != "0");
-            Some(Item {
+    let mut flat = Vec::new();
+    let mut index = 0;
+    for line in text.lines() {
+        let mut fields = line.splitn(5, '\t');
+        let (Some(extension), Some(depth), Some(name), Some(label)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Ok(depth) = depth.trim().parse::<usize>() else {
+            continue;
+        };
+        let (extension, name, label) = (extension.trim(), name.trim(), label.trim());
+        if extension.is_empty() || name.is_empty() || label.is_empty() {
+            continue;
+        }
+        let sensitive = fields.next().is_none_or(|field| field.trim() != "0");
+        flat.push((
+            depth,
+            Item {
                 extension: PathBuf::from(extension),
                 name: name.to_owned(),
                 label: label.to_owned(),
                 sensitive,
+                index,
+                children: Vec::new(),
+            },
+        ));
+        index += 1;
+    }
+    let mut roots = Vec::new();
+    let mut stack: Vec<(usize, Item)> = Vec::new();
+    for (depth, mut item) in flat.into_iter().rev() {
+        while stack.last().is_some_and(|(deeper, _)| *deeper > depth) {
+            let (_, child) = stack.pop().expect("the stack is not empty");
+            item.children.push(child);
+        }
+        if depth == 0 {
+            roots.push(item);
+        } else {
+            stack.push((depth, item));
+        }
+    }
+    roots.reverse();
+    roots
+}
+
+/// `extension TAB name TAB label TAB attribute`, one per extension column.
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_columns(text: &str) -> Vec<Column> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(4, '\t');
+            let _extension = fields.next()?;
+            let name = fields.next()?.trim();
+            let label = fields.next()?.trim();
+            let attribute = fields.next()?.trim();
+            if attribute.is_empty() {
+                return None;
+            }
+            Some(Column {
+                name: name.to_owned(),
+                label: if label.is_empty() {
+                    name.to_owned()
+                } else {
+                    label.to_owned()
+                },
+                attribute: attribute.to_owned(),
             })
         })
         .collect()
+}
+
+/// `path TAB attribute TAB value`, one per value an InfoProvider set.
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_attributes(text: &str) -> HashMap<PathBuf, HashMap<String, String>> {
+    let mut values: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
+    for line in text.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(path), Some(attribute), Some(value)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (path, attribute, value) = (path.trim(), attribute.trim(), value.trim());
+        if path.is_empty() || attribute.is_empty() {
+            continue;
+        }
+        values
+            .entry(PathBuf::from(path))
+            .or_default()
+            .insert(attribute.to_owned(), value.to_owned());
+    }
+    values
 }
 
 #[cfg(test)]
@@ -508,7 +796,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn items_default_to_enabled_when_the_host_leaves_the_field_out() {
-        let items = parse("/ext/a.py\ta\tA\t1\n/ext/a.py\tb\tB\t0\n/ext/a.py\tc\tC\n");
+        let items = parse("/ext/a.py\t0\ta\tA\t1\n/ext/a.py\t0\tb\tB\t0\n/ext/a.py\t0\tc\tC\n");
         assert!(items[0].sensitive);
         assert!(!items[1].sensitive);
         assert!(
@@ -604,6 +892,100 @@ class Mixed(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProvider, Nau
             assert!(items[0].sensitive);
             assert_eq!(items[1].name, "States::disabled");
             assert!(!items[1].sensitive, "a disabled item stays disabled");
+        }
+
+        fn info_extension() -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("nautilus-info.py"),
+                r#"
+from gi.repository import Nautilus, GObject
+
+class Info(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProvider, Nautilus.MenuProvider):
+    def update_file_info(self, file):
+        file.add_string_attribute("state", "ready")
+
+    def get_columns(self):
+        return [Nautilus.Column(name="Info::state", attribute="state", label="State")]
+
+    def get_file_items(self, files):
+        return [Nautilus.MenuItem(name="Info::state", label="State: " + files[0].get_string_attribute("state"))]
+"#,
+            )
+            .unwrap();
+            dir
+        }
+
+        fn nested() -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("nautilus-nested.py"),
+                r#"
+from gi.repository import Nautilus, GObject
+
+class Nested(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, files):
+        submenu = Nautilus.Menu(name="Nested::more", label="More")
+        submenu.append_item(Nautilus.MenuItem(name="Nested::child", label="Child"))
+        parent = Nautilus.MenuItem(name="Nested::parent", label="More")
+        parent.set_submenu(submenu)
+        return [parent]
+"#,
+            )
+            .unwrap();
+            dir
+        }
+
+        #[test]
+        fn info_providers_fill_attributes_for_menus_and_columns() {
+            if python().is_none() {
+                return;
+            }
+            let dir = info_extension();
+            let target = dir.path().join("notes.txt");
+            std::fs::write(&target, "").unwrap();
+            let dirs = [dir.path().to_path_buf()];
+
+            let items = file_items_in(&dirs, std::slice::from_ref(&target)).unwrap();
+            assert_eq!(
+                items[0].label, "State: ready",
+                "the menu item sees the attribute its InfoProvider set"
+            );
+
+            let columns = columns_in(&dirs).unwrap();
+            assert_eq!(columns.len(), 1);
+            assert_eq!(columns[0].label, "State");
+            assert_eq!(columns[0].attribute, "state");
+
+            let values =
+                attributes_in(&dirs, &["state".to_owned()], std::slice::from_ref(&target)).unwrap();
+            assert_eq!(
+                values
+                    .get(&target)
+                    .and_then(|attributes| attributes.get("state"))
+                    .map(String::as_str),
+                Some("ready")
+            );
+        }
+
+        #[test]
+        fn a_submenu_stays_a_submenu() {
+            if python().is_none() {
+                return;
+            }
+            let dir = nested();
+            let target = dir.path().join("notes.txt");
+            std::fs::write(&target, "").unwrap();
+            let items =
+                file_items_in(&[dir.path().to_path_buf()], std::slice::from_ref(&target)).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].label, "More");
+            assert_eq!(items[0].children.len(), 1);
+            assert_eq!(items[0].children[0].label, "Child");
+            assert_eq!(
+                items[0].children[0].index, 1,
+                "a child is addressable like any other item"
+            );
         }
 
         #[test]
