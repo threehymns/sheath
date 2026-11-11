@@ -62,6 +62,8 @@ class FileInfo:
 
     def __init__(self, path):
         self._path = os.path.abspath(path)
+        self._attributes = {}
+        self._emblems = []
 
     def get_location(self):
         return File(self._path)
@@ -139,14 +141,17 @@ class FileInfo:
     def get_activation_uri(self):
         return self.get_uri()
 
-    def get_string_attribute(self, _name):
-        return ""
+    def get_string_attribute(self, name):
+        return self._attributes.get(name, "")
 
-    def add_string_attribute(self, _name, _value):
-        pass
+    def add_string_attribute(self, name, value):
+        self._attributes[name] = str(value)
+
+    def add_emblem(self, name):
+        self._emblems.append(str(name))
 
     def get_emblems(self):
-        return []
+        return list(self._emblems)
 
     def invalidate_extension_info(self):
         pass
@@ -505,8 +510,20 @@ def _extensions(dirs):
     return found
 
 
+# The provider interfaces an extension can implement. The loader starts all of them, so an
+# extension that mixes menus with columns, info or properties is not dropped as a whole.
+PROVIDERS = (
+    MenuProvider,
+    InfoProvider,
+    ColumnProvider,
+    PropertiesModelProvider,
+    PropertyPageProvider,
+    LocationWidgetProvider,
+)
+
+
 def _providers(path):
-    """One instance of every menu provider an extension file defines."""
+    """One instance of every provider an extension file defines."""
     name = "sheath_nautilus_%d" % abs(hash(path))
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
@@ -516,9 +533,11 @@ def _providers(path):
     spec.loader.exec_module(module)
     providers = []
     for value in vars(module).values():
-        if not inspect.isclass(value) or value is MenuProvider:
+        if not inspect.isclass(value) or value in PROVIDERS:
             continue
-        if not issubclass(value, MenuProvider) or value.__module__ != module.__name__:
+        if value.__module__ != module.__name__:
+            continue
+        if not any(issubclass(value, base) for base in PROVIDERS):
             continue
         try:
             providers.append(value())
@@ -555,32 +574,105 @@ def _items(path, provider, method, argument):
         try:
             for item in returned:
                 if isinstance(item, MenuItem):
-                    _walk(item, "", found)
+                    _walk(item, 0, found)
         except TypeError:
             return []
         return found
     return []
 
 
-def _walk(item, prefix, found):
+def _walk(item, depth, found):
+    """One menu entry and its submenu, with the depth the tree is rebuilt from."""
     if not item.get_visible():
         return
     label = _field(item.get_label() or item.get_name())
-    found.append((item, prefix + label, item.get_sensitive()))
+    children = []
     submenu = item.get_submenu()
     if submenu is not None:
         for child in submenu.get_items():
-            _walk(child, prefix + label + " › ", found)
+            _walk(child, depth + 1, children)
+    found.append((item, depth, label, item.get_sensitive(), children))
 
 
-def _emit(path, item, label, sensitive):
+def _emit(path, item, depth, label, sensitive):
     sys.stdout.write(
-        "%s\t%s\t%s\t%s\n"
-        % (path, _field(item.get_name()), label, "1" if sensitive else "0")
+        "%s\t%d\t%s\t%s\t%s\n"
+        % (path, depth, _field(item.get_name()), label, "1" if sensitive else "0")
     )
 
 
+def _emit_tree(path, found):
+    for item, depth, label, sensitive, children in found:
+        _emit(path, item, depth, label, sensitive)
+        _emit_tree(path, children)
+
+
+def _update(path, provider, files):
+    for file in files:
+        try:
+            provider.update_file_info(file)
+        except Exception as exc:
+            _warn(path, "update_file_info: %s" % exc)
+
+
 def _list(dirs, method, argument):
+    files = (
+        argument
+        if isinstance(argument, list)
+        else [argument]
+        if argument is not None
+        else []
+    )
+    loaded = []
+    for path in _extensions(dirs):
+        try:
+            loaded.append((path, _providers(path)))
+        except Exception as exc:
+            _warn(path, exc)
+    # Nautilus runs the info providers before the menu providers, so an item can read the
+    # attributes they set on the files it is given.
+    for path, providers in loaded:
+        for provider in providers:
+            if isinstance(provider, InfoProvider):
+                _update(path, provider, files)
+    for path, providers in loaded:
+        for provider in providers:
+            if not isinstance(provider, MenuProvider):
+                continue
+            _emit_tree(path, _items(path, provider, method, argument))
+
+
+def _columns(dirs):
+    loaded = []
+    for path in _extensions(dirs):
+        try:
+            loaded.append((path, _providers(path)))
+        except Exception as exc:
+            _warn(path, exc)
+    seen = set()
+    for path, providers in loaded:
+        for provider in providers:
+            if not isinstance(provider, ColumnProvider):
+                continue
+            try:
+                columns = provider.get_columns() or []
+            except Exception as exc:
+                _warn(path, "get_columns: %s" % exc)
+                continue
+            for column in columns:
+                name = _field(column.get_name())
+                attribute = _field(column.get_attribute())
+                if not attribute or attribute in seen:
+                    continue
+                seen.add(attribute)
+                sys.stdout.write(
+                    "%s\t%s\t%s\t%s\n"
+                    % (path, name, _field(column.get_label()) or name, attribute)
+                )
+
+
+def _attributes(dirs, names, paths):
+    files = [FileInfo(path) for path in paths]
     for path in _extensions(dirs):
         try:
             providers = _providers(path)
@@ -588,8 +680,19 @@ def _list(dirs, method, argument):
             _warn(path, exc)
             continue
         for provider in providers:
-            for item, label, sensitive in _items(path, provider, method, argument):
-                _emit(path, item, label, sensitive)
+            if isinstance(provider, InfoProvider):
+                _update(path, provider, files)
+    for file in files:
+        for name in names:
+            value = file.get_string_attribute(name)
+            if value:
+                sys.stdout.write("%s\t%s\t%s\n" % (file._path, name, _field(value)))
+
+
+def _flatten(found):
+    for item, _depth, _label, _sensitive, children in found:
+        yield item
+        yield from _flatten(children)
 
 
 def _activate(path, name, targets):
@@ -600,11 +703,13 @@ def _activate(path, name, targets):
         return 1
     folder = targets[0] if targets else None
     for provider in providers:
+        if not isinstance(provider, MenuProvider):
+            continue
         for method, argument in (
             ("get_file_items", targets),
             ("get_background_items", folder),
         ):
-            for item, _label, _sensitive in _items(path, provider, method, argument):
+            for item in _flatten(_items(path, provider, method, argument)):
                 if item.get_name() != name:
                     continue
                 handlers = item._handlers.get("activate", [])
@@ -637,10 +742,17 @@ def main(argv):
     elif mode == "list-background":
         folder = FileInfo(argv[1]) if len(argv) > 1 else None
         _list(dirs, "get_background_items", folder)
+    elif mode == "list-columns":
+        _columns(dirs)
+    elif mode == "attributes" and "--" in argv:
+        split = argv.index("--")
+        _attributes(dirs, argv[1:split], argv[split + 1 :])
     elif mode == "activate" and len(argv) >= 3:
         return _activate(argv[1], argv[2], [FileInfo(path) for path in argv[3:]])
     else:
-        sys.stderr.write("usage: host.py list-files|list-background|activate …\n")
+        sys.stderr.write(
+            "usage: host.py list-files|list-background|list-columns|attributes|activate …\n"
+        )
         return 2
     return 0
 

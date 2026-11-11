@@ -2,7 +2,7 @@ use crate::app::App;
 use crate::icons;
 use crate::keybinds::Action;
 use rune::{El, PointerPress, el};
-use rune_kit::{Kit, MenuItem, context_menu, glyphs};
+use rune_kit::{Kit, MenuEntry, MenuItem, context_menu, glyphs};
 use rune_theme_opencode as theme;
 
 pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
@@ -190,21 +190,40 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
         menu
     } else {
         let mut menu = menu.separator();
-        for (index, item) in s.nautilus.items().iter().enumerate() {
-            menu = menu.item(
-                MenuItem::new(item.label.clone())
-                    .icon(&glyphs::FILE)
-                    .disabled(!item.sensitive)
-                    .on_select(move |s: &mut App| {
-                        s.close_empty_menu();
-                        s.activate_nautilus(index);
-                    }),
-            );
+        for item in s.nautilus.items() {
+            menu = menu.item(extension_item(item, true));
         }
         menu
     };
     menu.on_close(|s: &mut App| s.close_empty_menu())
         .build(k, layers);
+}
+
+/// One extension item, with its submenu kept as a submenu. `empty` says which menu is closing
+/// so activating an item clears the one it was opened from.
+fn extension_item(item: &crate::nautilus::Item, empty: bool) -> MenuItem {
+    let mut entry = MenuItem::new(item.label.clone())
+        .icon(&glyphs::FILE)
+        .disabled(!item.sensitive);
+    if item.children.is_empty() {
+        let index = item.index;
+        entry = entry.on_select(move |s: &mut App| {
+            if empty {
+                s.close_empty_menu();
+            } else {
+                s.close_menu();
+            }
+            s.activate_nautilus(index);
+        });
+    } else {
+        let children: Vec<MenuEntry> = item
+            .children
+            .iter()
+            .map(|child| MenuEntry::item(extension_item(child, empty)))
+            .collect();
+        entry = entry.submenu(children, false);
+    }
+    entry
 }
 
 pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>) {
@@ -390,16 +409,8 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
         menu
     } else {
         let mut menu = menu.separator();
-        for (index, item) in s.nautilus.items().iter().enumerate() {
-            menu = menu.item(
-                MenuItem::new(item.label.clone())
-                    .icon(&glyphs::FILE)
-                    .disabled(!item.sensitive)
-                    .on_select(move |s: &mut App| {
-                        s.close_menu();
-                        s.activate_nautilus(index);
-                    }),
-            );
+        for item in s.nautilus.items() {
+            menu = menu.item(extension_item(item, false));
         }
         menu
     };

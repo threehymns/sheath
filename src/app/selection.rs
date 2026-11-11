@@ -523,8 +523,10 @@ impl App {
         }
     }
 
-    /// Keeps the extension menu's items ready for what is on screen and lands the host's answer.
+    /// Keeps the extension menu's items and columns ready for what is on screen, and lands the
+    /// host's answers.
     pub(super) fn poll_nautilus(&mut self) -> bool {
+        let mut redraw = false;
         if self.config.nautilus_extensions && !self.in_archive() {
             let targets: Vec<PathBuf> = self
                 .selected_ids()
@@ -532,17 +534,58 @@ impl App {
                 .filter_map(|id| self.entry_snapshot(id).map(|(path, _, _)| path))
                 .collect();
             self.nautilus.preload(&targets, &self.cwd);
+            self.nautilus_columns.preload();
+            self.preload_nautilus_attributes();
         } else {
             self.nautilus.stop();
+            self.nautilus_columns.stop();
+            self.nautilus_attributes.stop();
         }
-        match self.nautilus.land() {
-            Some(Ok(())) => true,
-            Some(Err(err)) => {
+        if let Some(result) = self.nautilus.land() {
+            redraw = true;
+            if let Err(err) = result {
                 self.report_nautilus(err);
-                true
             }
-            None => false,
         }
+        if let Some(result) = self.nautilus_columns.land() {
+            redraw = true;
+            if let Err(err) = result {
+                self.report_nautilus(err);
+            }
+        }
+        if let Some(result) = self.nautilus_attributes.land() {
+            redraw = true;
+            if let Err(err) = result {
+                self.report_nautilus(err);
+            }
+        }
+        redraw
+    }
+
+    /// Asks for the attributes the extension columns show, for every row in the view.
+    fn preload_nautilus_attributes(&mut self) {
+        let attributes: Vec<String> = self
+            .nautilus_columns
+            .columns()
+            .iter()
+            .map(|column| column.attribute.clone())
+            .collect();
+        if attributes.is_empty() {
+            self.nautilus_attributes.stop();
+            return;
+        }
+        let paths: Vec<PathBuf> = self
+            .visible
+            .iter()
+            .filter_map(|&index| self.entries.get(index))
+            .map(|entry| entry.path.clone())
+            .collect();
+        self.nautilus_attributes.preload(&attributes, &paths);
+    }
+
+    /// How much of a row the extension columns take, so the name cell ends before them.
+    pub fn extension_columns_width(&self) -> f32 {
+        self.nautilus_columns.columns().len() as f32 * crate::nautilus::COLUMN_WIDTH
     }
 
     /// Says why turning the setting on cannot help yet, so the switch is not silently inert.

@@ -111,6 +111,9 @@ pub struct App {
     system_icons: SystemIcons,
     // The items the user's Nautilus extensions offer for the menu that is open.
     pub nautilus: crate::nautilus::Menu,
+    // The columns the extensions add, and the attribute values their rows show.
+    pub nautilus_columns: crate::nautilus::Columns,
+    pub nautilus_attributes: crate::nautilus::Attributes,
     // Only a folder on demand: walking a tree costs too much to do for every row. The walk runs
     // on a worker, so the frame that asks for it never waits.
     pub folder_size: Option<(u64, usize)>,
@@ -276,6 +279,8 @@ impl App {
             thumbs: thumbs::Thumbs::default(),
             system_icons: SystemIcons::default(),
             nautilus: crate::nautilus::Menu::default(),
+            nautilus_columns: crate::nautilus::Columns::default(),
+            nautilus_attributes: crate::nautilus::Attributes::default(),
             folder_size: None,
             sizer: size::Sizer::default(),
             finder: find::Finder::default(),
@@ -542,5 +547,7 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.finder.set_waker(wake.clone());
     s.store.watch(wake.clone());
     s.nautilus.set_waker(wake.clone());
+    s.nautilus_columns.set_waker(wake.clone());
+    s.nautilus_attributes.set_waker(wake.clone());
     s.watch(wake);
 }
