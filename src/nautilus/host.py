@@ -20,6 +20,7 @@ import inspect
 import mimetypes
 import os
 import sys
+import time
 import types
 import urllib.parse
 
@@ -270,6 +271,11 @@ class MenuProvider:
 
     def get_name(self):
         return self.__class__.__name__
+
+    def emit_items_updated_signal(self):
+        """Tell the host the provider's items changed, so the open menu is listed again."""
+        sys.stdout.write("updated\n")
+        sys.stdout.flush()
 
 
 class InfoProvider:
@@ -671,6 +677,28 @@ def _columns(dirs):
                 )
 
 
+def _watch(dirs):
+    """Loads every extension once and stays alive, so its timers and monitors can emit
+    items-updated long after the one-shot listing that first asked for its items."""
+    # Keep every provider instance alive for as long as the process lives: a GLib timeout or a
+    # file monitor may be the only thing still holding its callback.
+    loaded = []
+    for path in _extensions(dirs):
+        try:
+            loaded.extend(_providers(path))
+        except Exception as exc:
+            _warn(path, exc)
+    sys.stdout.flush()
+    try:
+        # With PyGObject installed, a main loop is what runs GLib timeouts and Gio monitors.
+        from gi.repository import GLib
+
+        GLib.MainLoop().run()
+    except Exception:
+        while True:
+            time.sleep(3600)
+
+
 def _attributes(dirs, names, paths):
     files = [FileInfo(path) for path in paths]
     for path in _extensions(dirs):
@@ -744,6 +772,8 @@ def main(argv):
         _list(dirs, "get_background_items", folder)
     elif mode == "list-columns":
         _columns(dirs)
+    elif mode == "watch":
+        _watch(dirs)
     elif mode == "attributes" and "--" in argv:
         split = argv.index("--")
         _attributes(dirs, argv[1:split], argv[split + 1 :])
@@ -751,7 +781,7 @@ def main(argv):
         return _activate(argv[1], argv[2], [FileInfo(path) for path in argv[3:]])
     else:
         sys.stderr.write(
-            "usage: host.py list-files|list-background|list-columns|attributes|activate …\n"
+            "usage: host.py list-files|list-background|list-columns|watch|attributes|activate …\n"
         )
         return 2
     return 0

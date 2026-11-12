@@ -157,6 +157,14 @@ impl Menu {
         self.shown = None;
     }
 
+    /// An extension said its items changed: forget the cache and ask for the open menu's
+    /// items again, so the next frame draws the new ones.
+    pub fn refresh(&mut self) {
+        self.jobs.cancel();
+        self.loaded = None;
+        self.items.clear();
+    }
+
     /// The setting went off, or the folder is an archive: nothing to offer and nothing to ask.
     pub fn stop(&mut self) {
         if self.items.is_empty()
@@ -389,6 +397,106 @@ impl Attributes {
 /// How wide one extension column is drawn; they are static, so a folder's rows line up without
 /// a per-folder width that the user would have to resize again elsewhere.
 pub const COLUMN_WIDTH: f32 = 140.0;
+
+/// The long-lived half of the extension host: it loads the extensions once and keeps their main
+/// loop running, so a timer or monitor can announce `items-updated` between listings. Listing
+/// itself stays one-shot, so an answer never waits on a signal that may never come.
+pub struct Watch {
+    child: Option<std::process::Child>,
+    updated: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: Option<Waker>,
+}
+
+impl Default for Watch {
+    fn default() -> Watch {
+        Watch {
+            child: None,
+            updated: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            wake: None,
+        }
+    }
+}
+
+impl Watch {
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.wake = Some(waker);
+    }
+
+    /// Whether an extension announced new items since the last call.
+    pub fn take_update(&self) -> bool {
+        self.updated
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Starts the watcher when the setting is on, or restarts it after it exited.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start(&mut self) {
+        if self
+            .child
+            .as_mut()
+            .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()))
+        {
+            return;
+        }
+        self.child = None;
+        let dirs = dirs();
+        if !supported() || python_extensions(&dirs).is_empty() {
+            return;
+        }
+        let Some(python) = python() else {
+            return;
+        };
+        let mut command = Command::new(python);
+        command
+            .arg("-c")
+            .arg(HOST)
+            .arg("watch")
+            .env("SHEATH_NAUTILUS_DIRS", joined(&dirs))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut child) = command.spawn() else {
+            return;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            return;
+        };
+        let updated = self.updated.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if line.trim() == "updated" {
+                    updated.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(wake) = &wake {
+                        wake();
+                    }
+                }
+            }
+        });
+        self.child = Some(child);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn start(&mut self) {}
+
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.updated
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 /// Whether this build has Nautilus to read extensions from.
 pub fn supported() -> bool {
@@ -934,6 +1042,54 @@ class Nested(GObject.GObject, Nautilus.MenuProvider):
             )
             .unwrap();
             dir
+        }
+
+        fn watcher() -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("nautilus-watch.py"),
+                r#"
+from gi.repository import Nautilus, GObject
+
+class Watch(GObject.GObject, Nautilus.MenuProvider):
+    def __init__(self):
+        self.emit_items_updated_signal()
+"#,
+            )
+            .unwrap();
+            dir
+        }
+
+        #[test]
+        fn the_watch_host_reports_an_items_updated_signal() {
+            if python().is_none() {
+                return;
+            }
+            let dir = watcher();
+            let mut command = Command::new(python().unwrap());
+            command
+                .arg("-c")
+                .arg(HOST)
+                .arg("watch")
+                .env("SHEATH_NAUTILUS_DIRS", joined(&[dir.path().to_path_buf()]))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut child = command.spawn().expect("the watcher starts");
+            let stdout = child.stdout.take().expect("the watcher has stdout");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let mut line = String::new();
+                let _ = std::io::BufReader::new(stdout).read_line(&mut line);
+                let _ = tx.send(line);
+            });
+            let line = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the watcher announces the change");
+            assert_eq!(line.trim(), "updated");
+            let _ = child.kill();
+            let _ = child.wait();
         }
 
         #[test]
