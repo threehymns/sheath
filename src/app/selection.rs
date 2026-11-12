@@ -528,6 +528,11 @@ impl App {
     pub(super) fn poll_nautilus(&mut self) -> bool {
         let mut redraw = false;
         if self.config.nautilus_extensions && !self.in_archive() {
+            self.nautilus_watch.start();
+            if self.nautilus_watch.take_update() {
+                self.nautilus.refresh();
+                redraw = true;
+            }
             let targets: Vec<PathBuf> = self
                 .selected_ids()
                 .iter()
@@ -540,6 +545,7 @@ impl App {
             self.nautilus.stop();
             self.nautilus_columns.stop();
             self.nautilus_attributes.stop();
+            self.nautilus_watch.stop();
         }
         if let Some(result) = self.nautilus.land() {
             redraw = true;
