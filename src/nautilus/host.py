@@ -19,8 +19,9 @@ import importlib.util
 import inspect
 import mimetypes
 import os
+import queue
 import sys
-import time
+import threading
 import types
 import urllib.parse
 
@@ -621,7 +622,18 @@ def _update(path, provider, files):
             _warn(path, "update_file_info: %s" % exc)
 
 
-def _list(dirs, method, argument):
+def _load(dirs):
+    """One instance of every provider in every extension, kept for as long as the host lives."""
+    loaded = []
+    for path in _extensions(dirs):
+        try:
+            loaded.append((path, _providers(path)))
+        except Exception as exc:
+            _warn(path, exc)
+    return loaded
+
+
+def _menu_list(loaded, method, argument):
     files = (
         argument
         if isinstance(argument, list)
@@ -629,12 +641,6 @@ def _list(dirs, method, argument):
         if argument is not None
         else []
     )
-    loaded = []
-    for path in _extensions(dirs):
-        try:
-            loaded.append((path, _providers(path)))
-        except Exception as exc:
-            _warn(path, exc)
     # Nautilus runs the info providers before the menu providers, so an item can read the
     # attributes they set on the files it is given.
     for path, providers in loaded:
@@ -648,13 +654,15 @@ def _list(dirs, method, argument):
             _emit_tree(path, _items(path, provider, method, argument))
 
 
+def _list(dirs, method, argument):
+    _menu_list(_load(dirs), method, argument)
+
+
 def _columns(dirs):
-    loaded = []
-    for path in _extensions(dirs):
-        try:
-            loaded.append((path, _providers(path)))
-        except Exception as exc:
-            _warn(path, exc)
+    _columns_in(_load(dirs))
+
+
+def _columns_in(loaded):
     seen = set()
     for path, providers in loaded:
         for provider in providers:
@@ -677,36 +685,78 @@ def _columns(dirs):
                 )
 
 
-def _watch(dirs):
-    """Loads every extension once and stays alive, so its timers and monitors can emit
-    items-updated long after the one-shot listing that first asked for its items."""
-    # Keep every provider instance alive for as long as the process lives: a GLib timeout or a
-    # file monitor may be the only thing still holding its callback.
-    loaded = []
-    for path in _extensions(dirs):
-        try:
-            loaded.extend(_providers(path))
-        except Exception as exc:
-            _warn(path, exc)
+def _serve(dirs):
+    """Loads every extension once, then answers listing requests until the window stops the
+    process. Staying alive is what lets timers and monitors announce items-updated from the
+    same provider instances that answered the listing."""
+    loaded = _load(dirs)
     sys.stdout.flush()
+    requests = queue.Queue()
+
+    def read():
+        for line in sys.stdin:
+            requests.put(line)
+
+    threading.Thread(target=read, daemon=True).start()
+
+    def handle(line):
+        try:
+            _reply(line, loaded)
+        except Exception as exc:
+            _warn("<host>", "request failed: %s" % exc)
+            sys.stdout.write("end\n")
+            sys.stdout.flush()
+
     try:
         # With PyGObject installed, a main loop is what runs GLib timeouts and Gio monitors.
         from gi.repository import GLib
 
-        GLib.MainLoop().run()
+        loop = GLib.MainLoop()
+
+        def check():
+            try:
+                line = requests.get_nowait()
+            except queue.Empty:
+                return True
+            handle(line)
+            return True
+
+        GLib.timeout_add(10, check)
+        loop.run()
     except Exception:
-        while True:
-            time.sleep(3600)
+        pass
+    while True:
+        handle(requests.get())
+
+
+def _reply(line, loaded):
+    """Answers one request, ending with `end` so the window knows the answer is whole."""
+    parts = line.rstrip("\n").split("\t")
+    mode = parts[0] if parts else ""
+    args = [urllib.parse.unquote(part) for part in parts[1:]]
+    if mode == "files":
+        _menu_list(loaded, "get_file_items", [FileInfo(path) for path in args])
+    elif mode == "background":
+        folder = FileInfo(args[0]) if args else None
+        _menu_list(loaded, "get_background_items", folder)
+    elif mode == "columns":
+        _columns_in(loaded)
+    elif mode == "attributes":
+        count = int(args[0]) if args else 0
+        _attributes_in(loaded, args[1 : 1 + count], args[1 + count :])
+    else:
+        _warn("<host>", "unknown request %s" % mode)
+    sys.stdout.write("end\n")
+    sys.stdout.flush()
 
 
 def _attributes(dirs, names, paths):
+    _attributes_in(_load(dirs), names, paths)
+
+
+def _attributes_in(loaded, names, paths):
     files = [FileInfo(path) for path in paths]
-    for path in _extensions(dirs):
-        try:
-            providers = _providers(path)
-        except Exception as exc:
-            _warn(path, exc)
-            continue
+    for path, providers in loaded:
         for provider in providers:
             if isinstance(provider, InfoProvider):
                 _update(path, provider, files)
@@ -772,8 +822,8 @@ def main(argv):
         _list(dirs, "get_background_items", folder)
     elif mode == "list-columns":
         _columns(dirs)
-    elif mode == "watch":
-        _watch(dirs)
+    elif mode == "serve":
+        return _serve(dirs)
     elif mode == "attributes" and "--" in argv:
         split = argv.index("--")
         _attributes(dirs, argv[1:split], argv[split + 1 :])
@@ -781,7 +831,7 @@ def main(argv):
         return _activate(argv[1], argv[2], [FileInfo(path) for path in argv[3:]])
     else:
         sys.stderr.write(
-            "usage: host.py list-files|list-background|list-columns|watch|attributes|activate …\n"
+            "usage: host.py list-files|list-background|list-columns|serve|attributes|activate …\n"
         )
         return 2
     return 0
