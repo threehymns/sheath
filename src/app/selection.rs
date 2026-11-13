@@ -528,8 +528,8 @@ impl App {
     pub(super) fn poll_nautilus(&mut self) -> bool {
         let mut redraw = false;
         if self.config.nautilus_extensions && !self.in_archive() {
-            self.nautilus_watch.start();
-            if self.nautilus_watch.take_update() {
+            self.nautilus_host.ensure_started();
+            if self.nautilus_host.take_update() {
                 self.nautilus.refresh();
                 redraw = true;
             }
@@ -545,7 +545,7 @@ impl App {
             self.nautilus.stop();
             self.nautilus_columns.stop();
             self.nautilus_attributes.stop();
-            self.nautilus_watch.stop();
+            self.nautilus_host.stop();
         }
         if let Some(result) = self.nautilus.land() {
             redraw = true;

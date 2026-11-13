@@ -9,27 +9,31 @@
 //!
 //! Starting the host costs more than a frame, so the items are listed on a background request
 //! for the selection the window is on. A menu that opens then reads what has already landed;
-//! it never waits on Python.
+//! it never waits on Python. The host itself is long-lived: extensions load once, so their
+//! timers and monitors keep running and an `items-updated` signal comes from the same provider
+//! instances that answered the listing.
 
 use rune::{Latest, Waker};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsStr;
+use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin};
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
-use std::time::Duration;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// The extension host. It is Python because the extensions it loads are Python: it has to
 /// import their modules and hand them the Nautilus objects their menu providers expect.
-#[cfg(not(target_arch = "wasm32"))]
 const HOST: &str = include_str!("nautilus/host.py");
 
-/// How long one listing may take before the host is killed. A menu provider that hangs would
+/// How long one request may take before the host is killed. A menu provider that hangs would
 /// hang GNOME Files too, but a file manager's menu should not wait on a buggy extension.
-#[cfg(not(target_arch = "wasm32"))]
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// One menu item an extension offers.
@@ -66,10 +70,10 @@ impl Ask {
     }
 
     /// The items this menu would offer, from the host.
-    fn run(&self, dirs: &[PathBuf]) -> Result<Vec<Item>, String> {
+    fn run(&self, host: &Host) -> Result<Vec<Item>, String> {
         match self {
-            Ask::Files(files) => file_items_in(dirs, files),
-            Ask::Folder(folder) => background_items_in(dirs, folder),
+            Ask::Files(files) => host.files(files),
+            Ask::Folder(folder) => host.background(folder),
         }
     }
 }
@@ -92,8 +96,7 @@ const PRELOAD_DELAY: Duration = Duration::from_millis(120);
 /// selection changes debounces to one start, and an answer only shows for the menu that asked
 /// for it. Opening the menu reads the cache and never waits on the host.
 pub struct Menu {
-    /// The extension folders, read once: Nautilus reads them at startup too.
-    dirs: Vec<PathBuf>,
+    host: Arc<Host>,
     items: Vec<Item>,
     /// What `items` are for.
     loaded: Option<Ask>,
@@ -104,19 +107,25 @@ pub struct Menu {
 
 impl Default for Menu {
     fn default() -> Menu {
-        Menu::at(dirs())
+        Menu::with(Host::shared())
     }
 }
 
 impl Menu {
-    fn at(dirs: Vec<PathBuf>) -> Menu {
+    pub fn with(host: Arc<Host>) -> Menu {
         Menu {
-            dirs,
+            host,
             items: Vec::new(),
             loaded: None,
             shown: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
+    }
+
+    /// A menu over a host of its own, for tests with extensions in a temporary folder.
+    #[cfg(test)]
+    fn at(dirs: Vec<PathBuf>) -> Menu {
+        Menu::with(Arc::new(Host::new(dirs)))
     }
 
     pub fn set_waker(&self, waker: Waker) {
@@ -184,9 +193,9 @@ impl Menu {
         if self.loaded.as_ref() == Some(&ask) {
             return;
         }
-        let dirs = self.dirs.clone();
+        let host = self.host.clone();
         self.jobs.request_if_changed(&ask, move |ask| Answer {
-            result: ask.run(&dirs),
+            result: ask.run(&host),
             ask,
         });
     }
@@ -253,6 +262,7 @@ pub struct Column {
 
 /// The columns the extensions offer, loaded once with the rest of a session.
 pub struct Columns {
+    host: Arc<Host>,
     columns: Vec<Column>,
     loaded: bool,
     jobs: Latest<Result<Vec<Column>, String>>,
@@ -260,15 +270,20 @@ pub struct Columns {
 
 impl Default for Columns {
     fn default() -> Columns {
+        Columns::with(Host::shared())
+    }
+}
+
+impl Columns {
+    pub fn with(host: Arc<Host>) -> Columns {
         Columns {
+            host,
             columns: Vec::new(),
             loaded: false,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
     }
-}
 
-impl Columns {
     pub fn set_waker(&self, waker: Waker) {
         self.jobs.set_waker(waker);
     }
@@ -282,9 +297,8 @@ impl Columns {
         if !supported() || self.loaded {
             return;
         }
-        let dirs = dirs();
-        self.jobs
-            .request_if_changed(&(), move |()| columns_in(&dirs));
+        let host = self.host.clone();
+        self.jobs.request_if_changed(&(), move |()| host.columns());
     }
 
     pub fn land(&mut self) -> Option<Result<(), String>> {
@@ -328,20 +342,26 @@ struct AttributeAnswer {
 /// InfoProviders fill these per file, so the list asks for a whole view at once rather than a
 /// process per row. Without extension columns nothing is asked for.
 pub struct Attributes {
+    host: Arc<Host>,
     values: HashMap<PathBuf, HashMap<String, String>>,
     jobs: Latest<AttributeAnswer>,
 }
 
 impl Default for Attributes {
     fn default() -> Attributes {
-        Attributes {
-            values: HashMap::new(),
-            jobs: Latest::default().debounce(PRELOAD_DELAY),
-        }
+        Attributes::with(Host::shared())
     }
 }
 
 impl Attributes {
+    pub fn with(host: Arc<Host>) -> Attributes {
+        Attributes {
+            host,
+            values: HashMap::new(),
+            jobs: Latest::default().debounce(PRELOAD_DELAY),
+        }
+    }
+
     pub fn set_waker(&self, waker: Waker) {
         self.jobs.set_waker(waker);
     }
@@ -364,10 +384,10 @@ impl Attributes {
             attributes: attributes.to_vec(),
             paths: paths.to_vec(),
         };
-        let dirs = dirs();
+        let host = self.host.clone();
         self.jobs
             .request_if_changed(&ask, move |ask| AttributeAnswer {
-                result: attributes_in(&dirs, &ask.attributes, &ask.paths),
+                result: host.attributes(&ask.attributes, &ask.paths),
             });
     }
 
@@ -398,104 +418,286 @@ impl Attributes {
 /// a per-folder width that the user would have to resize again elsewhere.
 pub const COLUMN_WIDTH: f32 = 140.0;
 
-/// The long-lived half of the extension host: it loads the extensions once and keeps their main
-/// loop running, so a timer or monitor can announce `items-updated` between listings. Listing
-/// itself stays one-shot, so an answer never waits on a signal that may never come.
-pub struct Watch {
-    child: Option<std::process::Child>,
-    updated: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    wake: Option<Waker>,
+/// The long-lived extension host. It loads the extensions once and answers every listing over
+/// stdin, staying alive between them so a timer or monitor can announce `items-updated` from
+/// the same provider instances that produced the items. A request that takes too long kills the
+/// host; the next request starts it again.
+pub struct Host {
+    dirs: Vec<PathBuf>,
+    process: Mutex<HostProcess>,
+    /// One request at a time, so answers cannot interleave on stdout.
+    requests: Mutex<()>,
+    lines: Arc<HostLines>,
+    wake: Mutex<Option<Waker>>,
 }
 
-impl Default for Watch {
-    fn default() -> Watch {
-        Watch {
-            child: None,
-            updated: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            wake: None,
+#[derive(Default)]
+struct HostProcess {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+}
+
+/// What the reader thread has seen: answer lines for the request in flight, and whether an
+/// extension announced new items while nothing was being listed.
+struct HostLines {
+    queue: Mutex<VecDeque<String>>,
+    ready: Condvar,
+    closed: AtomicBool,
+    updated: AtomicBool,
+}
+
+impl HostLines {
+    fn new() -> HostLines {
+        HostLines {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            closed: AtomicBool::new(false),
+            updated: AtomicBool::new(false),
+        }
+    }
+
+    fn restart(&self) {
+        self.queue.lock().unwrap().clear();
+        self.closed.store(false, Ordering::Relaxed);
+        self.updated.store(false, Ordering::Relaxed);
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.ready.notify_all();
+    }
+
+    /// Waits for one line of an answer, bounded so a hung extension cannot hold a worker forever.
+    fn wait(&self) -> Result<String, String> {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            if let Some(line) = queue.pop_front() {
+                return Ok(line);
+            }
+            if self.closed.load(Ordering::Relaxed) {
+                return Err("The Nautilus extension host stopped.".into());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(
+                    "A Nautilus extension took too long to answer, so it was stopped.".into(),
+                );
+            }
+            let (next, _) = self
+                .ready
+                .wait_timeout(queue, deadline - now)
+                .expect("the queue lock is not poisoned");
+            queue = next;
         }
     }
 }
 
-impl Watch {
-    pub fn set_waker(&mut self, waker: Waker) {
-        self.wake = Some(waker);
+impl Host {
+    fn new(dirs: Vec<PathBuf>) -> Host {
+        Host {
+            dirs,
+            process: Mutex::new(HostProcess::default()),
+            requests: Mutex::new(()),
+            lines: Arc::new(HostLines::new()),
+            wake: Mutex::new(None),
+        }
+    }
+
+    pub fn shared() -> Arc<Host> {
+        Arc::new(Host::new(dirs()))
+    }
+
+    pub fn set_waker(&self, waker: Waker) {
+        *self.wake.lock().unwrap() = Some(waker);
     }
 
     /// Whether an extension announced new items since the last call.
     pub fn take_update(&self) -> bool {
-        self.updated
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        self.lines.updated.swap(false, Ordering::Relaxed)
     }
 
-    /// Starts the watcher when the setting is on, or restarts it after it exited.
+    /// Starts the host when the setting is on. Best effort: the request that needs it reports
+    /// the error, and poll also calls this when no menu is open.
+    pub fn ensure_started(&self) {
+        let _ = self.start();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn start(&mut self) {
-        if self
+    fn start(&self) -> Result<(), String> {
+        if !supported() || python_extensions(&self.dirs).is_empty() {
+            return Ok(());
+        }
+        let mut process = self.process.lock().unwrap();
+        if process
             .child
             .as_mut()
             .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()))
         {
-            return;
+            return Ok(());
         }
-        self.child = None;
-        let dirs = dirs();
-        if !supported() || python_extensions(&dirs).is_empty() {
-            return;
-        }
+        *process = HostProcess::default();
         let Some(python) = python() else {
-            return;
+            return Err("Nautilus extensions need python3 on the PATH.".into());
         };
         let mut command = Command::new(python);
         command
             .arg("-c")
             .arg(HOST)
-            .arg("watch")
-            .env("SHEATH_NAUTILUS_DIRS", joined(&dirs))
-            .stdin(Stdio::null())
+            .arg("serve")
+            .env("SHEATH_NAUTILUS_DIRS", joined(&self.dirs))
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let Ok(mut child) = command.spawn() else {
-            return;
-        };
+        let mut child = command
+            .spawn()
+            .map_err(|err| format!("Couldn’t start python3: {err}"))?;
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
-            return;
+            return Err("Couldn’t read python3’s answer.".into());
         };
-        let updated = self.updated.clone();
-        let wake = self.wake.clone();
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            return Err("Couldn’t talk to python3.".into());
+        };
+        self.lines.restart();
+        let lines = self.lines.clone();
+        let wake = self.wake.lock().unwrap().clone();
         std::thread::spawn(move || {
-            use std::io::BufRead;
-            for line in std::io::BufReader::new(stdout).lines() {
+            for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 if line.trim() == "updated" {
-                    updated.store(true, std::sync::atomic::Ordering::Relaxed);
+                    lines.updated.store(true, Ordering::Relaxed);
                     if let Some(wake) = &wake {
                         wake();
                     }
+                } else {
+                    lines.queue.lock().unwrap().push_back(line);
+                    lines.ready.notify_all();
                 }
             }
+            lines.close();
         });
-        self.child = Some(child);
+        *process = HostProcess {
+            child: Some(child),
+            stdin: Some(stdin),
+        };
+        Ok(())
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn start(&mut self) {}
+    fn start(&self) -> Result<(), String> {
+        Ok(())
+    }
 
-    pub fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
+    pub fn stop(&self) {
+        let mut process = self.process.lock().unwrap();
+        if let Some(mut child) = process.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        self.updated
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        process.stdin = None;
+        drop(process);
+        self.lines.close();
+    }
+
+    /// Sends one request and waits for the `end` line. The tokens are percent-encoded so a path
+    /// with a tab or a newline cannot forge a field.
+    fn request(&self, mode: &str, args: &[String]) -> Result<String, String> {
+        if !supported() || python_extensions(&self.dirs).is_empty() {
+            return Ok(String::new());
+        }
+        let _serial = self.requests.lock().unwrap();
+        self.start()?;
+        let mut line = String::from(mode);
+        for arg in args {
+            line.push('\t');
+            line.push_str(&encode(arg));
+        }
+        line.push('\n');
+        {
+            let mut process = self.process.lock().unwrap();
+            let Some(stdin) = process.stdin.as_mut() else {
+                return Err("The Nautilus extension host is not running.".into());
+            };
+            if stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.flush())
+                .is_err()
+            {
+                drop(process);
+                self.stop();
+                return Err("Couldn’t talk to the Nautilus extension host.".into());
+            }
+        }
+        let mut out = String::new();
+        loop {
+            match self.lines.wait() {
+                Ok(line) if line == "end" => return Ok(out),
+                Ok(line) => {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+                Err(err) => {
+                    self.stop();
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    pub fn files(&self, paths: &[PathBuf]) -> Result<Vec<Item>, String> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args = paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        Ok(parse(&self.request("files", &args)?))
+    }
+
+    pub fn background(&self, folder: &Path) -> Result<Vec<Item>, String> {
+        let folder = folder.to_string_lossy().into_owned();
+        Ok(parse(&self.request("background", &[folder])?))
+    }
+
+    pub fn columns(&self) -> Result<Vec<Column>, String> {
+        Ok(parse_columns(&self.request("columns", &[])?))
+    }
+
+    pub fn attributes(
+        &self,
+        attributes: &[String],
+        paths: &[PathBuf],
+    ) -> Result<HashMap<PathBuf, HashMap<String, String>>, String> {
+        if attributes.is_empty() || paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut args = vec![attributes.len().to_string()];
+        args.extend(attributes.iter().cloned());
+        args.extend(paths.iter().map(|path| path.to_string_lossy().into_owned()));
+        Ok(parse_attributes(&self.request("attributes", &args)?))
     }
 }
 
-impl Drop for Watch {
+impl Drop for Host {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Percent-encodes a token the host decodes with `urllib.parse.unquote`.
+fn encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'/' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// Whether this build has Nautilus to read extensions from.
@@ -589,74 +791,6 @@ pub fn python() -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn file_items_in(dirs: &[PathBuf], targets: &[PathBuf]) -> Result<Vec<Item>, String> {
-    if python_extensions(dirs).is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut args: Vec<&OsStr> = vec![OsStr::new("list-files")];
-    args.extend(targets.iter().map(|path| path.as_os_str()));
-    Ok(parse(&run(dirs, &args)?))
-}
-
-#[cfg(target_arch = "wasm32")]
-fn file_items_in(_dirs: &[PathBuf], _targets: &[PathBuf]) -> Result<Vec<Item>, String> {
-    Ok(Vec::new())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn background_items_in(dirs: &[PathBuf], folder: &Path) -> Result<Vec<Item>, String> {
-    if python_extensions(dirs).is_empty() {
-        return Ok(Vec::new());
-    }
-    let folder = folder.to_string_lossy().into_owned();
-    let args = [OsStr::new("list-background"), OsStr::new(&folder)];
-    Ok(parse(&run(dirs, &args)?))
-}
-
-#[cfg(target_arch = "wasm32")]
-fn background_items_in(_dirs: &[PathBuf], _folder: &Path) -> Result<Vec<Item>, String> {
-    Ok(Vec::new())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn columns_in(dirs: &[PathBuf]) -> Result<Vec<Column>, String> {
-    if python_extensions(dirs).is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(parse_columns(&run(dirs, &[OsStr::new("list-columns")])?))
-}
-
-#[cfg(target_arch = "wasm32")]
-fn columns_in(_dirs: &[PathBuf]) -> Result<Vec<Column>, String> {
-    Ok(Vec::new())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn attributes_in(
-    dirs: &[PathBuf],
-    attributes: &[String],
-    paths: &[PathBuf],
-) -> Result<HashMap<PathBuf, HashMap<String, String>>, String> {
-    if python_extensions(dirs).is_empty() || attributes.is_empty() || paths.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut args: Vec<&OsStr> = vec![OsStr::new("attributes")];
-    args.extend(attributes.iter().map(|attribute| OsStr::new(attribute)));
-    args.push(OsStr::new("--"));
-    args.extend(paths.iter().map(|path| path.as_os_str()));
-    Ok(parse_attributes(&run(dirs, &args)?))
-}
-
-#[cfg(target_arch = "wasm32")]
-fn attributes_in(
-    _dirs: &[PathBuf],
-    _attributes: &[String],
-    _paths: &[PathBuf],
-) -> Result<HashMap<PathBuf, HashMap<String, String>>, String> {
-    Ok(HashMap::new())
-}
-
 /// Runs one of an extension's items. The host is started detached: an extension's callback may
 /// open a program, talk to a service, or take longer than a frame, and none of that belongs in
 /// the window's process.
@@ -693,7 +827,9 @@ fn joined(dirs: &[PathBuf]) -> std::ffi::OsString {
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
-/// Asks the host for a listing and waits a bounded time for its answer.
+/// Asks a one-shot host for a listing and waits a bounded time for its answer. Only the
+/// activation test still uses this path; the window talks to its long-lived host instead.
+#[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 fn run(dirs: &[PathBuf], args: &[&OsStr]) -> Result<String, String> {
     let Some(python) = python() else {
@@ -746,7 +882,6 @@ fn run(dirs: &[PathBuf], args: &[&OsStr]) -> Result<String, String> {
 /// One line per item, in preorder: `extension TAB depth TAB name TAB label TAB sensitive`.
 /// The last field is `0` for an item the extension disabled; an older host leaves it out, and
 /// those items are enabled. Deeper lines belong to the item before them.
-#[cfg(not(target_arch = "wasm32"))]
 fn parse(text: &str) -> Vec<Item> {
     let mut flat = Vec::new();
     let mut index = 0;
@@ -796,7 +931,6 @@ fn parse(text: &str) -> Vec<Item> {
 }
 
 /// `extension TAB name TAB label TAB attribute`, one per extension column.
-#[cfg(not(target_arch = "wasm32"))]
 fn parse_columns(text: &str) -> Vec<Column> {
     text.lines()
         .filter_map(|line| {
@@ -822,7 +956,6 @@ fn parse_columns(text: &str) -> Vec<Column> {
 }
 
 /// `path TAB attribute TAB value`, one per value an InfoProvider set.
-#[cfg(not(target_arch = "wasm32"))]
 fn parse_attributes(text: &str) -> HashMap<PathBuf, HashMap<String, String>> {
     let mut values: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
     for line in text.lines() {
@@ -917,6 +1050,11 @@ mod tests {
     mod host {
         use super::*;
 
+        /// A host over an extension folder, as the window builds one from the standard folders.
+        fn host(dirs: &[PathBuf]) -> Host {
+            Host::new(dirs.to_vec())
+        }
+
         fn extension() -> tempfile::TempDir {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(
@@ -992,8 +1130,9 @@ class Mixed(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProvider, Nau
             let dir = states();
             let target = dir.path().join("notes.txt");
             std::fs::write(&target, "").unwrap();
-            let items =
-                file_items_in(&[dir.path().to_path_buf()], std::slice::from_ref(&target)).unwrap();
+            let items = host(&[dir.path().to_path_buf()])
+                .files(std::slice::from_ref(&target))
+                .unwrap();
             assert_eq!(items.len(), 2, "hidden items are not offered: {items:?}");
             assert_eq!(items[0].name, "States::shown", "the _full method is used");
             assert_eq!(items[0].label, "Shown notes.txt");
@@ -1044,15 +1183,27 @@ class Nested(GObject.GObject, Nautilus.MenuProvider):
             dir
         }
 
-        fn watcher() -> tempfile::TempDir {
+        fn live() -> tempfile::TempDir {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(
-                dir.path().join("nautilus-watch.py"),
+                dir.path().join("nautilus-live.py"),
                 r#"
+import threading
+import time
 from gi.repository import Nautilus, GObject
 
-class Watch(GObject.GObject, Nautilus.MenuProvider):
+state = {"label": "Before"}
+
+class Live(GObject.GObject, Nautilus.MenuProvider):
     def __init__(self):
+        threading.Thread(target=self.change, daemon=True).start()
+
+    def get_file_items(self, files):
+        return [Nautilus.MenuItem(name="Live::item", label=state["label"])]
+
+    def change(self):
+        time.sleep(1.0)
+        state["label"] = "After"
         self.emit_items_updated_signal()
 "#,
             )
@@ -1061,35 +1212,37 @@ class Watch(GObject.GObject, Nautilus.MenuProvider):
         }
 
         #[test]
-        fn the_watch_host_reports_an_items_updated_signal() {
+        fn a_signal_re_lists_the_open_menu_from_the_same_instances() {
             if python().is_none() {
                 return;
             }
-            let dir = watcher();
-            let mut command = Command::new(python().unwrap());
-            command
-                .arg("-c")
-                .arg(HOST)
-                .arg("watch")
-                .env("SHEATH_NAUTILUS_DIRS", joined(&[dir.path().to_path_buf()]))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let mut child = command.spawn().expect("the watcher starts");
-            let stdout = child.stdout.take().expect("the watcher has stdout");
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                use std::io::BufRead;
-                let mut line = String::new();
-                let _ = std::io::BufReader::new(stdout).read_line(&mut line);
-                let _ = tx.send(line);
-            });
-            let line = rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("the watcher announces the change");
-            assert_eq!(line.trim(), "updated");
-            let _ = child.kill();
-            let _ = child.wait();
+            let dir = live();
+            let target = dir.path().join("notes.txt");
+            std::fs::write(&target, "").unwrap();
+            let host = Arc::new(Host::new(vec![dir.path().to_path_buf()]));
+            let mut menu = Menu::with(host.clone());
+            menu.open_files(std::slice::from_ref(&target));
+            land(&mut menu);
+            assert_eq!(menu.items()[0].label, "Before");
+
+            let mut signalled = false;
+            for _ in 0..800 {
+                if host.take_update() {
+                    signalled = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(signalled, "the extension's signal reaches the window");
+
+            menu.refresh();
+            menu.open_files(std::slice::from_ref(&target));
+            land(&mut menu);
+            assert_eq!(
+                menu.items()[0].label,
+                "After",
+                "the re-listing reads the extension instance that changed"
+            );
         }
 
         #[test]
@@ -1102,19 +1255,20 @@ class Watch(GObject.GObject, Nautilus.MenuProvider):
             std::fs::write(&target, "").unwrap();
             let dirs = [dir.path().to_path_buf()];
 
-            let items = file_items_in(&dirs, std::slice::from_ref(&target)).unwrap();
+            let items = host(&dirs).files(std::slice::from_ref(&target)).unwrap();
             assert_eq!(
                 items[0].label, "State: ready",
                 "the menu item sees the attribute its InfoProvider set"
             );
 
-            let columns = columns_in(&dirs).unwrap();
+            let columns = host(&dirs).columns().unwrap();
             assert_eq!(columns.len(), 1);
             assert_eq!(columns[0].label, "State");
             assert_eq!(columns[0].attribute, "state");
 
-            let values =
-                attributes_in(&dirs, &["state".to_owned()], std::slice::from_ref(&target)).unwrap();
+            let values = host(&dirs)
+                .attributes(&["state".to_owned()], std::slice::from_ref(&target))
+                .unwrap();
             assert_eq!(
                 values
                     .get(&target)
@@ -1132,8 +1286,9 @@ class Watch(GObject.GObject, Nautilus.MenuProvider):
             let dir = nested();
             let target = dir.path().join("notes.txt");
             std::fs::write(&target, "").unwrap();
-            let items =
-                file_items_in(&[dir.path().to_path_buf()], std::slice::from_ref(&target)).unwrap();
+            let items = host(&[dir.path().to_path_buf()])
+                .files(std::slice::from_ref(&target))
+                .unwrap();
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].label, "More");
             assert_eq!(items[0].children.len(), 1);
@@ -1153,8 +1308,9 @@ class Watch(GObject.GObject, Nautilus.MenuProvider):
             let target = dir.path().join("notes.txt");
             std::fs::write(&target, "").unwrap();
 
-            let items =
-                file_items_in(&[dir.path().to_path_buf()], std::slice::from_ref(&target)).unwrap();
+            let items = host(&[dir.path().to_path_buf()])
+                .files(std::slice::from_ref(&target))
+                .unwrap();
             assert_eq!(
                 items.len(),
                 1,
@@ -1164,7 +1320,9 @@ class Watch(GObject.GObject, Nautilus.MenuProvider):
             assert_eq!(items[0].name, "Test::hello");
             assert!(items[0].extension.ends_with("nautilus-test.py"));
 
-            let items = background_items_in(&[dir.path().to_path_buf()], dir.path()).unwrap();
+            let items = host(&[dir.path().to_path_buf()])
+                .background(dir.path())
+                .unwrap();
             assert_eq!(items.len(), 1);
             assert!(
                 items[0].label.starts_with("Work here "),
@@ -1182,8 +1340,9 @@ class Watch(GObject.GObject, Nautilus.MenuProvider):
             std::fs::write(&target, "").unwrap();
             let marker = dir.path().join("marker");
 
-            let items =
-                file_items_in(&[dir.path().to_path_buf()], std::slice::from_ref(&target)).unwrap();
+            let items = host(&[dir.path().to_path_buf()])
+                .files(std::slice::from_ref(&target))
+                .unwrap();
             let targets = [target];
             let args = host_args(&items[0], &targets);
             run(&[dir.path().to_path_buf()], &args).expect("the host activates the item");
