@@ -20,6 +20,7 @@ import inspect
 import mimetypes
 import os
 import queue
+import stat
 import sys
 import threading
 import time
@@ -109,6 +110,34 @@ class FileInfo:
     def get_parent_info(self):
         parent = os.path.dirname(self._path)
         return FileInfo(parent) if parent else None
+
+    def get_parent_location(self):
+        parent = os.path.dirname(self._path)
+        return File(parent) if parent else None
+
+    def get_parent_uri(self):
+        parent = os.path.dirname(self._path)
+        return File(parent).get_uri() if parent else None
+
+    def is_mime_type(self, mime_type):
+        return self.get_mime_type() == mime_type
+
+    def get_file_type(self):
+        """The GFileType number extensions compare with Gio.FileType."""
+        try:
+            mode = os.lstat(self._path).st_mode
+        except OSError:
+            return 0
+        if stat.S_ISLNK(mode):
+            return 3
+        if stat.S_ISDIR(mode):
+            return 2
+        if stat.S_ISREG(mode):
+            return 1
+        return 4
+
+    def get_mount(self):
+        return None
 
     def get_icon_name(self):
         return "folder" if self.is_directory() else "text-x-generic"
