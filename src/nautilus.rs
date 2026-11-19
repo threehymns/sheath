@@ -1,4 +1,4 @@
-//! The user's Nautilus (GNOME Files) extensions, offered as menu items.
+//! The user's Nautilus (GNOME Files) extensions, offered as menu items and columns.
 //!
 //! A Nautilus extension is a Python module written against libnautilus-extension, normally
 //! loaded by nautilus-python inside GNOME Files. Sheath cannot import one into its own process,
@@ -1163,6 +1163,47 @@ class Info(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProvider, Naut
             dir
         }
 
+        /// An info provider that answers from another thread and imports a helper module beside
+        /// it, as nautilus-python lets an extension do.
+        fn asynchronous() -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("nautilus_helper.py"), "STATE = \"later\"\n").unwrap();
+            std::fs::write(
+                dir.path().join("nautilus-async.py"),
+                r#"
+import threading
+import time
+from gi.repository import Nautilus, GObject
+import nautilus_helper
+
+class Async(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProvider, Nautilus.MenuProvider):
+    def update_file_info_full(self, provider, handle, closure, file):
+        threading.Thread(
+            target=self.finish, args=(provider, handle, closure, file), daemon=True
+        ).start()
+        return Nautilus.OperationResult.IN_PROGRESS
+
+    def finish(self, provider, handle, closure, file):
+        time.sleep(0.05)
+        file.add_string_attribute("state", nautilus_helper.STATE)
+        Nautilus.info_provider_update_complete_invoke(
+            closure, provider, handle, Nautilus.OperationResult.COMPLETE
+        )
+
+    def get_columns(self):
+        return [Nautilus.Column(name="Async::state", attribute="state", label="State")]
+
+    def get_file_items(self, files):
+        return [Nautilus.MenuItem(
+            name="Async::state",
+            label="State: " + files[0].get_string_attribute("state"),
+        )]
+"#,
+            )
+            .unwrap();
+            dir
+        }
+
         fn nested() -> tempfile::TempDir {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(
@@ -1275,6 +1316,39 @@ class Live(GObject.GObject, Nautilus.MenuProvider):
                     .and_then(|attributes| attributes.get("state"))
                     .map(String::as_str),
                 Some("ready")
+            );
+        }
+
+        #[test]
+        fn an_async_info_provider_fills_columns_and_menus_after_completion() {
+            if python().is_none() {
+                return;
+            }
+            let dir = asynchronous();
+            let target = dir.path().join("notes.txt");
+            std::fs::write(&target, "").unwrap();
+            let dirs = [dir.path().to_path_buf()];
+
+            let items = host(&dirs).files(std::slice::from_ref(&target)).unwrap();
+            assert_eq!(
+                items[0].label, "State: later",
+                "the menu waits for the update, and a sibling module import works"
+            );
+
+            let columns = host(&dirs).columns().unwrap();
+            assert_eq!(columns.len(), 1);
+            assert_eq!(columns[0].attribute, "state");
+
+            let values = host(&dirs)
+                .attributes(&["state".to_owned()], std::slice::from_ref(&target))
+                .unwrap();
+            assert_eq!(
+                values
+                    .get(&target)
+                    .and_then(|attributes| attributes.get("state"))
+                    .map(String::as_str),
+                Some("later"),
+                "the attribute an async InfoProvider set is read after its completion"
             );
         }
 

@@ -22,6 +22,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import types
 import urllib.parse
 
@@ -279,17 +280,61 @@ class MenuProvider:
         sys.stdout.flush()
 
 
+class OperationResult:
+    """What an info provider reports about one update."""
+
+    COMPLETE = 0
+    IN_PROGRESS = 1
+    FAILED = 2
+
+
+class OperationHandle:
+    """The opaque handle one asynchronous info update is given.
+
+    Nautilus completes the update through ``info_provider_update_complete_invoke``; the
+    ``complete`` and ``fail`` spellings are kept because some extensions call them on the
+    handle itself.
+    """
+
+    def __init__(self, provider=None):
+        self._provider = provider
+        self._done = threading.Event()
+        self._result = OperationResult.IN_PROGRESS
+
+    def complete(self):
+        self._finish(OperationResult.COMPLETE)
+
+    def fail(self):
+        self._finish(OperationResult.FAILED)
+
+    def _finish(self, result):
+        self._result = result
+        self._done.set()
+
+
+class _Closure:
+    """Stands in for the GClosure Nautilus hands an asynchronous info provider."""
+
+    def __init__(self, handle):
+        self.handle = handle
+
+
 class InfoProvider:
     """Files call this per entry to add attributes and emblems, which menu items then read."""
 
     def update_file_info(self, _file):
         pass
 
-    def update_file_info_full(self, _provider, _handle, _file):
+    def update_file_info_full(self, _provider, _handle, _closure, _file):
         return OperationResult.COMPLETE
 
-    def cancel_update(self, _handle):
+    def cancel_update(self, _provider, _handle):
         pass
+
+    @staticmethod
+    def update_complete_invoke(provider, handle, result=None):
+        """The method spelling older nautilus-python used for the module-level function."""
+        _update_complete(None, provider, handle, result)
 
 
 class Column:
@@ -319,20 +364,6 @@ class Column:
 class ColumnProvider:
     def get_columns(self):
         return []
-
-
-class OperationResult:
-    COMPLETE = 0
-    IN_PROGRESS = 1
-    FAILED = 2
-
-
-class OperationHandle:
-    def complete(self):
-        pass
-
-    def fail(self):
-        pass
 
 
 class PropertiesItem:
@@ -443,6 +474,7 @@ def _nautilus():
     module.PropertyPage = PropertyPage
     module.PropertyPageProvider = PropertyPageProvider
     module.LocationWidgetProvider = LocationWidgetProvider
+    module.info_provider_update_complete_invoke = _update_complete
     return module
 
 
@@ -463,6 +495,8 @@ def _install_gi():
     Gtk gets the system's own, and only Nautilus is this host's. Without PyGObject, minimal
     stand-ins keep the extensions that only use menu items and file infos working.
     """
+    # Extensions use this to tell whether they are running inside Nautilus at all.
+    os.environ.setdefault("INSIDE_NAUTILUS_PYTHON", "")
     try:
         import gi
         import gi.repository as repository
@@ -614,18 +648,125 @@ def _emit_tree(path, found):
         _emit_tree(path, children)
 
 
-def _update(path, provider, files):
+# How long one listing or attributes request waits for asynchronous info updates before it
+# cancels them. Sheath stops a host that takes longer than three seconds, so the host gives
+# up first and still answers with whatever the extensions have set by then.
+ASYNC_WAIT = 2.0
+
+
+def _update_complete(closure, provider, handle=None, result=None):
+    """Completes one asynchronous info update.
+
+    This is ``Nautilus.info_provider_update_complete_invoke``: the closure Nautilus handed
+    the provider comes back with the handle whose update it finishes.
+    """
+    if not isinstance(handle, OperationHandle):
+        handle = getattr(closure, "handle", None)
+    if not isinstance(handle, OperationHandle):
+        return
+    try:
+        code = OperationResult.COMPLETE if result is None else int(result)
+    except (TypeError, ValueError):
+        code = OperationResult.COMPLETE
+    handle._finish(code)
+
+
+def _info_kind(provider):
+    """Which update method this provider implements, the way nautilus-python picks it.
+
+    A provider that defines ``update_file_info_full`` gets that call and its plain
+    ``update_file_info`` is not called; every other provider gets ``update_file_info``.
+    """
+    full = getattr(type(provider), "update_file_info_full", None)
+    if full is not None and full is not InfoProvider.update_file_info_full:
+        return "full"
+    plain = getattr(type(provider), "update_file_info", None)
+    if plain is not None and plain is not InfoProvider.update_file_info:
+        return "plain"
+    return None
+
+
+def _wait(handle, deadline):
+    """Waits for an asynchronous update, running GLib's timers and idle callbacks meanwhile
+    so an extension that completes from a timeout or idle handler gets to run."""
+    try:
+        from gi.repository import GLib
+
+        context = GLib.MainContext.default()
+    except Exception:
+        context = None
+    while not handle._done.is_set():
+        if time.monotonic() >= deadline:
+            return False
+        if context is not None:
+            try:
+                while context.pending():
+                    context.iteration(False)
+            except Exception:
+                context = None
+        time.sleep(0.005)
+    return True
+
+
+def _cancel(path, provider, handle):
+    """Tells a provider that an update Nautilus no longer needs is canceled."""
+    handler = getattr(type(provider), "cancel_update", None)
+    if handler is None or handler is InfoProvider.cancel_update:
+        return
+    try:
+        handler(provider, provider, handle)
+        return
+    except TypeError:
+        pass
+    except Exception as exc:
+        _warn(path, "cancel_update: %s" % exc)
+        return
+    try:
+        handler(provider, handle)
+    except Exception as exc:
+        _warn(path, "cancel_update: %s" % exc)
+
+
+def _update_full(path, provider, file, deadline):
+    """One asynchronous info update, waited for so the attributes it sets are readable."""
+    handle = OperationHandle(provider)
+    closure = _Closure(handle)
+    try:
+        result = provider.update_file_info_full(provider, handle, closure, file)
+    except Exception as exc:
+        _warn(path, "update_file_info_full: %s" % exc)
+        return
+    if result != OperationResult.IN_PROGRESS:
+        return
+    if _wait(handle, deadline):
+        return
+    _warn(path, "update_file_info_full: gave up waiting")
+    _cancel(path, provider, handle)
+
+
+def _update(path, provider, files, deadline):
+    kind = _info_kind(provider)
+    if kind is None:
+        return
     for file in files:
-        try:
-            provider.update_file_info(file)
-        except Exception as exc:
-            _warn(path, "update_file_info: %s" % exc)
+        if kind == "plain":
+            try:
+                provider.update_file_info(file)
+            except Exception as exc:
+                _warn(path, "update_file_info: %s" % exc)
+        else:
+            _update_full(path, provider, file, deadline)
 
 
 def _load(dirs):
     """One instance of every provider in every extension, kept for as long as the host lives."""
     loaded = []
     for path in _extensions(dirs):
+        # nautilus-python puts an extension's folder on sys.path, so one file can import a
+        # helper module beside it; the host does the same.
+        folder = os.path.dirname(path)
+        if folder not in sys.path:
+            sys.path.insert(0, folder)
         try:
             loaded.append((path, _providers(path)))
         except Exception as exc:
@@ -643,10 +784,11 @@ def _menu_list(loaded, method, argument):
     )
     # Nautilus runs the info providers before the menu providers, so an item can read the
     # attributes they set on the files it is given.
+    deadline = time.monotonic() + ASYNC_WAIT
     for path, providers in loaded:
         for provider in providers:
             if isinstance(provider, InfoProvider):
-                _update(path, provider, files)
+                _update(path, provider, files, deadline)
     for path, providers in loaded:
         for provider in providers:
             if not isinstance(provider, MenuProvider):
@@ -713,12 +855,22 @@ def _serve(dirs):
 
         loop = GLib.MainLoop()
 
+        busy = [False]
+
         def check():
+            # Waiting for an asynchronous info provider runs the main context, which can
+            # come back here; finish the request in flight before taking another one.
+            if busy[0]:
+                return True
             try:
                 line = requests.get_nowait()
             except queue.Empty:
                 return True
-            handle(line)
+            busy[0] = True
+            try:
+                handle(line)
+            finally:
+                busy[0] = False
             return True
 
         GLib.timeout_add(10, check)
@@ -756,10 +908,11 @@ def _attributes(dirs, names, paths):
 
 def _attributes_in(loaded, names, paths):
     files = [FileInfo(path) for path in paths]
+    deadline = time.monotonic() + ASYNC_WAIT
     for path, providers in loaded:
         for provider in providers:
             if isinstance(provider, InfoProvider):
-                _update(path, provider, files)
+                _update(path, provider, files, deadline)
     for file in files:
         for name in names:
             value = file.get_string_attribute(name)
