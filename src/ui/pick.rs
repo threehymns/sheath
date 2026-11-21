@@ -1,5 +1,5 @@
-//! The picker's footer: the filter dropdown, the Save field, and the buttons that end the
-//! window.
+//! The picker's footer: the filter dropdown, the name-or-path field, and the buttons that end
+//! the window. It sits on the window's own background, a rule and nothing more above it.
 
 use crate::app::App;
 use crate::app::pick::Mode;
@@ -83,7 +83,6 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             .py(10.0)
             .gap(12.0)
             .center_y()
-            .fill(k.c.layer_02)
             .child(left)
             .child(right),
     )
