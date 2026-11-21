@@ -219,6 +219,34 @@ fn the_all_files_row_is_the_filter_turned_off() {
 }
 
 #[test]
+fn the_save_field_fills_the_footer_beside_the_buttons() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let (field, _) = rt
+        .presented("pick-name")
+        .expect("the name field is on screen");
+    let (cancel, _) = rt
+        .presented("pick-cancel")
+        .expect("the cancel button is on screen");
+    assert!(
+        field[2] > 400.0,
+        "the field grows past the old 280pt measure: {}",
+        field[2]
+    );
+    assert!(
+        field[0] + field[2] <= cancel[0],
+        "the field stops where the buttons start: {} + {} > {}",
+        field[0],
+        field[2],
+        cancel[0]
+    );
+}
+
+#[test]
 fn an_empty_answer_leaves_the_picker_open() {
     let dir = fixture();
     let mut app = app(&dir);

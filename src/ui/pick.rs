@@ -12,7 +12,9 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     let Some(pick) = &s.pick else {
         return col();
     };
-    let mut left = row().gap(8.0).center_y();
+    // The left group takes whatever the buttons leave, so the name field is as wide as the
+    // footer allows instead of a fixed measure with a gap beside it.
+    let mut left = row().gap(8.0).center_y().grow(1.0);
     if !pick.filters.is_empty() {
         let label = pick
             .filter()
@@ -29,13 +31,15 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     }
     if pick.mode == Mode::Save {
         left = left.child(
-            TextInput::new(&pick.name)
-                .placeholder("Name")
-                .width(Some(280.0))
-                .on_edit(|s: &mut App| s.pick_name())
-                .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
-                .build(k)
-                .key("pick-name"),
+            el().key("pick-name-slot").grow(1.0).child(
+                TextInput::new(&pick.name)
+                    .placeholder("Name")
+                    .on_edit(|s: &mut App| s.pick_name())
+                    .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
+                    .build(k)
+                    .key("pick-name")
+                    .w_full(),
+            ),
         );
     }
     // The answer itself, so the label and the disabled state cannot promise a choice it would
@@ -77,7 +81,6 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             .center_y()
             .fill(k.c.layer_02)
             .child(left)
-            .child(el().grow(1.0))
             .child(right),
     )
 }
