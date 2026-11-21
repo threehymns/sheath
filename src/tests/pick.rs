@@ -247,6 +247,22 @@ fn the_save_field_fills_the_footer_beside_the_buttons() {
 }
 
 #[test]
+fn a_picker_draws_no_handle_for_the_terminal_it_hides() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    app.term.open(dir.path().to_path_buf());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    assert!(rt.state.term.is_open(), "the remembered terminal is open");
+    assert!(
+        rt.find("terminal-grip").is_none(),
+        "a picker draws no resize edge for a pane it does not show"
+    );
+}
+
+#[test]
 fn an_empty_answer_leaves_the_picker_open() {
     let dir = fixture();
     let mut app = app(&dir);
