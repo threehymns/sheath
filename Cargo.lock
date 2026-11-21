@@ -3695,6 +3695,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "portal"
+version = "0.1.0"
+dependencies = [
+ "async-io",
+ "tempfile",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4686,6 +4695,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "portal",
  "rune",
  "rune-kit",
  "rune-theme-opencode",

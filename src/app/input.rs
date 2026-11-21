@@ -4,6 +4,11 @@ use actions_ui::PaletteHost;
 use rune::{Key, KeyEvent, Tx};
 
 pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    // A picker has no commands beyond choosing: Escape, Return and the list keys are all it
+    // answers, so no rename or trash chord can reach the rows it shows.
+    if s.pick.is_some() {
+        return s.pick_key(event, tx);
+    }
     if s.palette.is_some() {
         return s.palette_key(event, tx);
     }

@@ -30,6 +30,46 @@ cargo run -p avar -- ~/src   # ... or in another one
 Arguments after `--` go to the app; Rune parses its own flags first. The framework is pinned
 to a `dev` commit in `Cargo.toml`, so the first build fetches Rune from git and takes a while.
 
+## File picker
+
+The browser doubles as a file picker. `--pick` opens one window, prints the choice and exits,
+which is all a script or a desktop portal needs:
+
+```sh
+sheath --pick --in ~/Downloads                          # one file
+sheath --pick=save --in ~/Downloads --name report.pdf  # a name for a save
+sheath --pick=folder --in ~/Pictures                    # the folder itself
+```
+
+Chosen paths go to stdout, one per line (`--print0` separates them with NULs, for names that
+contain a newline). The exit status is `0` for a choice, `1` for a cancel and `2` when the
+picker could not run. `--multiple` allows a set, and `--filter NAME:GLOB,GLOB` adds a filter
+row whose non-matching files are drawn faint and left out of the answer. A picker writes no
+state and changes nothing on disk, and a Save only answers with a path: the program that asked
+creates the file.
+
+On Linux the picker can be the desktop's own file dialog. `sheath portal install` writes the
+user-local portal and D-Bus service files (both inert until asked for) and prints the line that
+opts in, to `~/.config/xdg-desktop-portal/portals.conf`:
+
+```ini
+[preferred]
+org.freedesktop.impl.portal.FileChooser=sheath
+```
+
+The key is the portal interface's own name, like the `Secret` and `Access` lines around it;
+`FileChooser=sheath` looks reasonable but is not a key xdg-desktop-portal knows, so the
+interface quietly falls back to the `default=` backends.
+
+```sh
+sheath portal uninstall   # removes both files again
+```
+
+While installed, applications that ask the portal for a file dialog get Sheath's picker:
+Firefox on Wayland, or Chrome and other Electron apps with `GTK_USE_PORTAL=1`. GTK and Qt apps
+that draw their own dialog are unaffected, as are macOS and Windows, which do not allow a
+third-party file picker.
+
 ## Web build
 
 Rune's web target draws the same views in a browser tab through one WebGPU canvas. A tab has no
