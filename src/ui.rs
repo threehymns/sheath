@@ -60,13 +60,17 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .h_full()
         .min_h(0.0)
         .child(slot);
-    // A picker is a dialog, not a place to run a shell.
-    if s.term.is_open() && s.pick.is_none() {
-        content = content.child(terminal::pane(s, k));
+    // A picker is a dialog, not a place to run a shell: no pane, and no handle for one either.
+    // The grip is pinned rather than laid out, so leaving it in would draw a resize edge over
+    // the rows for a pane the picker never shows.
+    if s.pick.is_none() {
+        if s.term.is_open() {
+            content = content.child(terminal::pane(s, k));
+        }
+        // Pinned over the pane's edge, not in the flow: the handle is always at the boundary,
+        // and taking it out of the layout is what stops the pane from pushing the rows above it.
+        content = content.child(terminal::grip(s, k));
     }
-    // Pinned over the pane's edge, not in the flow: the handle is always at the boundary, and
-    // taking it out of the layout is what stops the pane from pushing the rows above it.
-    content = content.child(terminal::grip(s, k));
     let shell = SplitView::new(content)
         .sidebar(
             &s.sidebar,
