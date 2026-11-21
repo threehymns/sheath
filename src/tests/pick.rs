@@ -1,7 +1,8 @@
-//! The `--pick` command line and the two pure decisions it makes: which rows pass a filter, and
-//! what name a Save answers with.
+//! The `--pick` command line, the decisions it makes about rows and names, and the answer the
+//! footer draws its count and its disabled state from.
 
-use crate::app::pick::{self, Filter, Mode};
+use super::helpers::*;
+use crate::app::pick::{self, Filter, Mode, Pick, Request};
 use std::path::PathBuf;
 
 #[test]
@@ -74,6 +75,163 @@ fn a_glob_ignores_case_and_matches_across_dots() {
     assert!(!pick::glob_matches("*.pdf", "report.pdf.txt"));
     assert!(!pick::glob_matches("note?.txt", "note10.txt"));
     assert!(!pick::glob_matches("*.md", "notes.txt"));
+}
+
+/// A request with only the parts the footer's state reads.
+fn request(mode: Mode, multiple: bool) -> Request {
+    Request {
+        mode,
+        multiple,
+        print0: false,
+        name: String::new(),
+        filters: Vec::new(),
+        start: None,
+    }
+}
+
+fn documents() -> Filter {
+    Filter {
+        label: "Documents".to_owned(),
+        globs: vec!["*.pdf".to_owned()],
+    }
+}
+
+fn markdown() -> Filter {
+    Filter {
+        label: "Markdown".to_owned(),
+        globs: vec!["*.md".to_owned()],
+    }
+}
+
+#[test]
+fn an_open_answer_is_the_rows_it_would_print_and_nothing_else() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+
+    app.select_id("f:notes.md");
+    assert_eq!(app.pick_answer(), [dir.path().join("notes.md")]);
+
+    app.select_id("f:alpha");
+    assert!(
+        app.pick_answer().is_empty(),
+        "a folder is focused, but Return steps into it rather than printing it"
+    );
+}
+
+#[test]
+fn a_row_the_filter_rejects_is_selected_but_not_answered() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        filters: vec![markdown()],
+        ..request(Mode::Open, false)
+    }));
+
+    app.select_id("f:notes.md");
+    assert_eq!(app.pick_answer(), [dir.path().join("notes.md")]);
+
+    app.select_id("f:file2.txt");
+    assert_eq!(app.selection_len(), 1, "the dimmed row still takes a click");
+    assert!(
+        app.pick_answer().is_empty(),
+        "but the answer leaves it out, so the button stays off"
+    );
+}
+
+#[test]
+fn a_multi_answer_counts_only_the_files_it_would_print() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, true)));
+
+    app.select_all();
+    let folders = app
+        .visible
+        .iter()
+        .filter(|&&index| app.entries[index].is_dir)
+        .count();
+    assert!(folders > 0, "the fixture has a folder to leave out");
+    assert_eq!(
+        app.pick_answer().len(),
+        app.selection_len() - folders,
+        "the count is the files, not every selected row"
+    );
+    assert!(
+        app.pick_answer().iter().all(|path| !path.is_dir()),
+        "no folder is ever part of an answer"
+    );
+}
+
+#[test]
+fn a_save_answer_needs_a_name_and_takes_the_filter_extension() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        mode: Mode::Save,
+        filters: vec![documents()],
+        ..request(Mode::Save, false)
+    }));
+
+    assert!(app.pick_answer().is_empty(), "no name answers nothing");
+    app.pick_name().text = "  ".to_owned();
+    assert!(app.pick_answer().is_empty(), "spaces are no name");
+
+    app.pick_name().text = "report".to_owned();
+    assert_eq!(app.pick_answer(), [dir.path().join("report.pdf")]);
+}
+
+#[test]
+fn a_folder_answer_is_the_folder_on_screen_whatever_is_selected() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+
+    app.select_id("f:alpha");
+    assert_eq!(app.pick_answer(), [dir.path().to_path_buf()]);
+}
+
+#[test]
+fn the_all_files_row_is_the_filter_turned_off() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let only_markdown = Request {
+        filters: vec![markdown()],
+        ..request(Mode::Open, false)
+    };
+    let all = only_markdown.filters.len();
+    app.pick = Some(Pick::new(&only_markdown));
+
+    app.select_id("f:file2.txt");
+    assert!(
+        app.pick_answer().is_empty(),
+        "the markdown filter rejects it"
+    );
+
+    app.choose_pick_filter(all);
+    assert!(
+        app.pick
+            .as_ref()
+            .is_some_and(|pick| pick.filter().is_none()),
+        "the row past the filters is no filter at all"
+    );
+    assert_eq!(app.pick_answer(), [dir.path().join("file2.txt")]);
+}
+
+#[test]
+fn an_empty_answer_leaves_the_picker_open() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "pick-accept");
+    rt.frame(0.1);
+    assert!(
+        rt.state.pick.is_some(),
+        "a Save with no name accepts nothing and stays up"
+    );
 }
 
 #[test]
