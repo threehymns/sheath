@@ -17,7 +17,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
         let label = pick
             .filter()
             .map(|filter| filter.label.clone())
-            .unwrap_or_else(|| "All Files".to_owned());
+            .unwrap_or_else(|| "All files".to_owned());
         left = left.child(
             Button::new(label)
                 .variant(ButtonVariant::GhostMuted)
@@ -38,9 +38,11 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
                 .key("pick-name"),
         );
     }
-    let chosen = s.selection_len();
-    let accept = match (pick.mode, pick.multiple, chosen) {
-        (Mode::Open, true, many) if many > 1 => format!("Open {many} Items"),
+    // The answer itself, so the label and the disabled state cannot promise a choice it would
+    // not print: a folder or a filtered-out row is focused but is not an answer.
+    let chosen = s.pick_answer().len();
+    let accept = match (pick.mode, chosen) {
+        (Mode::Open, many) if pick.multiple && many > 1 => format!("Open {many} Items"),
         _ => pick.mode.accept_label().to_owned(),
     };
     let right = row()
@@ -58,7 +60,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             Button::new(accept)
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
-                .disabled(pick.mode == Mode::Open && s.selected_entry().is_none())
+                .disabled(chosen == 0)
                 .on_press(|s: &mut App| s.ask_accept())
                 .build(k)
                 .key("pick-accept"),
@@ -93,35 +95,24 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         .px(6.0)
         .py(6.0);
     for (index, filter) in pick.filters.iter().enumerate() {
-        let active = index == pick.filter;
-        let mut line = row()
-            .key(format!("pick-filter-{index}"))
-            .w_full()
-            .h(36.0)
-            .px(10.0)
-            .gap(10.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut App| s.choose_pick_filter(index))
-            .child(
-                text(filter.label.clone())
-                    .font(k.ty.ui)
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .truncate(),
-            )
-            .child(
-                text(filter.globs.join(", "))
-                    .font(k.ty.caption())
-                    .color(k.c.text_muted)
-                    .truncate(),
-            );
-        if active {
-            line = line.fill(k.c.hover);
-        }
+        let line = filter_line(
+            k,
+            index,
+            &filter.label,
+            &filter.globs.join(", "),
+            index == pick.filter,
+        );
         list = list.child(line);
     }
+    // The catch-all finishes the list, so whichever filter is on can be turned off again from
+    // the row that names none: its index is past the filters, where `filter()` answers nothing.
+    list = list.child(filter_line(
+        k,
+        pick.filters.len(),
+        "All files",
+        "",
+        pick.filter().is_none(),
+    ));
     let panel = col()
         .key("pick-menu")
         .w(420.0)
@@ -155,4 +146,38 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .justify_center()
             .child(panel),
     );
+}
+
+/// One line of the filter sheet: the filter's name, its globs faint beside it, and the fill that
+/// says which filter is on.
+fn filter_line(k: &Kit, index: usize, label: &str, globs: &str, active: bool) -> El {
+    let mut line = row()
+        .key(format!("pick-filter-{index}"))
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut App| s.choose_pick_filter(index))
+        .child(
+            text(label.to_owned())
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .truncate(),
+        );
+    if !globs.is_empty() {
+        line = line.child(
+            text(globs.to_owned())
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .truncate(),
+        );
+    }
+    if active {
+        line = line.fill(k.c.hover);
+    }
+    line
 }

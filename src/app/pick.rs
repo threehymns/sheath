@@ -355,33 +355,42 @@ impl App {
             .collect()
     }
 
-    /// Accepts the picker's choice. A folder chosen in `open` mode is stepped into, the way a
-    /// double click opens it, since a file dialog cannot return one.
-    fn pick_accept(&mut self, tx: &mut Tx) {
+    /// The paths an accept would print right now. The footer's count and its disabled state read
+    /// this, so the button can neither promise a choice nor accept one the answer does not hold.
+    pub fn pick_answer(&self) -> Vec<PathBuf> {
         let Some(pick) = &self.pick else {
-            return;
+            return Vec::new();
         };
-        let paths: Vec<PathBuf> = match pick.mode {
+        match pick.mode {
             Mode::Folder => vec![self.cwd.clone()],
             Mode::Save => {
                 let name = save_name(&pick.name.text, pick.filter());
                 if name.is_empty() {
-                    return;
+                    Vec::new()
+                } else {
+                    vec![self.cwd.join(name)]
                 }
-                vec![self.cwd.join(name)]
             }
-            Mode::Open => {
-                let chosen = self.pick_selection();
-                if chosen.is_empty() {
-                    if let Some(entry) = self.selected_entry().filter(|entry| entry.is_dir) {
-                        let path = entry.path.clone();
-                        self.navigate(path);
-                    }
-                    return;
+            Mode::Open => self.pick_selection(),
+        }
+    }
+
+    /// Accepts the picker's choice. A folder focused in `open` mode is stepped into, the way a
+    /// double click opens it, since a file dialog cannot return one.
+    fn pick_accept(&mut self, tx: &mut Tx) {
+        let paths = self.pick_answer();
+        if paths.is_empty() {
+            let folder = match (&self.pick, self.selected_entry()) {
+                (Some(pick), Some(entry)) if pick.mode == Mode::Open && entry.is_dir => {
+                    Some(entry.path.clone())
                 }
-                chosen
+                _ => None,
+            };
+            if let Some(path) = folder {
+                self.navigate(path);
             }
-        };
+            return;
+        }
         self.finish_pick(&paths, CHOSE, tx);
     }
 
