@@ -219,6 +219,95 @@ fn the_all_files_row_is_the_filter_turned_off() {
 }
 
 #[test]
+fn an_open_answer_takes_the_name_put_in_the_field() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+
+    app.pick_name().text = "notes.md".to_owned();
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join("notes.md")],
+        "a bare name is looked for in the folder on screen"
+    );
+
+    app.pick_name().text = "alpha".to_owned();
+    assert!(
+        app.pick_answer().is_empty(),
+        "a folder is entered, as a double click enters it"
+    );
+
+    app.pick_name().text = "nope.md".to_owned();
+    assert!(
+        app.pick_answer().is_empty(),
+        "a name that is not there answers nothing"
+    );
+}
+
+#[test]
+fn an_open_answer_takes_a_path_outside_the_folder() {
+    let dir = fixture();
+    let elsewhere = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+
+    let path = elsewhere.path().join("notes.md");
+    app.pick_name().text = path.display().to_string();
+    assert_eq!(app.pick_answer(), [path]);
+}
+
+#[test]
+fn a_typed_name_obeys_the_filter_like_a_clicked_row() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        filters: vec![markdown()],
+        ..request(Mode::Open, false)
+    }));
+
+    app.pick_name().text = "file2.txt".to_owned();
+    assert!(
+        app.pick_answer().is_empty(),
+        "a faint file cannot be smuggled in by spelling it"
+    );
+
+    app.pick_name().text = "notes.md".to_owned();
+    assert_eq!(app.pick_answer(), [dir.path().join("notes.md")]);
+}
+
+#[test]
+fn a_folder_answer_takes_the_folder_the_field_names() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+
+    app.pick_name().text = "alpha".to_owned();
+    assert_eq!(app.pick_answer(), [dir.path().join("alpha")]);
+
+    app.pick_name().text = "file2.txt".to_owned();
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().to_path_buf()],
+        "a file is no folder, so the one on screen is the answer"
+    );
+}
+
+#[test]
+fn every_mode_draws_the_name_or_path_field() {
+    for mode in [Mode::Open, Mode::Save, Mode::Folder] {
+        let dir = fixture();
+        let mut app = app(&dir);
+        app.pick = Some(Pick::new(&request(mode, false)));
+        let mut rt = runtime(app);
+        rt.frame(0.0);
+        assert!(
+            rt.presented("pick-name").is_some(),
+            "{mode:?} mode has no field"
+        );
+    }
+}
+
+#[test]
 fn the_save_field_fills_the_footer_beside_the_buttons() {
     let dir = fixture();
     let mut app = app(&dir);
