@@ -63,6 +63,29 @@ fn a_save_request_reads_its_name_its_filters_and_where_to_start() {
 }
 
 #[test]
+fn a_title_and_parent_window_are_read_from_the_command_line() {
+    let request = pick::parse(&[
+        "--pick".to_owned(),
+        "--title".to_owned(),
+        " Open Image ".to_owned(),
+        "--parent-window".to_owned(),
+        "x11:0x3a00007".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(request.title.as_deref(), Some("Open Image"));
+    assert_eq!(request.parent_window.as_deref(), Some("x11:0x3a00007"));
+
+    let plain = pick::parse(&["--pick".to_owned(), "--title".to_owned(), " ".to_owned()])
+        .unwrap()
+        .unwrap();
+    assert!(
+        plain.title.is_none(),
+        "a title of spaces is no title at all"
+    );
+}
+
+#[test]
 fn a_flag_without_its_value_is_refused() {
     assert!(pick::parse(&["--pick".to_owned(), "--name".to_owned()]).is_err());
 }
@@ -87,6 +110,8 @@ fn request(mode: Mode, multiple: bool) -> Request {
         name: String::new(),
         filters: Vec::new(),
         start: None,
+        title: None,
+        parent_window: None,
     }
 }
 

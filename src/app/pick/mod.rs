@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! sheath --pick [--pick=MODE] [--multiple] [--print0] [--name NAME]
-//!              [--filter LABEL:GLOB,GLOB] [--in DIR]
+//!              [--filter LABEL:GLOB,GLOB] [--in DIR] [--title TITLE]
+//!              [--parent-window HANDLE]
 //! ```
 //!
 //! `MODE` is `open` (the default), `save` or `folder`. Chosen paths go to stdout, one per line
@@ -110,6 +111,10 @@ pub struct Request {
     pub name: String,
     pub filters: Vec<Filter>,
     pub start: Option<PathBuf>,
+    /// The title the caller named for the dialog, when it named one.
+    pub title: Option<String>,
+    /// The window that asked, so the dialog can belong to it.
+    pub parent_window: Option<String>,
 }
 
 /// What the picker's closing decision is, taken in a handler and carried out in `poll` where a
@@ -138,6 +143,10 @@ pub struct Pick {
     /// mirror's, and anything else was typed by hand and is left alone.
     mirror: String,
     pub ask: Option<Ask>,
+    /// The title the request named, when it named one instead of taking the mode's.
+    title: Option<String>,
+    /// The window that asked, when the request named one.
+    parent_window: Option<String>,
     // Whether the window title has been set to the mode's; `AppSpec` only carries a fixed one.
     titled: bool,
 }
@@ -160,6 +169,8 @@ impl Pick {
             name,
             mirror: String::new(),
             ask: None,
+            title: request.title.clone(),
+            parent_window: request.parent_window.clone(),
             titled: false,
         }
     }
@@ -169,13 +180,17 @@ impl Pick {
         self.filters.get(self.filter)
     }
 
-    /// Whether the title still has to be set for this mode.
-    fn needs_title(&mut self) -> Option<&'static str> {
+    /// Whether the title still has to be set: the one the request named, else the mode's.
+    fn needs_title(&mut self) -> Option<String> {
         if self.titled {
             return None;
         }
         self.titled = true;
-        Some(self.mode.title())
+        Some(
+            self.title
+                .clone()
+                .unwrap_or_else(|| self.mode.title().to_owned()),
+        )
     }
 }
 
@@ -447,7 +462,13 @@ impl App {
             return false;
         };
         if let Some(title) = pick.needs_title() {
-            tx.set_title(title);
+            tx.set_title(&title);
+            // A request that names the window that asked comes up centred: the toolkit has no
+            // transient-for for the dialog yet, so the middle of the screen is the closest the
+            // picker can come to the window it belongs to.
+            if pick.parent_window.is_some() {
+                tx.center_window();
+            }
         }
         match pick.ask.take() {
             Some(Ask::Accept) => {
