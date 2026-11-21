@@ -1,0 +1,194 @@
+//! What each mode answers, before the footer shows it.
+
+use super::support::{documents, markdown, request};
+use crate::app::pick::{Mode, Pick, Request};
+use crate::tests::helpers::*;
+
+#[test]
+fn an_open_answer_is_the_rows_it_would_print_and_nothing_else() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+
+    app.select_id("f:notes.md");
+    assert_eq!(app.pick_answer(), [dir.path().join("notes.md")]);
+
+    app.select_id("f:alpha");
+    assert!(
+        app.pick_answer().is_empty(),
+        "a folder is focused, but Return steps into it rather than printing it"
+    );
+}
+
+#[test]
+fn a_row_the_filter_rejects_is_selected_but_not_answered() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        filters: vec![markdown()],
+        ..request(Mode::Open, false)
+    }));
+
+    app.select_id("f:notes.md");
+    assert_eq!(app.pick_answer(), [dir.path().join("notes.md")]);
+
+    app.select_id("f:file2.txt");
+    assert_eq!(app.selection_len(), 1, "the dimmed row still takes a click");
+    assert!(
+        app.pick_answer().is_empty(),
+        "but the answer leaves it out, so the button stays off"
+    );
+}
+
+#[test]
+fn a_multi_answer_counts_only_the_files_it_would_print() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, true)));
+
+    app.select_all();
+    let folders = app
+        .visible
+        .iter()
+        .filter(|&&index| app.entries[index].is_dir)
+        .count();
+    assert!(folders > 0, "the fixture has a folder to leave out");
+    assert_eq!(
+        app.pick_answer().len(),
+        app.selection_len() - folders,
+        "the count is the files, not every selected row"
+    );
+    assert!(
+        app.pick_answer().iter().all(|path| !path.is_dir()),
+        "no folder is ever part of an answer"
+    );
+}
+
+#[test]
+fn a_save_answer_needs_a_name_and_takes_the_filter_extension() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        mode: Mode::Save,
+        filters: vec![documents()],
+        ..request(Mode::Save, false)
+    }));
+
+    assert!(app.pick_answer().is_empty(), "no name answers nothing");
+    app.pick_name().text = "  ".to_owned();
+    assert!(app.pick_answer().is_empty(), "spaces are no name");
+
+    app.pick_name().text = "report".to_owned();
+    assert_eq!(app.pick_answer(), [dir.path().join("report.pdf")]);
+}
+
+#[test]
+fn a_folder_answer_is_the_folder_on_screen_whatever_is_selected() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+
+    app.select_id("f:alpha");
+    assert_eq!(app.pick_answer(), [dir.path().to_path_buf()]);
+}
+
+#[test]
+fn the_all_files_row_is_the_filter_turned_off() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let only_markdown = Request {
+        filters: vec![markdown()],
+        ..request(Mode::Open, false)
+    };
+    let all = only_markdown.filters.len();
+    app.pick = Some(Pick::new(&only_markdown));
+
+    app.select_id("f:file2.txt");
+    assert!(
+        app.pick_answer().is_empty(),
+        "the markdown filter rejects it"
+    );
+
+    app.choose_pick_filter(all);
+    assert!(
+        app.pick
+            .as_ref()
+            .is_some_and(|pick| pick.filter().is_none()),
+        "the row past the filters is no filter at all"
+    );
+    assert_eq!(app.pick_answer(), [dir.path().join("file2.txt")]);
+}
+
+#[test]
+fn an_open_answer_takes_the_name_put_in_the_field() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+
+    app.pick_name().text = "notes.md".to_owned();
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join("notes.md")],
+        "a bare name is looked for in the folder on screen"
+    );
+
+    app.pick_name().text = "alpha".to_owned();
+    assert!(
+        app.pick_answer().is_empty(),
+        "a folder is entered, as a double click enters it"
+    );
+
+    app.pick_name().text = "nope.md".to_owned();
+    assert!(
+        app.pick_answer().is_empty(),
+        "a name that is not there answers nothing"
+    );
+}
+
+#[test]
+fn an_open_answer_takes_a_path_outside_the_folder() {
+    let dir = fixture();
+    let elsewhere = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+
+    let path = elsewhere.path().join("notes.md");
+    app.pick_name().text = path.display().to_string();
+    assert_eq!(app.pick_answer(), [path]);
+}
+
+#[test]
+fn a_typed_name_obeys_the_filter_like_a_clicked_row() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        filters: vec![markdown()],
+        ..request(Mode::Open, false)
+    }));
+
+    app.pick_name().text = "file2.txt".to_owned();
+    assert!(
+        app.pick_answer().is_empty(),
+        "a faint file cannot be smuggled in by spelling it"
+    );
+
+    app.pick_name().text = "notes.md".to_owned();
+    assert_eq!(app.pick_answer(), [dir.path().join("notes.md")]);
+}
+
+#[test]
+fn a_folder_answer_takes_the_folder_the_field_names() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+
+    app.pick_name().text = "alpha".to_owned();
+    assert_eq!(app.pick_answer(), [dir.path().join("alpha")]);
+
+    app.pick_name().text = "file2.txt".to_owned();
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().to_path_buf()],
+        "a file is no folder, so the one on screen is the answer"
+    );
+}

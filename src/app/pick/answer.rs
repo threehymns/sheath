@@ -61,7 +61,9 @@ impl App {
     /// Drops the typed name once the picker has stepped into the folder it named.
     fn reset_pick_name(&mut self) {
         if let Some(pick) = &mut self.pick {
+            let focused = pick.name.focused;
             pick.name = TextEdit::new(String::new());
+            pick.name.focused = focused;
             pick.mirror = String::new();
             pick.confirm = None;
         }
