@@ -158,6 +158,8 @@ fn grid_tile(s: &App, index: usize, k: &'static Kit) -> El {
         selected: s.is_selected(&entry.id),
         drop: s.drop_row() == Some(index),
         cut: s.is_cut(&entry.path),
+        // A picker draws the rows its filter rejects faint: they are not part of an answer.
+        picked: s.pick_matches(entry),
         dark: s.dark.get(),
     };
     memo(entry.id.clone(), version, || grid_tile_body(s, index, k))
@@ -175,6 +177,7 @@ struct TileVersion<'a> {
     selected: bool,
     drop: bool,
     cut: bool,
+    picked: bool,
     dark: bool,
 }
 
@@ -227,6 +230,9 @@ fn grid_tile_body(s: &App, index: usize, k: &'static Kit) -> El {
         );
     if s.is_cut(&entry.path) {
         tile = tile.opacity(0.45);
+    }
+    if !s.pick_matches(entry) {
+        tile = tile.opacity(0.35);
     }
     if s.drop_row() == Some(index) {
         tile.fill(k.alpha(k.c.text_accent, 0.3))

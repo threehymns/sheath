@@ -1,0 +1,106 @@
+//! The `--pick` command line and the two pure decisions it makes: which rows pass a filter, and
+//! what name a Save answers with.
+
+use crate::app::pick::{self, Filter, Mode};
+use std::path::PathBuf;
+
+#[test]
+fn a_command_line_without_pick_asks_for_the_browser() {
+    assert!(pick::parse(&[]).unwrap().is_none());
+    assert!(pick::parse(&["/tmp".to_owned()]).unwrap().is_none());
+}
+
+#[test]
+fn a_bare_pick_opens_one_file_and_prints_it_by_line() {
+    let request = pick::parse(&["--pick".to_owned()]).unwrap().unwrap();
+    assert_eq!(request.mode, Mode::Open);
+    assert!(!request.multiple);
+    assert!(!request.print0);
+}
+
+#[test]
+fn each_mode_has_a_word_and_no_other_word_is_one() {
+    for (word, mode) in [
+        ("open", Mode::Open),
+        ("save", Mode::Save),
+        ("folder", Mode::Folder),
+    ] {
+        let request = pick::parse(&[format!("--pick={word}")]).unwrap().unwrap();
+        assert_eq!(request.mode, mode);
+    }
+    assert!(pick::parse(&["--pick=everything".to_owned()]).is_err());
+}
+
+#[test]
+fn a_save_request_reads_its_name_its_filters_and_where_to_start() {
+    let request = pick::parse(&[
+        "--pick=save".to_owned(),
+        "--name".to_owned(),
+        "report.pdf".to_owned(),
+        "--filter".to_owned(),
+        "Documents:*.pdf,*.txt".to_owned(),
+        "--filter".to_owned(),
+        "*.md".to_owned(),
+        "--in".to_owned(),
+        "/tmp".to_owned(),
+        "--multiple".to_owned(),
+        "--print0".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(request.name, "report.pdf");
+    assert_eq!(request.filters[0].label, "Documents");
+    assert_eq!(request.filters[0].globs, ["*.pdf", "*.txt"]);
+    assert_eq!(
+        request.filters[1].label, "Files",
+        "a filter with no label is the catch-all"
+    );
+    assert_eq!(request.start, Some(PathBuf::from("/tmp")));
+    assert!(request.multiple);
+    assert!(request.print0);
+}
+
+#[test]
+fn a_flag_without_its_value_is_refused() {
+    assert!(pick::parse(&["--pick".to_owned(), "--name".to_owned()]).is_err());
+}
+
+#[test]
+fn a_glob_ignores_case_and_matches_across_dots() {
+    assert!(pick::glob_matches("*.pdf", "Report.PDF"));
+    assert!(pick::glob_matches("*.tar.gz", "backup.tar.gz"));
+    assert!(pick::glob_matches("note?.txt", "notes.txt"));
+    assert!(pick::glob_matches("*", "anything at all"));
+    assert!(!pick::glob_matches("*.pdf", "report.pdf.txt"));
+    assert!(!pick::glob_matches("note?.txt", "note10.txt"));
+    assert!(!pick::glob_matches("*.md", "notes.txt"));
+}
+
+#[test]
+fn a_save_name_takes_the_filter_extension_only_when_it_has_none() {
+    let pdf = Filter {
+        label: "Documents".to_owned(),
+        globs: vec!["*.pdf".to_owned()],
+    };
+    assert_eq!(pick::save_name("report", Some(&pdf)), "report.pdf");
+    assert_eq!(
+        pick::save_name("report.txt", Some(&pdf)),
+        "report.txt",
+        "a name with an extension keeps it"
+    );
+    assert_eq!(pick::save_name("  ", Some(&pdf)), "");
+    assert_eq!(
+        pick::save_name("notes", None),
+        "notes",
+        "no filter means no extension to add"
+    );
+    let class = Filter {
+        label: "Ranged".to_owned(),
+        globs: vec!["*.[pP][dD][fF]".to_owned()],
+    };
+    assert_eq!(
+        pick::save_name("report", Some(&class)),
+        "report",
+        "a glob with character classes names no one extension"
+    );
+}

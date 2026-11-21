@@ -86,6 +86,7 @@ impl App {
         #[cfg(test)]
         self.settle_scan();
         let mut redraw = self.land_scan();
+        redraw |= self.land_pick(tx);
         redraw |= self.land_find();
         redraw |= self.land_preview();
         redraw |= self.land_thumbs();

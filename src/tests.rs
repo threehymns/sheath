@@ -11,6 +11,7 @@ mod menu;
 mod notice;
 mod perf;
 mod perf_preview;
+mod pick;
 mod place_menu;
 mod ruled_settings;
 mod rules;

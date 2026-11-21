@@ -1,4 +1,6 @@
 mod app;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cli;
 mod clock;
 mod config;
 mod format;
@@ -6,6 +8,8 @@ mod icons;
 mod keybinds;
 mod notice;
 mod places;
+#[cfg(not(target_arch = "wasm32"))]
+mod portal;
 mod rules;
 mod session;
 mod settings;
@@ -44,6 +48,12 @@ pub fn launch() {
         ],
         ..AppSpec::new("Sheath", (1180.0, 760.0), app::App::new, ui::view)
     });
+}
+
+/// The status the picker window chose, so `main` can exit with it after the window closes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pick_status() -> Option<i32> {
+    app::pick::exit_status()
 }
 
 /// Loads the KDL files OPFS kept from the last visit, before the web build opens its window.
