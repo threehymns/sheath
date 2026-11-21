@@ -16,8 +16,8 @@
 //! Every mode carries a name-or-path field in the footer, as the desktop dialogs do: a bare name
 //! is looked for in the folder on screen and a path may point anywhere. `open` enters a folder
 //! the field names and answers a file; `save` answers the name's path; `folder` answers the
-//! folder the field names, or the one on screen. A set of rows has no single name, so the field
-//! says how many it holds instead.
+//! folder the field names, or the one on screen. A set of rows is listed in the field, its names
+//! separated by commas.
 
 use crate::app::{App, Entry};
 use rune::{Key, KeyEvent, TextEdit, Tx};
@@ -209,13 +209,24 @@ impl App {
             .collect()
     }
 
-    /// The name the footer mirrors: the single row chosen, when it is one the mode can answer
-    /// with. A set of rows has no one name, so the field goes empty and the button's count
-    /// speaks for them.
+    /// The names the footer mirrors: every name the choice would return, in the list's order
+    /// and joined with commas, or the one row a click chose. Only `open` answers a set, so only
+    /// there does the field ever hold a list.
     fn pick_mirror_name(&self) -> String {
         let Some(pick) = &self.pick else {
             return String::new();
         };
+        if pick.mode == Mode::Open {
+            let names: Vec<String> = self
+                .pick_selection()
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect();
+            if !names.is_empty() {
+                return names.join(", ");
+            }
+        }
         let ids = self.selected_ids();
         let [id] = ids.as_slice() else {
             return String::new();
@@ -235,30 +246,7 @@ impl App {
         }
     }
 
-    /// How many rows of each kind the answer would take: the files the filter allows, and the
-    /// folders, which a picker only steps into. More than one row has no single name, so the
-    /// footer's field counts them instead.
-    pub fn pick_set(&self) -> Option<(usize, usize)> {
-        let pick = self.pick.as_ref()?;
-        // A name typed by hand is what the field shows, and nothing else belongs beside it.
-        if pick.name.text != pick.mirror {
-            return None;
-        }
-        let (mut files, mut folders) = (0, 0);
-        for id in self.selected_ids() {
-            let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
-                continue;
-            };
-            if entry.is_dir {
-                folders += 1;
-            } else if self.pick_matches(entry) {
-                files += 1;
-            }
-        }
-        (files + folders > 1).then_some((files, folders))
-    }
-
-    /// Shows the chosen row's name in the footer's field, the way the desktop dialogs do, and
+    /// Shows the names of the rows chosen in the footer's field, the way the desktop dialogs do, and
     /// stops the moment the field holds anything else: from the first keystroke it is the user's.
     pub(crate) fn sync_pick_name(&mut self) -> bool {
         let name = self.pick_mirror_name();

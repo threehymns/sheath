@@ -52,8 +52,8 @@ The footer carries a name-or-path field in every mode, as the desktop dialogs do
 takes a name in the folder on screen or a path anywhere: Enter enters a folder and answers a
 file, and a name the filter rejects stays unanswerable. In `save` it is the file to write, and
 in `folder` it names the folder to answer with, falling back to the one on screen. Clicking a
-row puts that row's name in the field, which typing then takes over from; a set of rows leaves
-it empty, holding a count of the files and folders the set has.
+row puts that row's name in the field, which typing then takes over from; a set of rows lists
+the names the choice would return, separated by commas.
 
 On Linux the picker can be the desktop's own file dialog. `sheath portal install` writes the
 user-local portal and D-Bus service files (both inert until asked for) and prints the line that
