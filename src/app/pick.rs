@@ -12,10 +12,15 @@
 //! `MODE` is `open` (the default), `save` or `folder`. Chosen paths go to stdout, one per line
 //! (`--print0` ends them with NULs instead). The exit status says how it went: `0` chose
 //! something, `1` was cancelled, `2` could not run at all.
+//!
+//! Every mode carries a name-or-path field in the footer, as the desktop dialogs do: a bare name
+//! is looked for in the folder on screen and a path may point anywhere. `open` enters a folder
+//! the field names and answers a file; `save` answers the name's path; `folder` answers the
+//! folder the field names, or the one on screen.
 
 use crate::app::{App, Entry};
 use rune::{Key, KeyEvent, TextEdit, Tx};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 /// What the last picker in this process decided. Negative until one does, so `main` can tell a
@@ -355,14 +360,56 @@ impl App {
             .collect()
     }
 
+    /// The path the footer's field names, resolved against the folder on screen. `~` expands as
+    /// it does elsewhere in the app, and a bare name is looked for here first.
+    fn pick_typed(&self) -> Option<PathBuf> {
+        let pick = self.pick.as_ref()?;
+        let text = pick.name.text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let path = expand(text);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.cwd.join(path)
+        };
+        crate::vfs::exists(&path).then_some(path)
+    }
+
+    /// Whether a path the field names passes the filter. The dropdown's globs apply to a name
+    /// typed as much as to a row clicked, so a faint file cannot be smuggled in by spelling it.
+    fn pick_typed_matches(&self, path: &Path) -> bool {
+        let Some(pick) = &self.pick else {
+            return true;
+        };
+        let Some(filter) = pick.filter() else {
+            return true;
+        };
+        if filter.globs.is_empty() {
+            return true;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        filter.globs.iter().any(|glob| glob_matches(glob, &name))
+    }
+
     /// The paths an accept would print right now. The footer's count and its disabled state read
     /// this, so the button can neither promise a choice nor accept one the answer does not hold.
     pub fn pick_answer(&self) -> Vec<PathBuf> {
         let Some(pick) = &self.pick else {
             return Vec::new();
         };
+        let typed = pick.name.text.trim();
+        let named = self.pick_typed();
         match pick.mode {
-            Mode::Folder => vec![self.cwd.clone()],
+            // The folder on screen, unless the field names another one.
+            Mode::Folder => named
+                .filter(|path| crate::vfs::is_dir(path))
+                .map(|path| vec![path])
+                .unwrap_or_else(|| vec![self.cwd.clone()]),
             Mode::Save => {
                 let name = save_name(&pick.name.text, pick.filter());
                 if name.is_empty() {
@@ -371,27 +418,42 @@ impl App {
                     vec![self.cwd.join(name)]
                 }
             }
+            // A name or path in the field is the choice, as a row clicked in the list is.
+            Mode::Open if !typed.is_empty() => named
+                .filter(|path| crate::vfs::is_file(path))
+                .filter(|path| self.pick_typed_matches(path))
+                .map(|path| vec![path])
+                .unwrap_or_default(),
             Mode::Open => self.pick_selection(),
         }
     }
 
-    /// Accepts the picker's choice. A folder focused in `open` mode is stepped into, the way a
-    /// double click opens it, since a file dialog cannot return one.
+    /// Accepts the picker's choice. A folder the field names, or one focused in `open` mode, is
+    /// stepped into the way a double click opens it, since a file dialog cannot return one.
     fn pick_accept(&mut self, tx: &mut Tx) {
         let paths = self.pick_answer();
         if paths.is_empty() {
-            let folder = match (&self.pick, self.selected_entry()) {
-                (Some(pick), Some(entry)) if pick.mode == Mode::Open && entry.is_dir => {
-                    Some(entry.path.clone())
-                }
-                _ => None,
-            };
-            if let Some(path) = folder {
+            if let Some(path) = self.pick_folder_to_enter() {
                 self.navigate(path);
             }
             return;
         }
         self.finish_pick(&paths, CHOSE, tx);
+    }
+
+    /// The folder an empty answer steps into: the one the field names, when the answer is empty
+    /// because that name is a folder, otherwise the focused row.
+    fn pick_folder_to_enter(&self) -> Option<PathBuf> {
+        let pick = self.pick.as_ref()?;
+        if !pick.name.text.trim().is_empty() {
+            return self.pick_typed().filter(|path| crate::vfs::is_dir(path));
+        }
+        if pick.mode != Mode::Open {
+            return None;
+        }
+        self.selected_entry()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.path.clone())
     }
 
     /// Closes a picker that chose nothing.

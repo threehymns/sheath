@@ -48,6 +48,11 @@ row whose non-matching files are drawn faint and left out of the answer. A picke
 state and changes nothing on disk, and a Save only answers with a path: the program that asked
 creates the file.
 
+The footer carries a name-or-path field in every mode, as the desktop dialogs do. In `open` it
+takes a name in the folder on screen or a path anywhere: Enter enters a folder and answers a
+file, and a name the filter rejects stays unanswerable. In `save` it is the file to write, and
+in `folder` it names the folder to answer with, falling back to the one on screen.
+
 On Linux the picker can be the desktop's own file dialog. `sheath portal install` writes the
 user-local portal and D-Bus service files (both inert until asked for) and prints the line that
 opts in, to `~/.config/xdg-desktop-portal/portals.conf`:

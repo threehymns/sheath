@@ -29,19 +29,23 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
                 .key("pick-filter"),
         );
     }
-    if pick.mode == Mode::Save {
-        left = left.child(
-            el().key("pick-name-slot").grow(1.0).child(
-                TextInput::new(&pick.name)
-                    .placeholder("Name")
-                    .on_edit(|s: &mut App| s.pick_name())
-                    .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
-                    .build(k)
-                    .key("pick-name")
-                    .w_full(),
-            ),
-        );
-    }
+    // Every mode has the field: a name to save under, or a name or path to open and enter.
+    let placeholder = match pick.mode {
+        Mode::Save => "Name",
+        Mode::Open => "Name or path",
+        Mode::Folder => "Folder name or path",
+    };
+    left = left.child(
+        el().key("pick-name-slot").grow(1.0).child(
+            TextInput::new(&pick.name)
+                .placeholder(placeholder)
+                .on_edit(|s: &mut App| s.pick_name())
+                .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
+                .build(k)
+                .key("pick-name")
+                .w_full(),
+        ),
+    );
     // The answer itself, so the label and the disabled state cannot promise a choice it would
     // not print: a folder or a filtered-out row is focused but is not an answer.
     let chosen = s.pick_answer().len();
