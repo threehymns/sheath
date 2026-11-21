@@ -318,7 +318,7 @@ fn the_field_fills_with_the_name_of_the_row_chosen() {
 }
 
 #[test]
-fn a_set_of_rows_empties_the_field_and_the_answer_counts_them() {
+fn a_set_of_rows_is_listed_in_the_field() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&Request {
@@ -330,9 +330,10 @@ fn a_set_of_rows_empties_the_field_and_the_answer_counts_them() {
 
     rt.state.select_all();
     rt.frame(0.0);
-    assert!(
-        rt.state.pick_name().text.is_empty(),
-        "no one name stands for a set"
+    assert_eq!(
+        rt.state.pick_name().text,
+        "file2.txt, file10.txt, notes.md",
+        "the names the choice returns, in the list's order"
     );
     assert_eq!(
         rt.state.pick_answer().len(),
@@ -342,7 +343,7 @@ fn a_set_of_rows_empties_the_field_and_the_answer_counts_them() {
 }
 
 #[test]
-fn a_set_counts_its_files_and_folders_for_the_field() {
+fn a_set_of_rows_lists_the_names_the_choice_returns() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&Request {
@@ -352,25 +353,22 @@ fn a_set_counts_its_files_and_folders_for_the_field() {
     let mut rt = runtime(app);
     rt.frame(0.0);
 
-    rt.state.select_id("f:notes.md");
-    rt.frame(0.0);
-    assert_eq!(
-        rt.state.pick_set(),
-        None,
-        "one row shows its own name, not a count"
-    );
-
     rt.state.select_all();
     rt.frame(0.0);
     assert_eq!(
-        rt.state.pick_set(),
-        Some((3, 1)),
-        "the three files and the folder"
+        rt.state.pick_name().text,
+        "file2.txt, file10.txt, notes.md",
+        "the names the choice returns, in the list's order"
+    );
+    assert_eq!(
+        rt.state.pick_answer().len(),
+        3,
+        "the three files, not the folder"
     );
 }
 
 #[test]
-fn a_set_counts_only_the_files_the_filter_allows() {
+fn the_list_leaves_out_the_files_the_filter_does_not_answer() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&Request {
@@ -384,9 +382,9 @@ fn a_set_counts_only_the_files_the_filter_allows() {
     rt.state.select_all();
     rt.frame(0.0);
     assert_eq!(
-        rt.state.pick_set(),
-        Some((1, 1)),
-        "a file the filter leaves out is not counted as an answer"
+        rt.state.pick_name().text,
+        "notes.md",
+        "a file the filter leaves out is no part of the answer, so it is no name here"
     );
 }
 
