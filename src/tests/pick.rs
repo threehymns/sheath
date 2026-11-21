@@ -3,6 +3,7 @@
 
 use super::helpers::*;
 use crate::app::pick::{self, Filter, Mode, Pick, Request};
+use rune::{Key, KeyEvent, Mods};
 use std::path::PathBuf;
 
 #[test]
@@ -508,6 +509,149 @@ fn an_empty_answer_leaves_the_picker_open() {
     assert!(
         rt.state.pick.is_some(),
         "a Save with no name accepts nothing and stays up"
+    );
+}
+
+#[test]
+fn a_save_over_a_file_already_there_asks_before_it_answers() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.pick_name().text = "notes.md".to_owned();
+    rt.frame(0.0);
+    let existing = dir.path().join("notes.md");
+    assert_eq!(
+        rt.state.save_confirmation(&rt.state.pick_answer()),
+        Some(existing.clone()),
+        "a file that is there is the one Accept has to ask about"
+    );
+
+    click(&mut rt, "pick-accept");
+    // A press is handled in the frame's input pass, so the accept lands in the next poll.
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.as_deref() == Some(existing.as_path())),
+        "the first Accept only names the file"
+    );
+    assert!(
+        rt.state.pick.is_some(),
+        "the dialog stays up until the question is answered"
+    );
+    assert!(rt.presented("pick-confirm").is_some(), "the footer asks");
+}
+
+#[test]
+fn another_name_takes_the_replace_question_back() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.pick_name().text = "notes.md".to_owned();
+    rt.frame(0.0);
+    click(&mut rt, "pick-accept");
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_some())
+    );
+
+    rt.state.pick_name().text = "report.md".to_owned();
+    rt.invalidate();
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_answer(),
+        [dir.path().join("report.md")],
+        "the field names another file now"
+    );
+    assert!(
+        rt.state.pick_replacing().is_none(),
+        "the answer the question was about is gone, so the question is no longer asked"
+    );
+    assert!(
+        rt.state
+            .save_confirmation(&rt.state.pick_answer())
+            .is_none(),
+        "a name that is not there asks nothing"
+    );
+}
+
+#[test]
+fn the_filter_sheet_walks_and_picks_with_the_keyboard() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        filters: vec![documents(), markdown()],
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "pick-filter");
+    assert!(
+        rt.state.pick.as_ref().is_some_and(|pick| pick.menu),
+        "the dropdown opened the sheet"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick.as_ref().map(|pick| pick.menu_at),
+        Some(1),
+        "Down walks the sheet instead of closing it"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    let pick = rt.state.pick.as_ref().expect("still a picker");
+    assert!(!pick.menu, "Return closes the sheet");
+    assert_eq!(pick.filter, 1, "Return picks the row it is on");
+}
+
+#[test]
+fn entering_the_folder_the_field_names_clears_the_field() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.pick_name().text = "alpha".to_owned();
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    rt.frame(0.1);
+
+    assert_eq!(
+        rt.state.cwd,
+        dir.path().join("alpha"),
+        "Return stepped into the folder the field named"
+    );
+    assert!(
+        rt.state.pick_name().text.is_empty(),
+        "the spent name is dropped, so the field mirrors the folder it opened"
+    );
+    assert!(
+        rt.state.pick_answer().is_empty(),
+        "and there is nothing left to accept in the folder it left"
     );
 }
 
