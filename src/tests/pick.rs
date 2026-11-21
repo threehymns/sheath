@@ -293,6 +293,103 @@ fn a_folder_answer_takes_the_folder_the_field_names() {
 }
 
 #[test]
+fn the_field_fills_with_the_name_of_the_row_chosen() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.select_id("f:notes.md");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "notes.md",
+        "the bar shows the row a click chose"
+    );
+    assert_eq!(rt.state.pick_answer(), [dir.path().join("notes.md")]);
+
+    rt.state.clear_selection();
+    rt.frame(0.0);
+    assert!(
+        rt.state.pick_name().text.is_empty(),
+        "a cleared selection leaves the field empty"
+    );
+}
+
+#[test]
+fn a_set_of_rows_empties_the_field_and_the_answer_counts_them() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        multiple: true,
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.select_all();
+    rt.frame(0.0);
+    assert!(
+        rt.state.pick_name().text.is_empty(),
+        "no one name stands for a set"
+    );
+    assert_eq!(
+        rt.state.pick_answer().len(),
+        3,
+        "the three files, not the folder"
+    );
+}
+
+#[test]
+fn a_name_typed_over_the_mirror_is_kept() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.select_id("f:file2.txt");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "file2.txt",
+        "a Save starts as the row it would overwrite"
+    );
+
+    rt.state.pick_name().text = "report".to_owned();
+    rt.frame(0.0);
+    rt.state.select_id("f:notes.md");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "report",
+        "the field is the user's after a keystroke"
+    );
+}
+
+#[test]
+fn a_folder_pick_mirrors_the_folder_chosen() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.select_id("f:alpha");
+    rt.frame(0.0);
+    assert_eq!(rt.state.pick_name().text, "alpha");
+    assert_eq!(rt.state.pick_answer(), [dir.path().join("alpha")]);
+
+    rt.state.select_id("f:notes.md");
+    rt.frame(0.0);
+    assert!(
+        rt.state.pick_name().text.is_empty(),
+        "a file is no folder name to mirror"
+    );
+}
+
+#[test]
 fn every_mode_draws_the_name_or_path_field() {
     for mode in [Mode::Open, Mode::Save, Mode::Folder] {
         let dir = fixture();
