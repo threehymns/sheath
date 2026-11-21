@@ -8,6 +8,7 @@ const USAGE: &str = "\
 usage: sheath [FOLDER|FILE]
        sheath --pick [--pick=open|save|folder] [--multiple] [--print0]
                      [--name NAME] [--filter LABEL:GLOB,GLOB] [--in DIR]
+                     [--title TITLE] [--parent-window HANDLE]
        sheath portal install
        sheath portal uninstall
        sheath --portal";

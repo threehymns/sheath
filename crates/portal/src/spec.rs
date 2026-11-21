@@ -64,6 +64,10 @@ pub struct Request {
     pub name: String,
     pub filters: Vec<Filter>,
     pub start: Option<PathBuf>,
+    /// The title the requesting app gave the dialog. Empty means the mode's own title.
+    pub title: String,
+    /// The handle of the window that asked, in the form the portal passed it.
+    pub parent_window: String,
 }
 
 /// The response a finished picker leaves for the portal, and the paths it chose.
@@ -78,8 +82,8 @@ pub const CHOSE: u32 = 0;
 pub const CANCELLED: u32 = 1;
 pub const FAILED: u32 = 2;
 
-/// The picker invocation for a method and its options.
-pub fn request(method: Method, options: &Options) -> Request {
+/// The picker invocation for a method, the window that asked, and its options.
+pub fn request(method: Method, options: &Options, title: &str, parent_window: &str) -> Request {
     let mode = match method {
         Method::OpenFile if options.directory => Mode::Folder,
         Method::OpenFile => Mode::Open,
@@ -101,6 +105,10 @@ pub fn request(method: Method, options: &Options) -> Request {
         },
         filters,
         start: options.current_folder.clone(),
+        // A frontend names the dialog for its own task (“Open Image”, “Export Report”); the
+        // picker uses the name rather than deciding one for every app on the desktop.
+        title: title.trim().to_owned(),
+        parent_window: parent_window.trim().to_owned(),
     }
 }
 
@@ -164,6 +172,14 @@ pub fn child_args(request: &Request) -> Vec<String> {
     ];
     if request.multiple {
         args.push("--multiple".to_owned());
+    }
+    if !request.title.is_empty() {
+        args.push("--title".to_owned());
+        args.push(request.title.clone());
+    }
+    if !request.parent_window.is_empty() {
+        args.push("--parent-window".to_owned());
+        args.push(request.parent_window.clone());
     }
     if !request.name.is_empty() {
         args.push("--name".to_owned());
@@ -273,7 +289,7 @@ mod tests {
 
     #[test]
     fn a_plain_open_asks_the_picker_for_one_file() {
-        let request = request(Method::OpenFile, &open());
+        let request = request(Method::OpenFile, &open(), "", "");
         assert_eq!(request.mode, Mode::Open);
         assert!(!request.multiple);
         assert_eq!(
@@ -290,7 +306,7 @@ mod tests {
             multiple: true,
             ..open()
         };
-        let request = request(Method::OpenFile, &options);
+        let request = request(Method::OpenFile, &options, "", "");
         assert_eq!(request.mode, Mode::Folder);
         assert!(
             !request.multiple,
@@ -304,10 +320,10 @@ mod tests {
             name: "report.pdf".to_owned(),
             ..open()
         };
-        let save = request(Method::SaveFile, &options);
+        let save = request(Method::SaveFile, &options, "", "");
         assert_eq!(save_mode(&save), Mode::Save);
         assert!(child_args(&save).contains(&"report.pdf".to_owned()));
-        let opened = request(Method::OpenFile, &options);
+        let opened = request(Method::OpenFile, &options, "", "");
         assert!(opened.name.is_empty());
         assert!(!child_args(&opened).contains(&"report.pdf".to_owned()));
     }
@@ -328,11 +344,33 @@ mod tests {
             ],
             ..open()
         };
-        let request = request(Method::OpenFile, &options);
+        let request = request(Method::OpenFile, &options, "", "");
         assert_eq!(request.filters[0].label, "Documents");
         assert_eq!(
             child_args(&request)[2..6],
             ["--filter", "Documents:*.pdf,*.txt", "--filter", "Any:*"]
+        );
+    }
+
+    #[test]
+    fn a_dialog_keeps_the_title_and_parent_the_app_named() {
+        let request = request(
+            Method::SaveFile,
+            &open(),
+            " Export Report ",
+            "x11:0x3a00007",
+        );
+        assert_eq!(
+            child_args(&request),
+            [
+                "--pick=save",
+                "--print0",
+                "--title",
+                "Export Report",
+                "--parent-window",
+                "x11:0x3a00007",
+            ],
+            "the child is told what to call itself and which window asked"
         );
     }
 
