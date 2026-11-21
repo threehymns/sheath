@@ -29,16 +29,20 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
                 .key("pick-filter"),
         );
     }
-    // Every mode has the field: a name to save under, or a name or path to open and enter.
-    let placeholder = match pick.mode {
-        Mode::Save => "Name",
-        Mode::Open => "Name or path",
-        Mode::Folder => "Folder name or path",
+    // Every mode has the field: a name to save under, or a name or path to open and enter. A set
+    // of rows has no name, so the field says what the set holds instead.
+    let placeholder = match s.pick_set() {
+        Some((files, folders)) => set_label(files, folders),
+        None => match pick.mode {
+            Mode::Save => "Name".to_owned(),
+            Mode::Open => "Name or path".to_owned(),
+            Mode::Folder => "Folder name or path".to_owned(),
+        },
     };
     left = left.child(
         el().key("pick-name-slot").grow(1.0).child(
             TextInput::new(&pick.name)
-                .placeholder(placeholder)
+                .placeholder(placeholder.as_str())
                 .on_edit(|s: &mut App| s.pick_name())
                 .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
                 .build(k)
@@ -152,6 +156,24 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .justify_center()
             .child(panel),
     );
+}
+
+/// What a set of rows says in the field that has no name for it: how many of each kind the
+/// answer holds. The accept button counts the files alone, so a folder named here is one Enter
+/// steps into rather than one the choice returns.
+fn set_label(files: usize, folders: usize) -> String {
+    let part = |count: usize, noun: &str| match count {
+        1 => format!("1 {noun}"),
+        _ => format!("{count} {noun}s"),
+    };
+    let mut parts = Vec::new();
+    if files > 0 {
+        parts.push(part(files, "file"));
+    }
+    if folders > 0 {
+        parts.push(part(folders, "folder"));
+    }
+    format!("{} selected", parts.join(" and "))
 }
 
 /// One line of the filter sheet: the filter's name, its globs faint beside it, and the fill that
