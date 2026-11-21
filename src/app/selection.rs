@@ -490,6 +490,15 @@ impl App {
             return;
         };
         let (path, is_dir) = (entry.path.clone(), entry.is_dir);
+        // A picker opens folders, because a file dialog cannot return one; a file is the answer.
+        if self.pick.is_some() {
+            if is_dir {
+                self.navigate(path);
+            } else {
+                self.ask_accept();
+            }
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.open_archived_entry(&path, is_dir) {
             return;

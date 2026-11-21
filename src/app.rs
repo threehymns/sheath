@@ -13,6 +13,7 @@ mod input;
 mod location;
 mod marquee;
 pub(crate) mod paths;
+pub mod pick;
 mod places;
 pub(crate) mod preview;
 mod reading;
@@ -182,6 +183,8 @@ pub struct App {
     wake: Option<Waker>,
     pub session: Session,
     pub recorders: BTreeMap<Action, Recorder>,
+    /// The `--pick` window's own state: `None` in the ordinary browser.
+    pub pick: Option<pick::Pick>,
     pub store: Store,
     pub rows_view: [f32; 4],
     areas: scroll::Areas,
@@ -210,31 +213,45 @@ pub fn on_visibility(s: &mut App, visible: bool, _: &mut Tx) {
 
 impl App {
     pub fn new() -> App {
+        let request = pick::parse(rune::extra_args()).ok().flatten();
         let session = Session::load();
-        let location = start_location();
-        let mut app = match &location {
-            Some((dir, _)) => App::open_in(dir.clone(), session),
+        // A picker starts where its request says, even when the browser would reopen the folder
+        // it was left in.
+        let command_line = start_location();
+        let mut app = match &request {
+            Some(request) => {
+                let start = request.start.clone().unwrap_or_else(default_location);
+                App::open_in(start, session, Some(pick::Pick::new(request)))
+            }
             None => {
-                // Without a folder on the command line, the window reopens where it was left.
-                let remembered = session
-                    .folder()
-                    .filter(|path| crate::vfs::is_dir(path))
-                    .map(Path::to_path_buf);
-                App::open_in(remembered.unwrap_or_else(default_location), session)
+                let start = match &command_line {
+                    Some((dir, _)) => dir.clone(),
+                    // Without a folder on the command line, the window reopens where it was left.
+                    None => session
+                        .folder()
+                        .filter(|path| crate::vfs::is_dir(path))
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(default_location),
+                };
+                App::open_in(start, session, None)
             }
         };
-        if let Some((_, Some(name))) = location {
+        if request.is_none()
+            && let Some((_, Some(name))) = command_line
+        {
             app.pending_select = Some((vec![format!("f:{name}")], false));
         }
         app
     }
 
-    fn open_in(path: PathBuf, session: Session) -> App {
+    fn open_in(path: PathBuf, session: Session, pick: Option<pick::Pick>) -> App {
         let store = Store::open();
         let config = Settings::from_doc(store.doc(config::CONFIG));
         let keybinds = actions_kdl::keybinds::read(store.doc(config::KEYBINDS));
         let mut app = App::blank(config, store, keybinds);
         app.session = session;
+        // Before the first folder is entered, so opening it writes no session or view state.
+        app.pick = pick;
         if let Some([kind, size, date]) = app.session.columns() {
             app.kind_width = kind.clamp(80.0, 320.0);
             app.size_width = size.clamp(64.0, 320.0);
@@ -352,6 +369,7 @@ impl App {
             scale: std::cell::Cell::new(1.0),
             wake: None,
             session: Session::default(),
+            pick: None,
             recorders,
             store,
             rows_view: [0.0; 4],
@@ -662,6 +680,10 @@ impl App {
     }
 
     pub(super) fn save_session(&mut self, save: impl FnOnce(&mut Session)) {
+        // A picker keeps no state: it is a dialog, not a place the browser was left in.
+        if self.pick.is_some() {
+            return;
+        }
         save(&mut self.session);
         let error = self.session.error().map(str::to_owned);
         self.report_state(crate::session::FILE, error);
@@ -710,6 +732,10 @@ impl App {
     }
 
     fn remember_presentation(&mut self) {
+        // A picker changes nothing on disk, the views file included.
+        if self.pick.is_some() {
+            return;
+        }
         let sort = SortKey::from_column(&self.sort.0).unwrap_or(SortKey::Name);
         self.views.set(
             &self.cwd,

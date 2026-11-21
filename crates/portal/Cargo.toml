@@ -1,0 +1,14 @@
+[package]
+name = "portal"
+version = "0.1.0"
+edition = "2024"
+description = "The xdg-desktop-portal FileChooser backend that runs Sheath's picker"
+
+[dependencies]
+# The session bus: the backend is a D-Bus service that xdg-desktop-portal activates.
+# The async connection: a request waits for its window, and `Close` must still get through.
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+async-io = "2"
+
+[dev-dependencies]
+tempfile = "3"

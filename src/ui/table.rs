@@ -312,6 +312,9 @@ struct RowVersion<'a> {
     index: usize,
     selected: bool,
     cut: bool,
+    // Whether the picker's filter accepts the row; a row it rejects is drawn faint and is not
+    // part of the answer.
+    picked: bool,
     name: &'a str,
     is_dir: bool,
     is_symlink: bool,
@@ -352,6 +355,7 @@ fn row_version<'a>(
         index: i,
         selected: s.is_selected(&entry.id),
         cut: s.is_cut(&entry.path),
+        picked: s.pick_matches(entry),
         name: &entry.name,
         is_dir: entry.is_dir,
         is_symlink: entry.is_symlink,
@@ -386,6 +390,9 @@ fn file_row_body(
         .hover_motion(Spring::NONE, Spring::NONE);
     if s.is_cut(&entry.path) {
         line = line.opacity(0.45);
+    }
+    if !s.pick_matches(entry) {
+        line = line.opacity(0.35);
     }
     line = if s.drop_row() == Some(i) {
         line.fill(k.alpha(k.c.text_accent, 0.3))
