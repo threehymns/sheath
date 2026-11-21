@@ -27,6 +27,8 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
         name: String::new(),
         filters: Vec::new(),
         start: None,
+        title: None,
+        parent_window: None,
     };
     let mut index = 0;
     while index < args.len() {
@@ -54,6 +56,10 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             "--filter" => {
                 let spec = value(flag.as_str(), inline, args, &mut index)?;
                 request.filters.push(parse_filter(&spec));
+            }
+            "--title" => request.title = named(value(flag.as_str(), inline, args, &mut index)?),
+            "--parent-window" => {
+                request.parent_window = named(value(flag.as_str(), inline, args, &mut index)?)
             }
             _ => {
                 return Err(format!("{arg} is not a picker option"));
@@ -99,6 +105,12 @@ fn parse_filter(spec: &str) -> Filter {
             .map(str::to_owned)
             .collect(),
     }
+}
+
+/// A named flag's value, or nothing when it is blank: spaces are no title and no handle.
+fn named(value: String) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// `~` in a picker argument means the home folder, as it does in the rest of the app.

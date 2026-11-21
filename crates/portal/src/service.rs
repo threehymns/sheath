@@ -38,33 +38,36 @@ impl Backend {
         &self,
         handle: OwnedObjectPath,
         _app_id: String,
-        _parent_window: String,
-        _title: String,
+        parent_window: String,
+        title: String,
         options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        self.begin(Method::OpenFile, handle, &options).await
+        self.begin(Method::OpenFile, handle, &title, &parent_window, &options)
+            .await
     }
 
     async fn save_file(
         &self,
         handle: OwnedObjectPath,
         _app_id: String,
-        _parent_window: String,
-        _title: String,
+        parent_window: String,
+        title: String,
         options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        self.begin(Method::SaveFile, handle, &options).await
+        self.begin(Method::SaveFile, handle, &title, &parent_window, &options)
+            .await
     }
 
     async fn save_files(
         &self,
         handle: OwnedObjectPath,
         _app_id: String,
-        _parent_window: String,
-        _title: String,
+        parent_window: String,
+        title: String,
         options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        self.begin(Method::SaveFiles, handle, &options).await
+        self.begin(Method::SaveFiles, handle, &title, &parent_window, &options)
+            .await
     }
 }
 
@@ -75,9 +78,11 @@ impl Backend {
         &self,
         method: Method,
         handle: OwnedObjectPath,
+        title: &str,
+        parent_window: &str,
         options: &HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        let request = spec::request(method, &read_options(options));
+        let request = spec::request(method, &read_options(options), title, parent_window);
         let args = spec::child_args(&request);
         let mut child = match spawn(&self.exe, &args) {
             Ok(child) => child,
