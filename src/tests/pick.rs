@@ -342,6 +342,55 @@ fn a_set_of_rows_empties_the_field_and_the_answer_counts_them() {
 }
 
 #[test]
+fn a_set_counts_its_files_and_folders_for_the_field() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        multiple: true,
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.select_id("f:notes.md");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.pick_set(),
+        None,
+        "one row shows its own name, not a count"
+    );
+
+    rt.state.select_all();
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.pick_set(),
+        Some((3, 1)),
+        "the three files and the folder"
+    );
+}
+
+#[test]
+fn a_set_counts_only_the_files_the_filter_allows() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        multiple: true,
+        filters: vec![markdown()],
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.select_all();
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.pick_set(),
+        Some((1, 1)),
+        "a file the filter leaves out is not counted as an answer"
+    );
+}
+
+#[test]
 fn a_name_typed_over_the_mirror_is_kept() {
     let dir = fixture();
     let mut app = app(&dir);
