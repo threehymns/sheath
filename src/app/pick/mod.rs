@@ -24,6 +24,7 @@ use rune::{Key, KeyEvent, TextEdit, Tx};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 
+mod answer;
 mod cli;
 
 // The command line and the name helpers keep the paths callers already import.
@@ -128,6 +129,10 @@ pub struct Pick {
     pub filter: usize,
     /// Whether the filter sheet is open over the rows.
     pub menu: bool,
+    /// The sheet's highlighted row: an index into `filters`, or the catch-all past them.
+    pub menu_at: usize,
+    /// The file a Save would answer with, once Accept has asked whether to replace it.
+    pub confirm: Option<PathBuf>,
     pub name: TextEdit,
     /// The name the footer last wrote from the selection: text that still matches it is the
     /// mirror's, and anything else was typed by hand and is left alone.
@@ -150,6 +155,8 @@ impl Pick {
             filters: request.filters.clone(),
             filter: 0,
             menu: false,
+            menu_at: 0,
+            confirm: None,
             name,
             mirror: String::new(),
             ask: None,
@@ -334,62 +341,17 @@ impl App {
         }
     }
 
-    /// Accepts the picker's choice. A folder the field names, or one focused in `open` mode, is
-    /// stepped into the way a double click opens it, since a file dialog cannot return one.
-    fn pick_accept(&mut self, tx: &mut Tx) {
-        let paths = self.pick_answer();
-        if paths.is_empty() {
-            if let Some(path) = self.pick_folder_to_enter() {
-                self.navigate(path);
-            }
-            return;
-        }
-        self.finish_pick(&paths, CHOSE, tx);
-    }
-
-    /// The folder an empty answer steps into: the one the field names, when the answer is empty
-    /// because that name is a folder, otherwise the focused row.
-    fn pick_folder_to_enter(&self) -> Option<PathBuf> {
-        let pick = self.pick.as_ref()?;
-        if !pick.name.text.trim().is_empty() {
-            return self.pick_typed().filter(|path| crate::vfs::is_dir(path));
-        }
-        if pick.mode != Mode::Open {
-            return None;
-        }
-        self.selected_entry()
-            .filter(|entry| entry.is_dir)
-            .map(|entry| entry.path.clone())
-    }
-
-    /// Closes a picker that chose nothing.
-    fn pick_cancel(&mut self, tx: &mut Tx) {
-        if self.pick.is_some() {
-            self.finish_pick(&[], CANCELLED, tx);
-        }
-    }
-
-    fn finish_pick(&mut self, paths: &[PathBuf], status: i32, tx: &mut Tx) {
-        let print0 = self.pick.as_ref().is_some_and(|pick| pick.print0);
-        if print_paths(paths, print0).is_err() {
-            STATUS.store(FAILED, Ordering::Relaxed);
-        } else {
-            STATUS.store(status, Ordering::Relaxed);
-        }
-        tx.close_window();
-    }
-
     /// The picker's whole key handling: Escape cancels, Return accepts, and the list keys still
     /// move the selection. Every other command is left out, because a picker changes nothing.
     pub fn pick_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        let Some(pick) = &mut self.pick else {
+        if self.pick.is_none() {
             return false;
-        };
-        // The filter sheet takes the first key: Escape closes it before it cancels the dialog.
-        if pick.menu {
-            pick.menu = false;
+        }
+        // The filter sheet takes the first keys: Escape closes it before it cancels the dialog.
+        if self.pick_menu_key(event, tx) {
             return true;
         }
+        let pick = self.pick.as_mut().expect("a picker");
         match event.key {
             Key::Escape if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt => {
                 pick.ask = Some(Ask::Cancel);
@@ -407,6 +369,38 @@ impl App {
         }
     }
 
+    /// The filter sheet's keys: Up and Down walk it, Return picks the row it is on and Escape
+    /// closes it. Every other key is kept while it is open, so no chord reaches the rows under
+    /// the scrim and none edits the name field behind it.
+    pub fn pick_menu_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(pick) = &mut self.pick else {
+            return false;
+        };
+        if !pick.menu {
+            return false;
+        }
+        if event.mods.cmd || event.mods.ctrl || event.mods.alt {
+            return false;
+        }
+        let last = pick.filters.len();
+        match event.key {
+            Key::Escape => pick.menu = false,
+            Key::Up => pick.menu_at = pick.menu_at.saturating_sub(1),
+            Key::Down | Key::Tab => pick.menu_at = (pick.menu_at + 1).min(last),
+            Key::Home => pick.menu_at = 0,
+            Key::End => pick.menu_at = last,
+            Key::Enter => {
+                pick.filter = pick.menu_at;
+                pick.menu = false;
+            }
+            _ => return true,
+        }
+        // The rows live in a scroll area, so a highlight past the edge is scrolled into view.
+        let row = format!("pick-filter-{}", pick.menu_at);
+        tx.scroll_into_view_in("pick-menu-scroll", row);
+        true
+    }
+
     /// Asks the picker to accept, for a button press or a double click.
     pub fn ask_accept(&mut self) {
         if let Some(pick) = &mut self.pick {
@@ -422,6 +416,7 @@ impl App {
     pub fn toggle_pick_menu(&mut self) {
         if let Some(pick) = &mut self.pick {
             pick.menu = !pick.menu;
+            pick.menu_at = pick.filter.min(pick.filters.len());
         }
     }
 
@@ -434,6 +429,7 @@ impl App {
     pub fn choose_pick_filter(&mut self, index: usize) {
         if let Some(pick) = &mut self.pick {
             pick.filter = index;
+            pick.menu_at = index.min(pick.filters.len());
             pick.menu = false;
         }
     }
@@ -465,21 +461,4 @@ impl App {
             None => false,
         }
     }
-}
-
-/// Writes the chosen paths, one per line, or NUL-separated for a consumer that takes `--print0`.
-#[cfg(not(target_arch = "wasm32"))]
-fn print_paths(paths: &[PathBuf], print0: bool) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    for path in paths {
-        out.write_all(path.as_os_str().as_encoded_bytes())?;
-        out.write_all(if print0 { b"\0" } else { b"\n" })?;
-    }
-    out.flush()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn print_paths(_paths: &[PathBuf], _print0: bool) -> std::io::Result<()> {
-    Ok(())
 }

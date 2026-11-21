@@ -50,9 +50,14 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     // The answer itself, so the label and the disabled state cannot promise a choice it would
     // not print: a folder or a filtered-out row is focused but is not an answer.
     let chosen = s.pick_answer().len();
-    let accept = match (pick.mode, chosen) {
-        (Mode::Open, many) if pick.multiple && many > 1 => format!("Open {many} Items"),
-        _ => pick.mode.accept_label().to_owned(),
+    let accept = if s.pick_replacing().is_some() {
+        // The file is there and the last Accept named it; this press is the answer to that.
+        "Replace".to_owned()
+    } else {
+        match (pick.mode, chosen) {
+            (Mode::Open, many) if pick.multiple && many > 1 => format!("Open {many} Items"),
+            _ => pick.mode.accept_label().to_owned(),
+        }
     };
     let right = row()
         .gap(8.0)
@@ -77,7 +82,11 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     if pick.menu {
         menu_layer(s, k, layers);
     }
-    col().key("pick-bar").w_full().child(divider(k)).child(
+    let mut bar = col().key("pick-bar").w_full();
+    if let Some(path) = s.pick_replacing() {
+        bar = bar.child(confirm_line(k, path));
+    }
+    bar.child(divider(k)).child(
         row()
             .w_full()
             .px(12.0)
@@ -86,6 +95,20 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             .center_y()
             .child(left)
             .child(right),
+    )
+}
+
+/// The one question a Save asks before it answers: the file the path already names.
+fn confirm_line(k: &Kit, path: &std::path::Path) -> El {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    row().key("pick-confirm").w_full().px(12.0).py(10.0).child(
+        text(format!("“{name}” already exists. Replace it?"))
+            .font(k.ty.ui)
+            .color(k.c.text_base)
+            .truncate(),
     )
 }
 
@@ -108,6 +131,7 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             &filter.label,
             &filter.globs.join(", "),
             index == pick.filter,
+            index == pick.menu_at,
         );
         list = list.child(line);
     }
@@ -119,7 +143,20 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         "All files",
         "",
         pick.filter().is_none(),
+        pick.menu_at == pick.filters.len(),
     ));
+    // A request can carry a long list of types, and the sheet must not grow past the window:
+    // it scrolls, with a row of clearance around the highlight the keyboard walks.
+    let list = scroll::area(
+        s,
+        "pick-menu-scroll",
+        col()
+            .w_full()
+            .max_h(320.0)
+            .scroll_edge_fade(10.0)
+            .scroll_margin(36.0),
+        list,
+    );
     let panel = col()
         .key("pick-menu")
         .w(420.0)
@@ -157,7 +194,7 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
 
 /// One line of the filter sheet: the filter's name, its globs faint beside it, and the fill that
 /// says which filter is on.
-fn filter_line(k: &Kit, index: usize, label: &str, globs: &str, active: bool) -> El {
+fn filter_line(k: &Kit, index: usize, label: &str, globs: &str, active: bool, focused: bool) -> El {
     let mut line = row()
         .key(format!("pick-filter-{index}"))
         .w_full()
@@ -183,7 +220,9 @@ fn filter_line(k: &Kit, index: usize, label: &str, globs: &str, active: bool) ->
                 .truncate(),
         );
     }
-    if active {
+    if focused {
+        line = line.fill(k.c.hover).border(1.0, k.c.text_muted);
+    } else if active {
         line = line.fill(k.c.hover);
     }
     line

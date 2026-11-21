@@ -1,0 +1,118 @@
+//! What the picker's buttons answer: the paths Accept prints, the one question a Save asks
+//! before it answers, and the status the process leaves with.
+
+use super::{CANCELLED, CHOSE, FAILED, Mode, STATUS};
+use crate::app::App;
+use rune::{TextEdit, Tx};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+
+impl App {
+    /// Accepts the picker's choice. A folder the field names, or one focused in `open` mode, is
+    /// stepped into the way a double click opens it, since a file dialog cannot return one.
+    pub(super) fn pick_accept(&mut self, tx: &mut Tx) {
+        // The filter sheet's Return picks a filter, so it never ends the dialog.
+        if self.pick.as_ref().is_some_and(|pick| pick.menu) {
+            return;
+        }
+        let paths = self.pick_answer();
+        if paths.is_empty() {
+            if let Some(path) = self.pick_folder_to_enter() {
+                self.navigate(path);
+                // The name that named the folder is spent: inside the folder it opened it
+                // resolves to nothing, so the field goes back to mirroring the rows there.
+                self.reset_pick_name();
+            }
+            return;
+        }
+        // A Save over a file that is already there asks once: the first Accept only names the
+        // file, and the next one answers with the path.
+        if let Some(path) = self.save_confirmation(&paths) {
+            if let Some(pick) = &mut self.pick {
+                pick.confirm = Some(path);
+            }
+            return;
+        }
+        self.finish_pick(&paths, CHOSE, tx);
+    }
+
+    /// The file a Save's last Accept asked about, while the answer still names it. The field
+    /// can be edited or a row chosen after the question, and that is another answer: the file
+    /// it names has not been asked about.
+    pub fn pick_replacing(&self) -> Option<&Path> {
+        let pick = self.pick.as_ref()?;
+        let asked = pick.confirm.as_deref()?;
+        let naming = self.pick_answer().iter().any(|answer| answer == asked);
+        naming.then_some(asked)
+    }
+
+    /// The path a Save would overwrite, when Accept has to ask before it answers it.
+    pub(crate) fn save_confirmation(&self, paths: &[PathBuf]) -> Option<PathBuf> {
+        let pick = self.pick.as_ref()?;
+        let [path] = paths else {
+            return None;
+        };
+        (pick.mode == Mode::Save
+            && crate::vfs::exists(path)
+            && self.pick_replacing() != Some(path.as_path()))
+        .then(|| path.clone())
+    }
+
+    /// Drops the typed name once the picker has stepped into the folder it named.
+    fn reset_pick_name(&mut self) {
+        if let Some(pick) = &mut self.pick {
+            pick.name = TextEdit::new(String::new());
+            pick.mirror = String::new();
+            pick.confirm = None;
+        }
+    }
+
+    /// The folder an empty answer steps into: the one the field names, when the answer is empty
+    /// because that name is a folder, otherwise the focused row.
+    fn pick_folder_to_enter(&self) -> Option<PathBuf> {
+        let pick = self.pick.as_ref()?;
+        if !pick.name.text.trim().is_empty() {
+            return self.pick_typed().filter(|path| crate::vfs::is_dir(path));
+        }
+        if pick.mode != Mode::Open {
+            return None;
+        }
+        self.selected_entry()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.path.clone())
+    }
+
+    /// Closes a picker that chose nothing.
+    pub(super) fn pick_cancel(&mut self, tx: &mut Tx) {
+        if self.pick.is_some() {
+            self.finish_pick(&[], CANCELLED, tx);
+        }
+    }
+
+    fn finish_pick(&mut self, paths: &[PathBuf], status: i32, tx: &mut Tx) {
+        let print0 = self.pick.as_ref().is_some_and(|pick| pick.print0);
+        if print_paths(paths, print0).is_err() {
+            STATUS.store(FAILED, Ordering::Relaxed);
+        } else {
+            STATUS.store(status, Ordering::Relaxed);
+        }
+        tx.close_window();
+    }
+}
+
+/// Writes the chosen paths, one per line, or NUL-separated for a consumer that takes `--print0`.
+#[cfg(not(target_arch = "wasm32"))]
+fn print_paths(paths: &[PathBuf], print0: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    for path in paths {
+        out.write_all(path.as_os_str().as_encoded_bytes())?;
+        out.write_all(if print0 { b"\0" } else { b"\n" })?;
+    }
+    out.flush()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn print_paths(_paths: &[PathBuf], _print0: bool) -> std::io::Result<()> {
+    Ok(())
+}
