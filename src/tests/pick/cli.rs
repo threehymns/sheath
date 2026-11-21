@@ -1,5 +1,6 @@
 //! The command line, its globs, and the name a Save answers with.
 
+use super::support::documents;
 use crate::app::pick::{self, Filter, Mode};
 use std::path::PathBuf;
 
@@ -96,6 +97,17 @@ fn a_glob_ignores_case_and_matches_across_dots() {
     assert!(!pick::glob_matches("*.pdf", "report.pdf.txt"));
     assert!(!pick::glob_matches("note?.txt", "note10.txt"));
     assert!(!pick::glob_matches("*.md", "notes.txt"));
+}
+
+#[test]
+fn a_save_name_drops_the_trailing_separator() {
+    assert_eq!(pick::save_name("report/", Some(&documents())), "report.pdf");
+    assert_eq!(pick::save_name("report\\", None), "report");
+    assert_eq!(
+        pick::save_name("/", None),
+        "",
+        "a bare separator is no name"
+    );
 }
 
 #[test]

@@ -53,7 +53,7 @@ impl App {
             return None;
         };
         (pick.mode == Mode::Save
-            && crate::vfs::exists(path)
+            && crate::vfs::is_file(path)
             && self.pick_replacing() != Some(path.as_path()))
         .then(|| path.clone())
     }

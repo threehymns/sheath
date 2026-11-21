@@ -347,9 +347,22 @@ impl App {
             Mode::Save => {
                 let name = save_name(&pick.name.text, pick.filter());
                 if name.is_empty() {
-                    Vec::new()
+                    return Vec::new();
+                }
+                let path = expand(&name);
+                let path = if path.is_absolute() {
+                    path
                 } else {
-                    vec![self.cwd.join(name)]
+                    self.cwd.join(path)
+                };
+                // A Save names a file in a folder that is already there. A folder the field
+                // names is entered rather than answered, and a path below a folder that is not
+                // there is one the program that asked could never create.
+                let folder = path.parent().is_some_and(crate::vfs::is_dir);
+                if folder && !crate::vfs::is_dir(&path) {
+                    vec![path]
+                } else {
+                    Vec::new()
                 }
             }
             // A name or path typed in the field is the choice, as a row clicked in the list is.
