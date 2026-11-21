@@ -177,6 +177,41 @@ fn a_typed_name_obeys_the_filter_like_a_clicked_row() {
 }
 
 #[test]
+fn a_save_answer_expands_the_home_shortcut() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let home = crate::app::home_dir().expect("the test has a home folder");
+
+    app.pick_name().text = "~/report".to_owned();
+    assert_eq!(
+        app.pick_answer(),
+        [home.join("report")],
+        "a Save takes ~ as the other modes do"
+    );
+}
+
+#[test]
+fn a_save_answer_leaves_out_a_folder_and_a_missing_parent() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+
+    app.pick_name().text = "alpha".to_owned();
+    assert!(
+        app.pick_answer().is_empty(),
+        "an existing folder is entered, never saved over"
+    );
+    app.pick_name().text = "missing/report".to_owned();
+    assert!(
+        app.pick_answer().is_empty(),
+        "the folder to save into must already be there"
+    );
+    app.pick_name().text = "report".to_owned();
+    assert_eq!(app.pick_answer(), [dir.path().join("report")]);
+}
+
+#[test]
 fn a_folder_answer_takes_the_folder_the_field_names() {
     let dir = fixture();
     let mut app = app(&dir);

@@ -156,10 +156,11 @@ pub fn glob_matches(pattern: &str, name: &str) -> bool {
     p == pattern.len()
 }
 
-/// The name to save, with the filter's extension added when the typed name has none. The picker
-/// never creates the file: this is only what the request answers with.
+/// The name to save, with a trailing separator dropped and the filter's extension added when the
+/// typed name has none. The picker never creates the file: this is only what the request answers
+/// with.
 pub fn save_name(typed: &str, filter: Option<&Filter>) -> String {
-    let typed = typed.trim();
+    let typed = typed.trim().trim_end_matches(['/', '\\']);
     if typed.is_empty() {
         return String::new();
     }
