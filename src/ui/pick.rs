@@ -42,6 +42,26 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
                 .placeholder(placeholder)
                 .on_edit(|s: &mut App| s.pick_name())
                 .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
+                // The focused field sees Escape before the app does, and a picker has no layer
+                // under it to close: cancelling is the only answer Escape can give here.
+                .on_key(|s: &mut App, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                    let plain = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt;
+                    if event.key == rune::Key::Escape && plain {
+                        s.ask_cancel();
+                        return true;
+                    }
+                    // The field holds the keys, but Up and Down still walk the rows the picker
+                    // is choosing from, as the desktop pickers do; a single-line field has no
+                    // use for them.
+                    if matches!(
+                        event.key,
+                        rune::Key::Up | rune::Key::Down | rune::Key::PageUp | rune::Key::PageDown
+                    ) && plain
+                    {
+                        return crate::app::list_key(s, event, tx);
+                    }
+                    false
+                })
                 .build(k)
                 .key("pick-name")
                 .w_full(),

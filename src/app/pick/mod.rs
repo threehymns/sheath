@@ -157,6 +157,9 @@ impl Pick {
         if !name.text.is_empty() {
             name.set_selection(0, name.text.len());
         }
+        // The field takes the keyboard as the dialog opens, as the desktop pickers do: a name the
+        // request carried is there already, selected, so typing replaces it.
+        name.focused = true;
         Pick {
             mode: request.mode,
             multiple: request.multiple,
@@ -282,7 +285,11 @@ impl App {
         if pick.name.text == pick.mirror {
             return false;
         }
+        // A new edit keeps the keyboard only if the old one had it: replacing the text must not
+        // take focus back from the list a click just gave it.
+        let focused = pick.name.focused;
         pick.name = TextEdit::new(pick.mirror.clone());
+        pick.name.focused = focused;
         pick.name.set_selection(0, pick.name.text.len());
         true
     }
