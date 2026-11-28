@@ -728,7 +728,7 @@ fn a_read_that_lands_after_a_click_keeps_the_clicked_row() {
     app.select_id("f:notes.md");
     app.settle_scan();
     assert_eq!(
-        app.selected.as_deref(),
+        app.selected().as_deref(),
         Some("f:notes.md"),
         "the read does not take the focus back to the row it started on"
     );

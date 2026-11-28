@@ -1,5 +1,5 @@
 use crate::app::listing::SelectMode;
-use crate::app::{Entry, Listing};
+use crate::app::{Entry, Found, Listing};
 use crate::rules::Rules;
 
 fn rows(names: &[&str]) -> Vec<Entry> {
@@ -23,9 +23,14 @@ fn names(listing: &Listing) -> Vec<&str> {
 }
 
 fn filter(listing: &mut Listing, query: &str, show_hidden: bool) {
-    let rules = Rules::default();
-    let total = listing.count_unhidden(&rules, show_hidden);
-    listing.apply(query, false, total, &rules, show_hidden);
+    listing.apply(query, None, &Rules::default(), show_hidden);
+}
+
+fn found(names: &[&str], truncated: bool) -> Found {
+    Found {
+        entries: rows(names),
+        truncated,
+    }
 }
 
 #[test]
@@ -158,6 +163,95 @@ fn sorting_reorders_and_the_following_filter_keeps_folders_first() {
     filter(&mut listing, "", false);
 
     assert_eq!(names(&listing), ["alpha", "file2.txt", "file10.txt"]);
+}
+
+#[test]
+fn a_search_parks_the_folder_rows_and_clearing_brings_them_back() {
+    let rules = Rules::default();
+    let mut listing = listing(&["alpha", "notes.md"]);
+
+    listing.apply("notes", Some(found(&["notes.md"], false)), &rules, false);
+    assert_eq!(names(&listing), ["notes.md"]);
+    assert_eq!(listing.total(), 2, "the path bar still counts the folder");
+    assert!(listing.is_searching());
+
+    listing.apply("", None, &rules, false);
+    assert_eq!(names(&listing), ["alpha", "notes.md"]);
+    assert_eq!(listing.total(), 2);
+    assert!(!listing.is_searching());
+    assert!(!listing.truncated());
+}
+
+#[test]
+fn a_second_search_keeps_the_folders_rows_parked() {
+    let rules = Rules::default();
+    let mut listing = listing(&["alpha", "notes.md"]);
+
+    listing.apply("alpha", Some(found(&["alpha"], false)), &rules, false);
+    listing.apply("notes", Some(found(&["notes.md"], false)), &rules, false);
+    assert_eq!(names(&listing), ["notes.md"]);
+
+    listing.apply("", None, &rules, false);
+    assert_eq!(
+        names(&listing),
+        ["alpha", "notes.md"],
+        "the first search's matches never replaced the folder's rows"
+    );
+}
+
+#[test]
+fn a_folder_read_while_searching_refreshes_the_parked_rows() {
+    let rules = Rules::default();
+    let mut listing = listing(&["alpha", "notes.md"]);
+    listing.apply("notes", Some(found(&["notes.md"], false)), &rules, false);
+
+    listing.adopt(rows(&["alpha", "notes.md", "later.txt"]));
+    assert_eq!(names(&listing), ["notes.md"], "the matches stay on screen");
+
+    listing.apply("", None, &rules, false);
+    assert_eq!(names(&listing), ["alpha", "notes.md", "later.txt"]);
+}
+
+#[test]
+fn a_selection_from_below_is_dropped_when_the_search_ends() {
+    let rules = Rules::default();
+    let mut listing = listing(&["alpha"]);
+    listing.apply(
+        "notes",
+        Some(found(&["sub/notes.md"], false)),
+        &rules,
+        false,
+    );
+    listing.select_only("f:sub/notes.md");
+
+    listing.apply("", None, &rules, false);
+
+    assert_eq!(listing.selection_len(), 0);
+    assert_eq!(listing.focused(), None);
+}
+
+#[test]
+fn a_truncated_search_reports_a_floor_until_the_query_clears() {
+    let rules = Rules::default();
+    let mut listing = listing(&["alpha"]);
+
+    listing.apply("a", Some(found(&["alpha"], true)), &rules, false);
+    assert!(listing.truncated());
+
+    listing.apply("", None, &rules, false);
+    assert!(!listing.truncated());
+}
+
+#[test]
+fn sorting_while_searching_sorts_the_rows_the_clear_will_show() {
+    let rules = Rules::default();
+    let mut listing = listing(&["file10.txt", "file2.txt"]);
+    listing.apply("2", Some(found(&["file2.txt"], false)), &rules, false);
+
+    listing.sort(&("name".to_owned(), rune_kit::SortDir::Ascending), false);
+    listing.apply("", None, &rules, false);
+
+    assert_eq!(names(&listing), ["file2.txt", "file10.txt"]);
 }
 
 #[test]
