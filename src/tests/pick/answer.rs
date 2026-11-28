@@ -47,10 +47,9 @@ fn a_multi_answer_counts_only_the_files_it_would_print() {
     app.pick = Some(Pick::new(&request(Mode::Open, true)));
 
     app.select_all();
-    let folders = app
-        .visible()
-        .iter()
-        .filter(|&&index| app.entries()[index].is_dir)
+    let folders = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .filter(|entry| entry.is_dir)
         .count();
     assert!(folders > 0, "the fixture has a folder to leave out");
     assert_eq!(

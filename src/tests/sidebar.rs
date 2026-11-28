@@ -324,7 +324,7 @@ fn a_file_place_opens_its_folder_with_the_file_selected() {
         "the place opened the folder holding the file"
     );
     assert_eq!(
-        rt.state.selected().as_deref(),
+        rt.state.listing.focused().as_deref(),
         Some("f:notes.md"),
         "the file is selected"
     );

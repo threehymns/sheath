@@ -10,7 +10,7 @@ fn right_clicking_a_row_opens_the_menu_and_rename_opens_a_focused_sheet() {
     rt.frame(0.0);
 
     right_click(&mut rt, "f:notes.md");
-    assert_eq!(rt.state.selected().as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:notes.md"));
     assert!(rt.state.menu.is_some(), "the row menu opens at the press");
     assert!(rt.find("row-menu-item0").is_some());
     assert!(
@@ -41,7 +41,7 @@ fn right_clicking_a_row_opens_the_menu_and_rename_opens_a_focused_sheet() {
     assert!(rt.state.sheet.is_none());
     assert!(!dir.path().join("notes.md").exists());
     assert!(dir.path().join("renamed.md").exists());
-    assert_eq!(rt.state.selected().as_deref(), Some("f:renamed.md"));
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:renamed.md"));
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn right_clicking_any_column_opens_the_menu_for_that_row() {
         rt.frame(0.1);
 
         assert!(rt.state.menu.is_some(), "the menu opens at x = {x}");
-        assert_eq!(rt.state.selected().as_deref(), Some("f:file10.txt"));
+        assert_eq!(rt.state.listing.focused().as_deref(), Some("f:file10.txt"));
     }
 }
 
@@ -239,7 +239,7 @@ fn right_clicking_past_the_last_row_opens_the_folders_own_menu() {
 
     assert!(rt.state.empty_menu.is_some(), "the folder's menu opens");
     assert!(
-        rt.state.selected().is_none(),
+        rt.state.listing.focused().is_none(),
         "the press left the selection alone"
     );
     assert!(

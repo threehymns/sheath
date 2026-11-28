@@ -464,20 +464,7 @@ impl App {
     }
 
     pub fn rule_presentation(&self) -> Resolved {
-        self.rules.resolve(&self.cwd, self.entries().len())
-    }
-
-    // The migration's read seam for code that still indexes the old fields.
-    pub(crate) fn entries(&self) -> &[Entry] {
-        self.listing.rows()
-    }
-
-    pub(crate) fn visible(&self) -> &[usize] {
-        self.listing.order()
-    }
-
-    pub(crate) fn selected(&self) -> Option<&str> {
-        self.listing.focused()
+        self.rules.resolve(&self.cwd, self.listing.rows_len())
     }
 
     fn apply_rules(&mut self) {
