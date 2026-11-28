@@ -5,7 +5,7 @@
 //! search parks the folder's rows here while its matches are shown.
 
 use super::Entry;
-use super::scan::{contains_folded, sort_rows};
+use super::scan::{Found, contains_folded, sort_rows};
 use crate::rules::{EntryRef, Rules};
 use rune_kit::SortDir;
 use std::collections::BTreeSet;
@@ -30,6 +30,8 @@ pub(crate) struct Listing {
     truncated: bool,
     // Bumped whenever the shown rows or their order change.
     version: u64,
+    // The folder's own rows while a recursive search below it replaces the shown set.
+    parked: Option<Vec<Entry>>,
     // The ids the window has chosen, the row the inspector shows, and the range's start.
     selection: BTreeSet<String>,
     focused: Option<String>,
@@ -71,6 +73,10 @@ impl Listing {
 
     pub(crate) fn version(&self) -> u64 {
         self.version
+    }
+
+    pub(crate) fn is_searching(&self) -> bool {
+        self.parked.is_some()
     }
 
     pub(crate) fn selection_len(&self) -> usize {
@@ -116,6 +122,12 @@ impl Listing {
 
     // A read landing for the current location: every row is a candidate until `apply` filters it.
     pub(crate) fn adopt(&mut self, rows: Vec<Entry>) {
+        if self.parked.is_some() {
+            // A read for the folder around a search refreshes the copy the query will restore,
+            // not the matches on screen.
+            self.parked = Some(rows);
+            return;
+        }
         self.rows = rows;
         self.order = (0..self.rows.len()).collect();
         self.total = self.rows.len();
@@ -123,21 +135,10 @@ impl Listing {
         self.prune();
     }
 
-    // A search swap hands over a whole row set without ending the search.
-    pub(crate) fn set_rows(&mut self, rows: Vec<Entry>) {
-        self.rows = rows;
-        self.order = (0..self.rows.len()).collect();
-    }
-
-    // A search takes the folder's rows out from under the window until its matches are ready.
-    pub(crate) fn take_rows(&mut self) -> Vec<Entry> {
-        self.order.clear();
-        std::mem::take(&mut self.rows)
-    }
-
     pub(crate) fn reset(&mut self) {
         self.rows.clear();
         self.order.clear();
+        self.parked = None;
         self.total = 0;
         self.truncated = false;
         self.selection.clear();
@@ -146,20 +147,31 @@ impl Listing {
         self.version = self.version.wrapping_add(1);
     }
 
-    pub(crate) fn set_truncated(&mut self, truncated: bool) {
-        self.truncated = truncated;
-    }
-
-    // Rebuilds the shown order from the query and the visibility policy. `searching` says the
-    // rows are already matches, so only their visibility needs a second look.
+    // Rebuilds the shown set from the query. `Some(found)` is a recursive search; the folder's
+    // rows move to `parked` on its first query and come back when the query empties. `None` is a
+    // folder or archive listing, whose own names still take the query as a filter.
     pub(crate) fn apply(
         &mut self,
         query: &str,
-        searching: bool,
-        total: usize,
+        found: Option<Found>,
         rules: &Rules,
         show_hidden: bool,
     ) {
+        if query.is_empty() {
+            if let Some(parked) = self.parked.take() {
+                self.rows = parked;
+            }
+            self.truncated = false;
+        } else if let Some(found) = found {
+            if self.parked.is_none() {
+                self.parked = Some(std::mem::take(&mut self.rows));
+            }
+            self.rows = found.entries;
+            self.truncated = found.truncated;
+        } else {
+            self.truncated = false;
+        }
+        let searching = self.parked.is_some();
         let mut order = Vec::with_capacity(self.rows.len());
         for (index, entry) in self.rows.iter().enumerate() {
             if Self::hidden(entry, rules, show_hidden) {
@@ -170,21 +182,28 @@ impl Listing {
             }
         }
         self.order = order;
-        self.total = total;
+        self.total = if searching {
+            Self::count_unhidden_rows(self.parked.as_deref().unwrap_or(&[]), rules, show_hidden)
+        } else {
+            Self::count_unhidden_rows(&self.rows, rules, show_hidden)
+        };
         self.prune();
         self.version = self.version.wrapping_add(1);
     }
 
-    pub(crate) fn count_unhidden(&self, rules: &Rules, show_hidden: bool) -> usize {
-        self.rows
-            .iter()
+    fn count_unhidden_rows(rows: &[Entry], rules: &Rules, show_hidden: bool) -> usize {
+        rows.iter()
             .filter(|entry| !Self::hidden(entry, rules, show_hidden))
             .count()
     }
 
-    // A sort reorders every row; the caller's next `apply` rebuilds the shown order.
+    // A sort reorders every row; the caller's next `apply` rebuilds the shown order. The parked
+    // rows sort too, so clearing the query shows the order the window now asks for.
     pub(crate) fn sort(&mut self, sort: &(String, SortDir), folders_first: bool) {
         sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
+        if let Some(parked) = &mut self.parked {
+            sort_rows(parked, &sort.0, sort.1, folders_first);
+        }
         self.order = (0..self.rows.len()).collect();
     }
 

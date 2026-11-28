@@ -158,7 +158,7 @@ impl App {
         if watch.installed {
             self.reconcile_owed = true;
         }
-        let reconcile = self.reconcile_owed && !self.in_archive() && self.parked.is_none();
+        let reconcile = self.reconcile_owed && !self.in_archive() && !self.listing.is_searching();
         if reconcile {
             self.reconcile_owed = false;
         }
