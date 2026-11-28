@@ -12,7 +12,7 @@ fn clicking_selects_a_row_and_double_clicking_enters_the_folder() {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(0.1);
-    assert_eq!(rt.state.selected.as_deref(), Some("f:alpha"));
+    assert_eq!(rt.state.selected().as_deref(), Some("f:alpha"));
     assert_eq!(rt.state.cwd, dir.path());
 
     rt.pointer_down(x, y);
@@ -32,11 +32,11 @@ fn invert_selection_swaps_which_rows_are_selected() {
     assert_eq!(app.selection_len(), total - 1);
     assert!(!app.is_selected("f:notes.md"));
     assert!(app.is_selected("f:alpha"));
-    assert!(app.selected.is_some(), "the inspector still has a row");
+    assert!(app.selected().is_some(), "the inspector still has a row");
 
     app.deselect_all();
     assert_eq!(app.selection_len(), 0);
-    assert!(app.selected.is_none());
+    assert!(app.selected().is_none());
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn arrow_keys_walk_the_rows_when_nothing_has_focus() {
         mods: Mods::default(),
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.selected.as_deref(), Some("f:alpha"));
+    assert_eq!(rt.state.selected().as_deref(), Some("f:alpha"));
 
     rt.state.navigate(dir.path().join("alpha"));
     rt.frame(0.1);
@@ -129,7 +129,7 @@ fn command_clicking_toggles_a_row_in_and_out_of_the_selection() {
         "Cmd-click again takes it back out"
     );
     assert_eq!(
-        rt.state.selected.as_deref(),
+        rt.state.selected().as_deref(),
         Some("f:file2.txt"),
         "the inspector follows a row that is still selected"
     );
@@ -151,7 +151,7 @@ fn escape_takes_a_selection_back_to_one_row() {
     });
     rt.frame(0.1);
     assert_eq!(rt.state.selection_len(), 1, "Escape narrows the selection");
-    assert!(rt.state.selected.is_some());
+    assert!(rt.state.selected().is_some());
 }
 
 #[test]

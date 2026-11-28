@@ -187,7 +187,7 @@ fn the_entry_sections_add_rule_is_live_with_nothing_selected() {
     let (app, _path) = app_in_config_dir(&dir);
     let mut rt = runtime(app);
     rt.frame(0.0);
-    rt.state.selected = None;
+    rt.state.clear_selection();
     click(&mut rt, "open-settings");
     click(&mut rt, "settings-tab-rules");
     click(&mut rt, "add-entry-rule");

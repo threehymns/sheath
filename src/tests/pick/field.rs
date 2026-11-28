@@ -335,7 +335,7 @@ fn down_still_walks_the_rows_from_the_focused_field() {
     });
     rt.frame(0.1);
     assert!(
-        rt.state.selected.is_some(),
+        rt.state.selected().is_some(),
         "Down still walks the list while the field has the keyboard"
     );
 }

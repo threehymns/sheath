@@ -78,7 +78,7 @@ impl App {
         };
         if let Some(&entry) = self.visible().get(index) {
             let entry = &self.entries()[entry];
-            if entry.is_dir && entry.path != self.cwd && !self.selection.contains(&entry.id) {
+            if entry.is_dir && entry.path != self.cwd && !self.listing.is_selected(&entry.id) {
                 drag.row = Some(index);
             }
         }
@@ -169,7 +169,7 @@ impl App {
 
     pub fn drag_preview(&self) -> Option<DragPreview> {
         let drag = self.file_drag.as_ref().filter(|drag| drag.dragging)?;
-        let count = self.selection.len();
+        let count = self.listing.selection_len();
         let first = self
             .selected_ids()
             .into_iter()

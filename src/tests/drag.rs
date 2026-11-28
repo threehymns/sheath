@@ -81,7 +81,7 @@ fn a_drag_from_an_unselected_rows_columns_sweeps_a_box() {
         rt.pointer_up(at, y);
         rt.frame(0.1);
         assert_eq!(
-            rt.state.selected.as_deref(),
+            rt.state.selected().as_deref(),
             Some("f:file2.txt"),
             "a click in the {column} column selects the row"
         );
@@ -421,7 +421,7 @@ fn a_drag_that_comes_back_to_its_start_is_a_click() {
     rt.frame(0.1);
 
     assert!(dir.path().join("file2.txt").is_file(), "no file moved");
-    assert_eq!(rt.state.selected.as_deref(), Some("f:file2.txt"));
+    assert_eq!(rt.state.selected().as_deref(), Some("f:file2.txt"));
     assert_eq!(rt.state.selection_len(), 1);
 }
 
