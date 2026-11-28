@@ -10,6 +10,7 @@ mod files;
 mod find;
 mod grid;
 mod input;
+mod listing;
 mod location;
 mod marquee;
 pub(crate) mod paths;
@@ -70,6 +71,7 @@ use crate::system_icons::SystemIcons;
 use crate::views::Views;
 use actions::Recorder;
 
+use listing::Listing;
 use paths::{default_location, start_location};
 use scan::Scan;
 use watch::Watch;
@@ -86,12 +88,7 @@ pub struct App {
     // has an archive reader.
     #[cfg(not(target_arch = "wasm32"))]
     archive: Option<archive::Archive>,
-    pub entries: Vec<Entry>,
-    pub visible: Vec<usize>,
-    // Entries no rule or setting hides, whatever the search shows; the path bar's count.
-    pub unhidden: usize,
-    // Bumped when `visible` changes, so Rune can skip re-reading every row's key.
-    keys_version: u64,
+    pub(crate) listing: Listing,
     pub selection: BTreeSet<String>,
     pub selected: Option<String>,
     pub anchor: Option<String>,
@@ -121,7 +118,6 @@ pub struct App {
     reads: reading::Reader,
     // The recursive search below the folder on screen, and the index behind it.
     finder: find::Finder,
-    pub search_truncated: bool,
     // The folder's own rows, parked while a search below it replaces the list.
     parked: Option<Vec<Entry>>,
     pub sidebar: PaneState,
@@ -299,10 +295,7 @@ impl App {
             cwd: PathBuf::new(),
             #[cfg(not(target_arch = "wasm32"))]
             archive: None,
-            entries: Vec::new(),
-            visible: Vec::new(),
-            unhidden: 0,
-            keys_version: 0,
+            listing: Listing::default(),
             selection: BTreeSet::new(),
             selected: None,
             anchor: None,
@@ -324,7 +317,6 @@ impl App {
             sizer: size::Sizer::default(),
             reads: reading::Reader::default(),
             finder: find::Finder::default(),
-            search_truncated: false,
             parked: None,
             sidebar: PaneState::new(212.0).range(176.0, 330.0),
             inspector,
@@ -710,8 +702,17 @@ impl App {
     pub fn rule_presentation(&self) -> Resolved {
         // A search parks the folder's rows while its matches are on screen; a rule that counts a
         // folder's items counts those rows, not the matches.
-        let items = self.parked.as_ref().map_or(self.entries.len(), Vec::len);
+        let items = self.parked.as_ref().map_or(self.entries().len(), Vec::len);
         self.rules.resolve(&self.cwd, items)
+    }
+
+    // The migration's read seam for code that still indexes the old fields.
+    pub(crate) fn entries(&self) -> &[Entry] {
+        self.listing.rows()
+    }
+
+    pub(crate) fn visible(&self) -> &[usize] {
+        self.listing.order()
     }
 
     fn apply_rules(&mut self) {

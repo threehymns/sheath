@@ -228,7 +228,7 @@ impl App {
         }
         self.selected_ids()
             .iter()
-            .filter_map(|id| self.entries.iter().find(|entry| &entry.id == id))
+            .filter_map(|id| self.entries().iter().find(|entry| &entry.id == id))
             .filter(|entry| !entry.is_dir && self.pick_matches(entry))
             .map(|entry| entry.path.clone())
             .collect()
@@ -256,7 +256,7 @@ impl App {
         let [id] = ids.as_slice() else {
             return String::new();
         };
-        let Some(entry) = self.entries.iter().find(|entry| &entry.id == id) else {
+        let Some(entry) = self.entries().iter().find(|entry| &entry.id == id) else {
             return String::new();
         };
         let fits = match pick.mode {

@@ -5,7 +5,8 @@ use rune_kit::SortDir;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::scan::{SEARCH_LIMIT, Scan, contains_folded, sort_rows};
+use super::listing::Listing;
+use super::scan::{SEARCH_LIMIT, SYNC_SCAN_LIMIT, Scan, contains_folded, sort_rows};
 
 use super::*;
 
@@ -169,7 +170,7 @@ impl App {
         if self.parked.is_some() {
             self.parked = Some(scan.entries);
         } else {
-            self.entries = scan.entries;
+            self.listing.adopt(scan.entries);
         }
         self.error = scan.error;
         self.apply_rules();
@@ -197,10 +198,8 @@ impl App {
     }
 
     fn select_after_read(&mut self, ids: Vec<String>, reveal: bool) {
-        let visible: BTreeSet<String> = self
-            .visible
-            .iter()
-            .map(|&i| self.entries[i].id.clone())
+        let visible: BTreeSet<String> = (0..self.listing.len())
+            .filter_map(|index| self.listing.row_id(index).map(str::to_owned))
             .collect();
         self.selection = ids.into_iter().filter(|id| visible.contains(id)).collect();
         let Some(first) = self.selected_ids().first().cloned() else {
@@ -244,7 +243,7 @@ impl App {
         let folders_first = self.config.folders_first;
         match self.parked.as_mut() {
             Some(parked) => sort_rows(parked, &column, direction, folders_first),
-            None => sort_rows(&mut self.entries, &column, direction, folders_first),
+            None => self.listing.sort(&self.sort, folders_first),
         }
     }
 
@@ -260,19 +259,7 @@ impl App {
     }
 
     pub fn entry_hidden(&self, entry: &Entry) -> bool {
-        // A folder with no entry rules hides nothing by rule, and turning every row's path into a
-        // string to look for one costs more than the rest of the filter does.
-        if self.rules.has_entries() {
-            let path = entry.path.to_string_lossy();
-            if let Some(hidden) = self.rules.hidden(&crate::rules::EntryRef {
-                path: &path,
-                name: &entry.name,
-                is_dir: entry.is_dir,
-            }) {
-                return hidden;
-            }
-        }
-        !self.show_hidden && entry.hidden()
+        Listing::hidden(entry, &self.rules, self.show_hidden)
     }
 
     /// Shows the matches from the folder on screen and the folders below it, and puts the
@@ -280,24 +267,24 @@ impl App {
     fn apply_scope(&mut self, query: &str) {
         if query.is_empty() {
             if let Some(parked) = self.parked.take() {
-                self.entries = parked;
+                self.listing.set_rows(parked);
             }
-            self.search_truncated = false;
+            self.listing.set_truncated(false);
             return;
         }
         // An archive's rows are already in memory, so its search only filters the folder on
         // screen: there is no package index to walk.
         #[cfg(not(target_arch = "wasm32"))]
         if self.archive.is_some() {
-            self.search_truncated = false;
+            self.listing.set_truncated(false);
             return;
         }
         let found = self.finder.find(&self.cwd, query, SEARCH_LIMIT);
         if self.parked.is_none() {
-            self.parked = Some(std::mem::take(&mut self.entries));
+            self.parked = Some(self.listing.take_rows());
         }
-        self.search_truncated = found.truncated;
-        self.entries = found.entries;
+        self.listing.set_rows(found.entries);
+        self.listing.set_truncated(found.truncated);
     }
 
     pub fn apply_filter(&mut self) {
@@ -307,30 +294,20 @@ impl App {
         // The search has already chosen the matches, so only the folder's own rows need the
         // name check; the path bar keeps counting the folder, not what was found below it.
         let searching = self.parked.is_some();
-        let mut visible = Vec::with_capacity(self.entries.len());
-        let mut unhidden = 0;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if self.entry_hidden(entry) {
-                continue;
-            }
-            unhidden += 1;
-            if query.is_empty() || searching || contains_folded(&entry.name, &query) {
-                visible.push(index);
-            }
-        }
-        self.visible = visible;
         // A search below the folder shows its matches, not the folder's rows, so the count comes
         // from the listing that was parked rather than from what is on screen.
-        self.unhidden = if searching {
-            self.parked
-                .iter()
-                .flatten()
-                .filter(|entry| !self.entry_hidden(entry))
-                .count()
+        let total = if searching {
+            self.parked.as_ref().map_or(0, |parked| {
+                parked
+                    .iter()
+                    .filter(|entry| !Listing::hidden(entry, &self.rules, self.show_hidden))
+                    .count()
+            })
         } else {
-            unhidden
+            self.listing.count_unhidden(&self.rules, self.show_hidden)
         };
-        self.keys_version = self.keys_version.wrapping_add(1);
+        self.listing
+            .apply(&query, searching, total, &self.rules, self.show_hidden);
         self.prune_to_visible();
     }
 
@@ -343,16 +320,13 @@ impl App {
             return;
         }
         let kept: Option<HashSet<&str>> = (self.selection.len() > 8).then(|| {
-            self.visible
-                .iter()
-                .map(|&i| self.entries[i].id.as_str())
+            (0..self.listing.len())
+                .filter_map(|index| self.listing.row_id(index))
                 .collect()
         });
-        let entries = &self.entries;
-        let visible = &self.visible;
         let shown = |id: &str| match &kept {
             Some(set) => set.contains(id),
-            None => visible.iter().any(|&i| entries[i].id == id),
+            None => self.listing.is_shown(id),
         };
         self.selection.retain(|id| shown(id));
         if self.anchor.as_deref().is_some_and(|id| !shown(id)) {
@@ -369,7 +343,7 @@ impl App {
     }
 
     pub(super) fn is_visible(&self, id: &str) -> bool {
-        self.visible.iter().any(|&i| self.entries[i].id == id)
+        self.listing.is_shown(id)
     }
 
     pub fn toggle_hidden(&mut self) {
@@ -526,9 +500,9 @@ impl App {
         if self.is_indexing() {
             return "Searching…".into();
         }
-        let shown = self.visible.len();
+        let shown = self.listing.len();
         // The walk stopped before the folders ran out, so the count is a floor, not a total.
-        if self.search_truncated {
+        if self.listing.truncated() {
             return format!("{shown}+ matches");
         }
         let chosen = self.selection_len();
@@ -541,7 +515,7 @@ impl App {
             };
             return format!("{chosen} of {shown} selected{suffix}");
         }
-        let total = self.unhidden;
+        let total = self.listing.total();
         let noun = if shown == 1 { "item" } else { "items" };
         if self.search.text.trim().is_empty() {
             format!("{shown} {noun}")

@@ -224,14 +224,14 @@ impl App {
             (first * columns, last * columns)
         } else {
             let (first, last) = if height <= 0.0 {
-                (0, self.visible.len().min(FIRST_PAGE))
+                (0, self.visible().len().min(FIRST_PAGE))
             } else {
                 (
                     ((offset / ROW_HEIGHT).floor() as usize).saturating_sub(OVERSCAN),
                     ((offset + height) / ROW_HEIGHT).ceil() as usize + OVERSCAN,
                 )
             };
-            (first, last.min(self.visible.len()))
+            (first, last.min(self.visible().len()))
         }
     }
 
@@ -252,8 +252,8 @@ impl App {
             return;
         }
         let pictures: Vec<Key> = (first..last)
-            .filter_map(|i| self.visible.get(i))
-            .map(|&i| &self.entries[i])
+            .filter_map(|i| self.visible().get(i))
+            .map(|&i| &self.entries()[i])
             .filter(|entry| entry.is_image || entry.is_apk)
             .map(|entry| Key::file(&entry.path, entry.modified, THUMB_PIXELS))
             .collect();

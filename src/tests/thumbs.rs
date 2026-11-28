@@ -62,7 +62,7 @@ fn a_picture_lands_as_a_thumbnail_ready_to_draw() {
     let (_dir, mut app) = app_with_image();
     assert!(app.settle_thumbs(), "landing a thumbnail asks for a redraw");
     let entry = app
-        .entries
+        .entries()
         .iter()
         .find(|entry| entry.name == "photo.png")
         .expect("the picture is in the folder");
@@ -94,7 +94,7 @@ fn a_large_picture_decodes_at_thumbnail_size() {
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.settle_thumbs();
     let entry = app
-        .entries
+        .entries()
         .iter()
         .find(|entry| entry.name == "photo.jpg")
         .unwrap();
@@ -118,7 +118,7 @@ fn a_picture_that_will_not_decode_keeps_no_thumbnail() {
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.settle_thumbs();
     let entry = app
-        .entries
+        .entries()
         .iter()
         .find(|entry| entry.name == "broken.png")
         .unwrap();
@@ -157,7 +157,7 @@ fn an_apk_uses_its_launcher_icon_as_a_thumbnail() {
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     assert!(app.settle_thumbs(), "the icon lands as a thumbnail");
     let entry = app
-        .entries
+        .entries()
         .iter()
         .find(|entry| entry.name == "app.apk")
         .expect("the package is in the folder");
@@ -180,7 +180,7 @@ fn a_file_that_is_not_a_picture_asks_for_no_thumbnail() {
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.settle_thumbs();
     let entry = app
-        .entries
+        .entries()
         .iter()
         .find(|entry| entry.name == "notes.md")
         .unwrap();
@@ -200,7 +200,7 @@ fn only_the_window_pictures_are_asked_for() {
     app.rows_view = [0.0, 0.0, 800.0, 300.0];
     app.settle_thumbs();
     let entry = app
-        .entries
+        .entries()
         .iter()
         .find(|entry| entry.name == "zzz.png")
         .unwrap();
@@ -211,7 +211,7 @@ fn only_the_window_pictures_are_asked_for() {
     app.rows_view = [0.0, 0.0, 800.0, 100_000.0];
     app.settle_thumbs();
     let entry = app
-        .entries
+        .entries()
         .iter()
         .find(|entry| entry.name == "zzz.png")
         .map(|entry| (entry.path.clone(), entry.modified))
@@ -234,7 +234,7 @@ fn the_window_keeps_its_thumbnails_past_the_offscreen_cache_limit() {
     app.settle_thumbs();
 
     let missing: Vec<&str> = app
-        .entries
+        .entries()
         .iter()
         .filter(|entry| entry.is_image && app.thumbnail_at(&entry.path, entry.modified).is_none())
         .map(|entry| entry.name.as_str())
@@ -248,7 +248,7 @@ fn the_window_keeps_its_thumbnails_past_the_offscreen_cache_limit() {
     // A second request pass does not trade any of them for newer decodes.
     app.settle_thumbs();
     let missing: Vec<&str> = app
-        .entries
+        .entries()
         .iter()
         .filter(|entry| entry.is_image && app.thumbnail_at(&entry.path, entry.modified).is_none())
         .map(|entry| entry.name.as_str())
