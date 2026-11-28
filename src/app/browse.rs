@@ -2,7 +2,6 @@ use crate::app::{App, Location};
 use crate::rules::SortKey;
 use crate::settings::Setting;
 use rune_kit::SortDir;
-use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::listing::Listing;
@@ -106,7 +105,7 @@ impl App {
             self.apply_filter();
             return;
         }
-        let keep = self.selected.clone();
+        let keep = self.listing.focused().map(str::to_owned);
         let sort = self.sort.clone();
         let folders_first = self.config.folders_first;
         #[cfg(not(target_arch = "wasm32"))]
@@ -189,16 +188,13 @@ impl App {
     }
 
     fn select_after_read(&mut self, ids: Vec<String>, reveal: bool) {
-        let visible: BTreeSet<String> = (0..self.listing.len())
-            .filter_map(|index| self.listing.row_id(index).map(str::to_owned))
-            .collect();
-        self.selection = ids.into_iter().filter(|id| visible.contains(id)).collect();
-        let Some(first) = self.selected_ids().first().cloned() else {
+        self.listing.replace_selection(ids.into_iter().collect());
+        let Some(first) = self.listing.focused().map(str::to_owned) else {
             self.clear_selection();
             return;
         };
-        self.anchor = Some(first.clone());
-        self.focus_id(&first);
+        self.previewed = None;
+        self.sync_focus();
         if reveal {
             self.pending_reveal = Some(first);
         }
@@ -288,35 +284,7 @@ impl App {
         };
         self.listing
             .apply(&query, searching, total, &self.rules, self.show_hidden);
-        self.prune_to_visible();
-    }
-
-    /// Drops the rows a filter no longer shows from the selection, the anchor and the preview.
-    /// `visible` keeps the entries' own order, so one id is found in it by a scan; only a
-    /// selection too large for that pays for a set of every visible id, which is what a folder of
-    /// 20,000 rows would otherwise build on every keystroke.
-    fn prune_to_visible(&mut self) {
-        if self.selection.is_empty() && self.anchor.is_none() && self.selected.is_none() {
-            return;
-        }
-        let kept: Option<HashSet<&str>> = (self.selection.len() > 8).then(|| {
-            (0..self.listing.len())
-                .filter_map(|index| self.listing.row_id(index))
-                .collect()
-        });
-        let shown = |id: &str| match &kept {
-            Some(set) => set.contains(id),
-            None => self.listing.is_shown(id),
-        };
-        self.selection.retain(|id| shown(id));
-        if self.anchor.as_deref().is_some_and(|id| !shown(id)) {
-            self.anchor = None;
-        }
-        if self.selected.as_deref().is_some_and(|id| !shown(id)) {
-            self.selected = None;
-            self.preview = None;
-            self.selection.clear();
-        }
+        self.sync_focus();
     }
 
     pub(super) fn is_visible(&self, id: &str) -> bool {

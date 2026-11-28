@@ -44,10 +44,7 @@ impl App {
                 rule.props.show_hidden = Prop::Set(self.show_hidden);
             }
             Kind::Entry => {
-                let entry = self
-                    .selected
-                    .as_ref()
-                    .and_then(|id| self.entries().iter().find(|entry| &entry.id == id));
+                let entry = self.listing.focused().and_then(|id| self.listing.find(id));
                 if let Some(entry) = entry {
                     rule.matches.push(Matcher {
                         path: Some(App::short_path(&entry.path)),

@@ -6,6 +6,7 @@ mod drag;
 mod files;
 mod grid;
 mod helpers;
+mod listing;
 mod marquee;
 mod menu;
 mod notice;

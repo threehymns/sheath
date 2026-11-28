@@ -194,9 +194,8 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
     let count = s.selection_len();
     let many = count > 1;
     let hidden = s
-        .selected
-        .as_ref()
-        .and_then(|id| s.entries().iter().find(|entry| &entry.id == id))
+        .selected()
+        .and_then(|id| s.listing.find(id))
         .is_some_and(|entry| s.entry_hidden(entry));
     context_menu("row-menu", el(), Some(at))
         .min_width(240.0)

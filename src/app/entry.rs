@@ -144,6 +144,35 @@ pub enum Preview {
     Binary,
 }
 
+#[cfg(test)]
+impl Entry {
+    /// A row for tests that exercise the Listing without a filesystem.
+    pub(crate) fn fixture(name: &str, is_dir: bool) -> Entry {
+        let id = format!("f:{name}");
+        Entry {
+            name_key: format!("name-{id}"),
+            id,
+            name: name.to_owned(),
+            path: PathBuf::from(name),
+            kind: if is_dir {
+                "Folder".into()
+            } else {
+                "Text document".into()
+            },
+            is_dir,
+            is_symlink: false,
+            is_image: false,
+            is_apk: false,
+            relative: None,
+            size: if is_dir { 0 } else { 1 },
+            modified: None,
+            created: None,
+            readonly: false,
+            permissions: String::new(),
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn is_apk(path: &Path) -> bool {
     path.extension()

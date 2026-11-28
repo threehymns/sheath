@@ -12,12 +12,12 @@ fn new_folder_picks_a_free_name_and_selects_it() {
     app.new_folder(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New Folder").is_dir());
-    assert_eq!(app.selected.as_deref(), Some("f:New Folder"));
+    assert_eq!(app.selected().as_deref(), Some("f:New Folder"));
 
     app.new_folder(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New Folder 2").is_dir());
-    assert_eq!(app.selected.as_deref(), Some("f:New Folder 2"));
+    assert_eq!(app.selected().as_deref(), Some("f:New Folder 2"));
     assert!(names(&app).contains(&"New Folder 2"));
 }
 
@@ -34,7 +34,7 @@ fn the_toolbar_button_creates_and_selects_a_folder() {
     rt.frame(0.1);
     rt.frame(0.1);
     assert!(dir.path().join("New Folder").is_dir());
-    assert_eq!(rt.state.selected.as_deref(), Some("f:New Folder"));
+    assert_eq!(rt.state.selected().as_deref(), Some("f:New Folder"));
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn copy_and_paste_puts_a_copy_beside_the_file() {
         "# Notes\n\nHello preview.\n"
     );
     assert_eq!(
-        app.selected.as_deref(),
+        app.selected().as_deref(),
         Some("f:notes copy.md"),
         "the copy is selected"
     );
@@ -145,7 +145,7 @@ fn cut_and_paste_moves_the_file_into_the_folder_on_screen() {
     assert!(dir.path().join("alpha").join("file2.txt").exists());
     assert!(!dir.path().join("file2.txt").exists());
     assert!(app.clipboard.is_none(), "a cut is pasted once");
-    assert_eq!(app.selected.as_deref(), Some("f:file2.txt"));
+    assert_eq!(app.selected().as_deref(), Some("f:file2.txt"));
 }
 
 #[test]
@@ -174,7 +174,8 @@ fn copying_a_selection_copies_every_row() {
     let mut app = app(&dir);
     let mut tx = Tx::default();
     app.select_id("f:file2.txt");
-    app.selection.insert("f:file10.txt".into());
+    app.listing.toggle("f:file10.txt");
+    app.sync_focus();
 
     app.run_action(Action::Copy, &mut tx);
     app.paste();
@@ -226,7 +227,7 @@ fn new_file_picks_a_free_name_and_selects_it() {
     app.new_file(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New File.txt").is_file());
-    assert_eq!(app.selected.as_deref(), Some("f:New File.txt"));
+    assert_eq!(app.selected().as_deref(), Some("f:New File.txt"));
     assert_eq!(
         fs::read_to_string(dir.path().join("New File.txt")).unwrap(),
         ""
@@ -235,7 +236,7 @@ fn new_file_picks_a_free_name_and_selects_it() {
     app.new_file(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New File 2.txt").is_file());
-    assert_eq!(app.selected.as_deref(), Some("f:New File 2.txt"));
+    assert_eq!(app.selected().as_deref(), Some("f:New File 2.txt"));
 }
 
 #[test]
@@ -561,7 +562,7 @@ fn making_an_alias_points_a_new_name_at_the_row() {
     assert!(alias.symlink_metadata().unwrap().file_type().is_symlink());
     assert_eq!(fs::read_to_string(&alias).unwrap(), "two");
     assert_eq!(
-        app.selected.as_deref(),
+        app.selected().as_deref(),
         Some("f:file2 alias.txt"),
         "the alias is chosen"
     );

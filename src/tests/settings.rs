@@ -107,12 +107,12 @@ fn the_settings_modal_takes_presses_from_the_browser() {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(0.1);
-    assert!(rt.state.selected.is_none(), "no row was clicked");
+    assert!(rt.state.selected().is_none(), "no row was clicked");
 
     rt.pointer_down(8.0, 8.0);
     rt.pointer_up(8.0, 8.0);
     rt.frame(0.1);
-    assert!(rt.state.selected.is_none(), "no row was clicked");
+    assert!(rt.state.selected().is_none(), "no row was clicked");
     assert!(
         rt.state.settings.is_none(),
         "the scrim dismissed the settings"
