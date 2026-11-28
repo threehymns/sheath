@@ -26,7 +26,7 @@ fn invert_selection_swaps_which_rows_are_selected() {
     let dir = fixture();
     let mut app = app(&dir);
     app.select_id("f:notes.md");
-    let total = app.visible.len();
+    let total = app.visible().len();
 
     app.invert_selection();
     assert_eq!(app.selection_len(), total - 1);

@@ -42,7 +42,7 @@ impl Layout {
 impl App {
     // The last `visible` change; the list and grid key their rows by it.
     pub fn keys_version(&self) -> u64 {
-        self.keys_version
+        self.listing.version()
     }
 
     pub fn is_grid(&self) -> bool {
@@ -59,24 +59,24 @@ impl App {
     }
 
     pub fn grid_rows(&self) -> usize {
-        self.visible.len().div_ceil(self.grid_columns())
+        self.visible().len().div_ceil(self.grid_columns())
     }
 
     pub fn content_height(&self) -> f32 {
         if self.is_grid() {
             GRID_TOP_MARGIN + self.grid_rows() as f32 * GRID_ROW_HEIGHT
         } else {
-            self.visible.len() as f32 * ROW_HEIGHT
+            self.visible().len() as f32 * ROW_HEIGHT
         }
     }
 
     pub fn index_at(&self, at: (f32, f32)) -> Option<usize> {
-        if self.visible.is_empty() || at.1 < 0.0 {
+        if self.visible().is_empty() || at.1 < 0.0 {
             return None;
         }
         if !self.is_grid() {
             let index = (at.1 / ROW_HEIGHT).floor() as usize;
-            return (index < self.visible.len()).then_some(index);
+            return (index < self.visible().len()).then_some(index);
         }
         let x = at.0 - GRID_PAD;
         if x < 0.0 || at.1 < GRID_TOP_MARGIN {
@@ -95,7 +95,7 @@ impl App {
             return None;
         }
         let index = row * columns + column;
-        (index < self.visible.len()).then_some(index)
+        (index < self.visible().len()).then_some(index)
     }
 
     fn index_at_cell(&self, row: usize, column: usize) -> Option<usize> {
@@ -103,7 +103,7 @@ impl App {
             return None;
         }
         let index = row * self.grid_columns() + column;
-        (index < self.visible.len()).then_some(index)
+        (index < self.visible().len()).then_some(index)
     }
 
     pub(super) fn grid_indices_in_rect(

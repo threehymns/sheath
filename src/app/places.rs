@@ -52,7 +52,7 @@ impl App {
     pub fn add_places(&mut self, section: Section, index: usize, ids: &[String]) {
         let paths: Vec<PathBuf> = ids
             .iter()
-            .filter_map(|id| self.entries.iter().find(|entry| &entry.id == id))
+            .filter_map(|id| self.entries().iter().find(|entry| &entry.id == id))
             .map(|entry| entry.path.clone())
             .collect();
         if self.places.insert(section, index, &paths) {

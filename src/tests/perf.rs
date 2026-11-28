@@ -158,7 +158,7 @@ fn perf_forced_commit() {
 fn perf_filter_parts() {
     let (_dir, rt) = list_runtime(20_000);
     let app = &rt.state;
-    let (entries, visible) = (&app.entries, &app.visible);
+    let (entries, visible) = (&app.entries(), &app.visible());
     let rows = entries.len();
     let time = |label: &str, mut each: Box<dyn FnMut()>| {
         each();

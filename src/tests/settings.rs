@@ -545,8 +545,8 @@ fn the_zebra_stripes_setting_is_on_by_default_and_toggles_stripes() {
     let mut rt = runtime(app);
     rt.frame(0.0);
 
-    let first_row_id = rt.state.entries[rt.state.visible[0]].id.clone();
-    let second_row_id = rt.state.entries[rt.state.visible[1]].id.clone();
+    let first_row_id = rt.state.entries()[rt.state.visible()[0]].id.clone();
+    let second_row_id = rt.state.entries()[rt.state.visible()[1]].id.clone();
     let row_fill = |rt: &rune::Runtime<App>, id: &str| {
         rt.elements()
             .into_iter()

@@ -44,7 +44,7 @@ impl App {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
+        let Some(entry) = self.entries().iter().find(|entry| entry.id == id) else {
             return;
         };
         let rule = Rule {
@@ -180,7 +180,7 @@ impl App {
     }
 
     pub fn show_folder_rules(&mut self) {
-        let count = self.entries.len();
+        let count = self.entries().len();
         let focus = self.rules.first_folder(&self.cwd, count);
         self.rule_reveal = focus
             .and_then(|index| rule_key(&self.rules.rules, index))
@@ -193,7 +193,7 @@ impl App {
 
     pub fn show_entry_rules(&mut self) {
         let focus = self.selected.as_ref().and_then(|id| {
-            let entry = self.entries.iter().find(|entry| &entry.id == id)?;
+            let entry = self.entries().iter().find(|entry| &entry.id == id)?;
             let path = entry.path.to_string_lossy();
             self.rules.first_entry(&EntryRef {
                 path: &path,
