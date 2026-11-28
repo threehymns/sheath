@@ -17,7 +17,7 @@ fn renaming_moves_the_file_and_selects_the_new_name() {
     assert!(app.sheet.is_none());
     assert!(!dir.path().join("notes.md").exists());
     assert!(dir.path().join("renamed.md").exists());
-    assert_eq!(app.selected().as_deref(), Some("f:renamed.md"));
+    assert_eq!(app.listing.focused().as_deref(), Some("f:renamed.md"));
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn moving_puts_the_file_in_the_destination_folder() {
         fs::read_to_string(destination.join("file2.txt")).unwrap(),
         "two"
     );
-    assert!(app.selected().is_none());
+    assert!(app.listing.focused().is_none());
 }
 
 #[test]

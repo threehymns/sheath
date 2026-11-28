@@ -173,7 +173,7 @@ pub fn list_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Home => s.select_edge(false, mods, tx),
         Key::End => s.select_edge(true, mods, tx),
         Key::Enter => {
-            if s.selected().is_none() || tx.key_repeat() {
+            if s.listing.focused().is_none() || tx.key_repeat() {
                 return false;
             }
             s.open_selected();

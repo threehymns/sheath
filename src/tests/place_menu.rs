@@ -269,7 +269,7 @@ fn the_place_menu_shows_a_place_in_its_folder() {
         "the folder holding the place is open"
     );
     assert_eq!(
-        rt.state.selected().as_deref(),
+        rt.state.listing.focused().as_deref(),
         Some("f:alpha"),
         "the place is selected there"
     );

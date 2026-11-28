@@ -19,10 +19,9 @@ fn inotify_instances() -> usize {
 }
 
 fn shown(rt: &rune::Runtime<crate::app::App>, name: &str) -> bool {
-    rt.state
-        .visible()
-        .iter()
-        .any(|&i| rt.state.entries()[i].name == name)
+    (0..rt.state.listing.len())
+        .filter_map(|i| rt.state.listing.row(i))
+        .any(|entry| entry.name == name)
 }
 
 #[test]
