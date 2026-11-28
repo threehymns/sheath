@@ -9,7 +9,7 @@ One row of a folder, an archive, or a search result: a name, a path, and the met
 _Avoid_: File, item, node
 
 **Listing**:
-The rows a location shows, in the order the window shows them, including the folder rows a recursive search has parked.
+The rows a location shows, in the order the window shows them, the selection, the focused row and the anchor, including the folder rows a recursive search has parked.
 _Avoid_: View, model, result set
 
 **Shown rows**:
@@ -25,7 +25,7 @@ A search that matches names in the folder on screen and every folder below it. I
 _Avoid_: Filter, global search
 
 **Selection**:
-The set of rows the window has chosen. It can differ from the focused row.
+The set of shown rows the window has chosen. It can differ from the focused row.
 _Avoid_: Highlight, marks
 
 **Focus**:
