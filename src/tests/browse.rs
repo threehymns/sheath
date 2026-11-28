@@ -136,7 +136,7 @@ fn selecting_a_text_file_fills_the_preview() {
     let dir = fixture();
     let mut app = app(&dir);
     app.select_id("f:notes.md");
-    assert_eq!(app.selected.as_deref(), Some("f:notes.md"));
+    assert_eq!(app.selected().as_deref(), Some("f:notes.md"));
     assert!(
         matches!(app.preview, Some(Preview::Reading)),
         "the file is read on a worker, not on the frame that selected it"
@@ -340,14 +340,14 @@ fn typing_a_name_jumps_to_the_row() {
         mods: Mods::default(),
     });
     rt.frame(0.1);
-    assert_eq!(rt.state.selected.as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.selected().as_deref(), Some("f:notes.md"));
 
     rt.key(KeyEvent {
         key: Key::Text("o".into()),
         mods: Mods::default(),
     });
     rt.frame(0.1);
-    assert_eq!(rt.state.selected.as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.selected().as_deref(), Some("f:notes.md"));
 
     rt.state.clear_typeahead();
     for expected in ["f:file2.txt", "f:file10.txt"] {
@@ -356,7 +356,7 @@ fn typing_a_name_jumps_to_the_row() {
             mods: Mods::default(),
         });
         rt.frame(0.1);
-        assert_eq!(rt.state.selected.as_deref(), Some(expected));
+        assert_eq!(rt.state.selected().as_deref(), Some(expected));
     }
 }
 
@@ -367,7 +367,7 @@ fn typing_a_name_still_jumps_to_the_row_after_a_click() {
     rt.frame(0.0);
 
     click(&mut rt, "f:alpha");
-    assert_eq!(rt.state.selected.as_deref(), Some("f:alpha"));
+    assert_eq!(rt.state.selected().as_deref(), Some("f:alpha"));
     rt.state.clear_typeahead();
 
     rt.key(KeyEvent {
@@ -376,7 +376,7 @@ fn typing_a_name_still_jumps_to_the_row_after_a_click() {
     });
     rt.frame(0.1);
     assert_eq!(
-        rt.state.selected.as_deref(),
+        rt.state.selected().as_deref(),
         Some("f:notes.md"),
         "the clicked list still takes letters as names to jump to"
     );
@@ -452,7 +452,7 @@ fn clicking_a_row_takes_the_keyboard_from_the_search_field() {
         rt.state.search.text, "",
         "the letter no longer reaches the field"
     );
-    assert_eq!(rt.state.selected.as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.selected().as_deref(), Some("f:notes.md"));
 }
 
 #[test]

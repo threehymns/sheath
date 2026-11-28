@@ -37,26 +37,15 @@ impl Marquee {
 impl App {
     pub(super) fn sweep_box(&mut self, marquee: &Marquee) {
         let swept = self.rows_in_box(self.marquee_start(marquee), marquee.current);
-        self.selection = if marquee.extend {
+        let selection = if marquee.extend {
             marquee.base.union(&swept).cloned().collect()
         } else if marquee.toggle {
             marquee.base.symmetric_difference(&swept).cloned().collect()
         } else {
             swept
         };
-        if self
-            .selected
-            .as_ref()
-            .is_none_or(|id| !self.selection.contains(id))
-        {
-            match self.selected_ids().first().cloned() {
-                Some(id) => self.focus_id(&id),
-                None => {
-                    self.selected = None;
-                    self.preview = None;
-                }
-            }
-        }
+        self.listing.set_selection(selection);
+        self.sync_focus();
     }
 
     fn rows_in_box(&self, a: (f32, f32), b: (f32, f32)) -> BTreeSet<String> {

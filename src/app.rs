@@ -10,7 +10,7 @@ mod files;
 mod find;
 mod grid;
 mod input;
-mod listing;
+pub(crate) mod listing;
 mod location;
 mod marquee;
 pub(crate) mod paths;
@@ -51,7 +51,7 @@ pub use scrolling::{FILES, poll};
 pub use sheets::{Sheet, SheetKind};
 
 use rune::time::Instant;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rune::{Latest, PointerPress, TextEdit, Tx, Waker};
@@ -71,7 +71,7 @@ use crate::system_icons::SystemIcons;
 use crate::views::Views;
 use actions::Recorder;
 
-use listing::Listing;
+pub(crate) use listing::Listing;
 use paths::{default_location, start_location};
 use scan::Scan;
 use watch::Watch;
@@ -89,9 +89,8 @@ pub struct App {
     #[cfg(not(target_arch = "wasm32"))]
     archive: Option<archive::Archive>,
     pub(crate) listing: Listing,
-    pub selection: BTreeSet<String>,
-    pub selected: Option<String>,
-    pub anchor: Option<String>,
+    // The id whose preview is loaded, so a selection change that keeps it pays nothing.
+    previewed: Option<String>,
     pub sort: (String, SortDir),
     pub layout: Layout,
     pub layout_cut: bool,
@@ -296,9 +295,7 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             archive: None,
             listing: Listing::default(),
-            selection: BTreeSet::new(),
-            selected: None,
-            anchor: None,
+            previewed: None,
             sort: ("name".to_owned(), SortDir::Ascending),
             layout,
             layout_cut: true,
@@ -713,6 +710,10 @@ impl App {
 
     pub(crate) fn visible(&self) -> &[usize] {
         self.listing.order()
+    }
+
+    pub(crate) fn selected(&self) -> Option<&str> {
+        self.listing.focused()
     }
 
     fn apply_rules(&mut self) {

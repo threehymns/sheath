@@ -8,6 +8,15 @@ use super::Entry;
 use super::scan::{contains_folded, sort_rows};
 use crate::rules::{EntryRef, Rules};
 use rune_kit::SortDir;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy)]
+pub(crate) enum SelectMode {
+    Replace,
+    Toggle,
+    Extend,
+    ExtendToggle,
+}
 
 #[derive(Default)]
 pub(crate) struct Listing {
@@ -21,11 +30,19 @@ pub(crate) struct Listing {
     truncated: bool,
     // Bumped whenever the shown rows or their order change.
     version: u64,
+    // The ids the window has chosen, the row the inspector shows, and the range's start.
+    selection: BTreeSet<String>,
+    focused: Option<String>,
+    anchor: Option<String>,
 }
 
 impl Listing {
     pub(crate) fn len(&self) -> usize {
         self.order.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.order.is_empty()
     }
 
     pub(crate) fn row(&self, index: usize) -> Option<&Entry> {
@@ -56,12 +73,54 @@ impl Listing {
         self.version
     }
 
+    pub(crate) fn selection_len(&self) -> usize {
+        self.selection.len()
+    }
+
+    pub(crate) fn is_selected(&self, id: &str) -> bool {
+        self.selection.contains(id)
+    }
+
+    pub(crate) fn selected_ids(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter_map(|&row| {
+                let entry = &self.rows[row];
+                self.selection.contains(&entry.id).then(|| entry.id.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) fn selected_rows(&self) -> impl Iterator<Item = &Entry> + '_ {
+        self.order.iter().filter_map(move |&row| {
+            let entry = &self.rows[row];
+            self.selection.contains(&entry.id).then_some(entry)
+        })
+    }
+
+    pub(crate) fn focused(&self) -> Option<&str> {
+        self.focused.as_deref()
+    }
+
+    pub(crate) fn selected_index(&self) -> Option<usize> {
+        self.position(self.focused.as_deref()?)
+    }
+
+    pub(crate) fn anchor_index(&self) -> Option<usize> {
+        self.position(self.anchor.as_deref()?)
+    }
+
+    fn position(&self, id: &str) -> Option<usize> {
+        self.order.iter().position(|&row| self.rows[row].id == id)
+    }
+
     // A read landing for the current location: every row is a candidate until `apply` filters it.
     pub(crate) fn adopt(&mut self, rows: Vec<Entry>) {
         self.rows = rows;
         self.order = (0..self.rows.len()).collect();
         self.total = self.rows.len();
         self.truncated = false;
+        self.prune();
     }
 
     // A search swap hands over a whole row set without ending the search.
@@ -81,6 +140,9 @@ impl Listing {
         self.order.clear();
         self.total = 0;
         self.truncated = false;
+        self.selection.clear();
+        self.focused = None;
+        self.anchor = None;
         self.version = self.version.wrapping_add(1);
     }
 
@@ -109,6 +171,7 @@ impl Listing {
         }
         self.order = order;
         self.total = total;
+        self.prune();
         self.version = self.version.wrapping_add(1);
     }
 
@@ -123,6 +186,184 @@ impl Listing {
     pub(crate) fn sort(&mut self, sort: &(String, SortDir), folders_first: bool) {
         sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
         self.order = (0..self.rows.len()).collect();
+    }
+
+    pub(crate) fn toggle(&mut self, id: &str) {
+        if !self.selection.remove(id) {
+            self.selection.insert(id.to_owned());
+        }
+        self.anchor = Some(id.to_owned());
+        self.focused = Some(id.to_owned());
+    }
+
+    pub(crate) fn select_only(&mut self, id: &str) {
+        self.selection.clear();
+        self.selection.insert(id.to_owned());
+        self.anchor = Some(id.to_owned());
+        self.focused = Some(id.to_owned());
+    }
+
+    pub(crate) fn focus(&mut self, id: &str) {
+        self.focused = Some(id.to_owned());
+    }
+
+    pub(crate) fn set_anchor(&mut self, id: &str) {
+        self.anchor = Some(id.to_owned());
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.anchor = None;
+        self.focused = None;
+    }
+
+    pub(crate) fn collapse(&mut self) {
+        let Some(id) = self.focused.clone() else {
+            return;
+        };
+        self.selection.clear();
+        if self.is_shown(&id) {
+            self.selection.insert(id.clone());
+        }
+        self.anchor = Some(id);
+    }
+
+    pub(crate) fn select_all(&mut self) {
+        self.selection = (0..self.len())
+            .filter_map(|index| self.row_id(index).map(str::to_owned))
+            .collect();
+        self.anchor = match self
+            .focused
+            .clone()
+            .filter(|id| self.selection.contains(id))
+        {
+            Some(id) => Some(id),
+            None => self.selection.iter().next().cloned(),
+        };
+    }
+
+    pub(crate) fn invert(&mut self) {
+        let shown: Vec<String> = (0..self.len())
+            .filter_map(|index| self.row_id(index).map(str::to_owned))
+            .collect();
+        self.selection = shown
+            .into_iter()
+            .filter(|id| !self.selection.contains(id))
+            .collect();
+        let keep = self
+            .focused
+            .clone()
+            .filter(|id| self.selection.contains(id));
+        match keep.or_else(|| self.selection.iter().next().cloned()) {
+            Some(id) => {
+                self.anchor = Some(id.clone());
+                self.focused = Some(id);
+            }
+            None => self.clear_selection(),
+        }
+    }
+
+    pub(crate) fn replace_selection(&mut self, ids: BTreeSet<String>) {
+        self.selection = ids.into_iter().filter(|id| self.is_shown(id)).collect();
+        if self.selection.is_empty() {
+            self.anchor = None;
+            self.focused = None;
+            return;
+        }
+        let first = self.selected_ids().first().cloned();
+        self.anchor = first.clone();
+        self.focused = first;
+    }
+
+    // A box sweep keeps the focus it had when that row is still in the swept set.
+    pub(crate) fn set_selection(&mut self, ids: BTreeSet<String>) {
+        self.selection = ids.into_iter().filter(|id| self.is_shown(id)).collect();
+        if self.selection.is_empty() {
+            self.anchor = None;
+            self.focused = None;
+            return;
+        }
+        let first = self.selected_ids().first().cloned();
+        if self
+            .focused
+            .as_deref()
+            .is_none_or(|id| !self.selection.contains(id))
+        {
+            self.focused = first;
+        }
+        if self
+            .anchor
+            .as_deref()
+            .is_none_or(|id| !self.selection.contains(id))
+        {
+            self.anchor = self.focused.clone();
+        }
+    }
+
+    pub(crate) fn click(&mut self, index: usize, mode: SelectMode) {
+        let Some(id) = self.row_id(index).map(str::to_owned) else {
+            if matches!(mode, SelectMode::Replace) {
+                self.clear_selection();
+            }
+            return;
+        };
+        match mode {
+            SelectMode::Replace => {
+                self.selection.clear();
+                self.selection.insert(id.clone());
+                self.anchor = Some(id.clone());
+            }
+            SelectMode::Toggle => self.toggle(&id),
+            SelectMode::Extend => {
+                self.selection = self.range_to(index);
+            }
+            SelectMode::ExtendToggle => {
+                let range = self.range_to(index);
+                self.selection.extend(range);
+            }
+        }
+        self.focused = Some(id.clone());
+        if !self.selection.contains(&id)
+            && let Some(next) = self.nearest_selected(index)
+        {
+            self.focused = Some(next);
+        }
+    }
+
+    fn range_to(&self, index: usize) -> BTreeSet<String> {
+        let from = self.anchor_index().unwrap_or(index);
+        let (a, b) = (from.min(index), from.max(index));
+        (a..=b)
+            .filter_map(|i| self.row_id(i).map(str::to_owned))
+            .collect()
+    }
+
+    fn nearest_selected(&self, index: usize) -> Option<String> {
+        self.order
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| self.selection.contains(&self.rows[**row].id))
+            .min_by_key(|(at, _)| at.abs_diff(index))
+            .map(|(_, row)| self.rows[*row].id.clone())
+    }
+
+    fn prune(&mut self) {
+        if self.selection.is_empty() && self.anchor.is_none() && self.focused.is_none() {
+            return;
+        }
+        // Borrow the two row fields directly: a method call here would borrow all of `self` and
+        // fight the selection's mutable borrow.
+        let rows = &self.rows;
+        let order = &self.order;
+        let shown = |id: &str| order.iter().any(|&row| rows[row].id == id);
+        self.selection.retain(|id| shown(id));
+        if self.anchor.as_deref().is_some_and(|id| !shown(id)) {
+            self.anchor = None;
+        }
+        if self.focused.as_deref().is_some_and(|id| !shown(id)) {
+            self.focused = None;
+            self.selection.clear();
+        }
     }
 
     pub(crate) fn hidden(entry: &Entry, rules: &Rules, show_hidden: bool) -> bool {

@@ -41,10 +41,10 @@ impl App {
     }
 
     pub fn pin_entry(&mut self, hidden: bool) {
-        let Some(id) = self.selected.clone() else {
+        let Some(id) = self.listing.focused().map(str::to_owned) else {
             return;
         };
-        let Some(entry) = self.entries().iter().find(|entry| entry.id == id) else {
+        let Some(entry) = self.listing.find(&id) else {
             return;
         };
         let rule = Rule {
@@ -192,8 +192,8 @@ impl App {
     }
 
     pub fn show_entry_rules(&mut self) {
-        let focus = self.selected.as_ref().and_then(|id| {
-            let entry = self.entries().iter().find(|entry| &entry.id == id)?;
+        let focus = self.listing.focused().and_then(|id| {
+            let entry = self.listing.find(id)?;
             let path = entry.path.to_string_lossy();
             self.rules.first_entry(&EntryRef {
                 path: &path,
