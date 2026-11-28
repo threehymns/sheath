@@ -8,7 +8,7 @@ use super::Entry;
 use super::scan::{Found, contains_folded, sort_rows};
 use crate::rules::{EntryRef, Rules};
 use rune_kit::SortDir;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Copy)]
 pub(crate) enum SelectMode {
@@ -209,7 +209,6 @@ impl Listing {
         if let Some(parked) = &mut self.parked {
             sort_rows(parked, &sort.0, sort.1, folders_first);
         }
-        self.order = (0..self.rows.len()).collect();
     }
 
     pub(crate) fn toggle(&mut self, id: &str) {
@@ -288,7 +287,10 @@ impl Listing {
     }
 
     pub(crate) fn replace_selection(&mut self, ids: BTreeSet<String>) {
-        self.selection = ids.into_iter().filter(|id| self.is_shown(id)).collect();
+        let shown: BTreeSet<String> = (0..self.len())
+            .filter_map(|index| self.row_id(index).map(str::to_owned))
+            .collect();
+        self.selection = ids.into_iter().filter(|id| shown.contains(id)).collect();
         if self.selection.is_empty() {
             self.anchor = None;
             self.focused = None;
@@ -299,28 +301,20 @@ impl Listing {
         self.focused = first;
     }
 
-    // A box sweep keeps the focus it had when that row is still in the swept set.
+    // A box sweep gathers its ids from the shown rows and keeps the focus it had when that row
+    // is still swept. The anchor is where a shift range starts, not part of the sweep.
     pub(crate) fn set_selection(&mut self, ids: BTreeSet<String>) {
-        self.selection = ids.into_iter().filter(|id| self.is_shown(id)).collect();
+        self.selection = ids;
         if self.selection.is_empty() {
-            self.anchor = None;
             self.focused = None;
             return;
         }
-        let first = self.selected_ids().first().cloned();
         if self
             .focused
             .as_deref()
             .is_none_or(|id| !self.selection.contains(id))
         {
-            self.focused = first;
-        }
-        if self
-            .anchor
-            .as_deref()
-            .is_none_or(|id| !self.selection.contains(id))
-        {
-            self.anchor = self.focused.clone();
+            self.focused = self.selected_ids().first().cloned();
         }
     }
 
@@ -379,12 +373,19 @@ impl Listing {
         // fight the selection's mutable borrow.
         let rows = &self.rows;
         let order = &self.order;
-        let shown = |id: &str| order.iter().any(|&row| rows[row].id == id);
-        self.selection.retain(|id| shown(id));
-        if self.anchor.as_deref().is_some_and(|id| !shown(id)) {
+        // A big selection gets a set once; scanning the view for every selected id would make
+        // a select-all prune quadratic.
+        let shown: Option<HashSet<&str>> = (self.selection.len() > 8)
+            .then(|| order.iter().map(|&row| rows[row].id.as_str()).collect());
+        let is_shown = |id: &str| match &shown {
+            Some(shown) => shown.contains(id),
+            None => order.iter().any(|&row| rows[row].id == id),
+        };
+        self.selection.retain(|id| is_shown(id));
+        if self.anchor.as_deref().is_some_and(|id| !is_shown(id)) {
             self.anchor = None;
         }
-        if self.focused.as_deref().is_some_and(|id| !shown(id)) {
+        if self.focused.as_deref().is_some_and(|id| !is_shown(id)) {
             self.focused = None;
             self.selection.clear();
         }
