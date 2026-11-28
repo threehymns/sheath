@@ -1,6 +1,7 @@
 use crate::app::listing::SelectMode;
 use crate::app::{Entry, Found, Listing};
 use crate::rules::Rules;
+use std::collections::BTreeSet;
 
 fn rows(names: &[&str]) -> Vec<Entry> {
     names
@@ -110,6 +111,49 @@ fn adopt_keeps_the_focus_and_selection_that_still_exist() {
 
     assert_eq!(listing.selection_len(), 0);
     assert_eq!(listing.focused(), None);
+}
+
+#[test]
+fn a_box_sweep_keeps_the_anchor_it_started_with() {
+    let mut listing = listing(&["alpha", "bravo", "charlie", "delta"]);
+    listing.select_only("f:bravo");
+
+    let swept: BTreeSet<String> = ["f:charlie", "f:delta"]
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect();
+    listing.set_selection(swept);
+
+    assert_eq!(listing.focused(), Some("f:charlie"));
+    assert_eq!(
+        listing.anchor_index(),
+        Some(1),
+        "the sweep changes what is selected, not where a shift range starts"
+    );
+
+    listing.set_selection(BTreeSet::new());
+    assert_eq!(listing.focused(), None);
+    assert_eq!(
+        listing.anchor_index(),
+        Some(1),
+        "an empty sweep keeps it too"
+    );
+}
+
+#[test]
+fn a_large_selection_prunes_to_the_rows_a_filter_shows() {
+    let names: Vec<String> = (0..12).map(|index| format!("file{index:02}.txt")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut listing = listing(&names);
+    listing.select_all();
+
+    filter(&mut listing, "file03", false);
+
+    assert_eq!(
+        listing.selected_ids(),
+        ["f:file03.txt"],
+        "the set-based prune keeps only the row the filter shows"
+    );
 }
 
 #[test]
