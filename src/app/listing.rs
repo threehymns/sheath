@@ -43,6 +43,11 @@ impl Listing {
         self.order.len()
     }
 
+    /// Every row behind the view, hidden ones included; the rules count reads this.
+    pub(crate) fn rows_len(&self) -> usize {
+        self.rows.len()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
@@ -399,14 +404,5 @@ impl Listing {
             }
         }
         !show_hidden && entry.hidden()
-    }
-
-    // The migration's read seam for code that still indexes the old fields.
-    pub(crate) fn rows(&self) -> &[Entry] {
-        &self.rows
-    }
-
-    pub(crate) fn order(&self) -> &[usize] {
-        &self.order
     }
 }

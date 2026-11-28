@@ -180,7 +180,7 @@ impl App {
     }
 
     pub fn show_folder_rules(&mut self) {
-        let count = self.entries().len();
+        let count = self.listing.rows_len();
         let focus = self.rules.first_folder(&self.cwd, count);
         self.rule_reveal = focus
             .and_then(|index| rule_key(&self.rules.rules, index))
