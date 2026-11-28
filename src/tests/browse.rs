@@ -517,3 +517,26 @@ fn a_name_in_two_subfolders_keeps_the_rows_apart() {
         "the id names the row it was clicked on"
     );
 }
+
+#[test]
+fn a_reload_during_a_search_refreshes_the_folder_copy() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    assert_eq!(names(&app), ["notes.md"]);
+
+    fs::write(dir.path().join("later.txt"), "x").unwrap();
+    app.reload();
+    app.settle_scan();
+    app.settle_find();
+
+    app.search.clear();
+    app.apply_filter();
+    assert!(
+        names(&app).contains(&"later.txt"),
+        "clearing the search shows the folder as the reload read it: {:?}",
+        names(&app)
+    );
+}

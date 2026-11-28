@@ -166,7 +166,6 @@ impl App {
         self.listing.reset();
         self.name_at.clear();
         self.pending_select = None;
-        self.parked = None;
         self.layout_cut = true;
         match &location {
             Location::Folder(path) => {

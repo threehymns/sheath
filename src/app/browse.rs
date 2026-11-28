@@ -100,11 +100,8 @@ impl App {
     pub fn reload(&mut self) {
         // A read means the folders below may have changed too, so the index starts over.
         self.finder.invalidate();
-        // The list is showing matches from below, so a read means walking again, not one folder.
-        if self.parked.is_some() {
-            self.apply_filter();
-            return;
-        }
+        // While a search shows, this read refreshes the folder's parked rows; the query runs
+        // again once the rebuilt index lands.
         let keep = self.listing.focused().map(str::to_owned);
         let sort = self.sort.clone();
         let folders_first = self.config.folders_first;
@@ -152,7 +149,7 @@ impl App {
         if self.finder.land().is_none() {
             return false;
         }
-        if self.parked.is_some() {
+        if self.listing.is_searching() {
             self.apply_filter();
         }
         true
@@ -160,7 +157,7 @@ impl App {
 
     /// Whether a search is showing and the folder is still being walked for it.
     pub fn is_indexing(&self) -> bool {
-        self.parked.is_some() && self.finder.is_building()
+        self.listing.is_searching() && self.finder.is_building()
     }
 
     fn apply_scan(&mut self, scan: Scan) -> bool {
@@ -238,52 +235,18 @@ impl App {
         Listing::hidden(entry, &self.rules, self.show_hidden)
     }
 
-    /// Shows the matches from the folder on screen and the folders below it, and puts the
-    /// folder's own rows back when the field is empty.
-    fn apply_scope(&mut self, query: &str) {
-        if query.is_empty() {
-            if let Some(parked) = self.parked.take() {
-                self.listing.set_rows(parked);
-            }
-            self.listing.set_truncated(false);
-            return;
-        }
-        // An archive's rows are already in memory, so its search only filters the folder on
-        // screen: there is no package index to walk.
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.archive.is_some() {
-            self.listing.set_truncated(false);
-            return;
-        }
-        let found = self.finder.find(&self.cwd, query, SEARCH_LIMIT);
-        if self.parked.is_none() {
-            self.parked = Some(self.listing.take_rows());
-        }
-        self.listing.set_rows(found.entries);
-        self.listing.set_truncated(found.truncated);
-    }
-
     pub fn apply_filter(&mut self) {
         self.stop_scrolling();
         let query = self.search.text.trim().to_lowercase();
-        self.apply_scope(&query);
-        // The search has already chosen the matches, so only the folder's own rows need the
-        // name check; the path bar keeps counting the folder, not what was found below it.
-        let searching = self.parked.is_some();
-        // A search below the folder shows its matches, not the folder's rows, so the count comes
-        // from the listing that was parked rather than from what is on screen.
-        let total = if searching {
-            self.parked.as_ref().map_or(0, |parked| {
-                parked
-                    .iter()
-                    .filter(|entry| !Listing::hidden(entry, &self.rules, self.show_hidden))
-                    .count()
-            })
+        // An archive's rows are already in memory, so its search only filters the folder on
+        // screen; a folder below takes the recursive walk.
+        let found = if query.is_empty() || self.in_archive() {
+            None
         } else {
-            self.listing.count_unhidden(&self.rules, self.show_hidden)
+            Some(self.finder.find(&self.cwd, &query, SEARCH_LIMIT))
         };
         self.listing
-            .apply(&query, searching, total, &self.rules, self.show_hidden);
+            .apply(&query, found, &self.rules, self.show_hidden);
         self.sync_focus();
     }
 

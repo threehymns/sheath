@@ -70,6 +70,8 @@ use actions::Recorder;
 pub(crate) use listing::Listing;
 use paths::{default_location, start_location};
 #[cfg(test)]
+pub(crate) use scan::Found;
+#[cfg(test)]
 pub(crate) use scan::SYNC_SCAN_LIMIT;
 use scan::Scan;
 use watch::Watch;
@@ -112,8 +114,6 @@ pub struct App {
     sizer: size::Sizer,
     // The recursive search below the folder on screen, and the index behind it.
     finder: find::Finder,
-    // The folder's own rows, parked while a search below it replaces the list.
-    parked: Option<Vec<Entry>>,
     pub sidebar: PaneState,
     pub inspector: PaneState,
     pub search: TextEdit,
@@ -284,7 +284,6 @@ impl App {
             folder_size: None,
             sizer: size::Sizer::default(),
             finder: find::Finder::default(),
-            parked: None,
             sidebar: PaneState::new(212.0).range(176.0, 330.0),
             inspector,
             search: TextEdit::new(""),
