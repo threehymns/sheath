@@ -60,7 +60,7 @@ impl App {
     }
 
     fn rows_in_box(&self, a: (f32, f32), b: (f32, f32)) -> BTreeSet<String> {
-        if self.visible.is_empty() {
+        if self.visible().is_empty() {
             return BTreeSet::new();
         }
         let view = self.rows_view;
@@ -81,12 +81,12 @@ impl App {
             let first = self.index_at((0.0, top)).unwrap_or(0);
             let last = self
                 .index_at((0.0, bottom))
-                .unwrap_or(self.visible.len().saturating_sub(1));
-            (first..=last.min(self.visible.len() - 1)).collect()
+                .unwrap_or(self.visible().len().saturating_sub(1));
+            (first..=last.min(self.visible().len() - 1)).collect()
         };
         indices
             .into_iter()
-            .filter_map(|i| self.visible.get(i).map(|&i| self.entries[i].id.clone()))
+            .filter_map(|i| self.visible().get(i).map(|&i| self.entries()[i].id.clone()))
             .collect()
     }
 

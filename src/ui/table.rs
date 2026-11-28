@@ -241,19 +241,19 @@ fn file_rows(s: &App, k: &'static Kit, style: TableStyle) -> El {
             ..GrowthSpec::default()
         })
         .virtual_rows(
-            s.visible.len(),
+            s.visible().len(),
             ROW_HEIGHT,
-            |s: &App, i| Cow::Borrowed(s.entries[s.visible[i]].id.as_str()),
+            |s: &App, i| Cow::Borrowed(s.entries()[s.visible()[i]].id.as_str()),
             move |s: &App, i| file_row(s, i, k, style, now),
         )
         .virtual_rows_version(s.keys_version())
 }
 
 fn file_row(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime<Local>) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(&index) = s.visible().get(i) else {
         return row().key(format!("row-{i}"));
     };
-    let entry = &s.entries[index];
+    let entry = &s.entries()[index];
     let version = row_version(s, entry, i, &style, now);
     memo(entry.id.clone(), version, || {
         file_row_body(s, i, k, style, now)
@@ -339,10 +339,10 @@ fn file_row_body(
     style: TableStyle,
     now: DateTime<Local>,
 ) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(&index) = s.visible().get(i) else {
         return row().key(format!("row-{i}"));
     };
-    let entry = &s.entries[index];
+    let entry = &s.entries()[index];
     let mut line = row()
         .key(entry.id.clone())
         .role("row")
@@ -382,10 +382,10 @@ fn file_row_body(
 }
 
 fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(&index) = s.visible().get(i) else {
         return row();
     };
-    let entry = &s.entries[index];
+    let entry = &s.entries()[index];
     let glyph = if entry.is_dir {
         &glyphs::FOLDER
     } else {
@@ -475,11 +475,11 @@ fn leading(
 }
 
 fn kind_cell(s: &App, i: usize, style: TableStyle, width: f32) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(&index) = s.visible().get(i) else {
         return row();
     };
     row().w(width).h_full().px(style.cell_pad).center_y().child(
-        text(s.entries[index].kind().to_owned())
+        text(s.entries()[index].kind().to_owned())
             .font(style.font)
             .color(style.muted)
             .truncate()
@@ -488,10 +488,10 @@ fn kind_cell(s: &App, i: usize, style: TableStyle, width: f32) -> El {
 }
 
 fn size_cell(s: &App, i: usize, style: TableStyle, width: f32) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(&index) = s.visible().get(i) else {
         return row();
     };
-    let entry = &s.entries[index];
+    let entry = &s.entries()[index];
     let (body, font) = if entry.is_dir {
         ("—".to_owned(), style.font)
     } else {
@@ -507,11 +507,11 @@ fn size_cell(s: &App, i: usize, style: TableStyle, width: f32) -> El {
 }
 
 fn modified_cell(s: &App, i: usize, style: TableStyle, width: f32, now: DateTime<Local>) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(&index) = s.visible().get(i) else {
         return row();
     };
     row().w(width).h_full().px(style.cell_pad).center_y().child(
-        text(format::table_time(s.entries[index].modified, now))
+        text(format::table_time(s.entries()[index].modified, now))
             .font(style.font)
             .color(style.muted)
             .truncate()

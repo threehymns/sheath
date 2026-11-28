@@ -47,7 +47,7 @@ impl App {
                 let entry = self
                     .selected
                     .as_ref()
-                    .and_then(|id| self.entries.iter().find(|entry| &entry.id == id));
+                    .and_then(|id| self.entries().iter().find(|entry| &entry.id == id));
                 if let Some(entry) = entry {
                     rule.matches.push(Matcher {
                         path: Some(App::short_path(&entry.path)),

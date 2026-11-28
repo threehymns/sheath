@@ -103,7 +103,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let Some(at) = s.empty_menu else {
         return;
     };
-    let any = !s.visible.is_empty();
+    let any = !s.visible().is_empty();
     context_menu("empty-menu", el(), Some(at))
         .min_width(220.0)
         .item(
@@ -196,7 +196,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
     let hidden = s
         .selected
         .as_ref()
-        .and_then(|id| s.entries.iter().find(|entry| &entry.id == id))
+        .and_then(|id| s.entries().iter().find(|entry| &entry.id == id))
         .is_some_and(|entry| s.entry_hidden(entry));
     context_menu("row-menu", el(), Some(at))
         .min_width(240.0)

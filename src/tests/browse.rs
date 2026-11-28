@@ -323,7 +323,7 @@ fn the_search_shortcut_works_after_a_click() {
         rt.state.search.text.is_empty(),
         "Escape clears the field it focused"
     );
-    assert_eq!(rt.state.visible.len(), 4, "the folder's rows are back");
+    assert_eq!(rt.state.visible().len(), 4, "the folder's rows are back");
 }
 
 #[test]
@@ -370,7 +370,11 @@ fn sorting_by_kind_groups_the_same_kinds_together() {
     let mut app = app(&dir);
 
     app.sort_by("kind");
-    let kinds: Vec<&str> = app.visible.iter().map(|&i| app.entries[i].kind()).collect();
+    let kinds: Vec<&str> = app
+        .visible()
+        .iter()
+        .map(|&i| app.entries()[i].kind())
+        .collect();
     assert_eq!(
         kinds,
         vec![
@@ -383,7 +387,11 @@ fn sorting_by_kind_groups_the_same_kinds_together() {
     );
 
     app.sort_by("kind");
-    let kinds: Vec<&str> = app.visible.iter().map(|&i| app.entries[i].kind()).collect();
+    let kinds: Vec<&str> = app
+        .visible()
+        .iter()
+        .map(|&i| app.entries()[i].kind())
+        .collect();
     assert_eq!(
         kinds.first(),
         Some(&"Folder"),
@@ -432,12 +440,12 @@ fn a_search_reaches_the_folders_below_the_one_on_screen() {
     app.apply_filter();
     app.settle_find();
     let rows: Vec<(&str, Option<&str>)> = app
-        .visible
+        .visible()
         .iter()
         .map(|&i| {
             (
-                app.entries[i].name.as_str(),
-                app.entries[i].relative.as_deref(),
+                app.entries()[i].name.as_str(),
+                app.entries()[i].relative.as_deref(),
             )
         })
         .collect();
@@ -489,9 +497,9 @@ fn a_name_in_two_subfolders_keeps_the_rows_apart() {
     app.settle_find();
     assert_eq!(names(&app).len(), 2, "both matches are listed");
     let ids: Vec<&str> = app
-        .visible
+        .visible()
         .iter()
-        .map(|&i| app.entries[i].id.as_str())
+        .map(|&i| app.entries()[i].id.as_str())
         .collect();
     assert_ne!(
         ids[0], ids[1],
@@ -499,9 +507,9 @@ fn a_name_in_two_subfolders_keeps_the_rows_apart() {
     );
 
     // The second match must resolve to itself, not to the first row of that name.
-    let second = app.visible[1];
-    let id = app.entries[second].id.clone();
-    let path = app.entries[second].path.clone();
+    let second = app.visible()[1];
+    let id = app.entries()[second].id.clone();
+    let path = app.entries()[second].path.clone();
     app.select_id(&id);
     let selected = app.selected_entry().expect("the match is chosen");
     assert_eq!(

@@ -78,9 +78,8 @@ impl App {
         self.sizer.cancel();
         self.folder_size = None;
         let found = self
-            .entries
-            .iter()
-            .find(|e| e.id == id)
+            .listing
+            .find(id)
             .map(|e| (e.path.clone(), e.modified, e.is_dir));
         self.preview = match &found {
             Some((path, _, is_dir)) => {
@@ -167,14 +166,11 @@ impl App {
 
     pub fn selected_entry(&self) -> Option<&Entry> {
         let id = self.selected.as_deref()?;
-        self.entries.iter().find(|e| e.id == id)
+        self.listing.find(id)
     }
 
     pub fn entry_name(&self, id: &str) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.name.as_str())
+        self.listing.find(id).map(|entry| entry.name.as_str())
     }
 
     pub fn is_selected(&self, id: &str) -> bool {
@@ -182,9 +178,9 @@ impl App {
     }
 
     pub fn selected_ids(&self) -> Vec<String> {
-        self.visible
+        self.visible()
             .iter()
-            .map(|&i| self.entries[i].id.clone())
+            .map(|&i| self.entries()[i].id.clone())
             .filter(|id| self.selection.contains(id))
             .collect()
     }
@@ -196,7 +192,7 @@ impl App {
     pub fn selection_folders(&self) -> usize {
         self.selected_ids()
             .iter()
-            .filter_map(|id| self.entries.iter().find(|entry| &entry.id == id))
+            .filter_map(|id| self.listing.find(id))
             .filter(|entry| entry.is_dir)
             .count()
     }
@@ -204,7 +200,7 @@ impl App {
     pub fn selection_size(&self) -> u64 {
         self.selected_ids()
             .iter()
-            .filter_map(|id| self.entries.iter().find(|entry| &entry.id == id))
+            .filter_map(|id| self.listing.find(id))
             .filter(|entry| !entry.is_dir)
             .map(|entry| entry.size)
             .sum()
@@ -251,8 +247,8 @@ impl App {
         } else {
             0
         };
-        let matches: Vec<usize> = (0..self.visible.len())
-            .filter(|&i| starts_with_folded(&self.entries[self.visible[i]].name, &query))
+        let matches: Vec<usize> = (0..self.visible().len())
+            .filter(|&i| starts_with_folded(&self.entries()[self.visible()[i]].name, &query))
             .collect();
         let Some(&index) = matches.get(skip % matches.len().max(1)) else {
             return false;
@@ -269,9 +265,9 @@ impl App {
 
     pub fn select_all(&mut self) {
         self.selection = self
-            .visible
+            .visible()
             .iter()
-            .map(|&i| self.entries[i].id.clone())
+            .map(|&i| self.entries()[i].id.clone())
             .collect();
         if let Some(id) = self
             .selected
@@ -290,9 +286,9 @@ impl App {
 
     pub fn invert_selection(&mut self) {
         let visible: Vec<String> = self
-            .visible
+            .visible()
             .iter()
-            .map(|&i| self.entries[i].id.clone())
+            .map(|&i| self.entries()[i].id.clone())
             .collect();
         self.selection = visible
             .into_iter()
@@ -313,23 +309,29 @@ impl App {
 
     pub fn selected_index(&self) -> Option<usize> {
         let id = self.selected.as_deref()?;
-        self.visible.iter().position(|&i| self.entries[i].id == id)
+        self.visible()
+            .iter()
+            .position(|&i| self.entries()[i].id == id)
     }
 
     pub(super) fn row_id(&self, index: usize) -> Option<String> {
-        self.visible.get(index).map(|&i| self.entries[i].id.clone())
+        self.visible()
+            .get(index)
+            .map(|&i| self.entries()[i].id.clone())
     }
 
     pub(super) fn anchor_index(&self) -> Option<usize> {
         let id = self.anchor.as_deref()?;
-        self.visible.iter().position(|&i| self.entries[i].id == id)
+        self.visible()
+            .iter()
+            .position(|&i| self.entries()[i].id == id)
     }
 
     fn range_to(&self, index: usize) -> BTreeSet<String> {
         let from = self.anchor_index().unwrap_or(index);
         let (a, b) = (from.min(index), from.max(index));
         (a..=b)
-            .filter_map(|i| self.visible.get(i).map(|&i| self.entries[i].id.clone()))
+            .filter_map(|i| self.visible().get(i).map(|&i| self.entries()[i].id.clone()))
             .collect()
     }
 
@@ -370,19 +372,19 @@ impl App {
     }
 
     fn nearest_selected(&self, index: usize) -> Option<String> {
-        self.visible
+        self.visible()
             .iter()
             .enumerate()
-            .filter(|(_, i)| self.selection.contains(&self.entries[**i].id))
+            .filter(|(_, i)| self.selection.contains(&self.entries()[**i].id))
             .min_by_key(|(at, _)| at.abs_diff(index))
-            .map(|(_, i)| self.entries[*i].id.clone())
+            .map(|(_, i)| self.entries()[*i].id.clone())
     }
 
     pub fn move_selection(&mut self, delta: isize, mods: Mods, tx: &mut Tx) {
-        if self.visible.is_empty() {
+        if self.visible().is_empty() {
             return;
         }
-        let last = self.visible.len() - 1;
+        let last = self.visible().len() - 1;
         let index = match self.selected_index() {
             Some(i) => (i as isize + delta).clamp(0, last as isize) as usize,
             None if delta > 0 => 0,
@@ -392,10 +394,10 @@ impl App {
     }
 
     pub fn select_edge(&mut self, last: bool, mods: Mods, tx: &mut Tx) {
-        if self.visible.is_empty() {
+        if self.visible().is_empty() {
             return;
         }
-        self.select_visible(if last { self.visible.len() - 1 } else { 0 }, mods, tx);
+        self.select_visible(if last { self.visible().len() - 1 } else { 0 }, mods, tx);
     }
 
     fn select_visible(&mut self, index: usize, mods: Mods, tx: &mut Tx) {
@@ -428,7 +430,7 @@ impl App {
     }
 
     pub fn open_id(&mut self, id: &str) {
-        let Some(entry) = self.entries.iter().find(|e| e.id == id) else {
+        let Some(entry) = self.listing.find(id) else {
             return;
         };
         let (path, is_dir) = (entry.path.clone(), entry.is_dir);
@@ -519,9 +521,8 @@ impl App {
     }
 
     pub(super) fn entry_snapshot(&self, id: &str) -> Option<(PathBuf, String, bool)> {
-        self.entries
-            .iter()
-            .find(|entry| entry.id == id)
+        self.listing
+            .find(id)
             .map(|entry| (entry.path.clone(), entry.name.clone(), entry.is_dir))
     }
 }

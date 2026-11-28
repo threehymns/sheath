@@ -20,9 +20,9 @@ fn inotify_instances() -> usize {
 
 fn shown(rt: &rune::Runtime<crate::app::App>, name: &str) -> bool {
     rt.state
-        .visible
+        .visible()
         .iter()
-        .any(|&i| rt.state.entries[i].name == name)
+        .any(|&i| rt.state.entries()[i].name == name)
 }
 
 #[test]

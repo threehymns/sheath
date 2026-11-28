@@ -76,10 +76,10 @@ impl App {
     }
 
     fn on_name_cell(&self, index: usize, at: (f32, f32)) -> bool {
-        let Some(&visible) = self.visible.get(index) else {
+        let Some(&visible) = self.visible().get(index) else {
             return false;
         };
-        let entry = &self.entries[visible];
+        let entry = &self.entries()[visible];
         let cell_right = self.rows_view[0] + self.rows_view[2] - self.size_width - self.date_width;
         let widest = (self.rows_view[0] + NAME_HANDLE_MIN).min(cell_right);
         match self.name_at.get(&entry.id) {
