@@ -9,6 +9,10 @@ The settings, rules and keybinds are KDL files in one config folder:
 - Windows: `%APPDATA%\Sheath`
 - Any platform: `$SHEATH_CONFIG_DIR` overrides the others
 
+The folder also holds `sheath.log`. A frame that takes longer than a quarter of a second — the
+window stopped responding — appends a line with the time and the folder on screen, and prints
+the same line to stderr. It is what to include when a freeze needs looking at.
+
 `config.kdl` holds the browser settings, all of which the settings panel can also change:
 
 ```kdl
