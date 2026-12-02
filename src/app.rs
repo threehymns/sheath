@@ -109,7 +109,7 @@ pub struct App {
     thumbs: thumbs::Thumbs,
     // The desktop icon theme, read the first time a row asks for a picture from it.
     system_icons: SystemIcons,
-    // The items the user's Nautilus extensions offer for the menu that is open.
+    // The items the user's Nautilus extensions and Scripts offer for the menu that is open.
     pub nautilus: crate::nautilus::Menu,
     // The columns the extensions add, and the attribute values their rows show.
     pub nautilus_columns: crate::nautilus::Columns,

@@ -473,7 +473,7 @@ impl App {
                 .iter()
                 .filter_map(|id| self.entry_snapshot(id).map(|(path, _, _)| path))
                 .collect();
-            self.nautilus.open_files(&targets);
+            self.nautilus.open_files(&targets, &self.cwd);
         } else {
             self.nautilus.close();
         }
@@ -523,8 +523,8 @@ impl App {
         }
     }
 
-    /// Keeps the extension menu's items and columns ready for what is on screen, and lands the
-    /// host's answers.
+    /// Keeps the extension and Scripts menu's items and columns ready for what is on screen,
+    /// and lands the host's answers.
     pub(super) fn poll_nautilus(&mut self) -> bool {
         let mut redraw = false;
         if self.config.nautilus_extensions && !self.in_archive() {
@@ -598,11 +598,22 @@ impl App {
     pub fn check_nautilus(&mut self) {
         if !crate::nautilus::supported() {
             self.report_nautilus("Nautilus extensions are only available on Linux.".into());
-        } else if crate::nautilus::python().is_none() {
-            self.report_nautilus("Nautilus extensions need python3 on the PATH.".into());
-        } else if crate::nautilus::installed() == 0 {
+            return;
+        }
+        let extensions = crate::nautilus::installed();
+        let scripts = crate::nautilus::installed_scripts();
+        if extensions > 0 && crate::nautilus::python().is_none() {
             self.report_nautilus(
-                "No Python Nautilus extensions were found in the usual extension folders.".into(),
+                if scripts > 0 {
+                    "Nautilus extensions need python3 on the PATH; Scripts still work."
+                } else {
+                    "Nautilus extensions need python3 on the PATH."
+                }
+                .into(),
+            );
+        } else if extensions == 0 && scripts == 0 {
+            self.report_nautilus(
+                "No Nautilus extensions or Scripts were found in the usual folders.".into(),
             );
         }
     }
@@ -618,7 +629,7 @@ impl App {
         }
         self.notices.push(Notice::new(
             FILE,
-            "Nautilus extensions".into(),
+            "Nautilus extensions and Scripts".into(),
             detail.clone(),
             detail,
         ));

@@ -9,6 +9,10 @@
 //! embedded below) that stands in for nautilus-python and reports the items they would add to a
 //! menu. Only Linux has Nautilus, and the feature stays off until the user turns it on.
 //!
+//! Nautilus also runs any executable in the `nautilus/scripts` data folder, in whatever
+//! language its shebang names. Those are listed in a Scripts submenu on the same background
+//! request and started directly, without Python.
+//!
 //! Starting the host costs more than a frame, so the items are listed on a background request
 //! for the selection the window is on. A menu that opens then reads what has already landed;
 //! it never waits on Python. The host itself is long-lived: extensions load once, so their
@@ -30,6 +34,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod scripts;
+
 /// The extension host. It is Python because the extensions it loads are Python: it has to
 /// import their modules and hand them the Nautilus objects their menu providers expect.
 const HOST: &str = include_str!("nautilus/host.py");
@@ -38,52 +44,83 @@ const HOST: &str = include_str!("nautilus/host.py");
 /// hang GNOME Files too, but a file manager's menu should not wait on a buggy extension.
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-/// One menu item an extension offers.
+/// One item in the Nautilus menu: an extension's, or one of the user's Scripts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
-    /// The extension file the item came from.
+    /// The extension file behind an extension item, or the Script's own path.
     pub extension: PathBuf,
-    /// The name the extension gave the item; what `activate` looks it up by.
+    /// The name the extension gave the item; a Script's name is its file name.
     pub name: String,
     pub label: String,
     /// Whether the extension left the item enabled. A disabled item is shown but cannot run.
     pub sensitive: bool,
-    /// The item's place in the host's preorder, which is what `activate` is given.
+    /// The Script this item runs, when it is one; extension items leave it empty.
+    pub script: Option<PathBuf>,
+    /// The item's place in the menu's preorder, which is what `activate` is given.
     pub index: usize,
     /// The items of its submenu, empty for a leaf.
     pub children: Vec<Item>,
 }
 
-/// What the extension host was asked about: the chosen files, or the folder whose background a
-/// menu is for. It doubles as the request's key, so an answer shows only for the menu that
-/// asked for it.
+/// What a menu was asked about: the chosen files, or the folder whose background it is for.
+/// It doubles as the request's key, so an answer shows only for the menu that asked for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ask {
-    Files(Vec<PathBuf>),
+    Files {
+        targets: Vec<PathBuf>,
+        folder: PathBuf,
+    },
     Folder(PathBuf),
 }
 
 impl Ask {
+    /// What an extension's callback is given: the files, or the folder for a background item,
+    /// the way nautilus-python passes them.
     fn targets(&self) -> &[PathBuf] {
         match self {
-            Ask::Files(files) => files,
+            Ask::Files { targets, .. } => targets,
             Ask::Folder(folder) => std::slice::from_ref(folder),
         }
     }
 
-    /// The items this menu would offer, from the host.
-    fn run(&self, host: &Host) -> Result<Vec<Item>, String> {
+    /// The selected files, which Scripts get as arguments. A folder menu has no selection.
+    fn selected(&self) -> &[PathBuf] {
         match self {
-            Ask::Files(files) => host.files(files),
-            Ask::Folder(folder) => host.background(folder),
+            Ask::Files { targets, .. } => targets,
+            Ask::Folder(_) => &[],
         }
+    }
+
+    /// The folder the menu is over: a Script's working directory and current URI.
+    fn folder(&self) -> &Path {
+        match self {
+            Ask::Files { folder, .. } | Ask::Folder(folder) => folder.as_path(),
+        }
+    }
+
+    /// The items this menu would offer: the extension host's, then the user's Scripts. A host
+    /// failure comes back with the Scripts, so one broken extension does not hide them.
+    fn run(&self, host: &Host, scripts_dir: Option<&Path>) -> (Vec<Item>, Option<String>) {
+        let found = scripts_dir.map(scripts::discover).unwrap_or_default();
+        let result = match self {
+            Ask::Files { targets, .. } => host.files(targets),
+            Ask::Folder(folder) => host.background(folder),
+        };
+        let (mut items, error) = match result {
+            Ok(items) => (items, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
+        scripts::append(&mut items, found);
+        (items, error)
     }
 }
 
-/// One host answer, with what it answered, so a late answer cannot label another menu.
+/// One answer, with what it answered, so a late answer cannot label another menu.
 struct Answer {
     ask: Ask,
-    result: Result<Vec<Item>, String>,
+    items: Vec<Item>,
+    /// A host failure to report while still showing the Scripts, which do not need Python.
+    error: Option<String>,
 }
 
 /// How long a selection has to hold still before the host is started for it. Arrow-keying down
@@ -93,13 +130,16 @@ const PRELOAD_DELAY: Duration = Duration::from_millis(120);
 
 /// The items the open menu shows, and the background request that fills them.
 ///
-/// Listing an extension's items starts a Python host, so it runs on `Latest` rather than in the
-/// frame that opens the menu. The poll asks for the current menu's items every frame; a run of
-/// selection changes debounces to one start, and an answer only shows for the menu that asked
-/// for it. Opening the menu reads the cache and never waits on the host.
+/// Listing extension items starts a Python host, so it runs on `Latest` rather than in the
+/// frame that opens the menu; the Scripts are listed on the same request. The poll asks for
+/// the current menu's items every frame; a run of selection changes debounces to one start,
+/// and an answer only shows for the menu that asked for it. Opening the menu reads the cache
+/// and never waits on the host.
 pub struct Menu {
     host: Arc<Host>,
     items: Vec<Item>,
+    /// The folder the user's Scripts live in, when they have one.
+    scripts: Option<PathBuf>,
     /// What `items` are for.
     loaded: Option<Ask>,
     /// The menu on screen, when one is; items show only while this matches `loaded`.
@@ -118,6 +158,7 @@ impl Menu {
         Menu {
             host,
             items: Vec::new(),
+            scripts: scripts::dir(),
             loaded: None,
             shown: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
@@ -127,7 +168,10 @@ impl Menu {
     /// A menu over a host of its own, for tests with extensions in a temporary folder.
     #[cfg(test)]
     fn at(dirs: Vec<PathBuf>) -> Menu {
-        Menu::with(Arc::new(Host::new(dirs)))
+        let mut menu = Menu::with(Arc::new(Host::new(dirs)));
+        // A test's items must not depend on the Scripts the developer happens to have.
+        menu.scripts = None;
+        menu
     }
 
     pub fn set_waker(&self, waker: Waker) {
@@ -144,14 +188,21 @@ impl Menu {
         let ask = match &self.shown {
             Some(shown) => shown.clone(),
             None if targets.is_empty() => Ask::Folder(folder.to_path_buf()),
-            None => Ask::Files(targets.to_vec()),
+            None => Ask::Files {
+                targets: targets.to_vec(),
+                folder: folder.to_path_buf(),
+            },
         };
         self.request(ask);
     }
 
-    /// Shows the items for these files in the row menu that is opening.
-    pub fn open_files(&mut self, targets: &[PathBuf]) {
-        let ask = Ask::Files(targets.to_vec());
+    /// Shows the items for these files, and the Scripts of the folder they are in, in the row
+    /// menu that is opening.
+    pub fn open_files(&mut self, targets: &[PathBuf], folder: &Path) {
+        let ask = Ask::Files {
+            targets: targets.to_vec(),
+            folder: folder.to_path_buf(),
+        };
         self.shown = Some(ask.clone());
         self.request(ask);
     }
@@ -196,9 +247,10 @@ impl Menu {
             return;
         }
         let host = self.host.clone();
-        self.jobs.request_if_changed(&ask, move |ask| Answer {
-            result: ask.run(&host),
-            ask,
+        let scripts = self.scripts.clone();
+        self.jobs.request_if_changed(&ask, move |ask| {
+            let (items, error) = ask.run(&host, scripts.as_deref());
+            Answer { ask, items, error }
         });
     }
 
@@ -212,23 +264,20 @@ impl Menu {
         }
     }
 
-    /// One answer from the host, for the poll that runs every frame.
+    /// One answer from the host, for the poll that runs every frame. A failed host still leaves
+    /// the Scripts it answered with in place, so the menu is not empty because Python broke.
     pub fn land(&mut self) -> Option<Result<(), String>> {
         let answer = self.jobs.take()?;
         self.loaded = Some(answer.ask.clone());
-        match answer.result {
-            Ok(items) => {
-                self.items = items;
-                Some(Ok(()))
-            }
-            Err(err) => {
-                self.items.clear();
-                Some(Err(err))
-            }
-        }
+        self.items = answer.items;
+        Some(match answer.error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        })
     }
 
-    /// Runs the callback behind one of the items, on the files the menu was opened for.
+    /// Runs one of the items — a Script directly, or an extension's callback — on the files the
+    /// menu was opened for.
     pub fn activate(&self, index: usize) -> Result<(), String> {
         if self.shown.is_none() || self.shown != self.loaded {
             return Ok(());
@@ -236,8 +285,10 @@ impl Menu {
         let Some(item) = find_item(&self.items, index) else {
             return Ok(());
         };
-        let targets = self.loaded.as_ref().map(Ask::targets).unwrap_or(&[]);
-        activate_item(item, targets)
+        let Some(ask) = self.loaded.as_ref() else {
+            return Ok(());
+        };
+        activate_item(item, ask)
     }
 }
 
@@ -722,13 +773,8 @@ pub fn dirs() -> Vec<PathBuf> {
 
 fn dirs_in(home: Option<&Path>, data_home: Option<&Path>, data_dirs: &str) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    match data_home {
-        Some(dir) => roots.push(dir.to_path_buf()),
-        None => {
-            if let Some(home) = home {
-                roots.push(home.join(".local/share"));
-            }
-        }
+    if let Some(root) = data_root(home, data_home) {
+        roots.push(root);
     }
     for dir in data_dirs.split(':').filter(|dir| !dir.is_empty()) {
         let path = PathBuf::from(dir);
@@ -740,6 +786,13 @@ fn dirs_in(home: Option<&Path>, data_home: Option<&Path>, data_dirs: &str) -> Ve
         .into_iter()
         .map(|root| root.join("nautilus-python").join("extensions"))
         .collect()
+}
+
+/// The user's data folder: `$XDG_DATA_HOME`, or `~/.local/share` when it is not set.
+fn data_root(home: Option<&Path>, data_home: Option<&Path>) -> Option<PathBuf> {
+    data_home
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|home| home.join(".local/share")))
 }
 
 /// The Python extension files Nautilus would load, in folder order with the first copy of a
@@ -775,6 +828,12 @@ pub fn installed() -> usize {
     python_extensions(&dirs()).len()
 }
 
+/// How many Nautilus Scripts this machine has, for the note the settings panel shows when there
+/// are none.
+pub fn installed_scripts() -> usize {
+    scripts::installed()
+}
+
 /// python3 is the interpreter nautilus-python extensions already run under; without it there is
 /// nothing to load them with.
 #[cfg(not(target_arch = "wasm32"))]
@@ -793,23 +852,29 @@ pub fn python() -> Option<PathBuf> {
     None
 }
 
-/// Runs one of an extension's items. The host is started detached: an extension's callback may
-/// open a program, talk to a service, or take longer than a frame, and none of that belongs in
-/// the window's process.
+/// Runs one of an extension's items or one of the user's Scripts. Both are started detached:
+/// the callback may open a program, talk to a service, or take longer than a frame, and none
+/// of that belongs in the window's process.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn activate_item(item: &Item, targets: &[PathBuf]) -> Result<(), String> {
+fn activate_item(item: &Item, ask: &Ask) -> Result<(), String> {
+    if !item.children.is_empty() {
+        return Ok(());
+    }
+    if let Some(script) = &item.script {
+        return scripts::run(item, script, ask.selected(), ask.folder());
+    }
     let Some(python) = python() else {
         return Err("Nautilus extensions need python3 on the PATH.".into());
     };
     let mut command = Command::new(python);
     command.arg("-c").arg(HOST);
-    command.args(host_args(item, targets));
+    command.args(host_args(item, ask.targets()));
     command.env("SHEATH_NAUTILUS_DIRS", joined(&dirs()));
     rune_tty::spawn_detached(command, &item.label)
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn activate_item(_item: &Item, _targets: &[PathBuf]) -> Result<(), String> {
+fn activate_item(_item: &Item, _ask: &Ask) -> Result<(), String> {
     Err("A browser tab has no Nautilus extensions.".into())
 }
 
@@ -909,6 +974,7 @@ fn parse(text: &str) -> Vec<Item> {
                 name: name.to_owned(),
                 label: label.to_owned(),
                 sensitive,
+                script: None,
                 index,
                 children: Vec::new(),
             },
@@ -1264,7 +1330,8 @@ class Live(GObject.GObject, Nautilus.MenuProvider):
             std::fs::write(&target, "").unwrap();
             let host = Arc::new(Host::new(vec![dir.path().to_path_buf()]));
             let mut menu = Menu::with(host.clone());
-            menu.open_files(std::slice::from_ref(&target));
+            menu.scripts = None;
+            menu.open_files(std::slice::from_ref(&target), dir.path());
             land(&mut menu);
             assert_eq!(menu.items()[0].label, "Before");
 
@@ -1279,7 +1346,7 @@ class Live(GObject.GObject, Nautilus.MenuProvider):
             assert!(signalled, "the extension's signal reaches the window");
 
             menu.refresh();
-            menu.open_files(std::slice::from_ref(&target));
+            menu.open_files(std::slice::from_ref(&target), dir.path());
             land(&mut menu);
             assert_eq!(
                 menu.items()[0].label,
@@ -1457,12 +1524,12 @@ class Live(GObject.GObject, Nautilus.MenuProvider):
             // Preloading is what makes the menu open with its items already there.
             menu.preload(std::slice::from_ref(&notes), dir.path());
             land(&mut menu);
-            menu.open_files(std::slice::from_ref(&notes));
+            menu.open_files(std::slice::from_ref(&notes), dir.path());
             assert_eq!(menu.items().len(), 1, "the preloaded items show at once");
             assert_eq!(menu.items()[0].label, "Hello notes.txt");
 
             // Another selection shows nothing while its own items are being listed.
-            menu.open_files(std::slice::from_ref(&other));
+            menu.open_files(std::slice::from_ref(&other), dir.path());
             assert!(
                 menu.items().is_empty(),
                 "the previous selection's items are not shown"
