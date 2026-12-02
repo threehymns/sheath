@@ -28,7 +28,7 @@ mod web;
 #[cfg(target_arch = "wasm32")]
 use web as platform;
 
-use rune::Waker;
+use rune::{Latest, Waker};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -108,11 +108,6 @@ struct Job {
     result: Receiver<Result<Option<PathBuf>, String>>,
 }
 
-/// A list of drives being read on a worker.
-struct Probe {
-    result: Receiver<Result<Vec<Drive>, String>>,
-}
-
 /// Why a platform command failed: its stderr when it wrote one, its stdout otherwise.
 ///
 /// The modules under `drives/` run `lsblk`, `diskutil` and PowerShell, which put the reason on
@@ -146,8 +141,10 @@ pub struct Drives {
     active: bool,
     // Mount and unmount commands in flight, by drive id. One at a time per drive.
     jobs: HashMap<String, Job>,
-    // At most one probe runs at a time, and none runs while a command is in flight.
-    probe: Option<Probe>,
+    // At most one probe runs at a time, and none runs while a command is in flight. On
+    // `Latest`, so no frame waits for `lsblk` or `diskutil`, and a probe still queued when a
+    // command starts is dropped instead of landing the old list after it.
+    probe: Latest<Result<Vec<Drive>, String>>,
     wake: Option<Waker>,
     #[cfg(test)]
     fixed: bool,
@@ -186,6 +183,7 @@ impl Drives {
 
     /// The window's waker, so a probe or command that finishes wakes the frame that lands it.
     pub fn set_waker(&mut self, wake: Waker) {
+        self.probe.set_waker(wake.clone());
         self.wake = Some(wake);
     }
 
@@ -222,23 +220,13 @@ impl Drives {
         }
         let mut poll = DrivesPoll::default();
 
-        if let Some(probe) = self.probe.as_ref() {
-            match probe.result.try_recv() {
-                Ok(result) => {
-                    self.probe = None;
-                    self.checked = Some(Instant::now());
-                    if let Ok(found) = result
-                        && found != self.drives
-                    {
-                        self.drives = found;
-                        poll.changed = true;
-                    }
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    self.probe = None;
-                    self.checked = Some(Instant::now());
-                }
+        if let Some(result) = self.probe.take() {
+            self.checked = Some(Instant::now());
+            if let Ok(found) = result
+                && found != self.drives
+            {
+                self.drives = found;
+                poll.changed = true;
             }
         }
 
@@ -306,7 +294,7 @@ impl Drives {
         let due = self
             .checked
             .is_none_or(|checked| checked.elapsed() >= REFRESH_EVERY);
-        if due && self.probe.is_none() && self.jobs.is_empty() {
+        if due && !self.probe.is_pending() && self.jobs.is_empty() {
             self.start_probe();
         }
         poll
@@ -322,7 +310,7 @@ impl Drives {
         if self.fixed {
             return None;
         }
-        if !self.active || self.probe.is_some() || !self.jobs.is_empty() {
+        if !self.active || self.probe.is_pending() || !self.jobs.is_empty() {
             return None;
         }
         Some(self.checked.map_or(Duration::ZERO, |checked| {
@@ -403,8 +391,9 @@ impl Drives {
         F: FnOnce(Drive) -> Result<Option<PathBuf>, String> + Send + 'static,
     {
         // A probe that started before this command could land after it and put the old state
-        // back, so the command's own result is the newest word on this drive.
-        self.probe = None;
+        // back, so the command's own result is the newest word on this drive. A probe still
+        // queued is never run.
+        self.probe.cancel();
         let (tx, rx) = mpsc::channel();
         let wake = self.wake.clone();
         let name = drive.name.clone();
@@ -437,28 +426,13 @@ impl Drives {
         Ok(())
     }
 
-    /// Reads the machine's drives on a worker. The frame that asks for it never waits.
+    /// Reads the machine's drives on the shared worker pool. The frame that asks for it never
+    /// waits, and a probe still queued when the next one is due is replaced.
     fn start_probe(&mut self) {
-        if self.probe.is_some() {
+        if self.probe.is_pending() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let wake = self.wake.clone();
-        let spawned = std::thread::Builder::new()
-            .name("sheath-drive-probe".to_owned())
-            .spawn(move || {
-                let answer = platform::probe();
-                let _ = tx.send(answer);
-                if let Some(wake) = wake {
-                    wake();
-                }
-            });
-        if spawned.is_ok() {
-            self.probe = Some(Probe { result: rx });
-        } else {
-            // Do not retry a machine that cannot start a thread on every frame.
-            self.checked = Some(Instant::now());
-        }
+        self.probe.request((), |()| platform::probe());
     }
 }
 

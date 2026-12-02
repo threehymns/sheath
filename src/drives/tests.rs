@@ -30,7 +30,7 @@ fn stick() -> Drive {
 fn a_resting_list_asks_for_the_frame_its_next_probe_needs() {
     // A live list keeps the window awake for the rest of its interval, and a worker in
     // flight asks for its own frame instead.
-    let mut live = Drives {
+    let live = Drives {
         active: true,
         checked: Some(Instant::now()),
         ..Drives::default()
@@ -39,14 +39,19 @@ fn a_resting_list_asks_for_the_frame_its_next_probe_needs() {
         .next_refresh()
         .expect("a list that just probed waits for the next one");
     assert!(wait <= REFRESH_EVERY && wait > Duration::ZERO, "{wait:?}");
-    live.probe = Some(Probe {
-        result: mpsc::channel().1,
+    // A probe in flight holds one worker until the test lets it go, which is the pending state
+    // the frame never waits on.
+    let (release_tx, release_rx) = mpsc::channel();
+    live.probe.request((), move |()| {
+        release_rx.recv().expect("the test releases the probe");
+        Ok(Vec::new())
     });
     assert_eq!(
         live.next_refresh(),
         None,
         "the probe's waker asks for the frame"
     );
+    release_tx.send(()).expect("the test releases the probe");
 }
 
 #[test]
