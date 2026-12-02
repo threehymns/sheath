@@ -39,11 +39,12 @@ with the desktop's own icons.
 `nautilus-extensions` (Linux only, off by default) offers the menu items of the Python Nautilus
 extensions the machine already has, read from the folders nautilus-python loads them from:
 `$XDG_DATA_HOME/nautilus-python/extensions` (usually `~/.local/share/nautilus-python/extensions`)
-and the same folder under each `$XDG_DATA_DIRS` entry. It needs `python3`; a compiled extension
-cannot be loaded outside a Nautilus process, so only Python ones appear. Columns an extension
-adds are shown in the list, with the values its file info provides; an info provider that
-answers asynchronously is waited for, and what it set is read when it completes. An extension
-that announces changed items through `emit_items_updated_signal` refreshes the open menu.
+and the same folder under each `$XDG_DATA_DIRS` entry. It needs `python3`; Sheath imports the
+Python scripts directly and does not load native `.so` extension modules, so only Python ones
+appear. Columns an extension adds are shown in the list, with the values its file info provides;
+an info provider that answers asynchronously is waited for, and what it set is read when it
+completes. An extension that announces changed items through `emit_items_updated_signal`
+refreshes the open menu.
 `folders-first` keeps folders
 above files, `confirm-trash` asks before trashing, and `confirm-delete` asks
 before deleting something for good. `show-kind`, `show-size` and `show-modified` keep or drop

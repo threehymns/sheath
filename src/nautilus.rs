@@ -1,11 +1,13 @@
 //! The user's Nautilus (GNOME Files) extensions, offered as menu items and columns.
 //!
-//! A Nautilus extension is a Python module written against libnautilus-extension, normally
-//! loaded by nautilus-python inside GNOME Files. Sheath cannot import one into its own process,
-//! so the extensions run in a child Python (`host.py`, embedded below) that stands in for
-//! nautilus-python and reports the items they would add to a menu. Only Linux has Nautilus,
-//! only Python extensions can be hosted (a compiled `.so` needs a Nautilus process), and the
-//! feature stays off until the user turns it on.
+//! Nautilus loads extensions as native modules: `.so` files in its `extensions-4` folder that
+//! register GObject providers, whichever language compiled them. Python is a bridge rather
+//! than a Nautilus feature: nautilus-python is one of those modules, and it embeds CPython to
+//! import the scripts in the `nautilus-python/extensions` data folders. Those scripts are the
+//! only user-installable extensions, so they are the ones Sheath hosts; loading the native
+//! modules would take a GObject host of its own. The scripts run in a child Python (`host.py`,
+//! embedded below) that stands in for nautilus-python and reports the items they would add to a
+//! menu. Only Linux has Nautilus, and the feature stays off until the user turns it on.
 //!
 //! Starting the host costs more than a frame, so the items are listed on a background request
 //! for the selection the window is on. A menu that opens then reads what has already landed;
