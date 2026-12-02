@@ -290,7 +290,7 @@ fn setting_label(setting: Setting) -> &'static str {
         Setting::ZebraStripes => "Zebra stripes",
         Setting::ShowThumbnails => "Show thumbnails",
         Setting::SystemIcons => "System icons",
-        Setting::Nautilus => "Nautilus extensions",
+        Setting::Nautilus => "Nautilus extensions and Scripts",
         Setting::FoldersFirst => "Folders first",
         Setting::ConfirmTrash => "Confirm before trashing",
         Setting::ConfirmDelete => "Confirm before deleting",
@@ -312,7 +312,9 @@ fn setting_help(setting: Setting) -> Option<&'static str> {
             Some("Show a small picture for each image, in the list and the grid.")
         }
         Setting::SystemIcons => Some("Use your desktop’s icons for folders and files."),
-        Setting::Nautilus => Some("Offer the menu items of your existing GNOME Files extensions."),
+        Setting::Nautilus => {
+            Some("Offer the menu items of your GNOME Files extensions, and run your Scripts.")
+        }
         Setting::FoldersFirst => Some("Keep folders above files in the list and the grid."),
         Setting::ConfirmTrash => Some("Ask before moving items to the Trash."),
         Setting::ConfirmDelete => {

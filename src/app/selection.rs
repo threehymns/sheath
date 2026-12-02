@@ -629,7 +629,7 @@ impl App {
         }
         self.notices.push(Notice::new(
             FILE,
-            "Nautilus extensions".into(),
+            "Nautilus extensions and Scripts".into(),
             detail.clone(),
             detail,
         ));
