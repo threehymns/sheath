@@ -187,11 +187,9 @@ pub(super) fn compare_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Orde
     }
 }
 
+/// The text preview of a file, read on a worker. A picture never reaches here: the row answers
+/// [`Preview::Image`] and its bytes are decoded elsewhere.
 pub(super) fn read_preview(path: &Path) -> Option<Preview> {
-    // A picture is drawn, not read: its bytes never pass through the text preview.
-    if is_image(path) {
-        return Some(Preview::Image);
-    }
     let meta = fs::metadata(path).ok()?;
     if meta.len() > PREVIEW_LIMIT {
         return Some(Preview::TooLarge);

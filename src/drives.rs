@@ -98,8 +98,6 @@ pub struct DrivesPoll {
     /// Whether the sidebar's list or one of its rows changed.
     pub changed: bool,
     pub finished: Vec<Finished>,
-    /// Whether a probe landed this frame.
-    pub probed: bool,
     /// Why the probe failed, when it failed for a new reason. A machine that cannot list its
     /// drives looks the same as one with none, so the app is told once rather than every probe.
     pub error: Option<String>,
@@ -232,7 +230,6 @@ impl Drives {
 
         if let Some(result) = self.probe.take() {
             self.checked = Some(Instant::now());
-            poll.probed = true;
             match result {
                 Ok(found) => {
                     poll.cleared = self.error.take().is_some();
