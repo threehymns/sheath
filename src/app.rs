@@ -422,31 +422,39 @@ impl App {
 
     /// Surfaces a state file's last problem and clears it once the file is written again.
     pub(super) fn report_state(&mut self, file: &'static str, error: Option<String>) {
-        self.report(file, format!("Couldn’t use {file}"), error);
+        self.report(file, format!("Couldn’t use {file}"), error, false);
     }
 
     /// Says why the drive list is empty, once: a machine where the probe's command is blocked
-    /// would otherwise show an empty section forever. A repeated failure is not raised twice, so
-    /// a dismissed toast stays dismissed.
+    /// would otherwise show an empty section forever. The notice waits for a working probe
+    /// instead of fading, and a repeated failure is not raised twice, so a dismissed toast stays
+    /// dismissed.
     fn report_drives(&mut self, error: Option<String>) {
-        self.report("drives", "Couldn’t list drives".to_owned(), error);
+        self.report("drives", "Couldn’t list drives".to_owned(), error, true);
     }
 
     /// Surfaces a problem under `title` and clears it once the state is written again. A
     /// repeated error is not raised twice, so a dismissed toast stays dismissed.
-    fn report(&mut self, file: &'static str, title: String, error: Option<String>) {
+    fn report(&mut self, file: &'static str, title: String, error: Option<String>, sticky: bool) {
         let Some(detail) = error else {
             self.notices.retain(|notice| notice.file != file);
             return;
         };
         if let Some(notice) = self.notices.iter_mut().find(|notice| notice.file == file) {
             if notice.detail != detail {
-                *notice = Notice::new(file, title, detail.clone(), detail);
+                let mut fresh = Notice::new(file, title, detail.clone(), detail);
+                if sticky {
+                    fresh = fresh.sticky();
+                }
+                *notice = fresh;
             }
             return;
         }
-        self.notices
-            .push(Notice::new(file, title, detail.clone(), detail));
+        let mut notice = Notice::new(file, title, detail.clone(), detail);
+        if sticky {
+            notice = notice.sticky();
+        }
+        self.notices.push(notice);
     }
 
     pub(super) fn save_session(&mut self, save: impl FnOnce(&mut Session)) {
