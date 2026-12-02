@@ -3,6 +3,33 @@ use crate::config;
 use std::fs;
 
 #[test]
+fn a_notice_for_an_empty_section_waits_instead_of_fading() {
+    use crate::notice::Notice;
+    use rune::time::Instant;
+    use std::time::Duration;
+
+    let mut fading = Notice::new("config.kdl", "t".to_owned(), "d".to_owned(), "r".to_owned());
+    fading.shown = Instant::now() - Duration::from_secs(600);
+    assert!(
+        fading.expired(),
+        "an ordinary toast fades after its reading time"
+    );
+
+    let mut waiting = Notice::new(
+        "drives",
+        "Couldn’t list drives".to_owned(),
+        "d".to_owned(),
+        "d".to_owned(),
+    )
+    .sticky();
+    waiting.shown = Instant::now() - Duration::from_secs(600);
+    assert!(
+        !waiting.expired(),
+        "a failure that leaves a section empty stays until it is fixed"
+    );
+}
+
+#[test]
 fn a_file_that_does_not_parse_names_its_place() {
     let dir = fixture();
     fs::write(
