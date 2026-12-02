@@ -49,6 +49,13 @@ fn the_sidebar_lists_mounted_and_unmounted_drives() {
         rt.find("drive-unmount-volume:stick").is_none(),
         "only a mounted drive offers unmount"
     );
+
+    click(&mut rt, "drive-volume:mounted");
+    assert_eq!(
+        rt.state.cwd,
+        dir.path().join("alpha"),
+        "pressing a mounted drive opens its folder"
+    );
 }
 
 #[test]
@@ -141,5 +148,23 @@ fn the_unmount_button_unmounts_without_opening_the_drive() {
     assert!(
         rt.find("drive-unmount-volume:mounted").is_none(),
         "an unmounted drive no longer offers unmount"
+    );
+}
+
+#[test]
+fn unmounting_the_drive_the_window_is_in_leaves_it() {
+    let dir = fixture();
+    let mount = dir.path().join("alpha");
+    let mut app = app(&dir);
+    app.drives = Drives::fixed(vec![mounted("mounted", mount.clone())]);
+    app.navigate(mount.clone());
+    app.settle_scan();
+
+    app.unmount_drive("volume:mounted");
+
+    assert!(
+        !app.cwd.starts_with(&mount),
+        "the window leaves a folder that is about to go away: {}",
+        app.cwd.display()
     );
 }

@@ -17,9 +17,6 @@ pub(super) struct Watch {
     // The folder the app is on, whose watcher a worker is still opening.
     #[cfg(not(target_arch = "wasm32"))]
     want: Option<PathBuf>,
-    // A folder the platform would not watch, so the next frame does not ask again.
-    #[cfg(not(target_arch = "wasm32"))]
-    refused: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
     changes: Option<Receiver<()>>,
     // The worker's answer once its watcher is open: the folder it watches, and its changes.
@@ -48,7 +45,6 @@ impl Watch {
         };
         if self.want.as_deref() == Some(path)
             || (self.changes.is_some() && self.path.as_deref() == Some(path))
-            || self.refused.as_deref() == Some(path)
         {
             return;
         }
@@ -74,6 +70,12 @@ impl Watch {
                 let Ok(mut watcher) = built else {
                     return;
                 };
+                // Opening the folder is the slow part on a resting drive or a share, and the
+                // window may have moved on while the watcher was built, so do not read a folder
+                // the app has already left.
+                if matches!(stopped.try_recv(), Err(TryRecvError::Disconnected)) {
+                    return;
+                }
                 if watcher
                     .watch(&watched, notify::RecursiveMode::NonRecursive)
                     .is_err()
@@ -91,7 +93,6 @@ impl Watch {
             });
         if spawned.is_err() {
             self.want = None;
-            self.refused = Some(path.to_path_buf());
             return;
         }
         self.opened = Some(opened);
@@ -115,14 +116,20 @@ impl Watch {
         match opened.try_recv() {
             Ok((path, changes)) => {
                 if self.want.as_deref() != Some(path.as_path()) {
+                    // The window left this folder while the watcher was opening: dropping the
+                    // stop channel tells the worker to close it.
+                    self.stop();
                     return;
                 }
+                self.want = None;
                 self.path = Some(path);
                 self.changes = Some(changes);
             }
             Err(TryRecvError::Empty) => self.opened = Some(opened),
+            // The platform would not watch the folder. The next visit asks again rather than
+            // giving up on it for the rest of the session.
             Err(TryRecvError::Disconnected) => {
-                self.refused = self.want.take();
+                self.want = None;
                 self.stopped = None;
             }
         }
