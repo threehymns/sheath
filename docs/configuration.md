@@ -47,9 +47,10 @@ read when it completes. An extension that announces changed items through
 `emit_items_updated_signal` refreshes the open menu.
 
 Executables in `$XDG_DATA_HOME/nautilus/scripts` (usually `~/.local/share/nautilus/scripts`)
-are offered in a Scripts submenu. Each runs from the folder the menu was opened in, with the
-selected paths as arguments and `NAUTILUS_SCRIPT_SELECTED_FILE_PATHS`,
-`NAUTILUS_SCRIPT_SELECTED_URIS` and `NAUTILUS_SCRIPT_CURRENT_URI` set.
+are offered in a Scripts submenu, and its subfolders become submenus of their own. Each runs
+from the folder the menu was opened in, with the selected paths as arguments and
+`NAUTILUS_SCRIPT_SELECTED_FILE_PATHS`, `NAUTILUS_SCRIPT_SELECTED_URIS` and
+`NAUTILUS_SCRIPT_CURRENT_URI` set.
 `folders-first` keeps folders
 above files, `confirm-trash` asks before trashing, and `confirm-delete` asks
 before deleting something for good. `show-kind`, `show-size` and `show-modified` keep or drop
