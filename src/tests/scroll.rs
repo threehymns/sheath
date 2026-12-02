@@ -173,6 +173,7 @@ fn a_drag_over_the_preview_pushes_the_preview_not_the_list() {
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
     rt.state.select_id("f:big.txt");
+    rt.state.settle_read();
     rt.frame(0.1);
     let [px, py, _, ph] = rt
         .presented("preview-scroll")

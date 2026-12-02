@@ -96,12 +96,19 @@ impl App {
         let mut redraw = self.land_scan();
         redraw |= self.land_find();
         redraw |= self.land_preview();
-        redraw |= self.land_count();
+        redraw |= self.land_read();
         redraw |= self.land_thumbs();
         self.request_thumbs();
         redraw |= self.land_folder_size();
         let drive_poll = self.drives.poll();
         redraw |= drive_poll.changed;
+        if drive_poll.cleared {
+            self.report_drives(None);
+        }
+        if let Some(error) = drive_poll.error {
+            self.report_drives(Some(error));
+            redraw = true;
+        }
         for finished in drive_poll.finished {
             self.finish_drive(finished);
             redraw = true;
