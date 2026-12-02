@@ -8,7 +8,7 @@
 //! `diskutil list external` finds it and `diskutil info` says which entries are volumes rather
 //! than EFI partitions or APFS snapshots.
 
-use super::Drive;
+use super::{Drive, detail};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -154,29 +154,8 @@ fn unmounted() -> Vec<(String, String)> {
     if !output.status.success() {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut identifiers = BTreeSet::new();
-    for line in text.lines() {
-        if !line.starts_with(' ') {
-            continue;
-        }
-        let Some(identifier) = line.split_whitespace().last() else {
-            continue;
-        };
-        let Some(rest) = identifier.strip_prefix("disk") else {
-            continue;
-        };
-        // A volume is `diskN sM`: one `s`. The whole disk, an EFI partition and an APFS
-        // snapshot (`diskN sMsN`) are not places to mount.
-        if rest.is_empty() || rest.matches('s').count() != 1 {
-            continue;
-        }
-        if rest.chars().all(|ch| ch.is_ascii_digit() || ch == 's') {
-            identifiers.insert(identifier.to_owned());
-        }
-    }
     let mut found = Vec::new();
-    for identifier in identifiers {
+    for identifier in identifiers(&String::from_utf8_lossy(&output.stdout)) {
         let Some(info) = info(Path::new(&identifier)) else {
             continue;
         };
@@ -198,6 +177,30 @@ fn unmounted() -> Vec<(String, String)> {
         found.push((identifier, name));
     }
     found
+}
+
+/// The volume identifiers in `diskutil list external`: a volume is `diskN sM`, with one `s`.
+/// The whole disk, an EFI partition and an APFS snapshot (`diskN sMsN`) are not places to mount.
+fn identifiers(text: &str) -> Vec<String> {
+    let mut identifiers = BTreeSet::new();
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            continue;
+        }
+        let Some(identifier) = line.split_whitespace().last() else {
+            continue;
+        };
+        let Some(rest) = identifier.strip_prefix("disk") else {
+            continue;
+        };
+        if rest.is_empty() || rest.matches('s').count() != 1 {
+            continue;
+        }
+        if rest.chars().all(|ch| ch.is_ascii_digit() || ch == 's') {
+            identifiers.insert(identifier.to_owned());
+        }
+    }
+    identifiers.into_iter().collect()
 }
 
 fn is_efi(info: &str) -> bool {
@@ -225,17 +228,23 @@ fn field(info: &str, key: &str) -> Option<String> {
     })
 }
 
-fn detail(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let text = if stderr.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
-    };
-    if text.is_empty() {
-        "the command reported an error".to_owned()
-    } else {
-        text.to_owned()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listing_names_volumes_but_not_whole_disks_or_snapshots() {
+        let text = concat!(
+            "/dev/disk4 (external, physical):\n",
+            "   #:                       TYPE NAME                    SIZE       IDENTIFIER\n",
+            "   0:      GUID_partition_scheme                        *500.1 GB   disk4\n",
+            "   1:                        EFI EFI                     209.7 MB   disk4s1\n",
+            "   2:                 Apple_APFS Container disk5         499.9 GB   disk4s2\n",
+            "/dev/disk5 (synthesized):\n",
+            "   0:        APFS Container Scheme -                      +499.9 GB   disk5\n",
+            "   1:                APFS Volume Backup                  499.9 GB   disk5s1\n",
+            "   2:                APFS Snapshot com.apple.TimeMachine.2024-01 499.9 GB disk5s1s1\n",
+        );
+        assert_eq!(identifiers(text), ["disk4s1", "disk4s2", "disk5s1"]);
     }
 }

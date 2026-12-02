@@ -113,6 +113,26 @@ struct Probe {
     result: Receiver<Result<Vec<Drive>, String>>,
 }
 
+/// Why a platform command failed: its stderr when it wrote one, its stdout otherwise.
+///
+/// The modules under `drives/` run `lsblk`, `diskutil` and PowerShell, which put the reason on
+/// stderr and sometimes print it on stdout instead. A browser tab runs none of them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn detail(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let text = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if text.is_empty() {
+        "the command reported an error".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
 /// The sidebar's drives.
 ///
 /// A window starts with [`Drives::load`], which probes the machine once. `poll` refreshes it
@@ -139,16 +159,9 @@ impl Drives {
     pub fn load() -> Drives {
         // The first frame starts the probe, once `setup` has attached its waker. A browser tab
         // has no drives, so it never probes and never starts a worker.
-        #[cfg(target_arch = "wasm32")]
-        {
-            Drives::default()
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            Drives {
-                active: true,
-                ..Drives::default()
-            }
+        Drives {
+            active: !cfg!(target_arch = "wasm32"),
+            ..Drives::default()
         }
     }
 
@@ -258,31 +271,21 @@ impl Drives {
                 ))
             });
             let (path, error) = match (job.action, result) {
-                (DriveAction::Mount, Ok(path)) => {
-                    // `udisksctl` names the folder it mounted; macOS asks `diskutil info`
-                    // in the same worker. A platform that only says "mounted" leaves the
-                    // next probe to find it.
-                    let path = self
-                        .find(&id)
-                        .and_then(|drive| drive.mountpoint.clone())
-                        .or(path);
-                    match path {
-                        Some(path) => {
-                            if let Some(drive) = self.drives.iter_mut().find(|drive| drive.id == id)
-                            {
-                                drive.mountpoint = Some(path.clone());
-                            }
-                            (Some(path), None)
-                        }
-                        None => (
-                            None,
-                            Some(format!(
-                                "Mounted “{}” but could not find its folder.",
-                                job.name
-                            )),
-                        ),
+                // `udisksctl` names the folder it mounted and macOS asks `diskutil info` in the
+                // same worker; a platform that only says "mounted" has no folder to open yet.
+                (DriveAction::Mount, Ok(Some(path))) => {
+                    if let Some(drive) = self.drives.iter_mut().find(|drive| drive.id == id) {
+                        drive.mountpoint = Some(path.clone());
                     }
+                    (Some(path), None)
                 }
+                (DriveAction::Mount, Ok(None)) => (
+                    None,
+                    Some(format!(
+                        "Mounted “{}” but could not find its folder.",
+                        job.name
+                    )),
+                ),
                 (DriveAction::Mount, Err(error)) => (None, Some(error)),
                 // The command succeeded; leave the folder the drive was mounted at.
                 (DriveAction::Unmount, Ok(_)) => {
@@ -381,9 +384,9 @@ impl Drives {
     /// Runs the platform command off the UI thread. The answer lands in `poll`, which is where
     /// the list and the app's navigation change.
     fn start(&mut self, id: &str, drive: Drive, action: DriveAction) -> Result<(), String> {
-        self.start_with(id, drive, action, move |worker| match action {
-            DriveAction::Mount => platform::mount(&worker),
-            DriveAction::Unmount => platform::unmount(&worker).map(|()| None),
+        self.start_with(id, drive, action, move |drive| match action {
+            DriveAction::Mount => platform::mount(&drive),
+            DriveAction::Unmount => platform::unmount(&drive).map(|()| None),
         })
     }
 
@@ -460,93 +463,4 @@ impl Drives {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_resting_list_asks_for_the_frame_its_next_probe_needs() {
-        // A live list keeps the window awake for the rest of its interval, and a worker in
-        // flight asks for its own frame instead.
-        let mut live = Drives {
-            active: true,
-            checked: Some(Instant::now()),
-            ..Drives::default()
-        };
-        let wait = live
-            .next_refresh()
-            .expect("a list that just probed waits for the next one");
-        assert!(wait <= REFRESH_EVERY && wait > Duration::ZERO, "{wait:?}");
-        live.probe = Some(Probe {
-            result: mpsc::channel().1,
-        });
-        assert_eq!(
-            live.next_refresh(),
-            None,
-            "the probe's waker asks for the frame"
-        );
-    }
-
-    #[test]
-    fn a_mount_worker_round_trip_clears_the_busy_row() {
-        let path = PathBuf::from("/tmp/sheath-worker-stick");
-        let drive = Drive {
-            id: "volume:stick".to_owned(),
-            name: "Stick".to_owned(),
-            device: "/dev/sdb1".to_owned(),
-            mountpoint: None,
-        };
-        let mut drives = Drives {
-            drives: vec![drive.clone()],
-            checked: Some(Instant::now()),
-            active: true,
-            ..Drives::default()
-        };
-
-        let (release_tx, release_rx) = mpsc::channel();
-        let (started_tx, started_rx) = mpsc::channel();
-        let worker_path = path.clone();
-        drives
-            .start_with("volume:stick", drive, DriveAction::Mount, move |_| {
-                started_tx.send(()).expect("the test is still waiting");
-                release_rx.recv().expect("the test releases the worker");
-                Ok(Some(worker_path))
-            })
-            .expect("the worker starts");
-
-        assert_eq!(
-            drives.busy("volume:stick"),
-            Some(DriveAction::Mount),
-            "the row is busy while the worker is held"
-        );
-        started_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("the worker reaches its gate");
-        release_tx.send(()).expect("the worker waits for this");
-
-        let polled = (0..400)
-            .find_map(|_| {
-                let polled = drives.poll();
-                if polled.finished.is_empty() {
-                    std::thread::sleep(Duration::from_millis(5));
-                    None
-                } else {
-                    Some(polled)
-                }
-            })
-            .expect("the worker's answer lands in a poll");
-
-        assert!(
-            drives.busy("volume:stick").is_none(),
-            "landing the answer clears the busy row"
-        );
-        assert_eq!(
-            drives.find("volume:stick").and_then(Drive::path),
-            Some(path.as_path()),
-            "the mounted folder is in the list"
-        );
-        assert_eq!(polled.finished.len(), 1);
-        assert_eq!(polled.finished[0].action, DriveAction::Mount);
-        assert_eq!(polled.finished[0].path.as_deref(), Some(path.as_path()));
-        assert!(polled.finished[0].error.is_none());
-    }
-}
+mod tests;
