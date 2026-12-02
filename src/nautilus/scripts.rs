@@ -199,6 +199,15 @@ fn uri(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn env(command: &std::process::Command, name: &str) -> Option<String> {
+        command
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy() == name)
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_string_lossy().into_owned())
+    }
+
     #[test]
     fn the_scripts_folder_follows_xdg_data_home() {
         assert_eq!(
@@ -308,24 +317,39 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(command.get_current_dir(), Some(folder));
-        let env = |name: &str| {
-            command
-                .get_envs()
-                .find(|(key, _)| key.to_string_lossy() == name)
-                .and_then(|(_, value)| value)
-                .map(|value| value.to_string_lossy().into_owned())
-        };
         assert_eq!(
-            env("NAUTILUS_SCRIPT_SELECTED_FILE_PATHS").as_deref(),
+            env(&command, "NAUTILUS_SCRIPT_SELECTED_FILE_PATHS").as_deref(),
             Some("/home/me/a b.txt\n/home/me/é.txt\n")
         );
         assert_eq!(
-            env("NAUTILUS_SCRIPT_SELECTED_URIS").as_deref(),
+            env(&command, "NAUTILUS_SCRIPT_SELECTED_URIS").as_deref(),
             Some("file:///home/me/a%20b.txt\nfile:///home/me/%C3%A9.txt\n")
         );
         assert_eq!(
-            env("NAUTILUS_SCRIPT_CURRENT_URI").as_deref(),
+            env(&command, "NAUTILUS_SCRIPT_CURRENT_URI").as_deref(),
             Some("file:///home/me/folder%20with%20space")
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_folder_script_gets_no_selection_and_the_view_folder() {
+        let script = Path::new("/scripts/New Folder.sh");
+        let folder = Path::new("/home/me/Projects");
+        let command = command(script, &[], folder);
+        assert_eq!(command.get_program(), script.as_os_str());
+        assert_eq!(command.get_args().count(), 0);
+        assert_eq!(
+            env(&command, "NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"),
+            Some(String::new())
+        );
+        assert_eq!(
+            env(&command, "NAUTILUS_SCRIPT_SELECTED_URIS"),
+            Some(String::new())
+        );
+        assert_eq!(
+            env(&command, "NAUTILUS_SCRIPT_CURRENT_URI"),
+            Some("file:///home/me/Projects".to_owned())
         );
     }
 
@@ -353,7 +377,7 @@ mod tests {
   printf 'uris=%s\n' "$NAUTILUS_SCRIPT_SELECTED_URIS"
   printf 'current=%s\n' "$NAUTILUS_SCRIPT_CURRENT_URI"
   for arg in "$@"; do printf 'arg=%s\n' "$arg"; done
-} > "$(dirname "$0")/marker"
+} > "${0%/*}/marker"
 "#,
         )
         .unwrap();
@@ -369,15 +393,21 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let items = menu.items();
-        assert_eq!(items.len(), 1, "one Scripts submenu: {items:?}");
-        assert_eq!(items[0].label, "Scripts");
-        assert_eq!(items[0].children.len(), 1);
-        let leaf = &items[0].children[0];
-        assert_eq!(leaf.label, "record.sh");
-        assert_eq!(leaf.script.as_deref(), Some(script.as_path()));
+        let index = {
+            let items = menu.items();
+            assert_eq!(items.len(), 1, "one Scripts submenu: {items:?}");
+            assert_eq!(items[0].label, "Scripts");
+            assert_eq!(items[0].children.len(), 1);
+            let leaf = &items[0].children[0];
+            assert_eq!(leaf.label, "record.sh");
+            assert_eq!(leaf.script.as_deref(), Some(script.as_path()));
+            leaf.index
+        };
 
-        menu.activate(leaf.index).expect("the script starts");
+        // The menu closes before its callback activates the item, so a closed menu still runs
+        // the item its loaded answer holds.
+        menu.close();
+        menu.activate(index).expect("the script starts");
         let marker = scripts.join("marker");
         let started = Instant::now();
         while !marker.exists() {

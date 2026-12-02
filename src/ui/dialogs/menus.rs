@@ -208,12 +208,12 @@ fn nautilus_item(item: &crate::nautilus::Item, empty: bool) -> MenuItem {
     if item.children.is_empty() {
         let index = item.index;
         entry = entry.on_select(move |s: &mut App| {
+            s.activate_nautilus(index);
             if empty {
                 s.close_empty_menu();
             } else {
                 s.close_menu();
             }
-            s.activate_nautilus(index);
         });
     } else {
         let children: Vec<MenuEntry> = item
