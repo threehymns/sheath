@@ -470,6 +470,7 @@ fn the_behavior_switches_save_their_settings() {
     click(&mut rt, "setting-folders-first");
     assert!(!rt.state.config.folders_first);
     assert!(rt.state.config.confirm_trash, "trashing asks first");
+    scroll_settings_into_view(&mut rt, "setting-confirm-trash");
     click(&mut rt, "setting-confirm-trash");
     assert!(!rt.state.config.confirm_trash);
 
