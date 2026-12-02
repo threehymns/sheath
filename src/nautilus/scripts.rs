@@ -527,6 +527,72 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_folder_menu_script_gets_no_selection_and_the_view_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let scripts = root.path().join("scripts");
+        let view = root.path().join("view");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::create_dir_all(&view).unwrap();
+        let script = scripts.join("here.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+{
+  printf 'cwd=%s\n' "$PWD"
+  printf 'paths=%s\n' "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"
+  printf 'current=%s\n' "$NAUTILUS_SCRIPT_CURRENT_URI"
+  for arg in "$@"; do printf 'arg=%s\n' "$arg"; done
+} > "${0%/*}/marker"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut menu = super::super::Menu::at(Vec::new());
+        menu.scripts = Some(scripts.clone());
+        menu.open_folder(&view);
+        for _ in 0..2_000 {
+            if let Some(result) = menu.land() {
+                result.expect("the Scripts are listed");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let index = {
+            let items = menu.items();
+            assert_eq!(items.len(), 1, "one Scripts submenu: {items:?}");
+            assert_eq!(items[0].label, "Scripts");
+            assert_eq!(items[0].children.len(), 1);
+            assert_eq!(items[0].children[0].label, "here.sh");
+            items[0].children[0].index
+        };
+
+        menu.close();
+        menu.activate(index).expect("the script starts");
+        let marker = scripts.join("marker");
+        let started = Instant::now();
+        while !marker.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the script did not run"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = std::fs::read_to_string(&marker).unwrap();
+        assert!(
+            text.contains(&format!("cwd={}\n", view.display())),
+            "{text}"
+        );
+        assert!(text.contains("paths=\n"), "no selection: {text}");
+        assert!(text.contains(&format!("current={}", uri(&view))), "{text}");
+        assert!(!text.contains("arg="), "no argv: {text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_menu_lists_scripts_in_a_submenu_and_activation_runs_one() {
         use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
@@ -581,8 +647,8 @@ mod tests {
             leaf.index
         };
 
-        // The menu closes before its callback activates the item, so a closed menu still runs
-        // the item its loaded answer holds.
+        // A callback may close the menu before it activates the item, so a closed menu still
+        // runs the item its loaded answer holds.
         menu.close();
         menu.activate(index).expect("the script starts");
         let marker = tools.join("marker");

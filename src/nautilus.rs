@@ -288,9 +288,9 @@ impl Menu {
     }
 
     /// Runs one of the items — a Script directly, or an extension's callback — on the files the
-    /// menu was opened for. The menu closes before its callback runs, so `shown` may already be
-    /// `None`; the loaded items and ask still identify what the index belongs to. While another
-    /// menu is shown and still loading, do nothing.
+    /// menu was opened for. A callback that has already closed its menu still runs the loaded
+    /// item; the loaded items and ask identify what the index belongs to. While another menu is
+    /// shown and still loading, do nothing.
     pub fn activate(&self, index: usize) -> Result<(), String> {
         if self.shown.is_some() && self.shown != self.loaded {
             return Ok(());
