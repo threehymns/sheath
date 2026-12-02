@@ -208,6 +208,7 @@ fn nautilus_item(item: &crate::nautilus::Item, empty: bool) -> MenuItem {
     if item.children.is_empty() {
         let index = item.index;
         entry = entry.on_select(move |s: &mut App| {
+            // Activate while this menu is the loaded one, then close it.
             s.activate_nautilus(index);
             if empty {
                 s.close_empty_menu();
