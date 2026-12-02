@@ -103,7 +103,11 @@ fn parse(text: &str) -> Vec<Drive> {
             external_disks
                 .get(value(row, "PKNAME"))
                 .copied()
-                .unwrap_or(false)
+                // `lsblk` only learned to print PKNAME in list mode in util-linux 2.35, so a
+                // partition on an older one has no parent row to look up. Its own row still
+                // carries the removable flag and transport it inherited from the disk, which
+                // is what the fallback reads.
+                .unwrap_or_else(|| external(value(row, "RM"), value(row, "TRAN")))
         };
         let name = value(row, "NAME");
         if !on_a_bus || name.is_empty() {
@@ -255,6 +259,24 @@ mod tests {
             "the enclosure's volume is a drive: {drives:?}"
         );
         assert_eq!(drives[0].name, "Big");
+        assert_eq!(drives[0].device, "/dev/sdb1");
+    }
+
+    #[test]
+    fn a_partition_on_an_older_lsblk_is_found_without_a_parent_name() {
+        // util-linux before 2.35 prints no PKNAME in list mode, so there is no parent row to
+        // look up. The partition's own row still carries the removable flag and transport it
+        // inherited from the disk, which is what the fallback reads; a fixed disk's partition
+        // stays out.
+        let text = concat!(
+            "NAME=\"sda\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"\" RM=\"0\" TRAN=\"sata\" TYPE=\"disk\" FSTYPE=\"\"\n",
+            "NAME=\"sda1\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"/boot/efi\" RM=\"0\" TRAN=\"\" TYPE=\"part\" FSTYPE=\"vfat\"\n",
+            "NAME=\"sdb\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"\" RM=\"1\" TRAN=\"usb\" TYPE=\"disk\" FSTYPE=\"\"\n",
+            "NAME=\"sdb1\" PKNAME=\"\" LABEL=\"Backup\" UUID=\"1A2B-3C4D\" MOUNTPOINT=\"/run/media/me/Backup\" RM=\"1\" TRAN=\"\" TYPE=\"part\" FSTYPE=\"exfat\"\n",
+        );
+        let drives = parse(text);
+        assert_eq!(drives.len(), 1, "only the removable partition: {drives:?}");
+        assert_eq!(drives[0].name, "Backup");
         assert_eq!(drives[0].device, "/dev/sdb1");
     }
 
