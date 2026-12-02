@@ -349,7 +349,8 @@ fn preview_section(s: &App, k: &'static Kit) -> El {
                 panel = panel.child(note(k, "Decoding the picture…"));
             }
         }
-        Some(Preview::Folder(count)) => {
+        Some(Preview::Folder(None)) => panel = panel.child(note(k, "Counting…")),
+        Some(Preview::Folder(Some(count))) => {
             let label = if *count == 1 {
                 "1 item".to_owned()
             } else {

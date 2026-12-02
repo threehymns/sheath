@@ -115,7 +115,7 @@ fn a_tar_gz_lists_its_folders_and_previews_a_file() {
     };
     assert!(body.contains("# Guide"));
     app.select_id("f:more");
-    assert!(matches!(app.preview, Some(Preview::Folder(1))));
+    assert!(matches!(app.preview, Some(Preview::Folder(Some(1)))));
 }
 
 #[test]

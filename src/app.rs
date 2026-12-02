@@ -2,6 +2,7 @@
 mod archive;
 mod browse;
 mod commands;
+mod count;
 mod drag;
 mod drives;
 mod drop;
@@ -114,6 +115,9 @@ pub struct App {
     // on a worker, so the frame that asks for it never waits.
     pub folder_size: Option<(u64, usize)>,
     sizer: size::Sizer,
+    // How many entries the selected folder holds. One folder's walk, on a worker: counting a
+    // folder reads it, which a sleeping drive does not answer on the frame.
+    counter: count::Counter,
     // The recursive search below the folder on screen, and the index behind it.
     finder: find::Finder,
     pub search_truncated: bool,
@@ -280,6 +284,7 @@ impl App {
             system_icons: SystemIcons::default(),
             folder_size: None,
             sizer: size::Sizer::default(),
+            counter: count::Counter::default(),
             finder: find::Finder::default(),
             search_truncated: false,
             parked: None,
@@ -547,6 +552,7 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.wake = Some(wake.clone());
     crate::vfs::set_waker(wake.clone());
     s.sizer.set_waker(wake.clone());
+    s.counter.set_waker(wake.clone());
     s.previews.set_waker(wake.clone());
     let cache = std::sync::Arc::new(rune::ImageCache::new(wake.clone()));
     s.previews.attach(cache.clone());

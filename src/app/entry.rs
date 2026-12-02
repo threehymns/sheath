@@ -139,7 +139,9 @@ impl Entry {
 pub enum Preview {
     Text(String),
     Image,
-    Folder(usize),
+    /// A folder, with its number of entries once it has been counted. A folder on disk is
+    /// counted on a worker, so the pane reads "Counting…" until the count lands.
+    Folder(Option<usize>),
     TooLarge,
     Binary,
 }
@@ -183,12 +185,7 @@ pub(super) fn compare_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Orde
     }
 }
 
-pub(super) fn read_preview(path: &Path, is_dir: bool) -> Option<Preview> {
-    if is_dir {
-        return fs::read_dir(path)
-            .ok()
-            .map(|read| Preview::Folder(read.count()));
-    }
+pub(super) fn read_preview(path: &Path) -> Option<Preview> {
     // A picture is drawn, not read: its bytes never pass through the text preview.
     if is_image(path) {
         return Some(Preview::Image);

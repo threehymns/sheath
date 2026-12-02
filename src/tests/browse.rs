@@ -119,7 +119,12 @@ fn selecting_a_text_file_fills_the_preview() {
     assert!(body.contains("Hello preview."));
 
     app.select_id("f:alpha");
-    assert!(matches!(app.preview, Some(Preview::Folder(0))));
+    assert!(
+        matches!(app.preview, Some(Preview::Folder(None))),
+        "the count is read on a worker, not on the frame that selected the folder"
+    );
+    app.settle_count();
+    assert!(matches!(app.preview, Some(Preview::Folder(Some(0)))));
 }
 
 #[test]
