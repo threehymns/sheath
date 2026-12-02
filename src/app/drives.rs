@@ -4,11 +4,15 @@ use crate::drives::{DriveAction, Finished};
 impl App {
     /// Opens a drive, mounting it first when it is not mounted yet. An unmounted drive starts
     /// its mount on a worker; the finished command opens the folder from `finish_drive`.
+    ///
+    /// The folder is opened with `navigate` rather than `open_place`, which asks the disk whether
+    /// the path is a folder: a drive that has gone to sleep can sit for seconds over that answer,
+    /// and the window must not wait for it.
     pub fn open_drive(&mut self, id: &str) {
         match self.drives.mount(id) {
             Ok(Some(path)) => {
                 self.error = None;
-                self.open_place(path);
+                self.navigate(path);
             }
             Ok(None) => {}
             Err(error) => self.error = Some(error),
@@ -40,7 +44,7 @@ impl App {
         };
         self.error = None;
         match finished.action {
-            DriveAction::Mount => self.open_place(path),
+            DriveAction::Mount => self.navigate(path),
             DriveAction::Unmount => self.leave_drive(&path),
         }
     }
