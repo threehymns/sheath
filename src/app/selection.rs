@@ -2,7 +2,7 @@ use crate::app::App;
 use rune::time::Instant;
 use rune::{Mods, PointerPress, Tx};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::entry::read_preview;
@@ -77,25 +77,14 @@ impl App {
         self.selected = Some(id.to_owned());
         self.sizer.cancel();
         self.folder_size = None;
+        self.counter.cancel();
         let found = self
             .entries
             .iter()
             .find(|e| e.id == id)
             .map(|e| (e.path.clone(), e.modified, e.is_dir));
         self.preview = match &found {
-            Some((path, _, is_dir)) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    match self.archive_inner(path) {
-                        Some(inner) => self.archived_preview(&inner, *is_dir),
-                        None => read_preview(path, *is_dir),
-                    }
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    read_preview(path, *is_dir)
-                }
-            }
+            Some((path, _, is_dir)) => self.row_preview(id, path, *is_dir),
             None => None,
         };
         self.preview_error = None;
@@ -125,6 +114,45 @@ impl App {
                 None
             }
         };
+    }
+
+    /// The preview a row starts with. Counting a folder means reading it, and a drive that has
+    /// gone to sleep answers that in seconds, so the count is asked for on a worker and lands in
+    /// `land_count`; the pane says "Counting…" until then. An archive's folders are already in
+    /// memory, so they are counted here.
+    fn row_preview(&mut self, id: &str, path: &Path, is_dir: bool) -> Option<Preview> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(inner) = self.archive_inner(path) {
+            return self.archived_preview(&inner, is_dir);
+        }
+        if !is_dir {
+            return read_preview(path);
+        }
+        self.counter.request(id, path.to_path_buf());
+        Some(Preview::Folder(None))
+    }
+
+    /// Takes the selected folder's count when it lands, dropping an answer for a row the window
+    /// has already left.
+    pub(super) fn land_count(&mut self) -> bool {
+        let Some(counted) = self.counter.take() else {
+            return false;
+        };
+        if self.selected.as_deref() != Some(counted.id.as_str()) {
+            return false;
+        }
+        self.preview = counted.items.map(|items| Preview::Folder(Some(items)));
+        true
+    }
+
+    /// Waits for the count, for the tests that read the preview in the same frame they select a
+    /// row. A window lands the count in `poll`.
+    #[cfg(test)]
+    pub(crate) fn settle_count(&mut self) {
+        while self.counter.is_pending() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.land_count();
     }
 
     /// A finished preview, if it is still the picture on screen. It arrives decoded and mipped,
