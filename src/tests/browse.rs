@@ -143,11 +143,12 @@ fn a_reload_reads_the_folder_off_the_main_thread() {
     fs::write(dir.path().join("late.txt"), "late").unwrap();
 
     app.reload();
+    // The pool can answer before the next line runs, so what says the read was off the main
+    // thread is that its rows can only land in a poll, not that the request is still pending.
     assert!(
         !names(&app).contains(&"late.txt"),
-        "reload returns before the read does"
+        "reload returns before the read's rows land"
     );
-    assert!(app.is_scanning(), "the read is still in flight");
 
     app.settle_scan();
     assert!(names(&app).contains(&"late.txt"), "the read lands its rows");
@@ -164,7 +165,6 @@ fn a_folder_switch_reads_off_the_main_thread() {
     fs::write(sub.join("one.txt"), "1").unwrap();
 
     app.navigate(sub);
-    assert!(app.is_scanning(), "the read is still in flight");
     assert!(
         names(&app).is_empty(),
         "the frame that opened it read nothing"
