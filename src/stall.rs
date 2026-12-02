@@ -7,9 +7,10 @@
 //! the queued input, the press and key handlers and the view — so a handler that waited on a
 //! sleeping disk is timed, not just the list read.
 
+use chrono::{DateTime, Local, Utc};
 use std::cell::Cell;
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// A frame's own work this long or longer is written down. A 60 Hz frame takes 16 ms: this is
 /// high enough that sorting a big folder does not fill the log, and low enough that anything a
@@ -49,7 +50,7 @@ impl Stalls {
         }
         write(&format!(
             "{} no frame finished for {:.1} s while showing {}",
-            stamp(SystemTime::now()),
+            stamp(crate::clock::now()),
             spent.as_secs_f64(),
             folder.display()
         ));
@@ -94,51 +95,25 @@ fn take_log() -> Vec<String> {
 }
 
 /// The moment a stall is written down, in UTC: `2026-11-20 01:09:03Z`.
-fn stamp(at: SystemTime) -> String {
-    let seconds = at
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let (days, time) = (seconds / 86_400, seconds % 86_400);
-    // Days to a civil date, as Howard Hinnant's `civil_from_days` does it. A log line needs the
-    // day and the clock, not a calendar crate.
-    let shifted = days as i64 + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z",
-        time / 3_600,
-        time % 3_600 / 60,
-        time % 60
-    )
+fn stamp(at: DateTime<Local>) -> String {
+    at.with_timezone(&Utc)
+        .format("%Y-%m-%d %H:%M:%SZ")
+        .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     #[test]
     fn a_stamp_names_the_day_and_the_clock_in_utc() {
-        assert_eq!(stamp(UNIX_EPOCH), "1970-01-01 00:00:00Z");
-        assert_eq!(
-            stamp(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
-            "2023-11-14 22:13:20Z"
-        );
-        // A leap day, so the month and day maths is exercised past a February.
-        assert_eq!(
-            stamp(UNIX_EPOCH + Duration::from_secs(1_709_164_800)),
-            "2024-02-29 00:00:00Z"
-        );
+        let at = Utc
+            .timestamp_opt(1_700_000_000, 0)
+            .single()
+            .expect("a real moment")
+            .with_timezone(&Local);
+        assert_eq!(stamp(at), "2023-11-14 22:13:20Z");
     }
 
     #[test]
