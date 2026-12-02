@@ -4,13 +4,21 @@
 //! That keeps the boot disk, internal SATA disks and the loop devices out of the sidebar while
 //! showing USB sticks, card readers and external enclosures, mounted or not.
 
-use super::Drive;
+use super::{Drive, detail};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
 pub(super) fn probe() -> Result<Vec<Drive>, String> {
     let output = Command::new("lsblk")
-        .args(["-P", "-o", "NAME,LABEL,UUID,MOUNTPOINT,RM,TRAN,TYPE,FSTYPE"])
+        // `PKNAME` names the disk a partition sits on. `TRAN` and `RM` are printed on the disk's
+        // own row, not on its partitions', so the tree is what says whether a partition leaves
+        // the machine.
+        .args([
+            "-P",
+            "-o",
+            "NAME,PKNAME,LABEL,UUID,MOUNTPOINT,RM,TRAN,TYPE,FSTYPE",
+        ])
         .output()
         .map_err(|err| format!("Could not list drives: {err}"))?;
     if !output.status.success() {
@@ -57,21 +65,6 @@ pub(super) fn unmount(drive: &Drive) -> Result<(), String> {
     Ok(())
 }
 
-fn detail(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let text = if stderr.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
-    };
-    if text.is_empty() {
-        "the command reported an error".to_owned()
-    } else {
-        text.to_owned()
-    }
-}
-
 /// `udisksctl mount` ends with `Mounted /dev/sdb1 at /run/media/me/Backup.`; a locale that
 /// translates it leaves the refresh in `Drives` to find the folder instead.
 fn mount_point(text: &str, device: &str) -> Option<PathBuf> {
@@ -86,33 +79,42 @@ fn mount_point(text: &str, device: &str) -> Option<PathBuf> {
 }
 
 fn parse(text: &str) -> Vec<Drive> {
+    let rows: Vec<Vec<(&str, String)>> = text.lines().map(fields).collect();
+    // The disk, not each partition, is where the bus and the removable flag are printed. An
+    // external enclosure often reports RM=0, so the disk's transport is what earns it a row.
+    let mut external_disks = HashMap::new();
+    for row in &rows {
+        if value(row, "TYPE") == "disk" {
+            external_disks.insert(
+                value(row, "NAME"),
+                external(value(row, "RM"), value(row, "TRAN")),
+            );
+        }
+    }
     let mut drives: Vec<Drive> = Vec::new();
-    for line in text.lines() {
-        let fields = fields(line);
-        let get = |key: &str| {
-            fields
-                .iter()
-                .find(|(name, _)| *name == key)
-                .map(|(_, value)| value.as_str())
-                .unwrap_or("")
+    for row in &rows {
+        let kind = value(row, "TYPE");
+        if !matches!(kind, "part" | "disk") || value(row, "FSTYPE").is_empty() {
+            continue;
+        }
+        let on_a_bus = if kind == "disk" {
+            external(value(row, "RM"), value(row, "TRAN"))
+        } else {
+            external_disks
+                .get(value(row, "PKNAME"))
+                .copied()
+                .unwrap_or(false)
         };
-        let kind = get("TYPE");
-        if !matches!(kind, "part" | "disk") || get("FSTYPE").is_empty() {
+        let name = value(row, "NAME");
+        if !on_a_bus || name.is_empty() {
             continue;
         }
-        // An internal SATA disk can report itself hot-pluggable; its transport is what tells it
-        // apart from a drive in an external enclosure.
-        let external = get("RM") == "1" || get("TRAN") == "usb";
-        let name = get("NAME");
-        if !external || name.is_empty() {
-            continue;
-        }
-        let mountpoint = get("MOUNTPOINT");
+        let mountpoint = value(row, "MOUNTPOINT");
         // A hot-pluggable root disk is still the machine's own disk, not a place to eject.
         if mountpoint == "/" {
             continue;
         }
-        let uuid = get("UUID");
+        let uuid = value(row, "UUID");
         let id = if uuid.is_empty() {
             format!("volume:{name}")
         } else {
@@ -121,7 +123,7 @@ fn parse(text: &str) -> Vec<Drive> {
         if drives.iter().any(|drive| drive.id == id) {
             continue;
         }
-        let label = get("LABEL");
+        let label = value(row, "LABEL");
         drives.push(Drive {
             id,
             name: if label.is_empty() {
@@ -134,6 +136,19 @@ fn parse(text: &str) -> Vec<Drive> {
         });
     }
     drives
+}
+
+/// Whether a disk on this row leaves the machine: the kernel marks it removable, or it arrived
+/// over USB rather than through a port inside the case.
+fn external(removable: &str, transport: &str) -> bool {
+    removable == "1" || transport == "usb"
+}
+
+fn value<'a>(row: &'a [(&str, String)], key: &str) -> &'a str {
+    row.iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("")
 }
 
 /// The `KEY="value"` pairs `lsblk -P` writes on one line.
@@ -203,10 +218,13 @@ mod tests {
     #[test]
     fn an_unmounted_stick_is_listed_beside_a_mounted_one() {
         let text = concat!(
-            "NAME=\"loop0\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"/snap/core\" RM=\"0\" TRAN=\"\" TYPE=\"loop\" FSTYPE=\"squashfs\"\n",
-            "NAME=\"sda\" LABEL=\"\" UUID=\"root\" MOUNTPOINT=\"/\" RM=\"0\" TRAN=\"sata\" TYPE=\"disk\" FSTYPE=\"ext4\"\n",
-            "NAME=\"sdb1\" LABEL=\"Backup\" UUID=\"1A2B-3C4D\" MOUNTPOINT=\"/run/media/me/Backup\" RM=\"1\" TRAN=\"usb\" TYPE=\"part\" FSTYPE=\"exfat\"\n",
-            "NAME=\"sdc1\" LABEL=\"Stick\" UUID=\"\" MOUNTPOINT=\"\" RM=\"0\" TRAN=\"usb\" TYPE=\"part\" FSTYPE=\"vfat\"\n",
+            "NAME=\"loop0\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"/snap/core\" RM=\"0\" TRAN=\"\" TYPE=\"loop\" FSTYPE=\"squashfs\"\n",
+            "NAME=\"sda\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"\" RM=\"0\" TRAN=\"sata\" TYPE=\"disk\" FSTYPE=\"\"\n",
+            "NAME=\"sda1\" PKNAME=\"sda\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"/boot/efi\" RM=\"0\" TRAN=\"\" TYPE=\"part\" FSTYPE=\"vfat\"\n",
+            "NAME=\"sdb\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"\" RM=\"1\" TRAN=\"usb\" TYPE=\"disk\" FSTYPE=\"\"\n",
+            "NAME=\"sdb1\" PKNAME=\"sdb\" LABEL=\"Backup\" UUID=\"1A2B-3C4D\" MOUNTPOINT=\"/run/media/me/Backup\" RM=\"1\" TRAN=\"\" TYPE=\"part\" FSTYPE=\"exfat\"\n",
+            "NAME=\"sdc\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"\" RM=\"1\" TRAN=\"usb\" TYPE=\"disk\" FSTYPE=\"\"\n",
+            "NAME=\"sdc1\" PKNAME=\"sdc\" LABEL=\"Stick\" UUID=\"\" MOUNTPOINT=\"\" RM=\"1\" TRAN=\"\" TYPE=\"part\" FSTYPE=\"vfat\"\n",
         );
         let drives = parse(text);
         assert_eq!(drives.len(), 2, "only the two removable drives: {drives:?}");
@@ -223,8 +241,39 @@ mod tests {
     }
 
     #[test]
+    fn an_enclosure_that_reports_itself_fixed_is_found_by_its_disk() {
+        // Many external USB disks report RM=0, and `lsblk` writes the bus on the disk's row
+        // only: the partition's own line cannot say the drive leaves the machine.
+        let text = concat!(
+            "NAME=\"sdb\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"\" RM=\"0\" TRAN=\"usb\" TYPE=\"disk\" FSTYPE=\"\"\n",
+            "NAME=\"sdb1\" PKNAME=\"sdb\" LABEL=\"Big\" UUID=\"ABCD-1234\" MOUNTPOINT=\"/run/media/me/Big\" RM=\"0\" TRAN=\"\" TYPE=\"part\" FSTYPE=\"ext4\"\n",
+        );
+        let drives = parse(text);
+        assert_eq!(
+            drives.len(),
+            1,
+            "the enclosure's volume is a drive: {drives:?}"
+        );
+        assert_eq!(drives[0].name, "Big");
+        assert_eq!(drives[0].device, "/dev/sdb1");
+    }
+
+    #[test]
+    fn a_stick_formatted_without_a_partition_table_is_listed() {
+        // A filesystem written straight to the disk has no partition row to carry its name.
+        let text = "NAME=\"sdb\" PKNAME=\"\" LABEL=\"Stick\" UUID=\"\" MOUNTPOINT=\"/run/media/me/Stick\" RM=\"0\" TRAN=\"usb\" TYPE=\"disk\" FSTYPE=\"vfat\"\n";
+        let drives = parse(text);
+        assert_eq!(drives.len(), 1, "{drives:?}");
+        assert_eq!(drives[0].device, "/dev/sdb");
+        assert_eq!(drives[0].name, "Stick");
+    }
+
+    #[test]
     fn a_mount_point_with_a_space_keeps_it() {
-        let text = "NAME=\"sdb1\" LABEL=\"My\\x20Disk\" UUID=\"\" MOUNTPOINT=\"/run/media/me/My\\x20Disk\" RM=\"1\" TRAN=\"usb\" TYPE=\"part\" FSTYPE=\"exfat\"\n";
+        let text = concat!(
+            "NAME=\"sdb\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"\" RM=\"1\" TRAN=\"usb\" TYPE=\"disk\" FSTYPE=\"\"\n",
+            "NAME=\"sdb1\" PKNAME=\"sdb\" LABEL=\"My\\x20Disk\" UUID=\"\" MOUNTPOINT=\"/run/media/me/My\\x20Disk\" RM=\"1\" TRAN=\"\" TYPE=\"part\" FSTYPE=\"exfat\"\n",
+        );
         let drives = parse(text);
         assert_eq!(drives[0].name, "My Disk");
         assert_eq!(
@@ -258,8 +307,10 @@ mod tests {
     #[test]
     fn an_escaped_character_that_takes_two_bytes_comes_back_whole() {
         let text = concat!(
-            "NAME=\"sdb1\" LABEL=\"Caf\\xC3\\xA9\" UUID=\"\" ",
-            "MOUNTPOINT=\"/run/media/me/Caf\\xC3\\xA9\" RM=\"1\" TRAN=\"usb\" ",
+            "NAME=\"sdb\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"\" RM=\"1\" TRAN=\"usb\" ",
+            "TYPE=\"disk\" FSTYPE=\"\"\n",
+            "NAME=\"sdb1\" PKNAME=\"sdb\" LABEL=\"Caf\\xC3\\xA9\" UUID=\"\" ",
+            "MOUNTPOINT=\"/run/media/me/Caf\\xC3\\xA9\" RM=\"1\" TRAN=\"\" ",
             "TYPE=\"part\" FSTYPE=\"exfat\"\n",
         );
         let drives = parse(text);

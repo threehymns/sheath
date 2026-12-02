@@ -4,14 +4,15 @@
 //! mounted volumes themselves; unmounting is the shell's Eject verb. The verb returns before the
 //! device is gone, so the worker waits for `Get-Volume` to stop reporting the letter.
 
-use super::Drive;
+use super::{Drive, detail};
 use std::path::PathBuf;
 use std::process::Command;
 
 /// The disks on a connection that leaves the machine, then the volumes Windows gave them. A
 /// volume's own `DriveType` says `Fixed` for an external enclosure's disk, so the bus is what
-/// tells it from the internal one; a USB stick and a card reader land in the same query.
-const PROBE: &str = "Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem -and $_.BusType -in 'USB','SD','MMC','IEEE1394','iSCSI','FibreChannel' } | Get-Partition | Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { '{0}|{1}|{2}' -f $_.DriveLetter, $_.FileSystemLabel, $_.UniqueId }";
+/// tells it from the internal one; a USB stick and a card reader land in the same query. iSCSI
+/// and Fibre Channel are left out: they are another machine's disks, not drives to eject.
+const PROBE: &str = "Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem -and $_.BusType -in 'USB','SD','MMC','IEEE1394' } | Get-Partition | Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { '{0}|{1}|{2}' -f $_.DriveLetter, $_.FileSystemLabel, $_.UniqueId }";
 
 /// How long an Eject may take to remove the volume before the worker reports a failure.
 const EJECT_TIMEOUT_SECONDS: u64 = 30;
@@ -64,18 +65,7 @@ fn powershell(script: &str) -> Result<String, String> {
         .output()
         .map_err(|err| err.to_string())?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let text = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        return Err(if text.is_empty() {
-            "the command reported an error".to_owned()
-        } else {
-            text.to_owned()
-        });
+        return Err(detail(&output));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -113,4 +103,29 @@ fn parse(text: &str) -> Vec<Drive> {
         });
     }
     drives
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_line_becomes_a_drive() {
+        // What the probe prints: the letter, the label, then the volume's unique id, which
+        // ends in a backslash of its own.
+        let text = concat!(
+            "E|Backup|\\\\?\\Volume{1111-2222}\\\n",
+            "F||\\\\?\\Volume{3333-4444}\\\n",
+        );
+        let drives = parse(text);
+        assert_eq!(drives.len(), 2, "{drives:?}");
+        assert_eq!(drives[0].name, "Backup");
+        assert_eq!(drives[0].device, "E:");
+        assert_eq!(drives[0].path(), Some(std::path::Path::new("E:\\")));
+        assert_eq!(drives[0].id, "volume:\\\\?\\Volume{1111-2222}\\");
+        assert_eq!(
+            drives[1].name, "F: Drive",
+            "an unlabelled volume is named by its letter"
+        );
+    }
 }
