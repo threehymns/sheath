@@ -11,7 +11,9 @@ The settings, rules and keybinds are KDL files in one config folder:
 
 The folder also holds `sheath.log`. A frame that takes longer than a quarter of a second — the
 window stopped responding — appends a line with the time and the folder on screen, and prints
-the same line to stderr. It is what to include when a freeze needs looking at.
+the same line to stderr. A frame still stuck five seconds in writes its line while it is stuck,
+so a window that has to be force-quit still leaves one behind. It is what to include when a
+freeze needs looking at.
 
 `config.kdl` holds the browser settings, all of which the settings panel can also change:
 

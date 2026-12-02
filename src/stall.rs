@@ -6,16 +6,27 @@
 //! log. Everything a frame does on the main thread runs between those two marks — the poll hook,
 //! the queued input, the press and key handlers and the view — so a handler that waited on a
 //! sleeping disk is timed, not just the list read.
+//!
+//! A frame that never comes back would only be logged after it did, which is no use if the window
+//! has to be killed. A watchdog thread reads the same mark and writes the line while the frame is
+//! still stuck, naming what the window was showing.
 
 use chrono::{DateTime, Local, Utc};
 use std::cell::Cell;
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A frame's own work this long or longer is written down. A 60 Hz frame takes 16 ms: this is
 /// high enough that sorting a big folder does not fill the log, and low enough that anything a
 /// person would call a freeze is caught.
 pub const LONG: Duration = Duration::from_millis(250);
+
+/// A frame still running this long after it began is written down while it is stuck. Long enough
+/// that a slow folder sort is not called a hang.
+#[cfg(not(target_arch = "wasm32"))]
+const STILL: Duration = Duration::from_secs(5);
 
 /// The log, in the config folder beside the KDL files, so a person who sees a freeze can hand
 /// it over without having started the app from a terminal.
@@ -26,13 +37,51 @@ const LOG: &str = "sheath.log";
 pub struct Stalls {
     /// When the frame that is building began, marked by the poll hook and cleared by the view.
     started: Cell<Option<Instant>>,
+    /// The frame in progress, read by the watchdog that reports one that never ends.
+    #[cfg(not(target_arch = "wasm32"))]
+    beat: std::sync::OnceLock<Arc<Mutex<Beat>>>,
+}
+
+/// What the watchdog needs to name a stuck frame, and when it last said so.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Beat {
+    at: Option<Instant>,
+    folder: String,
+    told: Option<Instant>,
 }
 
 impl Stalls {
     /// Marks the start of a frame. The poll hook runs before the frame's input, its handlers and
     /// its view, so everything one frame does on the main thread is timed from here.
-    pub fn begin(&self) {
-        self.started.set(Some(Instant::now()));
+    pub fn begin(&self, folder: &Path) {
+        let at = Instant::now();
+        self.started.set(Some(at));
+        #[cfg(target_arch = "wasm32")]
+        let _ = folder;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let beat = self.beat.get_or_init(|| {
+                let beat = Arc::new(Mutex::new(Beat::default()));
+                // A test drives `overdue` itself; a window needs a thread to notice a hang
+                // while its only other thread is stuck.
+                #[cfg(not(test))]
+                {
+                    let watched = beat.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("sheath-stall".to_owned())
+                        .spawn(move || watch(watched));
+                }
+                beat
+            });
+            let mut beat = lock(beat);
+            beat.at = Some(at);
+            beat.told = None;
+            // The line reuses the string, so marking a frame does not allocate one per frame.
+            beat.folder.clear();
+            use std::fmt::Write as _;
+            let _ = write!(beat.folder, "{}", folder.display());
+        }
     }
 
     /// Reports the frame that just built, if it took too long.
@@ -44,6 +93,10 @@ impl Stalls {
         let Some(started) = self.started.take() else {
             return;
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(beat) = self.beat.get() {
+            lock(beat).at = None;
+        }
         let spent = started.elapsed();
         if spent < LONG {
             return;
@@ -57,6 +110,51 @@ impl Stalls {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn lock(beat: &Arc<Mutex<Beat>>) -> std::sync::MutexGuard<'_, Beat> {
+    // The main thread never panics while holding this, but a lock taken after a panic should
+    // still let the log be written.
+    beat.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Watches the frame in progress and writes it down when it outlasts [`STILL`].
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+fn watch(beat: Arc<Mutex<Beat>>) {
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let line = {
+            let mut beat = lock(&beat);
+            overdue(&mut beat)
+        };
+        if let Some(line) = line {
+            write(&line);
+        }
+    }
+}
+
+/// The line for a frame that is still stuck, when it is time to say so again.
+#[cfg(not(target_arch = "wasm32"))]
+fn overdue(beat: &mut Beat) -> Option<String> {
+    let at = beat.at?;
+    let now = Instant::now();
+    let spent = now.saturating_duration_since(at);
+    // A frame that has been stuck for minutes fills the log slowly, not once every tick.
+    if spent < STILL
+        || beat
+            .told
+            .is_some_and(|told| now.saturating_duration_since(told) < STILL)
+    {
+        return None;
+    }
+    beat.told = Some(now);
+    Some(format!(
+        "{} a frame has not finished for {:.0} s while showing {}",
+        stamp(crate::clock::now()),
+        spent.as_secs_f64(),
+        beat.folder
+    ))
+}
+
 /// Appends one line to the log. A test keeps the lines in this thread so it can read them back
 /// without touching the config folder.
 fn write(line: &str) {
@@ -64,12 +162,11 @@ fn write(line: &str) {
     let _ = line;
     #[cfg(test)]
     LOG_LINES.with_borrow_mut(|lines| lines.push(line.to_owned()));
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(test)))]
     {
         // Debug builds already print Rune's own callback warnings here; a stall belongs with
         // them, and a release build started from a terminal gets the same line.
         eprintln!("sheath: {line}");
-        #[cfg(not(test))]
         if let Some(dir) = crate::config::dir() {
             use std::io::Write;
             let _ = std::fs::create_dir_all(&dir);
@@ -132,11 +229,31 @@ mod tests {
     fn a_frame_that_kept_up_writes_nothing() {
         let _ = take_log();
         let stalls = Stalls::default();
-        stalls.begin();
+        stalls.begin(Path::new("/home/reader"));
         stalls.end(Path::new("/home/reader"));
         assert!(take_log().is_empty(), "a frame inside the budget is quiet");
         // The view already took the mark, so a second report has nothing to say.
         stalls.end(Path::new("/home/reader"));
         assert!(take_log().is_empty(), "one frame is reported once");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_frame_still_stuck_is_written_down_before_it_ends() {
+        let mut beat = Beat {
+            at: Some(Instant::now() - STILL),
+            folder: "/Volumes/Backup".to_owned(),
+            told: None,
+        };
+        let line = overdue(&mut beat).expect("a frame stuck this long is reported");
+        assert!(line.contains("a frame has not finished for"), "{line}");
+        assert!(line.contains("/Volumes/Backup"), "{line}");
+        // The next line waits another interval, so a minute-long hang is not sixty lines.
+        assert!(overdue(&mut beat).is_none(), "the same hang is said once");
+        beat.at = None;
+        assert!(
+            overdue(&mut beat).is_none(),
+            "a frame that finished is not reported again"
+        );
     }
 }

@@ -509,7 +509,7 @@ impl App {
     /// Marks the start of a frame for the stall log. The poll hook runs before the frame's input,
     /// its handlers and its view, so a freeze anywhere in them is timed.
     pub fn frame_begins(&self) {
-        self.stalls.begin();
+        self.stalls.begin(&self.cwd);
     }
 
     /// Reports the frame that just built, when it took far longer than a frame should.
