@@ -1,10 +1,10 @@
 //! The user's Nautilus Scripts, offered in a Scripts submenu beside the extension items.
 //!
 //! Nautilus runs any executable file in the `nautilus/scripts` folder under the user's data
-//! directory, whatever language its shebang names. Sheath lists them on the same background
-//! request as the extension items and starts the chosen one detached, with the selection
-//! Nautilus gives a script: its paths as arguments, the view folder as the working directory,
-//! and the `NAUTILUS_SCRIPT_*` variables in the environment.
+//! directory, whatever language its shebang names. Sheath lists them, and the subfolders that
+//! become submenus, on the same background request as the extension items and starts the chosen
+//! one detached, with the selection Nautilus gives a script: its paths as arguments, the view
+//! folder as the working directory, and the `NAUTILUS_SCRIPT_*` variables in the environment.
 
 use super::Item;
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,13 +27,28 @@ fn dir_in(home: Option<&Path>, data_home: Option<&Path>) -> Option<PathBuf> {
     super::data_root(home, data_home).map(|root| root.join("nautilus").join("scripts"))
 }
 
-/// How many Scripts are installed, for the note the settings panel shows when there are none.
+/// How many executable Scripts are installed, for the note the settings panel shows when there
+/// are none. A subfolder is a submenu, not a Script.
 pub(super) fn installed() -> usize {
-    dir().map(|dir| discover(&dir).len()).unwrap_or(0)
+    dir().map(|dir| count(&discover(&dir))).unwrap_or(0)
 }
 
-/// The executables in one Scripts folder, by name. Hidden files, directories and files without
-/// an execute bit are not Scripts; a symlink to an executable file is.
+fn count(items: &[Item]) -> usize {
+    items
+        .iter()
+        .map(|item| {
+            if item.script.is_some() {
+                1
+            } else {
+                count(&item.children)
+            }
+        })
+        .sum()
+}
+
+/// The executables below one Scripts folder, by name, with subfolders as submenus. Hidden names
+/// are skipped; a file needs an execute bit. A symlink to an executable file is a Script, but a
+/// symlinked folder is skipped so a link cannot walk back into the tree.
 #[cfg(unix)]
 pub(super) fn discover(folder: &Path) -> Vec<Item> {
     use std::os::unix::fs::PermissionsExt;
@@ -41,7 +56,7 @@ pub(super) fn discover(folder: &Path) -> Vec<Item> {
     let Ok(read) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
-    let mut found: Vec<(String, PathBuf)> = read
+    let mut found: Vec<(String, PathBuf, bool)> = read
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -49,11 +64,14 @@ pub(super) fn discover(folder: &Path) -> Vec<Item> {
                 return None;
             }
             let path = entry.path();
-            let metadata = std::fs::metadata(&path).ok()?;
-            if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-                return None;
+            let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if !is_folder {
+                let metadata = std::fs::metadata(&path).ok()?;
+                if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+                    return None;
+                }
             }
-            Some((name, path))
+            Some((name, path, is_folder))
         })
         .collect();
     found.sort_by(|a, b| {
@@ -63,15 +81,31 @@ pub(super) fn discover(folder: &Path) -> Vec<Item> {
     });
     found
         .into_iter()
-        .enumerate()
-        .map(|(index, (name, path))| Item {
-            extension: path.clone(),
-            name: name.clone(),
-            label: name,
-            sensitive: true,
-            script: Some(path),
-            index,
-            children: Vec::new(),
+        .filter_map(|(name, path, is_folder)| {
+            if !is_folder {
+                return Some(Item {
+                    extension: path.clone(),
+                    name: name.clone(),
+                    label: name,
+                    sensitive: true,
+                    script: Some(path),
+                    index: 0,
+                    children: Vec::new(),
+                });
+            }
+            let children = discover(&path);
+            if children.is_empty() {
+                return None;
+            }
+            Some(Item {
+                extension: PathBuf::new(),
+                name: name.clone(),
+                label: name,
+                sensitive: true,
+                script: None,
+                index: 0,
+                children,
+            })
         })
         .collect()
 }
@@ -89,9 +123,8 @@ pub(super) fn append(items: &mut Vec<Item>, scripts: Vec<Item>) {
     }
     let index = next_index(items);
     let mut children = scripts;
-    for (offset, child) in children.iter_mut().enumerate() {
-        child.index = index + 1 + offset;
-    }
+    let mut next = index + 1;
+    number(&mut children, &mut next);
     items.push(Item {
         extension: PathBuf::new(),
         name: "scripts".to_owned(),
@@ -101,6 +134,16 @@ pub(super) fn append(items: &mut Vec<Item>, scripts: Vec<Item>) {
         index,
         children,
     });
+}
+
+/// Numbers a Scripts tree in preorder, the way the host numbers its items and the window
+/// addresses them.
+fn number(items: &mut [Item], next: &mut usize) {
+    for item in items {
+        item.index = *next;
+        *next += 1;
+        number(&mut item.children, next);
+    }
 }
 
 fn next_index(items: &[Item]) -> usize {
@@ -259,6 +302,43 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn subfolders_become_submenus() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let tools = dir.join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        let inner = tools.join("inner");
+        std::fs::write(&inner, "").unwrap();
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let notes = tools.join("notes.txt");
+        std::fs::write(&notes, "").unwrap();
+        std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::create_dir(dir.join("empty")).unwrap();
+        // A linked folder would walk back into this one, so only real subfolders count.
+        std::os::unix::fs::symlink(dir, dir.join("loop")).unwrap();
+
+        let found = discover(dir);
+        assert_eq!(
+            found
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            ["tools"]
+        );
+        assert_eq!(found[0].script, None, "a folder is a submenu");
+        assert_eq!(found[0].children.len(), 1);
+        assert_eq!(found[0].children[0].label, "inner");
+        assert_eq!(
+            found[0].children[0].script.as_deref(),
+            Some(inner.as_path())
+        );
+        assert_eq!(count(&found), 1, "a subfolder is not a Script");
+    }
+
     #[test]
     fn scripts_follow_the_extension_items_in_the_preorder() {
         let extension = Item {
@@ -285,6 +365,37 @@ mod tests {
         assert_eq!(items[1].label, "Scripts");
         assert_eq!(items[1].index, 1);
         assert_eq!(items[1].children[0].index, 2);
+    }
+
+    #[test]
+    fn nested_scripts_are_numbered_in_preorder() {
+        let leaf = |name: &str| {
+            let path = PathBuf::from(format!("/scripts/{name}"));
+            Item {
+                extension: path.clone(),
+                name: name.to_owned(),
+                label: name.to_owned(),
+                sensitive: true,
+                script: Some(path),
+                index: 0,
+                children: Vec::new(),
+            }
+        };
+        let folder = Item {
+            extension: PathBuf::new(),
+            name: "tools".to_owned(),
+            label: "tools".to_owned(),
+            sensitive: true,
+            script: None,
+            index: 0,
+            children: vec![leaf("inner"), leaf("other")],
+        };
+        let mut items = Vec::new();
+        append(&mut items, vec![folder]);
+        assert_eq!(items[0].index, 0, "Scripts comes first");
+        assert_eq!(items[0].children[0].index, 1, "then its folder");
+        assert_eq!(items[0].children[0].children[0].index, 2);
+        assert_eq!(items[0].children[0].children[1].index, 3);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -47,14 +47,16 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 /// One item in the Nautilus menu: an extension's, or one of the user's Scripts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
-    /// The extension file behind an extension item, or the Script's own path.
+    /// The extension file behind an extension item, the Script's own path, or empty for a
+    /// Script subfolder.
     pub extension: PathBuf,
     /// The name the extension gave the item; a Script's name is its file name.
     pub name: String,
     pub label: String,
     /// Whether the extension left the item enabled. A disabled item is shown but cannot run.
     pub sensitive: bool,
-    /// The Script this item runs, when it is one; extension items leave it empty.
+    /// The Script this item runs, when it is one; extension items and Script subfolders leave
+    /// it empty.
     pub script: Option<PathBuf>,
     /// The item's place in the menu's preorder, which is what `activate` is given.
     pub index: usize,
