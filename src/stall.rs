@@ -9,7 +9,9 @@
 //!
 //! A frame that never comes back would only be logged after it did, which is no use if the window
 //! has to be killed. A watchdog thread reads the same mark and writes the line while the frame is
-//! still stuck, naming what the window was showing.
+//! still stuck, naming what the window was showing. A hidden window polls without painting, but
+//! its drive refresh keeps resetting the mark every few seconds, so only a stuck UI thread leaves
+//! it old enough to report.
 
 use chrono::{DateTime, Local, Utc};
 use std::cell::Cell;
@@ -23,10 +25,13 @@ use std::time::{Duration, Instant};
 /// person would call a freeze is caught.
 pub const LONG: Duration = Duration::from_millis(250);
 
-/// A frame still running this long after it began is written down while it is stuck. Long enough
-/// that a slow folder sort is not called a hang.
+/// A frame still running this long after it began is written down while it is stuck.
+///
+/// A window that is hidden or covered keeps polling without painting, and its own drive refresh
+/// wakes it every five seconds, so a frame mark left open by one of those polls is replaced long
+/// before this. A mark this old means no poll came back either: the UI thread is stuck.
 #[cfg(not(target_arch = "wasm32"))]
-const STILL: Duration = Duration::from_secs(5);
+const STILL: Duration = Duration::from_secs(20);
 
 /// The log, in the config folder beside the KDL files, so a person who sees a freeze can hand
 /// it over without having started the app from a terminal.
@@ -86,9 +91,8 @@ impl Stalls {
 
     /// Reports the frame that just built, if it took too long.
     ///
-    /// A frame whose poll drew nothing can leave the mark standing until the next view, so the
-    /// message says how long the app went without finishing a frame rather than claiming the
-    /// work itself blocked.
+    /// The poll hook closes a frame whose poll drew nothing, since no view will run for it; the
+    /// message says how long the frame took rather than claiming the work itself blocked.
     pub fn end(&self, folder: &Path) {
         let Some(started) = self.started.take() else {
             return;

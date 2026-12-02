@@ -10,7 +10,13 @@ use super::*;
 pub const FILES: &str = "files-table";
 
 pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
-    s.poll(t, tx)
+    let redraw = s.poll(t, tx);
+    // A poll that drew nothing skips the view, so its frame is closed here: left open it would
+    // read as a frame that never finished.
+    if !redraw {
+        s.frame_built();
+    }
+    redraw
 }
 
 impl scroll::Host for App {
