@@ -98,6 +98,13 @@ pub struct DrivesPoll {
     /// Whether the sidebar's list or one of its rows changed.
     pub changed: bool,
     pub finished: Vec<Finished>,
+    /// Whether a probe landed this frame.
+    pub probed: bool,
+    /// Why the probe failed, when it failed for a new reason. A machine that cannot list its
+    /// drives looks the same as one with none, so the app is told once rather than every probe.
+    pub error: Option<String>,
+    /// Whether a probe worked after a failure, so the app can drop its notice.
+    pub cleared: bool,
 }
 
 struct Job {
@@ -145,6 +152,9 @@ pub struct Drives {
     // `Latest`, so no frame waits for `lsblk` or `diskutil`, and a probe still queued when a
     // command starts is dropped instead of landing the old list after it.
     probe: Latest<Result<Vec<Drive>, String>>,
+    // The last probe's failure, until a probe works again. Kept so a repeated failure is
+    // reported once.
+    error: Option<String>,
     wake: Option<Waker>,
     #[cfg(test)]
     fixed: bool,
@@ -222,11 +232,21 @@ impl Drives {
 
         if let Some(result) = self.probe.take() {
             self.checked = Some(Instant::now());
-            if let Ok(found) = result
-                && found != self.drives
-            {
-                self.drives = found;
-                poll.changed = true;
+            poll.probed = true;
+            match result {
+                Ok(found) => {
+                    poll.cleared = self.error.take().is_some();
+                    if found != self.drives {
+                        self.drives = found;
+                        poll.changed = true;
+                    }
+                }
+                Err(error) => {
+                    if self.error.as_deref() != Some(error.as_str()) {
+                        poll.error = Some(error.clone());
+                        self.error = Some(error);
+                    }
+                }
             }
         }
 
@@ -429,9 +449,6 @@ impl Drives {
     /// Reads the machine's drives on the shared worker pool. The frame that asks for it never
     /// waits, and a probe still queued when the next one is due is replaced.
     fn start_probe(&mut self) {
-        if self.probe.is_pending() {
-            return;
-        }
         self.probe.request((), |()| platform::probe());
     }
 }

@@ -54,6 +54,46 @@ fn a_resting_list_asks_for_the_frame_its_next_probe_needs() {
     release_tx.send(()).expect("the test releases the probe");
 }
 
+/// Polls until a probe lands, the way a frame does.
+fn probed(drives: &mut Drives) -> DrivesPoll {
+    (0..400)
+        .find_map(|_| {
+            let polled = drives.poll();
+            if polled.probed {
+                Some(polled)
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+                None
+            }
+        })
+        .expect("the probe's answer lands in a poll")
+}
+
+#[test]
+fn a_failed_probe_is_reported_once_and_cleared_by_the_next_success() {
+    let mut drives = Drives {
+        active: true,
+        checked: Some(Instant::now()),
+        ..Drives::default()
+    };
+    drives
+        .probe
+        .request((), |()| Err("lsblk: command not found".to_owned()));
+    let poll = probed(&mut drives);
+    assert_eq!(poll.error.as_deref(), Some("lsblk: command not found"));
+
+    // The same failure again is not raised a second time: a dismissed notice stays dismissed.
+    drives
+        .probe
+        .request((), |()| Err("lsblk: command not found".to_owned()));
+    let poll = probed(&mut drives);
+    assert!(poll.error.is_none(), "the same failure is already reported");
+
+    drives.probe.request((), |()| Ok(Vec::new()));
+    let poll = probed(&mut drives);
+    assert!(poll.cleared, "a working probe clears the notice");
+}
+
 #[test]
 fn a_mount_worker_round_trip_clears_the_busy_row() {
     let path = PathBuf::from("/tmp/sheath-worker-stick");

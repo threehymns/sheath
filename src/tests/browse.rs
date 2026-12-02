@@ -113,6 +113,11 @@ fn selecting_a_text_file_fills_the_preview() {
     let mut app = app(&dir);
     app.select_id("f:notes.md");
     assert_eq!(app.selected.as_deref(), Some("f:notes.md"));
+    assert!(
+        matches!(app.preview, Some(Preview::Reading)),
+        "the file is read on a worker, not on the frame that selected it"
+    );
+    app.settle_read();
     let Some(Preview::Text(body)) = &app.preview else {
         panic!("expected a text preview")
     };
@@ -123,7 +128,7 @@ fn selecting_a_text_file_fills_the_preview() {
         matches!(app.preview, Some(Preview::Folder(None))),
         "the count is read on a worker, not on the frame that selected the folder"
     );
-    app.settle_count();
+    app.settle_read();
     assert!(matches!(app.preview, Some(Preview::Folder(Some(0)))));
 }
 

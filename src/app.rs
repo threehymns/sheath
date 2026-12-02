@@ -2,7 +2,6 @@
 mod archive;
 mod browse;
 mod commands;
-mod count;
 mod drag;
 mod drives;
 mod drop;
@@ -16,6 +15,7 @@ mod marquee;
 pub(crate) mod paths;
 mod places;
 pub(crate) mod preview;
+mod reading;
 mod rules_view;
 mod scan;
 mod scrolling;
@@ -115,9 +115,9 @@ pub struct App {
     // on a worker, so the frame that asks for it never waits.
     pub folder_size: Option<(u64, usize)>,
     sizer: size::Sizer,
-    // How many entries the selected folder holds. One folder's walk, on a worker: counting a
-    // folder reads it, which a sleeping drive does not answer on the frame.
-    counter: count::Counter,
+    // Reads the selected row: a folder's entry count or a file's text. On a worker, because a
+    // sleeping drive does not answer a read on the frame.
+    reads: reading::Reader,
     // The recursive search below the folder on screen, and the index behind it.
     finder: find::Finder,
     pub search_truncated: bool,
@@ -285,7 +285,7 @@ impl App {
             system_icons: SystemIcons::default(),
             folder_size: None,
             sizer: size::Sizer::default(),
-            counter: count::Counter::default(),
+            reads: reading::Reader::default(),
             finder: find::Finder::default(),
             search_truncated: false,
             parked: None,
@@ -420,25 +420,33 @@ impl App {
         }
     }
 
-    /// Surfaces a state file's last problem and clears it once the file is written again. A
-    /// repeated error is not raised twice, so a dismissed toast stays dismissed.
+    /// Surfaces a state file's last problem and clears it once the file is written again.
     pub(super) fn report_state(&mut self, file: &'static str, error: Option<String>) {
+        self.report(file, format!("Couldn’t use {file}"), error);
+    }
+
+    /// Says why the drive list is empty, once: a machine where the probe's command is blocked
+    /// would otherwise show an empty section forever. A repeated failure is not raised twice, so
+    /// a dismissed toast stays dismissed.
+    fn report_drives(&mut self, error: Option<String>) {
+        self.report("drives", "Couldn’t list drives".to_owned(), error);
+    }
+
+    /// Surfaces a problem under `title` and clears it once the state is written again. A
+    /// repeated error is not raised twice, so a dismissed toast stays dismissed.
+    fn report(&mut self, file: &'static str, title: String, error: Option<String>) {
         let Some(detail) = error else {
             self.notices.retain(|notice| notice.file != file);
             return;
         };
         if let Some(notice) = self.notices.iter_mut().find(|notice| notice.file == file) {
             if notice.detail != detail {
-                *notice = Notice::new(file, format!("Couldn’t use {file}"), detail.clone(), detail);
+                *notice = Notice::new(file, title, detail.clone(), detail);
             }
             return;
         }
-        self.notices.push(Notice::new(
-            file,
-            format!("Couldn’t use {file}"),
-            detail.clone(),
-            detail,
-        ));
+        self.notices
+            .push(Notice::new(file, title, detail.clone(), detail));
     }
 
     pub(super) fn save_session(&mut self, save: impl FnOnce(&mut Session)) {
@@ -554,7 +562,7 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.wake = Some(wake.clone());
     crate::vfs::set_waker(wake.clone());
     s.sizer.set_waker(wake.clone());
-    s.counter.set_waker(wake.clone());
+    s.reads.set_waker(wake.clone());
     s.previews.set_waker(wake.clone());
     let cache = std::sync::Arc::new(rune::ImageCache::new(wake.clone()));
     s.previews.attach(cache.clone());

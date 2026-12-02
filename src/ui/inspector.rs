@@ -349,6 +349,7 @@ fn preview_section(s: &App, k: &'static Kit) -> El {
                 panel = panel.child(note(k, "Decoding the picture…"));
             }
         }
+        Some(Preview::Reading) => panel = panel.child(note(k, "Reading…")),
         Some(Preview::Folder(None)) => panel = panel.child(note(k, "Counting…")),
         Some(Preview::Folder(Some(count))) => {
             let label = if *count == 1 {

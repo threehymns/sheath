@@ -139,6 +139,8 @@ impl Entry {
 pub enum Preview {
     Text(String),
     Image,
+    /// A file whose text preview is being read on a worker.
+    Reading,
     /// A folder, with its number of entries once it has been counted. A folder on disk is
     /// counted on a worker, so the pane reads "Counting…" until the count lands.
     Folder(Option<usize>),

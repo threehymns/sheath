@@ -42,6 +42,7 @@ fn the_inspector_builds_a_scrollable_preview() {
     let dir = fixture();
     let mut app = app(&dir);
     app.select_id("f:notes.md");
+    app.settle_read();
     let mut rt = runtime(app);
     rt.frame(0.0);
     assert!(rt.find("preview-scroll").is_some());
@@ -323,6 +324,7 @@ fn a_picture_previews_as_a_picture_and_not_as_its_bytes() {
         "so is a vector drawing"
     );
     app.select_id("f:notes.md");
+    app.settle_read();
     assert!(
         matches!(app.preview, Some(crate::app::Preview::Text(_))),
         "text still previews as text"
