@@ -133,6 +133,38 @@ fn selecting_a_text_file_fills_the_preview() {
 }
 
 #[test]
+fn a_read_for_a_row_the_window_left_does_not_replace_the_preview() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:alpha");
+    assert!(
+        matches!(app.preview, Some(Preview::Folder(None))),
+        "the folder's count is still coming"
+    );
+    // Moving to a file cancels the folder's read; the old answer must not land on the new row.
+    app.select_id("f:notes.md");
+    app.settle_read();
+    assert!(
+        matches!(app.preview, Some(Preview::Text(_))),
+        "the file's preview is the one on screen"
+    );
+}
+
+#[test]
+fn leaving_a_selection_cancels_its_read() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:alpha");
+    app.clear_selection();
+    assert!(app.preview.is_none());
+    app.settle_read();
+    assert!(
+        app.preview.is_none(),
+        "nothing lands for a row the window left"
+    );
+}
+
+#[test]
 fn refreshing_keeps_a_selection_of_several_rows() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));

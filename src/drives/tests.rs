@@ -54,12 +54,14 @@ fn a_resting_list_asks_for_the_frame_its_next_probe_needs() {
     release_tx.send(()).expect("the test releases the probe");
 }
 
-/// Polls until a probe lands, the way a frame does.
+/// Polls until a probe lands, the way a frame does. A landing stamps `checked`, which is how a
+/// caller tells that the probe came back.
 fn probed(drives: &mut Drives) -> DrivesPoll {
+    let before = drives.checked;
     (0..400)
         .find_map(|_| {
             let polled = drives.poll();
-            if polled.probed {
+            if drives.checked != before {
                 Some(polled)
             } else {
                 std::thread::sleep(Duration::from_millis(5));
