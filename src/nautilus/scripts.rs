@@ -47,12 +47,23 @@ fn count(items: &[Item]) -> usize {
 }
 
 /// The executables below one Scripts folder, by name, with subfolders as submenus. Hidden names
-/// are skipped; a file needs an execute bit. A symlink to an executable file is a Script, but a
-/// symlinked folder is skipped so a link cannot walk back into the tree.
+/// are skipped; a file needs an execute bit. A symlink to a file is a Script, and a symlinked
+/// folder is followed once by canonical path, so a link cannot walk back into the tree.
 #[cfg(unix)]
 pub(super) fn discover(folder: &Path) -> Vec<Item> {
+    discover_in(folder, &mut std::collections::HashSet::new())
+}
+
+#[cfg(unix)]
+fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> Vec<Item> {
     use std::os::unix::fs::PermissionsExt;
 
+    let Ok(canonical) = std::fs::canonicalize(folder) else {
+        return Vec::new();
+    };
+    if !seen.insert(canonical) {
+        return Vec::new();
+    }
     let Ok(read) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -64,14 +75,15 @@ pub(super) fn discover(folder: &Path) -> Vec<Item> {
                 return None;
             }
             let path = entry.path();
-            let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if !is_folder {
-                let metadata = std::fs::metadata(&path).ok()?;
-                if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            let metadata = std::fs::metadata(&path).ok()?;
+            if metadata.is_file() {
+                if metadata.permissions().mode() & 0o111 == 0 {
                     return None;
                 }
+            } else if !metadata.is_dir() {
+                return None;
             }
-            Some((name, path, is_folder))
+            Some((name, path, metadata.is_dir()))
         })
         .collect();
     found.sort_by(|a, b| {
@@ -93,7 +105,7 @@ pub(super) fn discover(folder: &Path) -> Vec<Item> {
                     children: Vec::new(),
                 });
             }
-            let children = discover(&path);
+            let children = discover_in(&path, seen);
             if children.is_empty() {
                 return None;
             }
@@ -204,38 +216,54 @@ fn selected_uris(targets: &[PathBuf]) -> String {
 }
 
 /// The `file://` URI GIO would make for a path, with the bytes a URI cannot carry escaped.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut out = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        escape_byte(byte, &mut out);
+    }
+    out
+}
+
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
 fn uri(path: &Path) -> String {
     let mut out = String::from("file://");
     for &byte in path.to_string_lossy().as_bytes() {
-        if byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'/'
-                    | b':'
-                    | b'@'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-            )
-        {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
+        escape_byte(byte, &mut out);
     }
     out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn escape_byte(byte: u8, out: &mut String) {
+    if byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'/'
+                | b':'
+                | b'@'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+    {
+        out.push(byte as char);
+    } else {
+        out.push_str(&format!("%{byte:02X}"));
+    }
 }
 
 #[cfg(test)]
@@ -318,7 +346,7 @@ mod tests {
         std::fs::write(&notes, "").unwrap();
         std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::create_dir(dir.join("empty")).unwrap();
-        // A linked folder would walk back into this one, so only real subfolders count.
+        // A linked folder is followed once; a link back to this one is skipped.
         std::os::unix::fs::symlink(dir, dir.join("loop")).unwrap();
 
         let found = discover(dir);
@@ -337,6 +365,29 @@ mod tests {
             Some(inner.as_path())
         );
         assert_eq!(count(&found), 1, "a subfolder is not a Script");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_subfolders_are_followed_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let scripts = root.path().join("scripts");
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&scripts).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let run = shared.join("run");
+        std::fs::write(&run, "").unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&shared, scripts.join("again")).unwrap();
+        std::os::unix::fs::symlink(&shared, scripts.join("shared")).unwrap();
+
+        let found = discover(&scripts);
+        assert_eq!(found.len(), 1, "the first link wins: {found:?}");
+        assert_eq!(found[0].label, "again");
+        assert_eq!(found[0].children[0].label, "run");
+        assert_eq!(count(&found), 1);
     }
 
     #[test]
@@ -409,6 +460,16 @@ mod tests {
         assert_eq!(uri(Path::new("/")), "file:///");
     }
 
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn file_uris_keep_non_utf8_path_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"/home/me/\xff.txt"));
+        assert_eq!(uri(path), "file:///home/me/%FF.txt");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_script_gets_the_selection_and_the_view_folder() {
@@ -472,13 +533,14 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let scripts = root.path().join("scripts");
+        let tools = scripts.join("tools");
         let view = root.path().join("view");
-        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
         std::fs::create_dir_all(&view).unwrap();
         let target = view.join("notes with space.txt");
         std::fs::write(&target, "").unwrap();
 
-        let script = scripts.join("record.sh");
+        let script = tools.join("record.sh");
         std::fs::write(
             &script,
             r#"#!/bin/sh
@@ -509,7 +571,11 @@ mod tests {
             assert_eq!(items.len(), 1, "one Scripts submenu: {items:?}");
             assert_eq!(items[0].label, "Scripts");
             assert_eq!(items[0].children.len(), 1);
-            let leaf = &items[0].children[0];
+            let folder = &items[0].children[0];
+            assert_eq!(folder.label, "tools");
+            assert_eq!(folder.script, None);
+            assert_eq!(folder.children.len(), 1);
+            let leaf = &folder.children[0];
             assert_eq!(leaf.label, "record.sh");
             assert_eq!(leaf.script.as_deref(), Some(script.as_path()));
             leaf.index
@@ -519,7 +585,7 @@ mod tests {
         // the item its loaded answer holds.
         menu.close();
         menu.activate(index).expect("the script starts");
-        let marker = scripts.join("marker");
+        let marker = tools.join("marker");
         let started = Instant::now();
         while !marker.exists() {
             assert!(

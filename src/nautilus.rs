@@ -108,13 +108,22 @@ impl Ask {
             Ask::Files { targets, .. } => host.files(targets),
             Ask::Folder(folder) => host.background(folder),
         };
-        let (mut items, error) = match result {
-            Ok(items) => (items, None),
-            Err(err) => (Vec::new(), Some(err)),
-        };
-        scripts::append(&mut items, found);
-        (items, error)
+        with_scripts(result, found)
     }
+}
+
+/// Puts the Scripts after whatever the host answered. A host failure is still reported, but the
+/// Scripts stay in the list because they do not need Python.
+fn with_scripts(
+    result: Result<Vec<Item>, String>,
+    scripts: Vec<Item>,
+) -> (Vec<Item>, Option<String>) {
+    let (mut items, error) = match result {
+        Ok(items) => (items, None),
+        Err(err) => (Vec::new(), Some(err)),
+    };
+    scripts::append(&mut items, scripts);
+    (items, error)
 }
 
 /// One answer, with what it answered, so a late answer cannot label another menu.
@@ -1052,6 +1061,24 @@ fn parse_attributes(text: &str) -> HashMap<PathBuf, HashMap<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripts_survive_a_failed_extension_host() {
+        let script = Item {
+            extension: PathBuf::from("/scripts/run"),
+            name: "run".to_owned(),
+            label: "run".to_owned(),
+            sensitive: true,
+            script: Some(PathBuf::from("/scripts/run")),
+            index: 0,
+            children: Vec::new(),
+        };
+        let (items, error) = with_scripts(Err("python3 is missing".into()), vec![script]);
+        assert_eq!(error.as_deref(), Some("python3 is missing"));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "Scripts");
+        assert_eq!(items[0].children[0].label, "run");
+    }
 
     #[test]
     fn the_data_folders_follow_the_xdg_order_and_only_keep_absolute_system_paths() {
