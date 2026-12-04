@@ -128,7 +128,11 @@ impl App {
             self.apply_config();
             redraw = true;
         }
-        if self.watch.poll() {
+        let watch = self.watch.poll();
+        // A watcher that opens asks for one read. An archive's listing comes from a file that is
+        // re-read on this thread, so opening one never pays for that read; a change to the folder
+        // around the archive still refreshes it.
+        if watch.changed || (watch.installed && !self.in_archive()) {
             self.reload();
             redraw = true;
         }
