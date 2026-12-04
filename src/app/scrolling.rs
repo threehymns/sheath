@@ -103,7 +103,10 @@ impl App {
         let drive_poll = self.drives.poll();
         redraw |= drive_poll.changed;
         if drive_poll.cleared {
+            // A working probe after a failed one takes the notice away; the list itself need not
+            // have changed, so the frame still redraws to drop it.
             self.report_drives(None);
+            redraw = true;
         }
         if let Some(error) = drive_poll.error {
             self.report_drives(Some(error));
