@@ -15,7 +15,7 @@ use std::process::Command;
 
 pub(super) fn probe() -> Result<Vec<Drive>, String> {
     let mut drives = mounted();
-    for (device, name) in unmounted() {
+    for (device, name) in unmounted()? {
         if drives.iter().any(|drive| drive.device == device) {
             continue;
         }
@@ -146,13 +146,15 @@ fn mounted() -> Vec<Drive> {
 }
 
 /// External volumes that are not mounted. They have no entry in `/Volumes`, so their names
-/// come from `diskutil info`.
-fn unmounted() -> Vec<(String, String)> {
-    let Ok(output) = Command::new("diskutil").args(["list", "external"]).output() else {
-        return Vec::new();
-    };
+/// come from `diskutil info`. A `diskutil` that will not run or exits badly is a probe failure
+/// the app reports, not an empty list that looks like a machine with no drives.
+fn unmounted() -> Result<Vec<(String, String)>, String> {
+    let output = Command::new("diskutil")
+        .args(["list", "external"])
+        .output()
+        .map_err(|err| format!("Could not list drives: {err}"))?;
     if !output.status.success() {
-        return Vec::new();
+        return Err(format!("Could not list drives: {}", detail(&output)));
     }
     let mut found = Vec::new();
     for identifier in identifiers(&String::from_utf8_lossy(&output.stdout)) {
@@ -176,7 +178,7 @@ fn unmounted() -> Vec<(String, String)> {
         }
         found.push((identifier, name));
     }
-    found
+    Ok(found)
 }
 
 /// The volume identifiers in `diskutil list external`: a volume is `diskN sM`, with one `s`.
