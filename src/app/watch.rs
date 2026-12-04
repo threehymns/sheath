@@ -7,6 +7,16 @@ use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
+/// What a frame's watch poll found.
+#[derive(Default)]
+pub(super) struct WatchPoll {
+    /// A change in the watched folder, so its listing should be read again.
+    pub(super) changed: bool,
+    /// A watcher that just opened. The folder was listed before it existed, so one more read
+    /// covers a change made in between that no event will report.
+    pub(super) installed: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Watch {
     #[cfg(not(target_arch = "wasm32"))]
@@ -160,13 +170,16 @@ impl Watch {
         }
     }
 
-    pub(super) fn poll(&mut self) -> bool {
-        let mut fired = self.install();
+    pub(super) fn poll(&mut self) -> WatchPoll {
+        let mut poll = WatchPoll {
+            installed: self.install(),
+            ..WatchPoll::default()
+        };
         let mut gone = false;
         if let Some(changes) = &self.changes {
             loop {
                 match changes.try_recv() {
-                    Ok(()) => fired = true,
+                    Ok(()) => poll.changed = true,
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         gone = true;
@@ -178,7 +191,7 @@ impl Watch {
         if gone {
             self.stop();
         }
-        fired
+        poll
     }
 }
 
@@ -198,8 +211,8 @@ impl Watch {
     #[cfg(test)]
     pub(super) fn settle(&mut self) {}
 
-    pub(super) fn poll(&mut self) -> bool {
-        false
+    pub(super) fn poll(&mut self) -> WatchPoll {
+        WatchPoll::default()
     }
 }
 
@@ -210,4 +223,34 @@ impl Watch {
 pub(crate) fn changed(event: &notify::Event, dir: &Path) -> bool {
     !matches!(event.kind, notify::EventKind::Access(_))
         && event.paths.iter().any(|path| path.parent() == Some(dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_landed_watcher_asks_for_one_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watch = Watch::default();
+        let wake: Waker = std::sync::Arc::new(|| {});
+        watch.start(dir.path(), wake);
+
+        let mut installed = 0;
+        for _ in 0..400 {
+            if watch.poll().installed {
+                installed += 1;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(installed, 1, "a watcher that opens asks for one read");
+        assert_eq!(watch.watchers(), 1, "the watcher is open");
+        for _ in 0..5 {
+            assert!(
+                !watch.poll().installed,
+                "the reconciliation is asked for once, not every frame"
+            );
+        }
+    }
 }
