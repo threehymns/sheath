@@ -109,9 +109,13 @@ impl Watch {
 
     /// Lands the watcher a worker opened, or gives up on a folder the platform will not watch.
     /// A watcher for a folder the window has already left is dropped instead.
-    fn install(&mut self) {
+    ///
+    /// A landed watcher asks for one more read: the folder was listed before this watcher
+    /// existed, so a change in between was never seen. The caller turns that into `reload`,
+    /// which reads on a worker rather than holding up the frame.
+    fn install(&mut self) -> bool {
         let Some(opened) = self.opened.take() else {
-            return;
+            return false;
         };
         match opened.try_recv() {
             Ok((path, changes)) => {
@@ -119,18 +123,23 @@ impl Watch {
                     // The window left this folder while the watcher was opening: dropping the
                     // stop channel tells the worker to close it.
                     self.stop();
-                    return;
+                    return false;
                 }
                 self.want = None;
                 self.path = Some(path);
                 self.changes = Some(changes);
+                true
             }
-            Err(TryRecvError::Empty) => self.opened = Some(opened),
+            Err(TryRecvError::Empty) => {
+                self.opened = Some(opened);
+                false
+            }
             // The platform would not watch the folder. The next visit asks again rather than
             // giving up on it for the rest of the session.
             Err(TryRecvError::Disconnected) => {
                 self.want = None;
                 self.stopped = None;
+                false
             }
         }
     }
@@ -152,8 +161,7 @@ impl Watch {
     }
 
     pub(super) fn poll(&mut self) -> bool {
-        self.install();
-        let mut fired = false;
+        let mut fired = self.install();
         let mut gone = false;
         if let Some(changes) = &self.changes {
             loop {
