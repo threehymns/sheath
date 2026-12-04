@@ -122,7 +122,8 @@ impl Watch {
     ///
     /// A landed watcher asks for one more read: the folder was listed before this watcher
     /// existed, so a change in between was never seen. The caller turns that into `reload`,
-    /// which reads on a worker rather than holding up the frame.
+    /// which reads on a worker rather than holding up the frame; it drops the request while an
+    /// archive or a search owns the list.
     fn install(&mut self) -> bool {
         let Some(opened) = self.opened.take() else {
             return false;
