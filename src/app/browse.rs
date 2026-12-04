@@ -172,14 +172,7 @@ impl App {
         self.error = scan.error;
         self.apply_rules();
         if scan.sort != self.sort || scan.folders_first != self.config.folders_first {
-            // The folder's rows are parked while a search is on screen, so a sort changed since
-            // the read applies to them; the matches keep the order the search ranked them in.
-            match self.parked.as_mut() {
-                Some(parked) => {
-                    sort_rows(parked, &self.sort.0, self.sort.1, self.config.folders_first)
-                }
-                None => self.sort_entries(),
-            }
+            self.sort_entries();
         }
         self.apply_filter();
         match self.pending_select.take() {
@@ -232,15 +225,16 @@ impl App {
         self.land_find();
     }
 
-    // The read sorted as asked; a sort change since then reorders the rows here.
+    // The read sorted as asked; a sort change since then reorders the rows here. A search's
+    // matches keep the order the search ranked them in, so the folder's parked rows are the ones
+    // a header sort reorders: clearing the field then finds the order the header shows.
     pub fn sort_entries(&mut self) {
         let (column, direction) = self.sort.clone();
-        sort_rows(
-            &mut self.entries,
-            &column,
-            direction,
-            self.config.folders_first,
-        );
+        let folders_first = self.config.folders_first;
+        match self.parked.as_mut() {
+            Some(parked) => sort_rows(parked, &column, direction, folders_first),
+            None => sort_rows(&mut self.entries, &column, direction, folders_first),
+        }
     }
 
     /// Opens the pane in the chosen folder, or in the folder on screen when the chosen row is a

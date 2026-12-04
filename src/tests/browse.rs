@@ -557,6 +557,39 @@ fn a_read_that_lands_during_a_search_keeps_the_folder_rows_for_the_clear() {
 }
 
 #[test]
+fn a_sort_chosen_while_searching_stays_when_the_field_is_cleared() {
+    let dir = fixture();
+    let mut app = app(&dir);
+
+    app.search = rune::TextEdit::new("file");
+    app.apply_filter();
+    app.settle_find();
+    app.sort_by("size");
+    app.sort_by("size");
+
+    app.search.clear();
+    app.apply_filter();
+    assert_eq!(
+        names(&app),
+        ["alpha", "notes.md", "file10.txt", "file2.txt"],
+        "the folder comes back in the size order the header shows"
+    );
+
+    // Folders no longer lead: the same parked rows sort by size alone.
+    app.search = rune::TextEdit::new("file");
+    app.apply_filter();
+    app.settle_find();
+    app.toggle_setting(crate::settings::Setting::FoldersFirst);
+    app.search.clear();
+    app.apply_filter();
+    assert_eq!(
+        names(&app),
+        ["notes.md", "file10.txt", "file2.txt", "alpha"],
+        "folders-first off reaches the parked rows too"
+    );
+}
+
+#[test]
 fn a_sort_changed_during_a_search_applies_to_the_folder_rows() {
     let dir = fixture();
     let mut app = app(&dir);
