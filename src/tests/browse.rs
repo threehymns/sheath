@@ -165,6 +165,23 @@ fn leaving_a_selection_cancels_its_read() {
 }
 
 #[test]
+fn a_reload_keeps_the_preview_it_already_showed() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:notes.md");
+    app.settle_read();
+    assert!(matches!(app.preview, Some(Preview::Text(_))));
+
+    // The refresh reads the file again; the answer on screen stays until the new one lands.
+    app.reload();
+    app.settle_scan();
+    assert!(
+        matches!(app.preview, Some(Preview::Text(_))),
+        "a reload does not replace a finished preview with a placeholder"
+    );
+}
+
+#[test]
 fn refreshing_keeps_a_selection_of_several_rows() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));
@@ -509,6 +526,28 @@ fn a_search_reaches_the_folders_below_the_one_on_screen() {
         names(&app)
     );
     assert!(!names(&app).contains(&"notes-elsewhere.md"));
+}
+
+#[test]
+fn a_read_that_lands_during_a_search_keeps_the_folder_rows_for_the_clear() {
+    let dir = fixture();
+    fs::write(dir.path().join("late.txt"), "late").unwrap();
+    let mut app = app(&dir);
+
+    // The read starts before the search parks the rows, and lands while the matches are shown.
+    app.reload();
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    app.settle_scan();
+
+    app.search.clear();
+    app.apply_filter();
+    assert!(
+        names(&app).contains(&"late.txt"),
+        "the folder's fresh rows come back, not the ones the search parked: {:?}",
+        names(&app)
+    );
 }
 
 #[test]
