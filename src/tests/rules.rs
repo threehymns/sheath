@@ -126,6 +126,29 @@ fn matchers_or_together_and_keys_inside_one_and_together() {
 }
 
 #[test]
+fn a_folder_rule_counts_the_folder_rows_while_a_search_is_shown() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.rules = rules(&format!(
+        "folder-rule \"busy\" {{\n    match path=\"{}/**\" min-items=5\n    layout grid\n}}\n",
+        dir.path().display()
+    ));
+
+    // The read starts before the search parks the rows, and lands while one match is on screen.
+    app.reload();
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    app.settle_scan();
+
+    assert_eq!(
+        app.layout,
+        Layout::Grid,
+        "min-items counted the folder's five rows, not the one match"
+    );
+}
+
+#[test]
 fn an_exclude_vetoes_a_rule_that_would_otherwise_match() {
     let rules = rules(
         "folder-rule \"all but one\" {\n\

@@ -482,7 +482,10 @@ impl App {
     }
 
     pub fn rule_presentation(&self) -> Resolved {
-        self.rules.resolve(&self.cwd, self.entries.len())
+        // A search parks the folder's rows while its matches are on screen; a rule that counts a
+        // folder's items counts those rows, not the matches.
+        let items = self.parked.as_ref().map_or(self.entries.len(), Vec::len);
+        self.rules.resolve(&self.cwd, items)
     }
 
     fn apply_rules(&mut self) {
