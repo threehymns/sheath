@@ -148,6 +148,13 @@ pub enum Preview {
     Binary,
 }
 
+impl Preview {
+    /// Whether this is a placeholder for a read still on a worker, rather than an answer.
+    pub(super) fn pending(&self) -> bool {
+        matches!(self, Preview::Reading | Preview::Folder(None))
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn is_apk(path: &Path) -> bool {
     path.extension()

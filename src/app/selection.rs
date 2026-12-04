@@ -86,6 +86,13 @@ impl App {
     }
 
     pub(super) fn focus_id(&mut self, id: &str) {
+        // A refresh focuses the row it already had. Keep the finished answer on screen while the
+        // new read runs, so a reload does not flash "Reading…" over a preview that has not
+        // changed; a selection that moves to another row still starts on its placeholder.
+        let kept = (self.selected.as_deref() == Some(id))
+            .then(|| self.preview.take())
+            .flatten()
+            .filter(|preview| !preview.pending());
         self.selected = Some(id.to_owned());
         self.sizer.cancel();
         self.folder_size = None;
@@ -95,9 +102,13 @@ impl App {
             .iter()
             .find(|e| e.id == id)
             .map(|e| (e.path.clone(), e.modified, e.is_dir));
-        self.preview = match &found {
+        let fresh = match &found {
             Some((path, _, is_dir)) => self.row_preview(id, path, *is_dir),
             None => None,
+        };
+        self.preview = match kept {
+            Some(kept) if fresh.as_ref().is_some_and(Preview::pending) => Some(kept),
+            _ => fresh,
         };
         self.preview_error = None;
         self.preview_image = match (&self.preview, &found) {

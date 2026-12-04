@@ -161,7 +161,14 @@ impl App {
         if scan.path != self.cwd || scan.archived != self.in_archive() {
             return false;
         }
-        self.entries = scan.entries;
+        // A search parks the folder's rows while its matches are on screen. A read that lands
+        // during one replaces that parked list, so clearing the field shows the folder as it is
+        // now rather than as it was when the search began.
+        if self.parked.is_some() {
+            self.parked = Some(scan.entries);
+        } else {
+            self.entries = scan.entries;
+        }
         self.error = scan.error;
         self.apply_rules();
         if scan.sort != self.sort || scan.folders_first != self.config.folders_first {
