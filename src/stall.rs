@@ -13,16 +13,20 @@
 //! its drive refresh keeps resetting the mark every few seconds, so only a stuck UI thread leaves
 //! it old enough to report.
 
+#[cfg(not(target_arch = "wasm32"))]
 use chrono::{DateTime, Local, Utc};
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 /// A frame's own work this long or longer is written down. A 60 Hz frame takes 16 ms: this is
 /// high enough that sorting a big folder does not fill the log, and low enough that anything a
 /// person would call a freeze is caught.
+#[cfg(not(target_arch = "wasm32"))]
 pub const LONG: Duration = Duration::from_millis(250);
 
 /// A frame still running this long after it began is written down while it is stuck.
@@ -41,6 +45,7 @@ const LOG: &str = "sheath.log";
 #[derive(Default)]
 pub struct Stalls {
     /// When the frame that is building began, marked by the poll hook and cleared by the view.
+    #[cfg(not(target_arch = "wasm32"))]
     started: Cell<Option<Instant>>,
     /// The frame in progress, read by the watchdog that reports one that never ends.
     #[cfg(not(target_arch = "wasm32"))]
@@ -59,45 +64,46 @@ struct Beat {
 impl Stalls {
     /// Marks the start of a frame. The poll hook runs before the frame's input, its handlers and
     /// its view, so everything one frame does on the main thread is timed from here.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn begin(&self, folder: &Path) {
         let at = Instant::now();
         self.started.set(Some(at));
-        #[cfg(target_arch = "wasm32")]
-        let _ = folder;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let beat = self.beat.get_or_init(|| {
-                let beat = Arc::new(Mutex::new(Beat::default()));
-                // A test drives `overdue` itself; a window needs a thread to notice a hang
-                // while its only other thread is stuck.
-                #[cfg(not(test))]
-                {
-                    let watched = beat.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("sheath-stall".to_owned())
-                        .spawn(move || watch(watched));
-                }
-                beat
-            });
-            let mut beat = lock(beat);
-            beat.at = Some(at);
-            beat.told = None;
-            // The line reuses the string, so marking a frame does not allocate one per frame.
-            beat.folder.clear();
-            use std::fmt::Write as _;
-            let _ = write!(beat.folder, "{}", folder.display());
-        }
+        let beat = self.beat.get_or_init(|| {
+            let beat = Arc::new(Mutex::new(Beat::default()));
+            // A test drives `overdue` itself; a window needs a thread to notice a hang
+            // while its only other thread is stuck.
+            #[cfg(not(test))]
+            {
+                let watched = beat.clone();
+                let _ = std::thread::Builder::new()
+                    .name("sheath-stall".to_owned())
+                    .spawn(move || watch(watched));
+            }
+            beat
+        });
+        let mut beat = lock(beat);
+        beat.at = Some(at);
+        beat.told = None;
+        // The line reuses the string, so marking a frame does not allocate one per frame.
+        beat.folder.clear();
+        use std::fmt::Write as _;
+        let _ = write!(beat.folder, "{}", folder.display());
     }
+
+    /// A browser tab has no log file to append to, and no frame clock the standard library can
+    /// read: the stall log belongs to the desktop window.
+    #[cfg(target_arch = "wasm32")]
+    pub fn begin(&self, _folder: &Path) {}
 
     /// Reports the frame that just built, if it took too long.
     ///
     /// The poll hook closes a frame whose poll drew nothing, since no view will run for it; the
     /// message says how long the frame took rather than claiming the work itself blocked.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn end(&self, folder: &Path) {
         let Some(started) = self.started.take() else {
             return;
         };
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(beat) = self.beat.get() {
             lock(beat).at = None;
         }
@@ -112,6 +118,9 @@ impl Stalls {
             folder.display()
         ));
     }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn end(&self, _folder: &Path) {}
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -161,12 +170,11 @@ fn overdue(beat: &mut Beat) -> Option<String> {
 
 /// Appends one line to the log. A test keeps the lines in this thread so it can read them back
 /// without touching the config folder.
+#[cfg(not(target_arch = "wasm32"))]
 fn write(line: &str) {
-    #[cfg(target_arch = "wasm32")]
-    let _ = line;
     #[cfg(test)]
     LOG_LINES.with_borrow_mut(|lines| lines.push(line.to_owned()));
-    #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+    #[cfg(not(test))]
     {
         // Debug builds already print Rune's own callback warnings here; a stall belongs with
         // them, and a release build started from a terminal gets the same line.
@@ -196,6 +204,7 @@ fn take_log() -> Vec<String> {
 }
 
 /// The moment a stall is written down, in UTC: `2026-11-20 01:09:03Z`.
+#[cfg(not(target_arch = "wasm32"))]
 fn stamp(at: DateTime<Local>) -> String {
     at.with_timezone(&Utc)
         .format("%Y-%m-%d %H:%M:%SZ")
