@@ -531,8 +531,10 @@ fn a_search_reaches_the_folders_below_the_one_on_screen() {
 #[test]
 fn a_read_that_lands_during_a_search_keeps_the_folder_rows_for_the_clear() {
     let dir = fixture();
-    fs::write(dir.path().join("late.txt"), "late").unwrap();
     let mut app = app(&dir);
+    // The row arrives after the folder was listed, so only the read that lands during the search
+    // can put it in the parked rows.
+    fs::write(dir.path().join("late.txt"), "late").unwrap();
 
     // The read starts before the search parks the rows, and lands while the matches are shown.
     app.reload();
@@ -540,6 +542,10 @@ fn a_read_that_lands_during_a_search_keeps_the_folder_rows_for_the_clear() {
     app.apply_filter();
     app.settle_find();
     app.settle_scan();
+    assert!(
+        !names(&app).contains(&"late.txt"),
+        "the search shows its matches, not the folder's rows"
+    );
 
     app.search.clear();
     app.apply_filter();
@@ -547,6 +553,29 @@ fn a_read_that_lands_during_a_search_keeps_the_folder_rows_for_the_clear() {
         names(&app).contains(&"late.txt"),
         "the folder's fresh rows come back, not the ones the search parked: {:?}",
         names(&app)
+    );
+}
+
+#[test]
+fn a_sort_changed_during_a_search_applies_to_the_folder_rows() {
+    let dir = fixture();
+    let mut app = app(&dir);
+
+    // The read is asked for under the old sort, and lands while the matches are on screen.
+    app.reload();
+    app.search = rune::TextEdit::new("file");
+    app.apply_filter();
+    app.settle_find();
+    app.sort_by("size");
+    app.sort_by("size");
+    app.settle_scan();
+
+    app.search.clear();
+    app.apply_filter();
+    assert_eq!(
+        names(&app),
+        ["alpha", "notes.md", "file10.txt", "file2.txt"],
+        "the parked rows took the sort the header shows"
     );
 }
 

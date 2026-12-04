@@ -172,7 +172,14 @@ impl App {
         self.error = scan.error;
         self.apply_rules();
         if scan.sort != self.sort || scan.folders_first != self.config.folders_first {
-            self.sort_entries();
+            // The folder's rows are parked while a search is on screen, so a sort changed since
+            // the read applies to them; the matches keep the order the search ranked them in.
+            match self.parked.as_mut() {
+                Some(parked) => {
+                    sort_rows(parked, &self.sort.0, self.sort.1, self.config.folders_first)
+                }
+                None => self.sort_entries(),
+            }
         }
         self.apply_filter();
         match self.pending_select.take() {
