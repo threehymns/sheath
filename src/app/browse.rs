@@ -225,11 +225,9 @@ impl App {
         self.land_scan();
         self.pending_reveal = None;
         // A folder switch also opens its watcher on a worker; the tests that count the handles
-        // the app holds wait for that too. A frame hears the open through `watch.poll`, so land
-        // it the same way here, or the read it asks for would never be owed.
-        if self.watch.settle() {
-            self.reconcile_owed = true;
-        }
+        // the app holds wait for that too. `settle` leaves the open for the next poll, which
+        // owes the read the same way a frame does.
+        self.watch.settle();
     }
 
     // A search-index walk runs on the pool too, so a test waits for it the same way.
