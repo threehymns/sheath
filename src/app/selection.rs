@@ -23,6 +23,13 @@ impl App {
     pub fn clear_selection(&mut self) {
         self.selection.clear();
         self.anchor = None;
+        self.clear_focus();
+    }
+
+    /// Forgets the focused row and calls off the walk, read and picture job it started, leaving
+    /// the selection and the anchor alone: a filter that hides one row does not end a selection
+    /// of rows it still shows.
+    pub(super) fn clear_focus(&mut self) {
         self.selected = None;
         self.preview = None;
         self.preview_image = None;

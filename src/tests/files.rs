@@ -313,8 +313,17 @@ fn a_filter_that_hides_the_focused_folder_calls_off_its_walk() {
     let mut app = app(&dir);
     app.show_hidden = true;
     app.apply_filter();
+    // Warm the index, so the search below finds its matches on the first pass instead of showing
+    // nothing while the walk that builds it runs.
+    app.search.text = "notes".into();
+    app.apply_filter();
+    app.settle_find();
+    app.search.text.clear();
+    app.apply_filter();
     app.select_id("f:alpha");
     app.calculate_folder_size();
+    // A second row the filter still shows keeps its place in the selection.
+    app.selection.insert("f:notes.md".to_owned());
     let walks = app.size_walks_called_off();
 
     // A filter that hides another row leaves this one and its walk alone.
@@ -337,6 +346,11 @@ fn a_filter_that_hides_the_focused_folder_calls_off_its_walk() {
         app.size_walks_called_off(),
         walks + 1,
         "hiding the focused row calls off its walk"
+    );
+    assert_eq!(
+        app.selection.iter().cloned().collect::<Vec<_>>(),
+        vec!["f:notes.md".to_owned()],
+        "the rows the filter still shows keep their selection"
     );
     assert!(!app.settle_size(), "no answer lands for the hidden row");
     assert!(app.folder_size.is_none());
