@@ -358,10 +358,12 @@ impl App {
         if self.anchor.as_deref().is_some_and(|id| !shown(id)) {
             self.anchor = None;
         }
-        if self.selected.as_deref().is_some_and(|id| !shown(id)) {
-            self.selected = None;
-            self.preview = None;
-            self.selection.clear();
+        // A filter that hides the focused row ends the work that row started. Its walk, read and
+        // picture job still hold a row nobody can see otherwise, so the clearing goes through
+        // `clear_selection`, which is where that work is called off.
+        let focus_hidden = self.selected.as_deref().is_some_and(|id| !shown(id));
+        if focus_hidden {
+            self.clear_selection();
         }
     }
 
