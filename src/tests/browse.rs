@@ -1,6 +1,6 @@
 use super::helpers::*;
 use crate::app::Preview;
-use rune::{Key, KeyEvent, Mods};
+use rune::{Key, KeyEvent, Mods, PointerButton};
 use rune_kit::SortDir;
 use std::fs;
 
@@ -105,6 +105,30 @@ fn navigation_has_a_history() {
 
     app.forward();
     assert_eq!(app.cwd, alpha);
+}
+
+#[test]
+fn the_mouse_side_buttons_walk_the_history() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let start = app.cwd.clone();
+    let alpha = dir.path().join("alpha");
+    fs::write(alpha.join("inside.txt"), "x").unwrap();
+    app.navigate(alpha.clone());
+
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    let (x, y) = rt.find("files-table").expect("the list is on screen");
+
+    rt.button_down(x, y, PointerButton::Back);
+    rt.button_up(x, y, PointerButton::Back);
+    rt.frame(0.1);
+    assert_eq!(rt.state.cwd, start, "Back returns to the folder before");
+
+    rt.button_down(x, y, PointerButton::Forward);
+    rt.button_up(x, y, PointerButton::Forward);
+    rt.frame(0.1);
+    assert_eq!(rt.state.cwd, alpha, "Forward returns to the folder after");
 }
 
 #[test]

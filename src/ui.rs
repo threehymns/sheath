@@ -10,7 +10,7 @@ mod sidebar;
 mod table;
 pub(crate) mod terminal;
 
-use rune::{Cx, El, Icon, SurfaceFit, col, el, icon, row, text};
+use rune::{Cx, El, Icon, PointerButton, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, SplitView, Toolbar};
 use rune_theme_opencode as theme;
 
@@ -177,7 +177,21 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         }
         layers.push(region.build(k));
     }
-    let root = rune_kit::root(shell, layers);
+    // A mouse's back and forward buttons, and a horizontal two-finger swipe on macOS, which
+    // Rune reports as the same two buttons, walk the folder history the way the toolbar does.
+    let root = rune_kit::root(shell, layers).on_button(
+        |s: &mut App, button: PointerButton, _: &mut Tx| match button {
+            PointerButton::Back => {
+                s.back();
+                true
+            }
+            PointerButton::Forward => {
+                s.forward();
+                true
+            }
+            _ => false,
+        },
+    );
     // The frame is built: a frame that took far longer than one should is written to the log.
     s.frame_built();
     root
