@@ -24,6 +24,8 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
         col()
             .role("grid")
             .label("Files")
+            .row_count(rows)
+            .column_count(columns)
             .w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -34,6 +36,9 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
             .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press)),
         col()
             .key("file-grid-rows")
+            // The tiles are the grid's own cells; this wrapper is only the scroller's
+            // content between the grid and its rows.
+            .role("presentation")
             .w_full()
             .pt(GRID_TOP_MARGIN)
             .motion(Spring::NONE)
@@ -119,6 +124,8 @@ fn grid_sort(
 fn grid_row(s: &App, row_index: usize, columns: usize, k: &'static Kit) -> El {
     let mut line = row()
         .key(format!("grid-row-{row_index}"))
+        .role("row")
+        .row_index(row_index + 1)
         .w_full()
         .h(GRID_ROW_HEIGHT)
         .px(GRID_PAD)
@@ -129,12 +136,12 @@ fn grid_row(s: &App, row_index: usize, columns: usize, k: &'static Kit) -> El {
         if index >= s.visible.len() {
             break;
         }
-        line = line.child(grid_tile(s, index, k));
+        line = line.child(grid_tile(s, index, column + 1, k).row_index(row_index + 1));
     }
     line
 }
 
-fn grid_tile(s: &App, index: usize, k: &'static Kit) -> El {
+fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
     let Some(&entry_index) = s.visible.get(index) else {
         return row().key(format!("grid-tile-{index}"));
     };
@@ -151,8 +158,11 @@ fn grid_tile(s: &App, index: usize, k: &'static Kit) -> El {
         drop: s.drop_row() == Some(index),
         cut: s.is_cut(&entry.path),
         dark: s.dark.get(),
+        column,
     };
-    memo(entry.id.clone(), version, || grid_tile_body(s, index, k))
+    memo(entry.id.clone(), version, || {
+        grid_tile_body(s, index, column, k)
+    })
 }
 
 // What a tile paints: the name, its kind, its selection and drag states, the theme and
@@ -168,9 +178,11 @@ struct TileVersion<'a> {
     drop: bool,
     cut: bool,
     dark: bool,
+    // Which column of the visual row the tile sits in: the tile's accessible position.
+    column: usize,
 }
 
-fn grid_tile_body(s: &App, index: usize, k: &'static Kit) -> El {
+fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
     let Some(&entry_index) = s.visible.get(index) else {
         return row().key(format!("grid-tile-{index}"));
     };
@@ -191,6 +203,7 @@ fn grid_tile_body(s: &App, index: usize, k: &'static Kit) -> El {
         .key(entry.id.clone())
         .role("gridcell")
         .label(entry.name.clone())
+        .column_index(column)
         .w(TILE_WIDTH)
         .h(TILE_HEIGHT)
         .px(6.0)
