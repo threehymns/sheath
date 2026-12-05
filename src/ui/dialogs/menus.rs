@@ -265,6 +265,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                 "Move to Trash".to_owned()
             })
             .icon(&theme::icons::TRASH)
+            .danger(true)
             .shortcut(s.keybinds.menu_label(Action::Trash))
             .on_select(|s: &mut App| {
                 s.close_menu();
@@ -278,6 +279,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                 "Delete Permanently".to_owned()
             })
             .icon(&theme::icons::WARNING)
+            .danger(true)
             .shortcut(s.keybinds.menu_label(Action::Delete))
             .on_select(|s: &mut App| {
                 s.close_menu();
