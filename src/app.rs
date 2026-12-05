@@ -54,12 +54,12 @@ use std::path::{Path, PathBuf};
 
 use rune::{Latest, PointerPress, TextEdit, Tx, Waker};
 use rune_kit::shell::Reorder;
-use rune_kit::{PaneState, SortDir};
+use rune_kit::{PaneState, SortDir, ToastEvent, ToastPage, ToastStackState};
 
 use crate::config::{self, Store};
 use crate::drives::Drives;
 use crate::keybinds::{Action, Keybinds};
-use crate::notice::Notice;
+use crate::notice::{Notice, Notices};
 use crate::places::{Places, Section};
 use crate::rules::{Resolved, Rules, SortKey};
 use crate::session::Session;
@@ -157,10 +157,9 @@ pub struct App {
     pub drives: Drives,
     pub favourites_drag: Reorder,
     pub locations_drag: Reorder,
-    pub notices: Vec<Notice>,
-    /// When the window stopped showing, so a notice's reading time waits out the hidden
-    /// stretch instead of running down where no one can see it.
-    pub hidden_since: Option<Instant>,
+    pub notices: Notices,
+    /// The monotonic clock the toast stack times by, started with the app.
+    started: Instant,
     pub keybinds: Keybinds,
     /// The bottom terminal pane and the shell behind it.
     pub term: rune_tty::Terminal,
@@ -332,8 +331,8 @@ impl App {
             drives: Drives::default(),
             favourites_drag: Reorder::new().gap(PLACE_ROW_GAP),
             locations_drag: Reorder::new().gap(PLACE_ROW_GAP),
-            notices: Vec::new(),
-            hidden_since: None,
+            notices: Notices::default(),
+            started: Instant::now(),
             keybinds,
             term: rune_tty::Terminal::new(),
             dark: std::cell::Cell::new(true),
@@ -404,52 +403,133 @@ impl App {
         }
         // The config's own toasts follow the files they report on; everything else (a terminal
         // notification, say) is not this pass's to clear.
-        self.notices.retain(|notice| {
-            found.iter().any(|problem| problem.file == notice.file)
-                || !matches!(notice.file, config::CONFIG | config::KEYBINDS)
-        });
+        let stale: Vec<u64> = self
+            .notices
+            .entries()
+            .iter()
+            .filter(|entry| {
+                matches!(entry.options.file, config::CONFIG | config::KEYBINDS)
+                    && !found
+                        .iter()
+                        .any(|problem| problem.file == entry.options.file)
+            })
+            .map(|entry| entry.id)
+            .collect();
+        for id in stale {
+            self.dismiss_notice(id);
+        }
         for notice in found {
-            match self.notices.iter_mut().find(|up| up.file == notice.file) {
-                Some(up) if up.report != notice.report => *up = notice,
-                Some(_) => {}
-                None => self.notices.push(notice),
+            let unchanged = self.notices.entries().iter().any(|entry| {
+                entry.options.file == notice.file && entry.options.report == notice.report
+            });
+            if !unchanged {
+                self.show_notice(notice);
             }
         }
     }
 
-    pub fn copy_notice(&mut self, index: usize, tx: &mut Tx) {
-        let Some(notice) = self.notices.get_mut(index) else {
+    /// Puts a notice on the stack. Showing a key that is already there updates that toast in
+    /// place and starts its time again, so a repeated report never stacks a second copy.
+    pub(crate) fn show_notice(&mut self, notice: Notice) {
+        let key = notice.key();
+        let secs = notice.secs();
+        let now = self.toast_now();
+        // A press that emptied the stack keeps it held: no release will arrive for the toast
+        // that is gone, and the next one would show already paused. An empty stack holds
+        // nothing, so let go of it before it takes a new toast.
+        if self.notices.entries().is_empty() && self.notices.stack() != ToastStackState::Collapsed {
+            self.notices.step(ToastEvent::PointerLeft { now });
+            self.notices.step(ToastEvent::Released { now });
+        }
+        self.notices.step(ToastEvent::Shown {
+            key,
+            options: notice,
+            secs,
+            now,
+        });
+    }
+
+    pub fn copy_notice(&mut self, id: u64, tx: &mut Tx) {
+        let now = self.toast_now();
+        let Some(entry) = self
+            .notices
+            .entries_mut()
+            .iter_mut()
+            .find(|entry| entry.id == id)
+        else {
             return;
         };
-        tx.copy(notice.clipboard());
-        notice.copied = true;
-        notice.shown = Instant::now();
+        tx.copy(entry.options.clipboard());
+        entry.options.copied = true;
+        let key = entry.key.clone();
+        let options = entry.options.clone();
+        self.notices.step(ToastEvent::Shown {
+            key,
+            secs: options.secs(),
+            options,
+            now,
+        });
     }
 
-    pub fn dismiss_notice(&mut self, index: usize) {
-        if index < self.notices.len() {
-            self.notices.remove(index);
+    pub fn dismiss_notice(&mut self, id: u64) {
+        let now = self.toast_now();
+        self.notices
+            .step(ToastEvent::Dismissed { id: Some(id), now });
+    }
+
+    /// Takes away every toast a file raised.
+    fn dismiss_file(&mut self, file: &'static str) {
+        let ids: Vec<u64> = self
+            .notices
+            .entries()
+            .iter()
+            .filter(|entry| entry.options.file == file)
+            .map(|entry| entry.id)
+            .collect();
+        for id in ids {
+            self.dismiss_notice(id);
         }
     }
 
-    /// A toast's reading time runs only while the window shows, as the kit's toast stack does.
-    /// The hidden stretch is handed back to each notice when the window returns, so a notice
-    /// raised before a minimize still has its whole time on screen.
+    /// A toast's reading time runs only while the window shows, as the kit's toast stack does:
+    /// hiding pauses every timer, and showing starts each again with what it had left.
     pub fn window_visibility(&mut self, visible: bool) {
-        if visible {
-            if let Some(at) = self.hidden_since.take() {
-                let away = at.elapsed();
-                let now = Instant::now();
-                for notice in &mut self.notices {
-                    // A notice raised while the window was away starts now, not in the
-                    // future: only the time it was already up waits out the hiding.
-                    let shifted = notice.shown + away;
-                    notice.shown = if shifted > now { now } else { shifted };
-                }
-            }
-        } else if self.hidden_since.is_none() {
-            self.hidden_since = Some(Instant::now());
-        }
+        let now = self.toast_now();
+        let page = if visible {
+            ToastPage::Shown
+        } else {
+            ToastPage::Hidden
+        };
+        self.notices.step(ToastEvent::Page { page, now });
+    }
+
+    /// The pointer came onto the stack or left it. The stack expands under it, and every toast's
+    /// timer waits while it is there.
+    pub fn notice_hover(&mut self, over: bool) {
+        let now = self.toast_now();
+        let event = if over {
+            ToastEvent::PointerOver { now }
+        } else {
+            ToastEvent::PointerLeft { now }
+        };
+        self.notices.step(event);
+    }
+
+    /// A press that began on the stack is held until it lets go, so a toast keeps its time while
+    /// the reader is pointing at something in it.
+    pub fn notice_press(&mut self, down: bool) {
+        let now = self.toast_now();
+        let event = if down {
+            ToastEvent::Pressed { now }
+        } else {
+            ToastEvent::Released { now }
+        };
+        self.notices.step(event);
+    }
+
+    /// The app's monotonic clock in seconds, which the toast stack times by.
+    pub(crate) fn toast_now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
     }
 
     /// Surfaces a state file's last problem and clears it once the file is written again.
@@ -469,24 +549,22 @@ impl App {
     /// repeated error is not raised twice, so a dismissed toast stays dismissed.
     fn report(&mut self, file: &'static str, title: String, error: Option<String>, sticky: bool) {
         let Some(detail) = error else {
-            self.notices.retain(|notice| notice.file != file);
+            self.dismiss_file(file);
             return;
         };
-        if let Some(notice) = self.notices.iter_mut().find(|notice| notice.file == file) {
-            if notice.detail != detail {
-                let mut fresh = Notice::new(file, title, detail.clone(), detail);
-                if sticky {
-                    fresh = fresh.sticky();
-                }
-                *notice = fresh;
-            }
+        let unchanged = self
+            .notices
+            .entries()
+            .iter()
+            .any(|entry| entry.options.file == file && entry.options.detail == detail);
+        if unchanged {
             return;
         }
         let mut notice = Notice::new(file, title, detail.clone(), detail);
         if sticky {
             notice = notice.sticky();
         }
-        self.notices.push(notice);
+        self.show_notice(notice);
     }
 
     pub(super) fn save_session(&mut self, save: impl FnOnce(&mut Session)) {

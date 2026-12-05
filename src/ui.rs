@@ -157,10 +157,20 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.settings.is_some() {
         settings_layer(s, k, &mut layers);
     }
-    if !s.notices.is_empty() {
+    if !s.notices.entries().is_empty() {
         let mut region = rune_kit::ToastRegion::new();
-        for (index, notice) in s.notices.iter().enumerate() {
-            let mut toast = rune_kit::Toast::new(notice.key(), notice.title.clone())
+        for entry in s.notices.entries() {
+            // The stack keeps only its newest few on screen; the rest wait behind them. The
+            // region lays those out one above the other, newest at the foot.
+            let Some(placement) = s.notices.place(entry.id, |_| 0.0) else {
+                continue;
+            };
+            if !placement.visible {
+                continue;
+            }
+            let notice = &entry.options;
+            let id = entry.id;
+            let mut toast = rune_kit::Toast::new(entry.key.clone(), notice.title.clone())
                 .description(notice.detail.clone());
             toast = toast.action(
                 k,
@@ -170,12 +180,25 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                     "Copy details"
                 },
                 !notice.copied,
-                move |s: &mut App, tx: &mut rune::Tx| s.copy_notice(index, tx),
+                move |s: &mut App, tx: &mut rune::Tx| s.copy_notice(id, tx),
             );
-            toast = toast.on_close(move |s: &mut App| s.dismiss_notice(index));
+            toast = toast.on_close(move |s: &mut App| s.dismiss_notice(id));
             region = region.toast(toast.build(k));
         }
-        layers.push(region.build(k));
+        layers.push(
+            region
+                .build(k)
+                .on_hover_change(|s: &mut App, over, _: &mut rune::Tx| s.notice_hover(over))
+                // A press on the stack holds it until it lets go, inside or outside the stack:
+                // the drag that starts where the press landed ends on release.
+                .on_drag(
+                    |s: &mut App, drag: &mut rune::Drag, _: &mut rune::Tx| match drag.phase {
+                        rune::Phase::Down => s.notice_press(true),
+                        rune::Phase::Up => s.notice_press(false),
+                        rune::Phase::Move => {}
+                    },
+                ),
+        );
     }
     // A mouse's back and forward buttons, and a horizontal two-finger swipe on macOS, which
     // Rune reports as the same two buttons, walk the folder history the way the toolbar does.
