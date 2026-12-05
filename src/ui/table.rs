@@ -23,13 +23,14 @@ pub(super) fn browser_style(k: &Kit) -> TableStyle {
     }
 }
 
-// Rune fades every element on mount, so each part cuts in; the root's own Transition::none is
-// not enough.
-pub(super) fn mount(cut: bool) -> Transition {
+/// A folder's rows land whole, as a first frame does; the switch between the list and the grid
+/// fades them in instead. Rune mounts every element with an entrance, so the root is the one
+/// place to say otherwise, and setting it there reaches every part.
+pub(super) fn folder_entrance(cut: bool, root: El) -> El {
     if cut {
-        Transition::none()
+        root.instant_entrances()
     } else {
-        Transition::opacity()
+        root.transition(Transition::none())
     }
 }
 
@@ -46,21 +47,14 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
         .on_key(|s: &mut App, event, tx| crate::app::list_key(s, event, tx))
         .on_press(|s: &mut App| s.term.set_focus(false))
         .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
-        .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
-        .transition(mount(cut));
-    col()
-        .key("file-table")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .transition(Transition::none())
-        .child(file_header(s, k, &style).transition(mount(cut)))
-        .child(scroll::area(
-            s,
-            FILES,
-            viewport,
-            file_rows(s, k, style).transition(mount(cut)),
-        ))
+        .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press));
+    let table = folder_entrance(cut, col().key("file-table").w_full().h_full().min_h(0.0));
+    table.child(file_header(s, k, &style)).child(scroll::area(
+        s,
+        FILES,
+        viewport,
+        file_rows(s, k, style),
+    ))
 }
 
 fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {

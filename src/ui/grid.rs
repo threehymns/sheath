@@ -8,7 +8,7 @@ use rune_kit::{Kit, SortDir, file_icon, glyphs};
 use std::borrow::Cow;
 
 use super::entry_icon;
-use super::table::{HEADER_HEIGHT, browser_style, mount, sort_label};
+use super::table::{HEADER_HEIGHT, browser_style, folder_entrance, sort_label};
 
 const SORT_BUTTON_HEIGHT: f32 = 20.0;
 // The thumbnail a tile draws, square so the name below it never shifts when one lands.
@@ -17,55 +17,47 @@ const THUMB_BOX: f32 = 44.0;
 pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
     let columns = s.grid_columns();
     let rows = s.grid_rows();
-    col()
-        .key("file-grid")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .transition(Transition::none())
-        .child(grid_toolbar(s, k).transition(mount(cut)))
-        .child(scroll::area(
-            s,
-            FILES,
-            col()
-                .role("grid")
-                .label("Files")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .focusable(true)
-                .no_focus_ring()
-                .on_key(|s: &mut App, event, tx| crate::app::list_key(s, event, tx))
-                .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
-                .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
-                .transition(mount(cut)),
-            col()
-                .key("file-grid-rows")
-                .w_full()
-                .pt(GRID_TOP_MARGIN)
-                .transition(mount(cut))
-                .motion(Spring::NONE)
-                .instant_changes()
-                .hover_motion_within(Spring::NONE, Spring::NONE)
-                .growth(GrowthSpec {
-                    spring: Spring::NONE,
-                    ..GrowthSpec::default()
-                })
-                .virtual_rows(
-                    rows,
-                    GRID_ROW_HEIGHT,
-                    move |s: &App, r| match s.visible.get(r * columns) {
-                        Some(&i) => Cow::Owned(format!("grid-row:{}", s.entries[i].id)),
-                        None => Cow::Borrowed("grid-row"),
-                    },
-                    move |s: &App, r| grid_row(s, r, columns, k),
-                )
-                // A fetched thumbnail changes one tile, not the row keys: the tile's own
-                // memo version carries it. Bumping this version for every landing would
-                // make Rune compare every row's key to find that none moved, which on a
-                // large folder costs more than drawing the tile that changed.
-                .virtual_rows_version((s.keys_version(), columns)),
-        ))
+    let grid = folder_entrance(cut, col().key("file-grid").w_full().h_full().min_h(0.0));
+    grid.child(grid_toolbar(s, k)).child(scroll::area(
+        s,
+        FILES,
+        col()
+            .role("grid")
+            .label("Files")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .focusable(true)
+            .no_focus_ring()
+            .on_key(|s: &mut App, event, tx| crate::app::list_key(s, event, tx))
+            .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
+            .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press)),
+        col()
+            .key("file-grid-rows")
+            .w_full()
+            .pt(GRID_TOP_MARGIN)
+            .motion(Spring::NONE)
+            .instant_changes()
+            .hover_motion_within(Spring::NONE, Spring::NONE)
+            .growth(GrowthSpec {
+                spring: Spring::NONE,
+                ..GrowthSpec::default()
+            })
+            .virtual_rows(
+                rows,
+                GRID_ROW_HEIGHT,
+                move |s: &App, r| match s.visible.get(r * columns) {
+                    Some(&i) => Cow::Owned(format!("grid-row:{}", s.entries[i].id)),
+                    None => Cow::Borrowed("grid-row"),
+                },
+                move |s: &App, r| grid_row(s, r, columns, k),
+            )
+            // A fetched thumbnail changes one tile, not the row keys: the tile's own
+            // memo version carries it. Bumping this version for every landing would
+            // make Rune compare every row's key to find that none moved, which on a
+            // large folder costs more than drawing the tile that changed.
+            .virtual_rows_version((s.keys_version(), columns)),
+    ))
 }
 
 fn grid_toolbar(s: &App, k: &'static Kit) -> El {
