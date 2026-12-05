@@ -95,6 +95,57 @@ fn a_file_added_above_the_view_leaves_the_rows_where_they_are() {
 }
 
 #[test]
+fn a_watcher_that_opens_during_a_search_reads_after_the_search_clears() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    // The file lands after the folder was listed and before the watcher exists: only the read a
+    // landed watcher asks for can find it.
+    fs::write(dir.path().join("arrived-before.txt"), "x").unwrap();
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    let mut rt = runtime(app);
+    let mut opened = false;
+    for _ in 0..100 {
+        rt.frame(0.1);
+        if rt.state.watchers() == 1 {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(opened, "the watcher opens while the search is showing");
+    assert!(
+        !rt.state.is_scanning(),
+        "the read it asks for waits while the search owns the list"
+    );
+
+    rt.state.search.clear();
+    rt.state.apply_filter();
+    assert!(
+        !shown(&rt, "arrived-before.txt"),
+        "the parked rows predate the file"
+    );
+
+    let mut landed = false;
+    for _ in 0..100 {
+        rt.frame(0.1);
+        if shown(&rt, "arrived-before.txt") {
+            landed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        landed,
+        "the deferred read runs once the folder is on screen again"
+    );
+}
+
+#[test]
 fn a_file_removed_by_someone_else_leaves_the_list() {
     let dir = fixture();
     let mut app = app(&dir);
@@ -184,6 +235,27 @@ fn switching_folders_leaves_no_watcher_behind() {
         left < first + 10,
         "twenty switches hold one watcher, not twenty: {left} against {first}"
     );
+}
+
+#[test]
+fn a_folder_switch_opens_its_watcher_off_the_main_thread() {
+    // Opening a watcher reads the folder, so a slow drive must not hold up the frame.
+    let dir = fixture();
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    app.settle_scan();
+    assert_eq!(app.watchers(), 1, "the folder starts watched");
+
+    app.navigate(dir.path().join("alpha"));
+    assert_eq!(
+        app.watchers(),
+        0,
+        "the new folder's watcher is still opening"
+    );
+
+    app.settle_scan();
+    assert_eq!(app.watchers(), 1, "the switch leaves one watcher");
 }
 
 // A preview opens its picture, and listing a folder reads it: neither may count as a change,

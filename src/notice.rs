@@ -11,6 +11,9 @@ pub struct Notice {
     pub report: String,
     pub shown: Instant,
     pub copied: bool,
+    /// Whether the notice waits for the state it reports to change instead of fading on its own.
+    /// A problem that leaves a whole section empty should not disappear while it lasts.
+    pub sticky: bool,
 }
 
 impl Notice {
@@ -22,11 +25,19 @@ impl Notice {
             report,
             shown: Instant::now(),
             copied: false,
+            sticky: false,
         }
     }
 
+    /// Keeps the notice up until the state it reports changes, rather than fading after
+    /// [`SECONDS`]. The person can still dismiss it.
+    pub fn sticky(mut self) -> Notice {
+        self.sticky = true;
+        self
+    }
+
     pub fn expired(&self) -> bool {
-        self.shown.elapsed() >= Duration::from_secs(SECONDS)
+        !self.sticky && self.shown.elapsed() >= Duration::from_secs(SECONDS)
     }
 
     pub fn key(&self) -> String {

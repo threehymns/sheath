@@ -251,7 +251,7 @@ impl App {
     pub(super) fn archived_preview(&mut self, inner: &str, is_dir: bool) -> Option<Preview> {
         let archive = self.archive.as_ref()?;
         if is_dir {
-            return Some(Preview::Folder(archive.children(inner)));
+            return Some(Preview::Folder(Some(archive.children(inner))));
         }
         if is_image(Path::new(inner)) {
             return Some(Preview::Image);

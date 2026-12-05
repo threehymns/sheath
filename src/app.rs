@@ -3,6 +3,7 @@ mod archive;
 mod browse;
 mod commands;
 mod drag;
+mod drives;
 mod drop;
 mod entry;
 mod files;
@@ -14,6 +15,7 @@ mod marquee;
 pub(crate) mod paths;
 mod places;
 pub(crate) mod preview;
+mod reading;
 mod rules_view;
 mod scan;
 mod scrolling;
@@ -55,19 +57,19 @@ use rune_kit::shell::Reorder;
 use rune_kit::{PaneState, SortDir};
 
 use crate::config::{self, Store};
+use crate::drives::Drives;
 use crate::keybinds::{Action, Keybinds};
 use crate::notice::Notice;
 use crate::places::{Places, Section};
 use crate::rules::{Resolved, Rules, SortKey};
 use crate::session::Session;
 use crate::settings::Settings;
+use crate::stall::Stalls;
 use crate::system_icons::SystemIcons;
 use crate::views::Views;
 use actions::Recorder;
 
 use paths::{default_location, start_location};
-#[cfg(test)]
-pub(crate) use scan::SYNC_SCAN_LIMIT;
 use scan::Scan;
 use watch::Watch;
 
@@ -113,6 +115,9 @@ pub struct App {
     // on a worker, so the frame that asks for it never waits.
     pub folder_size: Option<(u64, usize)>,
     sizer: size::Sizer,
+    // Reads the selected row: a folder's entry count or a file's text. On a worker, because a
+    // sleeping drive does not answer a read on the frame.
+    reads: reading::Reader,
     // The recursive search below the folder on screen, and the index behind it.
     finder: find::Finder,
     pub search_truncated: bool,
@@ -149,6 +154,7 @@ pub struct App {
     pub visit: Resolved,
     pub views: Views,
     pub places: Places,
+    pub drives: Drives,
     pub favourites_drag: Reorder,
     pub locations_drag: Reorder,
     pub place_dragged: bool,
@@ -176,6 +182,11 @@ pub struct App {
     pub date_width: f32,
     scan: Latest<Scan>,
     watch: Watch,
+    // A watcher that opened while a search parked the rows or an archive owned the list: the
+    // one read it asks for still waits for a frame that shows the folder itself.
+    reconcile_owed: bool,
+    // The frames that took far too long, so the next freeze leaves a line in the log.
+    stalls: Stalls,
     pending_select: Option<(Vec<String>, bool)>,
     pending_reveal: Option<String>,
 }
@@ -217,6 +228,7 @@ impl App {
         }
         app.views = Views::load();
         app.places = Places::load();
+        app.drives = Drives::load();
         app.reload_rules();
         app.history.push(Location::Folder(path.clone()));
         app.at = 0;
@@ -276,6 +288,7 @@ impl App {
             system_icons: SystemIcons::default(),
             folder_size: None,
             sizer: size::Sizer::default(),
+            reads: reading::Reader::default(),
             finder: find::Finder::default(),
             search_truncated: false,
             parked: None,
@@ -308,6 +321,7 @@ impl App {
             visit: Resolved::default(),
             views: Views::default(),
             places: Places::default(),
+            drives: Drives::default(),
             favourites_drag: Reorder::new().gap(PLACE_ROW_GAP),
             locations_drag: Reorder::new().gap(PLACE_ROW_GAP),
             place_dragged: false,
@@ -330,6 +344,8 @@ impl App {
             date_width: 158.0,
             scan: Latest::default(),
             watch: Watch::default(),
+            reconcile_owed: false,
+            stalls: Stalls::default(),
             pending_select: None,
             pending_reveal: None,
         }
@@ -408,25 +424,41 @@ impl App {
         }
     }
 
-    /// Surfaces a state file's last problem and clears it once the file is written again. A
-    /// repeated error is not raised twice, so a dismissed toast stays dismissed.
+    /// Surfaces a state file's last problem and clears it once the file is written again.
     pub(super) fn report_state(&mut self, file: &'static str, error: Option<String>) {
+        self.report(file, format!("Couldn’t use {file}"), error, false);
+    }
+
+    /// Says why the drive list is empty, once: a machine where the probe's command is blocked
+    /// would otherwise show an empty section forever. The notice waits for a working probe
+    /// instead of fading, and a repeated failure is not raised twice, so a dismissed toast stays
+    /// dismissed.
+    fn report_drives(&mut self, error: Option<String>) {
+        self.report("drives", "Couldn’t list drives".to_owned(), error, true);
+    }
+
+    /// Surfaces a problem under `title` and clears it once the state is written again. A
+    /// repeated error is not raised twice, so a dismissed toast stays dismissed.
+    fn report(&mut self, file: &'static str, title: String, error: Option<String>, sticky: bool) {
         let Some(detail) = error else {
             self.notices.retain(|notice| notice.file != file);
             return;
         };
         if let Some(notice) = self.notices.iter_mut().find(|notice| notice.file == file) {
             if notice.detail != detail {
-                *notice = Notice::new(file, format!("Couldn’t use {file}"), detail.clone(), detail);
+                let mut fresh = Notice::new(file, title, detail.clone(), detail);
+                if sticky {
+                    fresh = fresh.sticky();
+                }
+                *notice = fresh;
             }
             return;
         }
-        self.notices.push(Notice::new(
-            file,
-            format!("Couldn’t use {file}"),
-            detail.clone(),
-            detail,
-        ));
+        let mut notice = Notice::new(file, title, detail.clone(), detail);
+        if sticky {
+            notice = notice.sticky();
+        }
+        self.notices.push(notice);
     }
 
     pub(super) fn save_session(&mut self, save: impl FnOnce(&mut Session)) {
@@ -454,7 +486,10 @@ impl App {
     }
 
     pub fn rule_presentation(&self) -> Resolved {
-        self.rules.resolve(&self.cwd, self.entries.len())
+        // A search parks the folder's rows while its matches are on screen; a rule that counts a
+        // folder's items counts those rows, not the matches.
+        let items = self.parked.as_ref().map_or(self.entries.len(), Vec::len);
+        self.rules.resolve(&self.cwd, items)
     }
 
     fn apply_rules(&mut self) {
@@ -499,6 +534,17 @@ impl App {
         self.watch.start(&self.cwd, wake);
     }
 
+    /// Marks the start of a frame for the stall log. The poll hook runs before the frame's input,
+    /// its handlers and its view, so a freeze anywhere in them is timed.
+    pub fn frame_begins(&self) {
+        self.stalls.begin(&self.cwd);
+    }
+
+    /// Reports the frame that just built, when it took far longer than a frame should.
+    pub fn frame_built(&self) {
+        self.stalls.end(&self.cwd);
+    }
+
     /// Whether a folder's size is still being walked, so the inspector can say so.
     pub fn folder_size_pending(&self) -> bool {
         self.sizer.is_pending()
@@ -531,6 +577,7 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.wake = Some(wake.clone());
     crate::vfs::set_waker(wake.clone());
     s.sizer.set_waker(wake.clone());
+    s.reads.set_waker(wake.clone());
     s.previews.set_waker(wake.clone());
     let cache = std::sync::Arc::new(rune::ImageCache::new(wake.clone()));
     s.previews.attach(cache.clone());
@@ -539,6 +586,7 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.system_icons.attach(cache);
     s.scan.set_waker(wake.clone());
     s.finder.set_waker(wake.clone());
+    s.drives.set_waker(wake.clone());
     s.store.watch(wake.clone());
     s.watch(wake);
 }

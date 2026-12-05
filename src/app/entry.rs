@@ -139,9 +139,20 @@ impl Entry {
 pub enum Preview {
     Text(String),
     Image,
-    Folder(usize),
+    /// A file whose text preview is being read on a worker.
+    Reading,
+    /// A folder, with its number of entries once it has been counted. A folder on disk is
+    /// counted on a worker, so the pane reads "Counting…" until the count lands.
+    Folder(Option<usize>),
     TooLarge,
     Binary,
+}
+
+impl Preview {
+    /// Whether this is a placeholder for a read still on a worker, rather than an answer.
+    pub(super) fn pending(&self) -> bool {
+        matches!(self, Preview::Reading | Preview::Folder(None))
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -183,16 +194,9 @@ pub(super) fn compare_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Orde
     }
 }
 
-pub(super) fn read_preview(path: &Path, is_dir: bool) -> Option<Preview> {
-    if is_dir {
-        return fs::read_dir(path)
-            .ok()
-            .map(|read| Preview::Folder(read.count()));
-    }
-    // A picture is drawn, not read: its bytes never pass through the text preview.
-    if is_image(path) {
-        return Some(Preview::Image);
-    }
+/// The text preview of a file, read on a worker. A picture never reaches here: the row answers
+/// [`Preview::Image`] and its bytes are decoded elsewhere.
+pub(super) fn read_preview(path: &Path) -> Option<Preview> {
     let meta = fs::metadata(path).ok()?;
     if meta.len() > PREVIEW_LIMIT {
         return Some(Preview::TooLarge);

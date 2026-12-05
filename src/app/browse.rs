@@ -5,7 +5,7 @@ use rune_kit::SortDir;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::scan::{SEARCH_LIMIT, SYNC_SCAN_LIMIT, Scan, contains_folded, sort_rows};
+use super::scan::{SEARCH_LIMIT, Scan, contains_folded, sort_rows};
 
 use super::*;
 
@@ -100,10 +100,12 @@ impl App {
     pub fn reload(&mut self) {
         // A read means the folders below may have changed too, so the index starts over.
         self.finder.invalidate();
-        // The list is showing matches from below, so a read means walking again, not one folder.
+        // A search shows matches from below while the folder's own rows are parked behind them.
+        // The search runs again over the new index, and the read below still refreshes the
+        // parked rows, so a rule's count and the list the cleared field shows are the folder as
+        // it is now.
         if self.parked.is_some() {
             self.apply_filter();
-            return;
         }
         let keep = self.selected.clone();
         let sort = self.sort.clone();
@@ -119,17 +121,9 @@ impl App {
             return;
         }
         let path = self.cwd.clone();
-        if let Some(scan) = Scan::try_read(
-            path.clone(),
-            keep.clone(),
-            sort.clone(),
-            SYNC_SCAN_LIMIT,
-            folders_first,
-        ) {
-            self.scan.cancel();
-            self.apply_scan(scan);
-            return;
-        }
+        // Every folder is read on the pool. A folder can sit on a drive that has gone to sleep,
+        // or on a network share, and either takes seconds to answer: the frame that opens it
+        // keeps painting and the rows land in a later poll, with the count saying "Reading…".
         self.scan.request(path, move |path| {
             Scan::read(path, keep, sort, folders_first)
         });
@@ -169,7 +163,14 @@ impl App {
         if scan.path != self.cwd || scan.archived != self.in_archive() {
             return false;
         }
-        self.entries = scan.entries;
+        // A search parks the folder's rows while its matches are on screen. A read that lands
+        // during one replaces that parked list, so clearing the field shows the folder as it is
+        // now rather than as it was when the search began.
+        if self.parked.is_some() {
+            self.parked = Some(scan.entries);
+        } else {
+            self.entries = scan.entries;
+        }
         self.error = scan.error;
         self.apply_rules();
         if scan.sort != self.sort || scan.folders_first != self.config.folders_first {
@@ -178,10 +179,18 @@ impl App {
         self.apply_filter();
         match self.pending_select.take() {
             Some((ids, reveal)) => self.select_after_read(ids, reveal),
+            // A click while the read ran has chosen another row: focusing the captured one again
+            // would take the selection and the preview back with it. `scan.keep` is the row that
+            // was focused when the read was asked for, so the two differing is the change.
             None => match scan.keep {
-                Some(id) if self.is_visible(&id) => self.focus_id(&id),
-                Some(_) => self.clear_selection(),
-                None => {}
+                Some(id) if self.selected.as_deref() == Some(id.as_str()) => {
+                    if self.is_visible(&id) {
+                        self.focus_id(&id);
+                    } else {
+                        self.clear_selection();
+                    }
+                }
+                _ => {}
             },
         }
         true
@@ -212,6 +221,10 @@ impl App {
         }
         self.land_scan();
         self.pending_reveal = None;
+        // A folder switch also opens its watcher on a worker; the tests that count the handles
+        // the app holds wait for that too. `settle` leaves the open for the next poll, which
+        // owes the read the same way a frame does.
+        self.watch.settle();
     }
 
     // A search-index walk runs on the pool too, so a test waits for it the same way.
@@ -223,15 +236,16 @@ impl App {
         self.land_find();
     }
 
-    // The read sorted as asked; a sort change since then reorders the rows here.
+    // The read sorted as asked; a sort change since then reorders the rows here. A search's
+    // matches keep the order the search ranked them in, so the folder's parked rows are the ones
+    // a header sort reorders: clearing the field then finds the order the header shows.
     pub fn sort_entries(&mut self) {
         let (column, direction) = self.sort.clone();
-        sort_rows(
-            &mut self.entries,
-            &column,
-            direction,
-            self.config.folders_first,
-        );
+        let folders_first = self.config.folders_first;
+        match self.parked.as_mut() {
+            Some(parked) => sort_rows(parked, &column, direction, folders_first),
+            None => sort_rows(&mut self.entries, &column, direction, folders_first),
+        }
     }
 
     /// Opens the pane in the chosen folder, or in the folder on screen when the chosen row is a

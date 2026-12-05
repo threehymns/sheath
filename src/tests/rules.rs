@@ -1,7 +1,7 @@
 use super::helpers::*;
 use crate::app::Layout;
 use crate::config::{self, Store};
-use crate::rules::Rules;
+use crate::rules::{Rules, quote};
 use crate::settings::{Setting, Settings};
 use rune_kit::SortDir;
 use std::fs;
@@ -122,6 +122,31 @@ fn matchers_or_together_and_keys_inside_one_and_together() {
         rules.resolve(Path::new("/c"), 2).layout,
         None,
         "the count has to hold too"
+    );
+}
+
+#[test]
+fn a_folder_rule_counts_the_folder_rows_while_a_search_is_shown() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    // The pattern goes through the config's own quoting, so a Windows path's backslashes are
+    // escaped rather than read as KDL escapes.
+    let pattern = quote(&format!("{}/**", dir.path().display()));
+    app.rules = rules(&format!(
+        "folder-rule \"busy\" {{\n    match path={pattern} min-items=5\n    layout grid\n}}\n"
+    ));
+
+    // The read starts before the search parks the rows, and lands while one match is on screen.
+    app.reload();
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    app.settle_scan();
+
+    assert_eq!(
+        app.layout,
+        Layout::Grid,
+        "min-items counted the folder's five rows, not the one match"
     );
 }
 

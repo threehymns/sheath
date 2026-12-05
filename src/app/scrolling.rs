@@ -10,7 +10,13 @@ use super::*;
 pub const FILES: &str = "files-table";
 
 pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
-    s.poll(t, tx)
+    let redraw = s.poll(t, tx);
+    // A poll that drew nothing skips the view, so its frame is closed here: left open it would
+    // read as a frame that never finished.
+    if !redraw {
+        s.frame_built();
+    }
+    redraw
 }
 
 impl scroll::Host for App {
@@ -85,12 +91,36 @@ impl App {
     pub fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
         #[cfg(test)]
         self.settle_scan();
+        // Everything this frame does on the main thread is timed from here to the view's end.
+        self.frame_begins();
         let mut redraw = self.land_scan();
         redraw |= self.land_find();
         redraw |= self.land_preview();
+        redraw |= self.land_read();
         redraw |= self.land_thumbs();
         self.request_thumbs();
         redraw |= self.land_folder_size();
+        let drive_poll = self.drives.poll();
+        redraw |= drive_poll.changed;
+        if drive_poll.cleared {
+            // A working probe after a failed one takes the notice away; the list itself need not
+            // have changed, so the frame still redraws to drop it.
+            self.report_drives(None);
+            redraw = true;
+        }
+        if let Some(error) = drive_poll.error {
+            self.report_drives(Some(error));
+            redraw = true;
+        }
+        for finished in drive_poll.finished {
+            self.finish_drive(finished);
+            redraw = true;
+        }
+        // A window resting between probes draws nothing, so the next refresh has to be asked
+        // for here or a drive plugged in later waits for whatever wakes the window next.
+        if let Some(wait) = self.drives.next_refresh() {
+            tx.wake_after(wait);
+        }
         if let Some(id) = self.pending_reveal.take() {
             tx.scroll_into_view_in(FILES, id);
         }
@@ -98,7 +128,19 @@ impl App {
             self.apply_config();
             redraw = true;
         }
-        if self.watch.poll() {
+        let watch = self.watch.poll();
+        // A watcher that opens asks for one read: the folder was listed before it existed, so a
+        // change in between was never seen. An archive's listing is re-read on this thread and a
+        // search's rows are parked, so the request waits for the first frame that is neither
+        // rather than being dropped. A change to the folder still refreshes it in both cases.
+        if watch.installed {
+            self.reconcile_owed = true;
+        }
+        let reconcile = self.reconcile_owed && !self.in_archive() && self.parked.is_none();
+        if reconcile {
+            self.reconcile_owed = false;
+        }
+        if watch.changed || reconcile {
             self.reload();
             redraw = true;
         }

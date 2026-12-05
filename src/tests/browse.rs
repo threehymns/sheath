@@ -1,5 +1,5 @@
 use super::helpers::*;
-use crate::app::{Preview, SYNC_SCAN_LIMIT};
+use crate::app::Preview;
 use rune::{Key, KeyEvent, Mods};
 use rune_kit::SortDir;
 use std::fs;
@@ -113,13 +113,72 @@ fn selecting_a_text_file_fills_the_preview() {
     let mut app = app(&dir);
     app.select_id("f:notes.md");
     assert_eq!(app.selected.as_deref(), Some("f:notes.md"));
+    assert!(
+        matches!(app.preview, Some(Preview::Reading)),
+        "the file is read on a worker, not on the frame that selected it"
+    );
+    app.settle_read();
     let Some(Preview::Text(body)) = &app.preview else {
         panic!("expected a text preview")
     };
     assert!(body.contains("Hello preview."));
 
     app.select_id("f:alpha");
-    assert!(matches!(app.preview, Some(Preview::Folder(0))));
+    assert!(
+        matches!(app.preview, Some(Preview::Folder(None))),
+        "the count is read on a worker, not on the frame that selected the folder"
+    );
+    app.settle_read();
+    assert!(matches!(app.preview, Some(Preview::Folder(Some(0)))));
+}
+
+#[test]
+fn a_read_for_a_row_the_window_left_does_not_replace_the_preview() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:alpha");
+    assert!(
+        matches!(app.preview, Some(Preview::Folder(None))),
+        "the folder's count is still coming"
+    );
+    // Moving to a file cancels the folder's read; the old answer must not land on the new row.
+    app.select_id("f:notes.md");
+    app.settle_read();
+    assert!(
+        matches!(app.preview, Some(Preview::Text(_))),
+        "the file's preview is the one on screen"
+    );
+}
+
+#[test]
+fn leaving_a_selection_cancels_its_read() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:alpha");
+    app.clear_selection();
+    assert!(app.preview.is_none());
+    app.settle_read();
+    assert!(
+        app.preview.is_none(),
+        "nothing lands for a row the window left"
+    );
+}
+
+#[test]
+fn a_reload_keeps_the_preview_it_already_showed() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:notes.md");
+    app.settle_read();
+    assert!(matches!(app.preview, Some(Preview::Text(_))));
+
+    // The refresh reads the file again; the answer on screen stays until the new one lands.
+    app.reload();
+    app.settle_scan();
+    assert!(
+        matches!(app.preview, Some(Preview::Text(_))),
+        "a reload does not replace a finished preview with a placeholder"
+    );
 }
 
 #[test]
@@ -137,24 +196,27 @@ fn refreshing_keeps_a_selection_of_several_rows() {
 }
 
 #[test]
-fn a_reload_reads_a_big_folder_off_the_main_thread() {
-    let dir = long_folder(SYNC_SCAN_LIMIT + 1);
+fn a_reload_reads_the_folder_off_the_main_thread() {
+    let dir = fixture();
     let mut app = app(&dir);
     fs::write(dir.path().join("late.txt"), "late").unwrap();
 
     app.reload();
+    // The pool can answer before the next line runs, so what says the read was off the main
+    // thread is that its rows can only land in a poll, not that the request is still pending.
     assert!(
         !names(&app).contains(&"late.txt"),
-        "reload returns before the read does"
+        "reload returns before the read's rows land"
     );
-    assert!(app.is_scanning(), "the read is still in flight");
 
     app.settle_scan();
     assert!(names(&app).contains(&"late.txt"), "the read lands its rows");
 }
 
 #[test]
-fn a_small_folder_switch_has_its_rows_at_once() {
+fn a_folder_switch_reads_off_the_main_thread() {
+    // Any folder can sit on a drive that has gone to sleep or on a network share, so the frame
+    // that opens one never reads it: the read runs on the pool and lands in a later poll.
     let dir = fixture();
     let mut app = app(&dir);
     let sub = dir.path().join("sub");
@@ -162,20 +224,25 @@ fn a_small_folder_switch_has_its_rows_at_once() {
     fs::write(sub.join("one.txt"), "1").unwrap();
 
     app.navigate(sub);
-    assert!(!app.is_scanning());
-    assert_eq!(names(&app), ["one.txt"]);
+    assert!(
+        names(&app).is_empty(),
+        "the frame that opened it read nothing"
+    );
+
+    app.settle_scan();
+    assert_eq!(names(&app), ["one.txt"], "the read lands its rows");
     assert_eq!(app.phrase_for_count(), "1 item");
 }
 
 #[test]
 fn a_sort_changed_while_the_read_runs_applies_when_it_lands() {
-    let dir = long_folder(SYNC_SCAN_LIMIT + 1);
+    let dir = long_folder(30);
     let mut app = app(&dir);
     app.reload();
     app.sort_by("name");
     app.settle_scan();
     let names = names(&app);
-    assert_eq!(names.first().copied(), Some("file2000.txt"));
+    assert_eq!(names.first().copied(), Some("file29.txt"));
     assert_eq!(names.last().copied(), Some("file00.txt"));
 }
 
@@ -462,6 +529,90 @@ fn a_search_reaches_the_folders_below_the_one_on_screen() {
 }
 
 #[test]
+fn a_read_that_lands_during_a_search_keeps_the_folder_rows_for_the_clear() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    // The row arrives after the folder was listed, so only the read that lands during the search
+    // can put it in the parked rows.
+    fs::write(dir.path().join("late.txt"), "late").unwrap();
+
+    // The read starts before the search parks the rows, and lands while the matches are shown.
+    app.reload();
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    app.settle_scan();
+    assert!(
+        !names(&app).contains(&"late.txt"),
+        "the search shows its matches, not the folder's rows"
+    );
+
+    app.search.clear();
+    app.apply_filter();
+    assert!(
+        names(&app).contains(&"late.txt"),
+        "the folder's fresh rows come back, not the ones the search parked: {:?}",
+        names(&app)
+    );
+}
+
+#[test]
+fn a_sort_chosen_while_searching_stays_when_the_field_is_cleared() {
+    let dir = fixture();
+    let mut app = app(&dir);
+
+    app.search = rune::TextEdit::new("file");
+    app.apply_filter();
+    app.settle_find();
+    app.sort_by("size");
+    app.sort_by("size");
+
+    app.search.clear();
+    app.apply_filter();
+    assert_eq!(
+        names(&app),
+        ["alpha", "notes.md", "file10.txt", "file2.txt"],
+        "the folder comes back in the size order the header shows"
+    );
+
+    // Folders no longer lead: the same parked rows sort by size alone.
+    app.search = rune::TextEdit::new("file");
+    app.apply_filter();
+    app.settle_find();
+    app.toggle_setting(crate::settings::Setting::FoldersFirst);
+    app.search.clear();
+    app.apply_filter();
+    assert_eq!(
+        names(&app),
+        ["notes.md", "file10.txt", "file2.txt", "alpha"],
+        "folders-first off reaches the parked rows too"
+    );
+}
+
+#[test]
+fn a_sort_changed_during_a_search_applies_to_the_folder_rows() {
+    let dir = fixture();
+    let mut app = app(&dir);
+
+    // The read is asked for under the old sort, and lands while the matches are on screen.
+    app.reload();
+    app.search = rune::TextEdit::new("file");
+    app.apply_filter();
+    app.settle_find();
+    app.sort_by("size");
+    app.sort_by("size");
+    app.settle_scan();
+
+    app.search.clear();
+    app.apply_filter();
+    assert_eq!(
+        names(&app),
+        ["alpha", "notes.md", "file10.txt", "file2.txt"],
+        "the parked rows took the sort the header shows"
+    );
+}
+
+#[test]
 fn an_empty_folder_offers_the_button_that_fills_it() {
     let empty = tempfile::tempdir().unwrap();
     let mut rt = runtime(app(&empty));
@@ -507,5 +658,50 @@ fn a_name_in_two_subfolders_keeps_the_rows_apart() {
     assert_eq!(
         selected.path, path,
         "the id names the row it was clicked on"
+    );
+}
+
+#[test]
+fn a_reload_during_a_search_refreshes_the_folder_rows_behind_it() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+
+    // The file arrives after the folder was listed; only a read can put it in the parked rows.
+    fs::write(dir.path().join("late.txt"), "late").unwrap();
+    app.reload();
+    assert!(
+        app.is_scanning(),
+        "a refresh reads the folder even while a search owns the list"
+    );
+    app.settle_scan();
+    app.settle_find();
+    assert_eq!(names(&app), ["notes.md"], "the matches stay on screen");
+
+    app.search.clear();
+    app.apply_filter();
+    assert!(
+        names(&app).contains(&"late.txt"),
+        "clearing the field shows the folder as it is now: {:?}",
+        names(&app)
+    );
+}
+
+#[test]
+fn a_read_that_lands_after_a_click_keeps_the_clicked_row() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.reload();
+
+    // The read was asked for with file2.txt focused; the click moves on before it lands.
+    app.select_id("f:notes.md");
+    app.settle_scan();
+    assert_eq!(
+        app.selected.as_deref(),
+        Some("f:notes.md"),
+        "the read does not take the focus back to the row it started on"
     );
 }

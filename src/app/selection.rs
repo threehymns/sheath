@@ -2,10 +2,10 @@ use crate::app::App;
 use rune::time::Instant;
 use rune::{Mods, PointerPress, Tx};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::entry::read_preview;
+use super::entry::is_image;
 use super::paths::open_external;
 use super::preview::Finished;
 use super::scan::starts_with_folded;
@@ -29,6 +29,7 @@ impl App {
         self.preview_error = None;
         self.previews.cancel();
         self.sizer.cancel();
+        self.reads.cancel();
         self.folder_size = None;
     }
 
@@ -67,36 +68,47 @@ impl App {
     /// Wait for the walk, then take its answer. Tests only: a window lands sizes in `poll`.
     #[cfg(test)]
     pub(crate) fn settle_size(&mut self) -> bool {
-        while self.sizer.is_pending() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        self.wait_out(|| self.sizer.is_pending(), "the folder's size");
         self.land_folder_size()
     }
 
+    /// Waits for a background answer, for the tests that read it in the same test. A worker that
+    /// never answers fails the test instead of hanging the whole run.
+    #[cfg(test)]
+    fn wait_out(&self, pending: impl Fn() -> bool, what: &str) {
+        for _ in 0..2_000 {
+            if !pending() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("{what} did not finish in two seconds");
+    }
+
     pub(super) fn focus_id(&mut self, id: &str) {
+        // A refresh focuses the row it already had. Keep the finished answer on screen while the
+        // new read runs, so a reload does not flash "Reading…" over a preview that has not
+        // changed; a selection that moves to another row still starts on its placeholder.
+        let kept = (self.selected.as_deref() == Some(id))
+            .then(|| self.preview.take())
+            .flatten()
+            .filter(|preview| !preview.pending());
         self.selected = Some(id.to_owned());
         self.sizer.cancel();
         self.folder_size = None;
+        self.reads.cancel();
         let found = self
             .entries
             .iter()
             .find(|e| e.id == id)
             .map(|e| (e.path.clone(), e.modified, e.is_dir));
-        self.preview = match &found {
-            Some((path, _, is_dir)) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    match self.archive_inner(path) {
-                        Some(inner) => self.archived_preview(&inner, *is_dir),
-                        None => read_preview(path, *is_dir),
-                    }
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    read_preview(path, *is_dir)
-                }
-            }
+        let fresh = match &found {
+            Some((path, _, is_dir)) => self.row_preview(id, path, *is_dir),
             None => None,
+        };
+        self.preview = match kept {
+            Some(kept) if fresh.as_ref().is_some_and(Preview::pending) => Some(kept),
+            _ => fresh,
         };
         self.preview_error = None;
         self.preview_image = match (&self.preview, &found) {
@@ -125,6 +137,47 @@ impl App {
                 None
             }
         };
+    }
+
+    /// The preview a row starts with. Reading a folder or a file means touching the disk, and a
+    /// drive that has gone to sleep answers that in seconds, so the read is asked for on a worker
+    /// and lands in `land_read`; the pane says "Counting…" or "Reading…" until then. An archive's
+    /// entries are already in memory, and a picture's bytes are decoded on the preview worker.
+    fn row_preview(&mut self, id: &str, path: &Path, is_dir: bool) -> Option<Preview> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(inner) = self.archive_inner(path) {
+            return self.archived_preview(&inner, is_dir);
+        }
+        if is_dir {
+            self.reads.count(id, path.to_path_buf());
+            return Some(Preview::Folder(None));
+        }
+        if is_image(path) {
+            return Some(Preview::Image);
+        }
+        self.reads.read(id, path.to_path_buf());
+        Some(Preview::Reading)
+    }
+
+    /// Takes a preview when the read lands, dropping an answer for a row the window has already
+    /// left.
+    pub(super) fn land_read(&mut self) -> bool {
+        let Some(read) = self.reads.take() else {
+            return false;
+        };
+        if self.selected.as_deref() != Some(read.id.as_str()) {
+            return false;
+        }
+        self.preview = read.preview;
+        true
+    }
+
+    /// Waits for the read a selection started, for the tests that look at the preview in the
+    /// same test. A window lands it in `poll`.
+    #[cfg(test)]
+    pub(crate) fn settle_read(&mut self) {
+        self.wait_out(|| self.reads.is_pending(), "the preview");
+        self.land_read();
     }
 
     /// A finished preview, if it is still the picture on screen. It arrives decoded and mipped,
@@ -159,9 +212,7 @@ impl App {
     /// Wait for the worker, then take its answer. Tests only: a window lands previews in `poll`.
     #[cfg(test)]
     pub(crate) fn settle_preview(&mut self) -> bool {
-        while self.previews.is_pending() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        self.wait_out(|| self.previews.is_pending(), "the picture");
         self.land_preview()
     }
 
