@@ -94,7 +94,8 @@ impl App {
         // Everything this frame does on the main thread is timed from here to the view's end.
         self.frame_begins();
         // A toast slides in and out on the kit's transition. A poll's commit is one no input
-        // asked for, which Rune lands at once, so ask for the motion where the set can change.
+        // asked for, which Rune lands at once, so ask for the motion when the set changed by
+        // the end of the frame, where every path that can raise or retire one has run.
         let notices = self.notices.len();
         let mut redraw = self.land_scan();
         redraw |= self.land_find();
@@ -204,6 +205,9 @@ impl App {
         }
         self.follow_drag();
         redraw |= self.poll_terminal(tx);
+        if self.notices.len() != notices {
+            tx.animated();
+        }
         redraw
     }
 }
