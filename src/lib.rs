@@ -28,7 +28,7 @@ use rune::AppSpec;
 pub fn launch() {
     rune::set_app_id("dev.sheath.Sheath");
     let (fonts, families) = rune_tty::fonts::spec();
-    rune::run(AppSpec {
+    rune::App::new(AppSpec {
         min_size: Some((1000.0, 600.0)),
         fonts,
         families,
@@ -45,7 +45,9 @@ pub fn launch() {
             }),
         ],
         ..AppSpec::new("Sheath", (1180.0, 760.0), app::App::new, ui::view)
-    });
+    })
+    .on_visibility(app::on_visibility)
+    .run();
 }
 
 /// Loads the KDL files OPFS kept from the last visit, before the web build opens its window.

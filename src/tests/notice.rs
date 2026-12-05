@@ -32,6 +32,32 @@ fn a_notice_for_an_empty_section_waits_instead_of_fading() {
 }
 
 #[test]
+fn a_hidden_window_pauses_a_toast() {
+    use crate::notice::Notice;
+
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut notice = Notice::new(
+        "probe",
+        "A toast".to_owned(),
+        "detail".to_owned(),
+        "report".to_owned(),
+    );
+    notice.shown = Instant::now() - Duration::from_secs(10);
+    app.notices.push(notice);
+
+    // Ten of its twenty seconds passed, then the window went away for half a minute. None of
+    // that half minute counts: the toast still has its ten seconds left on return.
+    app.window_visibility(false);
+    app.hidden_since = Some(Instant::now() - Duration::from_secs(30));
+    app.window_visibility(true);
+    assert!(
+        !app.notices[0].expired(),
+        "a minimized window does not eat a toast's reading time"
+    );
+}
+
+#[test]
 fn a_file_that_does_not_parse_names_its_place() {
     let dir = fixture();
     fs::write(
