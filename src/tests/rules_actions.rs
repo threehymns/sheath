@@ -64,14 +64,9 @@ fn typing_that_makes_the_draft_dirty_animates_the_save_button_in() {
         "the keystroke reached the field, so the draft differs from the file"
     );
     assert!(
-        rt.find("rule-editor-save").is_none(),
-        "Save is not drawn in the keystroke's own commit"
+        rt.find("rule-editor-save").is_some(),
+        "the keystroke that dirties the draft draws Save"
     );
-    assert!(
-        rt.wake_deadline().is_some(),
-        "the frame that brings Save in is asked for, not left for the next edit"
-    );
-    rt.frame(0.0);
 
     let arriving = rt
         .presented("rule-editor-actions")

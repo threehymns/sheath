@@ -157,7 +157,6 @@ pub struct App {
     pub drives: Drives,
     pub favourites_drag: Reorder,
     pub locations_drag: Reorder,
-    pub place_dragged: bool,
     pub notices: Vec<Notice>,
     pub keybinds: Keybinds,
     /// The bottom terminal pane and the shell behind it.
@@ -324,7 +323,6 @@ impl App {
             drives: Drives::default(),
             favourites_drag: Reorder::new().gap(PLACE_ROW_GAP),
             locations_drag: Reorder::new().gap(PLACE_ROW_GAP),
-            place_dragged: false,
             notices: Vec::new(),
             keybinds,
             term: rune_tty::Terminal::new(),

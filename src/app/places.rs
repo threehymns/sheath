@@ -77,10 +77,6 @@ impl App {
         }
     }
 
-    pub fn take_place_drag(&mut self) -> bool {
-        std::mem::take(&mut self.place_dragged)
-    }
-
     pub fn open_place_menu(&mut self, id: String, press: PointerPress) {
         self.commit_place_rename();
         self.place_menu = Some(PlaceMenu { id, press });

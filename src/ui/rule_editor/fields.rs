@@ -45,15 +45,14 @@ fn rule_input(k: &Kit, key: &str, input: TextInput) -> El {
                 .expect("the editor seeds every field")
         })
         .on_change(|s: &mut App, tx: &mut Tx| {
-            // A keystroke commits at once and cannot animate. Save is drawn from `shown_dirty`,
-            // so the next frame catches it up and that commit animates.
+            // A keystroke's commit lands its layout at once so the caret and glyphs never lag.
+            // The keystroke that makes the draft dirty is also the one that first draws Save,
+            // so ask for motion only when that answer changes: the actions row opens to fit it
+            // (and closes again when the edit matches the file once more).
             let shown = s.rule_edit.as_ref().map(|edit| edit.shown_dirty);
             s.apply_rule_fields();
-            if let (Some(shown), Some(edit)) = (shown, s.rule_edit.as_mut()) {
-                if edit.dirty() != shown {
-                    tx.wake_after(std::time::Duration::ZERO);
-                }
-                edit.shown_dirty = shown;
+            if s.rule_edit.as_ref().map(|edit| edit.shown_dirty) != shown {
+                tx.animated();
             }
         })
         .build(k)

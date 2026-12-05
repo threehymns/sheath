@@ -153,13 +153,8 @@ fn place_row(
             |s: &mut App, _: &mut Tx| s.cancel_place_rename(),
         ),
         None => row
-            .on_select(move |s: &mut App, _| {
-                if !s.take_place_drag() {
-                    s.open_place(path.clone());
-                }
-            })
+            .on_select(move |s: &mut App, _| s.open_place(path.clone()))
             .reorder(drag, index, count, access, move |s: &mut App, from, to| {
-                s.place_dragged = true;
                 s.move_place(section, from, to);
             }),
     };
