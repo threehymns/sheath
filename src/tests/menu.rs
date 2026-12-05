@@ -1,8 +1,19 @@
 use super::helpers::*;
-use crate::app::SheetKind;
+use crate::app::{App, SheetKind};
 use rune::accesskit::Role;
-use rune::{Key, KeyEvent, Mods};
+use rune::{Key, KeyEvent, Mods, Runtime};
 use std::fs;
+
+/// The open menu's role and name, read from the accessible tree the way a screen reader does.
+fn open_menu(rt: &Runtime<App>, key: &str) -> (Role, Option<String>) {
+    let tree = rt.accessibility_tree();
+    let menu = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node))
+        .unwrap_or_else(|| panic!("no menu keyed {key:?}"));
+    (menu.role(), menu.label().map(str::to_owned))
+}
 
 #[test]
 fn right_clicking_a_row_opens_the_menu_and_rename_opens_a_focused_sheet() {
@@ -14,14 +25,10 @@ fn right_clicking_a_row_opens_the_menu_and_rename_opens_a_focused_sheet() {
     assert_eq!(rt.state.selected.as_deref(), Some("f:notes.md"));
     assert!(rt.state.menu.is_some(), "the row menu opens at the press");
     assert!(rt.find("row-menu-item0").is_some());
-    let tree = rt.accessibility_tree();
-    let menu = tree
-        .nodes
-        .iter()
-        .find_map(|(_, node)| (node.author_id() == Some("row-menu-menu")).then_some(node))
-        .expect("the row menu is in the tree");
-    assert_eq!(menu.role(), Role::Menu);
-    assert_eq!(menu.label(), Some("File actions"));
+    assert_eq!(
+        open_menu(&rt, "row-menu-menu"),
+        (Role::Menu, Some("File actions".to_owned()))
+    );
     assert!(
         rt.find("row-menu-item2").is_some(),
         "Open Terminal Here sits beside Reveal"
@@ -255,13 +262,10 @@ fn right_clicking_past_the_last_row_opens_the_folders_own_menu() {
         rt.find("empty-menu-item0").is_some(),
         "New Folder is offered"
     );
-    let tree = rt.accessibility_tree();
-    let menu = tree
-        .nodes
-        .iter()
-        .find_map(|(_, node)| (node.author_id() == Some("empty-menu-menu")).then_some(node))
-        .expect("the folder menu is in the tree");
-    assert_eq!(menu.label(), Some("Folder actions"));
+    assert_eq!(
+        open_menu(&rt, "empty-menu-menu").1.as_deref(),
+        Some("Folder actions")
+    );
 
     click(&mut rt, "empty-menu-item0");
     assert!(rt.state.empty_menu.is_none(), "picking an item closes it");
@@ -287,13 +291,10 @@ fn right_clicking_a_header_keeps_or_drops_a_column() {
         rt.find("header-menu-item0").is_some(),
         "the Kind column is offered"
     );
-    let tree = rt.accessibility_tree();
-    let menu = tree
-        .nodes
-        .iter()
-        .find_map(|(_, node)| (node.author_id() == Some("header-menu-menu")).then_some(node))
-        .expect("the header menu is in the tree");
-    assert_eq!(menu.label(), Some("Column options"));
+    assert_eq!(
+        open_menu(&rt, "header-menu-menu").1.as_deref(),
+        Some("Column options")
+    );
 
     click(&mut rt, "header-menu-item0");
     assert!(
