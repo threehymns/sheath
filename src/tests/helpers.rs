@@ -116,6 +116,8 @@ pub(super) fn press(rt: &mut Runtime<App>, key: PhysicalKeyCode) {
             mods: Mods::default(),
             pressed,
             repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
         });
         rt.frame(0.1);
     }

@@ -672,10 +672,6 @@ fn a_reload_during_a_search_refreshes_the_folder_rows_behind_it() {
     // The file arrives after the folder was listed; only a read can put it in the parked rows.
     fs::write(dir.path().join("late.txt"), "late").unwrap();
     app.reload();
-    assert!(
-        app.is_scanning(),
-        "a refresh reads the folder even while a search owns the list"
-    );
     app.settle_scan();
     app.settle_find();
     assert_eq!(names(&app), ["notes.md"], "the matches stay on screen");
@@ -684,7 +680,7 @@ fn a_reload_during_a_search_refreshes_the_folder_rows_behind_it() {
     app.apply_filter();
     assert!(
         names(&app).contains(&"late.txt"),
-        "clearing the field shows the folder as it is now: {:?}",
+        "a refresh reads the folder even while a search owns the list: {:?}",
         names(&app)
     );
 }

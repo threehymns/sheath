@@ -74,9 +74,11 @@ fn dragging_a_place_down_moves_it_and_writes_the_file() {
         dir.path(),
         "the release that ended the drag did not open the dragged place"
     );
-    assert!(
-        !rt.state.place_dragged,
-        "the release consumed the drag, so it does not eat the next press"
+    click(&mut rt, &alpha_key);
+    assert_eq!(
+        rt.state.cwd.as_path(),
+        alpha.as_path(),
+        "the release consumed the drag, so the next press opens the place"
     );
 }
 

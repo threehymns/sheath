@@ -292,6 +292,8 @@ fn recording_a_chord_in_the_settings_binds_and_saves_it() {
         mods: Mods::default(),
         pressed: true,
         repeat: false,
+        text: None,
+        consumed_mods: Mods::default(),
     });
     rt.frame(0.1);
     rt.physical_input(PhysicalInput::Key {
@@ -299,6 +301,8 @@ fn recording_a_chord_in_the_settings_binds_and_saves_it() {
         mods: Mods::default(),
         pressed: false,
         repeat: false,
+        text: None,
+        consumed_mods: Mods::default(),
     });
     rt.frame(0.1);
 

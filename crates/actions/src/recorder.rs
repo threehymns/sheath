@@ -72,11 +72,14 @@ impl Recorder {
                     Outcome::Pass
                 }
             }
+            // The key's typed text and the modifiers spent producing it do not name a
+            // shortcut: a chord is the physical key and the modifiers held for it.
             PhysicalInput::Key {
                 key,
                 mods,
                 pressed,
                 repeat,
+                ..
             } => {
                 self.hold(mods);
                 if self.finishing == Some(key) {
