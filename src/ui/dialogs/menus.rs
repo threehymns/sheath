@@ -20,6 +20,7 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     };
     let can_reveal = place.path.parent().is_some();
     context_menu("place-menu", el(), Some(menu.press))
+        .label("Sidebar place actions")
         .min_width(220.0)
         .item(
             MenuItem::new(format!("Open “{name}”"))
@@ -68,6 +69,7 @@ pub(crate) fn header_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
         })
     };
     context_menu("header-menu", el(), Some(at))
+        .label("Column options")
         .min_width(200.0)
         .item(
             column(s.config.show_kind, "Kind Column").on_select(|s: &mut App| {
@@ -105,6 +107,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     };
     let any = !s.visible.is_empty();
     context_menu("empty-menu", el(), Some(at))
+        .label("Folder actions")
         .min_width(220.0)
         .item(
             MenuItem::new("New Folder")
@@ -199,6 +202,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
         .and_then(|id| s.entries.iter().find(|entry| &entry.id == id))
         .is_some_and(|entry| s.entry_hidden(entry));
     context_menu("row-menu", el(), Some(at))
+        .label("File actions")
         .min_width(240.0)
         .item(
             MenuItem::new(if many {
