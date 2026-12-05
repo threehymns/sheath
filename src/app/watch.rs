@@ -169,12 +169,16 @@ impl Watch {
     }
 
     /// Waits for the worker to open the watcher, for the tests that count the app's handles.
+    /// Says whether that open still owes the reconciliation read, which a frame would have taken
+    /// from `poll`.
     #[cfg(test)]
-    pub(super) fn settle(&mut self) {
+    pub(super) fn settle(&mut self) -> bool {
+        let mut installed = false;
         while self.opened.is_some() {
-            let _ = self.poll();
+            installed |= self.poll().installed;
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        installed
     }
 
     pub(super) fn poll(&mut self) -> WatchPoll {
@@ -216,7 +220,9 @@ impl Watch {
     }
 
     #[cfg(test)]
-    pub(super) fn settle(&mut self) {}
+    pub(super) fn settle(&mut self) -> bool {
+        false
+    }
 
     pub(super) fn poll(&mut self) -> WatchPoll {
         WatchPoll::default()
