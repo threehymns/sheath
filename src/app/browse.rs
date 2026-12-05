@@ -359,11 +359,12 @@ impl App {
             self.anchor = None;
         }
         // A filter that hides the focused row ends the work that row started. Its walk, read and
-        // picture job still hold a row nobody can see otherwise, so the clearing goes through
-        // `clear_selection`, which is where that work is called off.
+        // picture job still hold a row nobody can see otherwise, so the focus is dropped through
+        // `clear_focus`, which is where that work is called off. The selection and the anchor are
+        // left to the `retain` and the anchor check above: the rows still shown keep theirs.
         let focus_hidden = self.selected.as_deref().is_some_and(|id| !shown(id));
         if focus_hidden {
-            self.clear_selection();
+            self.clear_focus();
         }
     }
 
