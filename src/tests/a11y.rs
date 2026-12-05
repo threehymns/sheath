@@ -10,6 +10,22 @@ fn node<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
         .unwrap_or_else(|| panic!("no accessibility node keyed {key:?}"))
 }
 
+/// The node's children in the accessible tree, so ownership is checked rather than nodes
+/// found anywhere in the flat update. A presentation wrapper has no node here; its children
+/// are already the grid's.
+fn children<'a>(tree: &'a TreeUpdate, parent: &Node) -> Vec<&'a Node> {
+    parent
+        .children()
+        .iter()
+        .filter_map(|id| {
+            tree.nodes
+                .iter()
+                .find(|(node_id, _)| node_id == id)
+                .map(|(_, node)| node)
+        })
+        .collect()
+}
+
 #[test]
 fn the_shell_reads_its_places_controls_and_current_folder() {
     let dir = fixture();
@@ -85,33 +101,59 @@ fn the_shell_reads_its_places_controls_and_current_folder() {
         .expect("the search field is a text input");
     assert_eq!(search.label(), Some("Search this folder and below"));
 
-    // The list's sort headers read their column's name.
-    let name = node(&tree, "name");
-    assert_eq!(name.role(), Role::ColumnHeader);
-    assert_eq!(name.label(), Some("Name"));
-
-    // The list is a grid with a known size, its rows numbered and its cells placed in the
-    // columns the reader announces.
-    let files = node(&tree, "files-table");
+    // The list is one grid: the header row is its first row, and the scrolling body is a row
+    // group in it, so the sort headers name the cells below them.
+    let files = node(&tree, "file-table");
     assert_eq!(files.role(), Role::Grid);
     assert_eq!(files.label(), Some("Files"));
-    assert_eq!(files.row_count(), Some(rows), "every row is counted");
+    assert_eq!(files.row_count(), Some(rows + 1), "the header row counts");
     assert_eq!(
         files.column_count(),
         Some(columns),
         "every column is counted"
     );
-    let row = node(&tree, "f:file2.txt");
+    let owners = children(&tree, files);
+    let header = owners
+        .iter()
+        .find(|node| node.author_id() == Some("header"))
+        .expect("the header row belongs to the grid");
+    assert_eq!(header.role(), Role::Row);
+    assert_eq!(header.row_index(), Some(0), "the header is row one");
+    let name = children(&tree, header)
+        .into_iter()
+        .find(|node| node.author_id() == Some("name"))
+        .expect("the Name header belongs to the header row");
+    assert_eq!(name.role(), Role::ColumnHeader);
+    assert_eq!(name.label(), Some("Name"));
+    assert_eq!(name.column_index(), Some(0));
+
+    let group = owners
+        .iter()
+        .find(|node| node.role() == Role::RowGroup)
+        .expect("the body scrolls inside a row group of the grid");
+    let body = children(&tree, group);
+    let row = body
+        .iter()
+        .find(|node| node.author_id() == Some("f:file2.txt"))
+        .expect("the file's row belongs to the grid's row group");
     assert_eq!(row.role(), Role::Row);
-    assert_eq!(row.row_index(), Some(file2_row), "the row says where it is");
+    assert_eq!(
+        row.row_index(),
+        Some(file2_row + 1),
+        "the header takes row one"
+    );
     for (key, column) in [
         ("cell-name-f:file2.txt", 0),
         ("cell-kind-f:file2.txt", 1),
         ("cell-size-f:file2.txt", 2),
         ("cell-modified-f:file2.txt", 3),
     ] {
-        let cell = node(&tree, key);
+        let cell = children(&tree, row)
+            .into_iter()
+            .find(|node| node.author_id() == Some(key))
+            .unwrap_or_else(|| panic!("the cell {key} belongs to the row"));
         assert_eq!(cell.role(), Role::GridCell, "{key}");
+        assert_eq!(cell.row_index(), Some(file2_row + 1), "{key}");
         assert_eq!(cell.column_index(), Some(column), "{key}");
     }
 
@@ -147,7 +189,14 @@ fn the_shell_reads_its_places_controls_and_current_folder() {
     assert!(grid.row_count().is_some(), "the grid counts its rows");
     let columns = grid.column_count().expect("the grid counts its columns");
     assert!(columns >= 1);
-    let tile = node(&tree, "f:alpha");
+    let first = children(&tree, grid)
+        .into_iter()
+        .find(|node| node.author_id() == Some("grid-row:f:alpha"))
+        .expect("the first visual row belongs to the grid");
+    let tile = children(&tree, first)
+        .into_iter()
+        .find(|node| node.author_id() == Some("f:alpha"))
+        .expect("the first tile belongs to the first row");
     assert_eq!(tile.role(), Role::GridCell);
     assert_eq!(tile.row_index(), Some(0), "the first visual row");
     assert_eq!(tile.column_index(), Some(0), "the first tile in that row");
