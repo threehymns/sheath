@@ -77,6 +77,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         )
         .toolbar(toolbar(s, k))
         .titlebar_inset(cx.titlebar_inset())
+        // The panes' grips are keyboard Tab stops too, so a split can be resized without a
+        // pointer.
+        .grip_tab_stop(true)
         .build(k);
     let mut layers = Vec::new();
     if let Some(box_rect) = s.marquee_rect() {
