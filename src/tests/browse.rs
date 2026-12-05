@@ -660,3 +660,48 @@ fn a_name_in_two_subfolders_keeps_the_rows_apart() {
         "the id names the row it was clicked on"
     );
 }
+
+#[test]
+fn a_reload_during_a_search_refreshes_the_folder_rows_behind_it() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+
+    // The file arrives after the folder was listed; only a read can put it in the parked rows.
+    fs::write(dir.path().join("late.txt"), "late").unwrap();
+    app.reload();
+    assert!(
+        app.is_scanning(),
+        "a refresh reads the folder even while a search owns the list"
+    );
+    app.settle_scan();
+    app.settle_find();
+    assert_eq!(names(&app), ["notes.md"], "the matches stay on screen");
+
+    app.search.clear();
+    app.apply_filter();
+    assert!(
+        names(&app).contains(&"late.txt"),
+        "clearing the field shows the folder as it is now: {:?}",
+        names(&app)
+    );
+}
+
+#[test]
+fn a_read_that_lands_after_a_click_keeps_the_clicked_row() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.reload();
+
+    // The read was asked for with file2.txt focused; the click moves on before it lands.
+    app.select_id("f:notes.md");
+    app.settle_scan();
+    assert_eq!(
+        app.selected.as_deref(),
+        Some("f:notes.md"),
+        "the read does not take the focus back to the row it started on"
+    );
+}

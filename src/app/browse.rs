@@ -100,10 +100,12 @@ impl App {
     pub fn reload(&mut self) {
         // A read means the folders below may have changed too, so the index starts over.
         self.finder.invalidate();
-        // The list is showing matches from below, so a read means walking again, not one folder.
+        // A search shows matches from below while the folder's own rows are parked behind them.
+        // The search runs again over the new index, and the read below still refreshes the
+        // parked rows, so a rule's count and the list the cleared field shows are the folder as
+        // it is now.
         if self.parked.is_some() {
             self.apply_filter();
-            return;
         }
         let keep = self.selected.clone();
         let sort = self.sort.clone();
@@ -177,10 +179,21 @@ impl App {
         self.apply_filter();
         match self.pending_select.take() {
             Some((ids, reveal)) => self.select_after_read(ids, reveal),
+            // A search's matches are on screen; the read only refilled the rows parked behind
+            // them, so the focus it captured as it started is not the list to restore.
+            None if self.parked.is_some() => {}
+            // A click while the read ran has chosen another row: focusing the captured one again
+            // would take the selection and the preview back with it. `scan.keep` is the row that
+            // was focused when the read was asked for, so the two differing is the change.
             None => match scan.keep {
-                Some(id) if self.is_visible(&id) => self.focus_id(&id),
-                Some(_) => self.clear_selection(),
-                None => {}
+                Some(id) if self.selected.as_deref() == Some(id.as_str()) => {
+                    if self.is_visible(&id) {
+                        self.focus_id(&id);
+                    } else {
+                        self.clear_selection();
+                    }
+                }
+                _ => {}
             },
         }
         true
