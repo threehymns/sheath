@@ -553,6 +553,12 @@ impl App {
         self.watch.watchers()
     }
 
+    /// How many folder-size walks the app has called off, so a test can see a filter end one.
+    #[cfg(test)]
+    pub(crate) fn size_walks_called_off(&self) -> usize {
+        self.sizer.called_off()
+    }
+
     /// The desktop icon theme's picture for a row, when the setting asks for one.
     pub fn system_icon(&self, entry: &Entry) -> Option<rune::Image> {
         if !self.config.system_icons {

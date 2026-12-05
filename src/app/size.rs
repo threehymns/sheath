@@ -24,6 +24,9 @@ pub(super) struct Sizer {
     jobs: Latest<Total>,
     // Shared with the walk in flight: set when that walk is no longer wanted.
     stop: Option<Arc<AtomicBool>>,
+    // How many walks were called off, so a test can see a filter end one.
+    #[cfg(test)]
+    called_off: usize,
 }
 
 impl Sizer {
@@ -63,7 +66,16 @@ impl Sizer {
     fn stop_walk(&mut self) {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Relaxed);
+            #[cfg(test)]
+            {
+                self.called_off += 1;
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn called_off(&self) -> usize {
+        self.called_off
     }
 }
 

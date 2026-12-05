@@ -307,6 +307,42 @@ fn a_folder_size_that_lands_after_the_selection_moved_is_dropped() {
 }
 
 #[test]
+fn a_filter_that_hides_the_focused_folder_calls_off_its_walk() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("alpha").join("inner")).unwrap();
+    let mut app = app(&dir);
+    app.show_hidden = true;
+    app.apply_filter();
+    app.select_id("f:alpha");
+    app.calculate_folder_size();
+    let walks = app.size_walks_called_off();
+
+    // A filter that hides another row leaves this one and its walk alone.
+    app.toggle_hidden();
+    assert_eq!(app.selected.as_deref(), Some("f:alpha"));
+    assert_eq!(
+        app.size_walks_called_off(),
+        walks,
+        "a filter that keeps the row keeps its walk"
+    );
+    app.toggle_hidden();
+
+    app.search.text = "notes".into();
+    app.apply_filter();
+    assert!(
+        app.selected.is_none(),
+        "the filter hid the row the walk was measuring"
+    );
+    assert_eq!(
+        app.size_walks_called_off(),
+        walks + 1,
+        "hiding the focused row calls off its walk"
+    );
+    assert!(!app.settle_size(), "no answer lands for the hidden row");
+    assert!(app.folder_size.is_none());
+}
+
+#[test]
 fn a_picture_previews_as_a_picture_and_not_as_its_bytes() {
     let dir = fixture();
     fs::write(dir.path().join("picture.png"), [0x89, b'P', b'N', b'G']).unwrap();
