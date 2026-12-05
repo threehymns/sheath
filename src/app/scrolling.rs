@@ -129,10 +129,17 @@ impl App {
             redraw = true;
         }
         let watch = self.watch.poll();
-        // A watcher that opens asks for one read, unless an archive owns the frame (its listing
-        // is re-read on this thread) or a search does (the rows are parked and a reload would
-        // only rebuild the index). A change to the folder still refreshes it in both cases.
-        let reconcile = watch.installed && !self.in_archive() && self.parked.is_none();
+        // A watcher that opens asks for one read: the folder was listed before it existed, so a
+        // change in between was never seen. An archive's listing is re-read on this thread and a
+        // search's rows are parked, so the request waits for the first frame that is neither
+        // rather than being dropped. A change to the folder still refreshes it in both cases.
+        if watch.installed {
+            self.reconcile_owed = true;
+        }
+        let reconcile = self.reconcile_owed && !self.in_archive() && self.parked.is_none();
+        if reconcile {
+            self.reconcile_owed = false;
+        }
         if watch.changed || reconcile {
             self.reload();
             redraw = true;

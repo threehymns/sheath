@@ -182,6 +182,9 @@ pub struct App {
     pub date_width: f32,
     scan: Latest<Scan>,
     watch: Watch,
+    // A watcher that opened while a search parked the rows or an archive owned the list: the
+    // one read it asks for still waits for a frame that shows the folder itself.
+    reconcile_owed: bool,
     // The frames that took far too long, so the next freeze leaves a line in the log.
     stalls: Stalls,
     pending_select: Option<(Vec<String>, bool)>,
@@ -341,6 +344,7 @@ impl App {
             date_width: 158.0,
             scan: Latest::default(),
             watch: Watch::default(),
+            reconcile_owed: false,
             stalls: Stalls::default(),
             pending_select: None,
             pending_reveal: None,
