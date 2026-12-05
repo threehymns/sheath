@@ -1,6 +1,7 @@
 use super::helpers::*;
 use crate::places::Places;
-use rune::accesskit::{Node, Role, TreeUpdate};
+use rune::accesskit::{Node, Role, Toggled, TreeUpdate};
+use rune::{Key, KeyEvent, Mods};
 
 fn node<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
     tree.nodes
@@ -84,4 +85,52 @@ fn the_shell_reads_its_places_controls_and_current_folder() {
     assert_eq!(toggle.role(), Role::Button);
     assert_eq!(toggle.label(), Some("Hide sidebar"));
     assert_eq!(toggle.is_expanded(), Some(true));
+
+    // The layout toggle is a mode, so its name stays put and its pressed state says which
+    // layout is showing instead of the name naming the action.
+    assert_eq!(
+        node(&tree, "toggle-layout").toggled(),
+        Some(Toggled::False),
+        "the list is showing"
+    );
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.3);
+    let tree = rt.accessibility_tree();
+    let layout = node(&tree, "toggle-layout");
+    assert_eq!(
+        layout.label(),
+        Some("Grid Layout"),
+        "the name says the mode, not the next action"
+    );
+    assert_eq!(layout.toggled(), Some(Toggled::True), "the grid is showing");
+}
+
+#[test]
+fn the_sidebar_grip_takes_focus_and_resizes_from_the_keyboard() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let before = rt
+        .presented("sidebar-grip")
+        .expect("the grip is on screen")
+        .0[0];
+
+    click(&mut rt, "sidebar-grip");
+    let tree = rt.accessibility_tree();
+    let grip = tree
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (node.author_id() == Some("sidebar-grip")).then_some(*id));
+    assert_eq!(grip, Some(tree.focus), "a press focuses the grip");
+
+    rt.key(KeyEvent {
+        key: Key::Right,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    let after = rt.presented("sidebar-grip").expect("the grip stays").0[0];
+    assert!(
+        after > before + 1.0,
+        "Right widens the sidebar: {before} -> {after}"
+    );
 }
