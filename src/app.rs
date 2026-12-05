@@ -439,8 +439,12 @@ impl App {
         if visible {
             if let Some(at) = self.hidden_since.take() {
                 let away = at.elapsed();
+                let now = Instant::now();
                 for notice in &mut self.notices {
-                    notice.shown += away;
+                    // A notice raised while the window was away starts now, not in the
+                    // future: only the time it was already up waits out the hiding.
+                    let shifted = notice.shown + away;
+                    notice.shown = if shifted > now { now } else { shifted };
                 }
             }
         } else if self.hidden_since.is_none() {
