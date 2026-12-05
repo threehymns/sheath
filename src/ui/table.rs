@@ -26,6 +26,9 @@ pub(super) fn browser_style(k: &Kit) -> TableStyle {
 /// A folder's rows land whole, as a first frame does; the switch between the list and the grid
 /// fades them in instead. Rune mounts every element with an entrance, so the root is the one
 /// place to say otherwise, and setting it there reaches every part.
+///
+/// Only entrances are cut. A row that leaves on a folder change carries its own
+/// [`Transition::none`], so the old list does not fade out under the new one.
 pub(super) fn folder_entrance(cut: bool, root: El) -> El {
     if cut {
         root.instant_entrances()
