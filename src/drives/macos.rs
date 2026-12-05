@@ -154,13 +154,14 @@ fn unmounted() -> Result<Vec<(String, String)>, String> {
         .output()
         .map_err(|err| format!("Could not list drives: {err}"))?;
     if !output.status.success() {
-        let detail = detail(&output);
         // A machine with no external disks is not a failed probe, whatever status `diskutil`
-        // gives the empty listing.
-        if detail.to_ascii_lowercase().contains("no external") {
+        // gives the empty listing. Look for that marker in the listing itself: `detail` prefers
+        // stderr, so an unrelated warning there would otherwise hide it.
+        let listed = String::from_utf8_lossy(&output.stdout);
+        if listed.to_ascii_lowercase().contains("no external") {
             return Ok(Vec::new());
         }
-        return Err(format!("Could not list drives: {detail}"));
+        return Err(format!("Could not list drives: {}", detail(&output)));
     }
     let mut found = Vec::new();
     for identifier in identifiers(&String::from_utf8_lossy(&output.stdout)) {
