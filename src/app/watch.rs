@@ -35,6 +35,10 @@ pub(super) struct Watch {
     // Dropping this tells the worker to drop its watcher and stop.
     #[cfg(not(target_arch = "wasm32"))]
     stopped: Option<Sender<()>>,
+    // A watcher a test's `settle` opened. The next poll reports it, so the frame's own path is
+    // the one that owes the reconciliation read.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pending_install: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -168,22 +172,25 @@ impl Watch {
         usize::from(self.changes.is_some())
     }
 
-    /// Waits for the worker to open the watcher, for the tests that count the app's handles.
-    /// Says whether that open still owes the reconciliation read, which a frame would have taken
-    /// from `poll`.
+    /// Waits for the worker to open the watcher, for the tests that count the app's handles. An
+    /// open is left for the next poll, so the frame's own path owes the read it asks for.
     #[cfg(test)]
-    pub(super) fn settle(&mut self) -> bool {
-        let mut installed = false;
+    pub(super) fn settle(&mut self) {
         while self.opened.is_some() {
-            installed |= self.poll().installed;
+            if self.poll().installed {
+                self.pending_install = true;
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        installed
     }
 
     pub(super) fn poll(&mut self) -> WatchPoll {
+        #[cfg(test)]
+        let settled = std::mem::take(&mut self.pending_install);
+        #[cfg(not(test))]
+        let settled = false;
         let mut poll = WatchPoll {
-            installed: self.install(),
+            installed: settled | self.install(),
             ..WatchPoll::default()
         };
         let mut gone = false;
@@ -220,9 +227,7 @@ impl Watch {
     }
 
     #[cfg(test)]
-    pub(super) fn settle(&mut self) -> bool {
-        false
-    }
+    pub(super) fn settle(&mut self) {}
 
     pub(super) fn poll(&mut self) -> WatchPoll {
         WatchPoll::default()
