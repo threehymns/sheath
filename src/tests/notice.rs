@@ -55,6 +55,22 @@ fn a_hidden_window_pauses_a_toast() {
         !app.notices[0].expired(),
         "a minimized window does not eat a toast's reading time"
     );
+
+    // A toast raised while the window was away begins its time now; the hidden stretch cannot
+    // give it a future start and an extra twenty seconds.
+    let fresh = Notice::new(
+        "fresh",
+        "Raised while hidden".to_owned(),
+        "detail".to_owned(),
+        "report".to_owned(),
+    );
+    app.notices.push(fresh);
+    app.hidden_since = Some(Instant::now() - Duration::from_secs(30));
+    app.window_visibility(true);
+    assert!(
+        app.notices[1].shown <= Instant::now(),
+        "a toast raised while hidden does not start in the future"
+    );
 }
 
 #[test]
