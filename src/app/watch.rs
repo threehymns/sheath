@@ -64,6 +64,9 @@ impl Watch {
         let seen = watched.clone();
         let (opened_tx, opened) = mpsc::channel();
         let (stopped_tx, stopped) = mpsc::channel();
+        // The event callback owns one clone; the worker keeps the other to wake the frame that
+        // is waiting to hear the watcher is open.
+        let notify_wake = wake.clone();
         let spawned = std::thread::Builder::new()
             .name("sheath-watch".to_owned())
             .spawn(move || {
@@ -74,7 +77,7 @@ impl Watch {
                             return;
                         };
                         if changed(&event, &seen) && changes_tx.send(()).is_ok() {
-                            wake();
+                            notify_wake();
                         }
                     });
                 let Ok(mut watcher) = built else {
@@ -99,6 +102,9 @@ impl Watch {
                 if opened_tx.send((watched, changes)).is_err() {
                     return;
                 }
+                // The watcher is open, but no folder event has asked for a frame: wake one so
+                // the read it asked for lands now instead of on the next event or click.
+                wake();
                 let _ = stopped.recv();
             });
         if spawned.is_err() {
@@ -122,8 +128,8 @@ impl Watch {
     ///
     /// A landed watcher asks for one more read: the folder was listed before this watcher
     /// existed, so a change in between was never seen. The caller turns that into `reload`,
-    /// which reads on a worker rather than holding up the frame; it drops the request while an
-    /// archive or a search owns the list.
+    /// which reads on a worker rather than holding up the frame; an archive or a search defers
+    /// the request instead of dropping it.
     fn install(&mut self) -> bool {
         let Some(opened) = self.opened.take() else {
             return false;
@@ -232,9 +238,16 @@ mod tests {
 
     #[test]
     fn a_landed_watcher_asks_for_one_reconciliation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let dir = tempfile::tempdir().unwrap();
         let mut watch = Watch::default();
-        let wake: Waker = std::sync::Arc::new(|| {});
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = wakes.clone();
+        let wake: Waker = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
         watch.start(dir.path(), wake);
 
         let mut installed = 0;
@@ -247,6 +260,18 @@ mod tests {
         }
         assert_eq!(installed, 1, "a watcher that opens asks for one read");
         assert_eq!(watch.watchers(), 1, "the watcher is open");
+        // No folder event has happened, so any wake came from the open watcher asking for the
+        // frame that lands it and makes that read.
+        for _ in 0..100 {
+            if wakes.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            wakes.load(Ordering::SeqCst) > 0,
+            "the open watcher wakes the window instead of waiting for a click"
+        );
         for _ in 0..5 {
             assert!(
                 !watch.poll().installed,
