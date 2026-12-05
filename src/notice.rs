@@ -1,15 +1,19 @@
-use rune::time::Instant;
-use std::time::Duration;
+use rune_kit::ToastStack;
 
 // Seconds a toast stays up, enough to read it and press Copy.
 pub const SECONDS: u64 = 20;
 
+/// The toasts the app shows, timed and stacked by the kit. A notice only says what to show and
+/// where its report points; the stack owns how long it has, which one is in front and whether a
+/// hidden window, a hovering pointer or a held press is pausing it.
+pub type Notices = ToastStack<Notice>;
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
     pub file: &'static str,
     pub title: String,
     pub detail: String,
     pub report: String,
-    pub shown: Instant,
     pub copied: bool,
     /// Whether the notice waits for the state it reports to change instead of fading on its own.
     /// A problem that leaves a whole section empty should not disappear while it lasts.
@@ -23,7 +27,6 @@ impl Notice {
             title,
             detail,
             report,
-            shown: Instant::now(),
             copied: false,
             sticky: false,
         }
@@ -36,10 +39,12 @@ impl Notice {
         self
     }
 
-    pub fn expired(&self) -> bool {
-        !self.sticky && self.shown.elapsed() >= Duration::from_secs(SECONDS)
+    /// How long the toast has before it closes, or `None` when it waits for its state to change.
+    pub fn secs(&self) -> Option<f64> {
+        (!self.sticky).then_some(SECONDS as f64)
     }
 
+    /// The key copies coalesce on: one toast per file, however often it is reported.
     pub fn key(&self) -> String {
         format!("notice-{}", self.file)
     }

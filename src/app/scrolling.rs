@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{ScrollPos, Tx};
+use rune_kit::ToastEvent;
 use scroll::{Areas, Host, Limits};
 
 use super::*;
@@ -96,7 +97,7 @@ impl App {
         // A toast slides in and out on the kit's transition. A poll's commit is one no input
         // asked for, which Rune lands at once, so ask for the motion when the set changed by
         // the end of the frame, where every path that can raise or retire one has run.
-        let notices = self.notices.len();
+        let notices = self.notices.entries().len();
         let mut redraw = self.land_scan();
         redraw |= self.land_find();
         redraw |= self.land_preview();
@@ -161,12 +162,16 @@ impl App {
             self.error = Some(error);
             redraw = true;
         }
-        // A hidden window pauses a toast's clock. The visibility hook hands the hidden time
-        // back when the window shows; until then nothing here may retire one.
-        if !self.notices.is_empty() && self.hidden_since.is_none() {
-            let before = self.notices.len();
-            self.notices.retain(|notice| !notice.expired());
-            redraw |= self.notices.len() != before;
+        // The stack retires a toast whose time ran out. A hidden window or a pointer resting on
+        // the stack pauses every timer, so a tick then retires nothing.
+        let before = self.notices.entries().len();
+        let now = self.toast_now();
+        self.notices.step(ToastEvent::Tick { now });
+        redraw |= self.notices.entries().len() != before;
+        // Nothing else may ask for a frame before a toast is due, so the poll that is already
+        // running asks for the next one to land on time.
+        if let Some(due) = self.notices.next_due() {
+            tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
         }
         if let Some(edit) = self.rule_edit.as_mut() {
             let dirty = edit.dirty();
@@ -204,7 +209,7 @@ impl App {
         }
         self.follow_drag();
         redraw |= self.poll_terminal(tx);
-        if self.notices.len() != notices {
+        if self.notices.entries().len() != notices {
             tx.animated();
         }
         redraw

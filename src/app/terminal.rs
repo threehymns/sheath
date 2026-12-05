@@ -96,9 +96,8 @@ impl App {
         let report = format!("{title}\n{detail}");
         let notice = crate::notice::Notice::new("terminal", title, detail, report);
         // One toast per shell: a program that notifies repeatedly replaces its own, instead of
-        // stacking a column of them.
-        self.notices.retain(|up| up.file != "terminal");
-        self.notices.push(notice);
+        // stacking a column of them, because the stack coalesces copies by key.
+        self.show_notice(notice);
     }
 
     pub fn remember_terminal_height(&mut self) {
