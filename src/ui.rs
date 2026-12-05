@@ -262,18 +262,19 @@ fn toolbar(s: &App, k: &'static Kit) -> Toolbar {
         .build(k)
         .key("new-folder");
 
-    let (layout_icon, layout_label) = if s.is_grid() {
-        (&icons::LIST, "List Layout")
-    } else {
-        (&icons::GRID, "Grid Layout")
-    };
-    let layout = IconButton::new(layout_icon)
+    // A toggle is named for the mode it sets, not the action it would take, so its name and
+    // pressed state agree: a reader hears "Grid Layout, pressed" while the grid is showing.
+    let layout = IconButton::new(&icons::GRID)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
-        .label(layout_label)
-        .help(layout_label)
+        .label("Grid Layout")
+        .help(if s.is_grid() {
+            "Switch to list layout"
+        } else {
+            "Switch to grid layout"
+        })
         .shortcut(s.keybinds.accelerator(Action::ToggleLayout))
-        .expanded(s.is_grid())
+        .pressed(s.is_grid())
         .on_press(|s: &mut App| s.toggle_layout())
         .build(k)
         .key("toggle-layout");
@@ -284,7 +285,7 @@ fn toolbar(s: &App, k: &'static Kit) -> Toolbar {
         .label("Toggle Inspector")
         .help("Toggle Inspector")
         .shortcut(s.keybinds.accelerator(Action::ToggleInspector))
-        .expanded(s.inspector.is_open())
+        .pressed(s.inspector.is_open())
         .on_press(|s: &mut App| s.toggle_setting(crate::settings::Setting::Inspector))
         .build(k)
         .key("toggle-inspector");
