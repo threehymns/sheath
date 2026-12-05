@@ -24,6 +24,16 @@ fn the_shell_reads_its_places_controls_and_current_folder() {
 
     let mut app = app(&dir);
     app.places = Places::at(places_file);
+    let rows = app.visible.len();
+    let columns = 1
+        + usize::from(app.config.show_kind)
+        + usize::from(app.config.show_size)
+        + usize::from(app.config.show_modified);
+    let file2_row = app
+        .visible
+        .iter()
+        .position(|&i| app.entries[i].id == "f:file2.txt")
+        .expect("the fixture lists file2.txt");
     let mut rt = runtime(app);
     rt.frame(0.0);
     let tree = rt.accessibility_tree();
@@ -80,6 +90,31 @@ fn the_shell_reads_its_places_controls_and_current_folder() {
     assert_eq!(name.role(), Role::ColumnHeader);
     assert_eq!(name.label(), Some("Name"));
 
+    // The list is a grid with a known size, its rows numbered and its cells placed in the
+    // columns the reader announces.
+    let files = node(&tree, "files-table");
+    assert_eq!(files.role(), Role::Grid);
+    assert_eq!(files.label(), Some("Files"));
+    assert_eq!(files.row_count(), Some(rows), "every row is counted");
+    assert_eq!(
+        files.column_count(),
+        Some(columns),
+        "every column is counted"
+    );
+    let row = node(&tree, "f:file2.txt");
+    assert_eq!(row.role(), Role::Row);
+    assert_eq!(row.row_index(), Some(file2_row), "the row says where it is");
+    for (key, column) in [
+        ("cell-name-f:file2.txt", 0),
+        ("cell-kind-f:file2.txt", 1),
+        ("cell-size-f:file2.txt", 2),
+        ("cell-modified-f:file2.txt", 3),
+    ] {
+        let cell = node(&tree, key);
+        assert_eq!(cell.role(), Role::GridCell, "{key}");
+        assert_eq!(cell.column_index(), Some(column), "{key}");
+    }
+
     // The sidebar toggle says which way it will go.
     let toggle = node(&tree, "sidebar-toggle");
     assert_eq!(toggle.role(), Role::Button);
@@ -103,6 +138,19 @@ fn the_shell_reads_its_places_controls_and_current_folder() {
         "the name says the mode, not the next action"
     );
     assert_eq!(layout.toggled(), Some(Toggled::True), "the grid is showing");
+
+    // The grid says the same: a counted grid whose tiles are placed cells, and whose first
+    // row starts the numbering.
+    let grid = node(&tree, "files-table");
+    assert_eq!(grid.role(), Role::Grid);
+    assert_eq!(grid.label(), Some("Files"));
+    assert!(grid.row_count().is_some(), "the grid counts its rows");
+    let columns = grid.column_count().expect("the grid counts its columns");
+    assert!(columns >= 1);
+    let tile = node(&tree, "f:alpha");
+    assert_eq!(tile.role(), Role::GridCell);
+    assert_eq!(tile.row_index(), Some(0), "the first visual row");
+    assert_eq!(tile.column_index(), Some(0), "the first tile in that row");
 }
 
 #[test]
