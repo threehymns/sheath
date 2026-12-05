@@ -93,6 +93,9 @@ impl App {
         self.settle_scan();
         // Everything this frame does on the main thread is timed from here to the view's end.
         self.frame_begins();
+        // A toast slides in and out on the kit's transition. A poll's commit is one no input
+        // asked for, which Rune lands at once, so ask for the motion where the set can change.
+        let notices = self.notices.len();
         let mut redraw = self.land_scan();
         redraw |= self.land_find();
         redraw |= self.land_preview();
@@ -161,6 +164,9 @@ impl App {
             let before = self.notices.len();
             self.notices.retain(|notice| !notice.expired());
             redraw |= self.notices.len() != before;
+        }
+        if self.notices.len() != notices {
+            tx.animated();
         }
         if let Some(edit) = self.rule_edit.as_mut() {
             let dirty = edit.dirty();

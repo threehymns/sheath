@@ -1,6 +1,8 @@
 use super::helpers::*;
 use crate::config;
+use rune::time::Instant;
 use std::fs;
+use std::time::Duration;
 
 #[test]
 fn a_notice_for_an_empty_section_waits_instead_of_fading() {
@@ -98,6 +100,38 @@ fn a_rule_the_schema_refuses_raises_a_toast_too() {
         app.notices[0].report.contains("what this file holds"),
         "and Copy hands over the schema: {}",
         app.notices[0].report
+    );
+}
+
+#[test]
+fn an_expired_toast_leaves_on_its_slide() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "settings {\n    grid #true\n}\n}\n",
+    )
+    .unwrap();
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    assert!(
+        rt.find("notice-config.kdl").is_some(),
+        "the toast is on screen"
+    );
+
+    rt.state.notices[0].shown = Instant::now() - Duration::from_secs(600);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.presented("notice-config.kdl").is_some(),
+        "the toast leaves instead of vanishing, so its slide plays"
+    );
+
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.find("notice-config.kdl").is_none(),
+        "and it is gone when the slide ends"
     );
 }
 
