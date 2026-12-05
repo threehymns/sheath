@@ -39,6 +39,9 @@ fn rule_input(k: &Kit, key: &str, input: TextInput) -> El {
     let id = key.to_owned();
     let target = id.clone();
     input
+        // The form scrolls and Tab can reach a field below the fold: bring its caret up
+        // instead of leaving the focus ring off screen.
+        .reveal_caret_on_focus(true)
         .on_edit(move |s: &mut App| {
             s.rule_fields_mut()
                 .get_mut(&target)
