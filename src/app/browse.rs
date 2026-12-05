@@ -179,9 +179,6 @@ impl App {
         self.apply_filter();
         match self.pending_select.take() {
             Some((ids, reveal)) => self.select_after_read(ids, reveal),
-            // A search's matches are on screen; the read only refilled the rows parked behind
-            // them, so the focus it captured as it started is not the list to restore.
-            None if self.parked.is_some() => {}
             // A click while the read ran has chosen another row: focusing the captured one again
             // would take the selection and the preview back with it. `scan.keep` is the row that
             // was focused when the read was asked for, so the two differing is the change.
