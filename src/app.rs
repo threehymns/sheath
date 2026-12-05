@@ -158,6 +158,9 @@ pub struct App {
     pub favourites_drag: Reorder,
     pub locations_drag: Reorder,
     pub notices: Vec<Notice>,
+    /// When the window stopped showing, so a notice's reading time waits out the hidden
+    /// stretch instead of running down where no one can see it.
+    pub hidden_since: Option<Instant>,
     pub keybinds: Keybinds,
     /// The bottom terminal pane and the shell behind it.
     pub term: rune_tty::Terminal,
@@ -188,6 +191,12 @@ pub struct App {
     stalls: Stalls,
     pending_select: Option<(Vec<String>, bool)>,
     pending_reveal: Option<String>,
+}
+
+/// Rune hears the window go off screen and come back. Its visibility events arrive even when no
+/// frame runs, which is what lets a hidden stretch be measured and handed back.
+pub fn on_visibility(s: &mut App, visible: bool, _: &mut Tx) {
+    s.window_visibility(visible);
 }
 
 impl App {
@@ -324,6 +333,7 @@ impl App {
             favourites_drag: Reorder::new().gap(PLACE_ROW_GAP),
             locations_drag: Reorder::new().gap(PLACE_ROW_GAP),
             notices: Vec::new(),
+            hidden_since: None,
             keybinds,
             term: rune_tty::Terminal::new(),
             dark: std::cell::Cell::new(true),
@@ -419,6 +429,22 @@ impl App {
     pub fn dismiss_notice(&mut self, index: usize) {
         if index < self.notices.len() {
             self.notices.remove(index);
+        }
+    }
+
+    /// A toast's reading time runs only while the window shows, as the kit's toast stack does.
+    /// The hidden stretch is handed back to each notice when the window returns, so a notice
+    /// raised before a minimize still has its whole time on screen.
+    pub fn window_visibility(&mut self, visible: bool) {
+        if visible {
+            if let Some(at) = self.hidden_since.take() {
+                let away = at.elapsed();
+                for notice in &mut self.notices {
+                    notice.shown += away;
+                }
+            }
+        } else if self.hidden_since.is_none() {
+            self.hidden_since = Some(Instant::now());
         }
     }
 

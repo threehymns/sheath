@@ -161,13 +161,12 @@ impl App {
             self.error = Some(error);
             redraw = true;
         }
-        if !self.notices.is_empty() {
+        // A hidden window pauses a toast's clock. The visibility hook hands the hidden time
+        // back when the window shows; until then nothing here may retire one.
+        if !self.notices.is_empty() && self.hidden_since.is_none() {
             let before = self.notices.len();
             self.notices.retain(|notice| !notice.expired());
             redraw |= self.notices.len() != before;
-        }
-        if self.notices.len() != notices {
-            tx.animated();
         }
         if let Some(edit) = self.rule_edit.as_mut() {
             let dirty = edit.dirty();
