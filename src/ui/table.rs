@@ -40,10 +40,7 @@ pub(super) fn folder_entrance(cut: bool, root: El) -> El {
 pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
     let style = browser_style(k);
     let viewport = col()
-        .role("grid")
-        .label("Files")
-        .row_count(s.visible.len())
-        .column_count(visible_columns(s))
+        .role("rowgroup")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -53,7 +50,21 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
         .on_press(|s: &mut App| s.term.set_focus(false))
         .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
         .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press));
-    let table = folder_entrance(cut, col().key("file-table").w_full().h_full().min_h(0.0));
+    // The header is the grid's first row, so its column headers name the cells below them. The
+    // scrolling body is a row group inside the same grid; the scroll content in between is
+    // presentation, leaving the body rows as the group's own.
+    let table = folder_entrance(
+        cut,
+        col()
+            .key("file-table")
+            .role("grid")
+            .label("Files")
+            .row_count(s.visible.len() + 1)
+            .column_count(visible_columns(s))
+            .w_full()
+            .h_full()
+            .min_h(0.0),
+    );
     table.child(file_header(s, k, &style)).child(scroll::area(
         s,
         FILES,
@@ -64,9 +75,11 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
 
 fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
     let (column, direction) = s.sort_column();
+    let mut index = 1;
     let mut header = row()
         .key("header")
         .role("row")
+        .row_index(1)
         .w_full()
         .h(style.header_height)
         .center_y()
@@ -86,8 +99,10 @@ fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
             Align::Start,
             column,
             direction,
+            index,
         ));
     if s.config.show_kind {
+        index += 1;
         header = header.child(header_cell(
             k,
             style,
@@ -97,9 +112,11 @@ fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
             Align::Start,
             column,
             direction,
+            index,
         ));
     }
     if s.config.show_size {
+        index += 1;
         header = header.child(header_cell(
             k,
             style,
@@ -109,9 +126,11 @@ fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
             Align::End,
             column,
             direction,
+            index,
         ));
     }
     if s.config.show_modified {
+        index += 1;
         header = header.child(header_cell(
             k,
             style,
@@ -121,6 +140,7 @@ fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
             Align::Start,
             column,
             direction,
+            index,
         ));
     }
     header
@@ -136,10 +156,12 @@ fn header_cell(
     align: Align,
     column: &str,
     direction: SortDir,
+    index: usize,
 ) -> El {
     let mut cell = row()
         .role("columnheader")
         .label(title)
+        .column_index(index)
         .h_full()
         .px(style.cell_pad)
         .center_y()
@@ -352,7 +374,7 @@ fn file_row_body(
     let mut line = row()
         .key(entry.id.clone())
         .role("row")
-        .row_index(i + 1)
+        .row_index(i + 2)
         .w_full()
         .h(ROW_HEIGHT)
         .center_y()
@@ -445,7 +467,7 @@ fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle) -> El {
     row()
         .key(format!("cell-name-{}", entry.id))
         .role("gridcell")
-        .row_index(i + 1)
+        .row_index(i + 2)
         .column_index(1)
         .w_full()
         .h_full()
@@ -493,7 +515,7 @@ fn kind_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) ->
     row()
         .key(format!("cell-kind-{}", s.entries[index].id))
         .role("gridcell")
-        .row_index(i + 1)
+        .row_index(i + 2)
         .column_index(column)
         .w(width)
         .h_full()
@@ -521,7 +543,7 @@ fn size_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) ->
     row()
         .key(format!("cell-size-{}", entry.id))
         .role("gridcell")
-        .row_index(i + 1)
+        .row_index(i + 2)
         .column_index(column)
         .w(width)
         .h_full()
@@ -545,7 +567,7 @@ fn modified_cell(
     row()
         .key(format!("cell-modified-{}", s.entries[index].id))
         .role("gridcell")
-        .row_index(i + 1)
+        .row_index(i + 2)
         .column_index(column)
         .w(width)
         .h_full()
