@@ -117,9 +117,9 @@ types, signatures, imports, constants, impl methods, startup code, dependencies 
 **Restart needed**; `scripts/dev` rebuilds and relaunches on its own, without migrating
 state. `--patch` can repeat, so narrow it to the files you are editing.
 
-This is a state-preserving loop, not a subsecond one: at this Rune commit the framework's own
-README reports about 8 s median save-to-GPU for its Settings example. Physical iOS devices are
-unsupported by this backend.
+This is a state-preserving loop, not a subsecond one: a save rebuilds the patched code and hands
+it to the running window, so the wait is seconds rather than milliseconds. Physical iOS devices
+are unsupported by this backend.
 
 ## Terminal
 
