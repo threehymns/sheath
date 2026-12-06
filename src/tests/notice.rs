@@ -1057,3 +1057,35 @@ fn a_bounds_change_leaves_a_hidden_window_paused() {
         "showing the window counts again"
     );
 }
+
+#[test]
+fn a_press_released_outside_lets_the_stack_go() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.show_notice(toast("probe"));
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    let (x, y) = rt.find("notice-probe").expect("the toast is on screen");
+    rt.pointer_move(x, y);
+    rt.frame(0.01);
+    rt.pointer_down(x, y);
+    rt.frame(0.01);
+    rt.pointer_move(5.0, 5.0);
+    rt.frame(0.01);
+    rt.pointer_up(5.0, 5.0);
+    for _ in 0..5 {
+        rt.frame(0.01);
+    }
+    assert_eq!(
+        rt.state.notices.stack(),
+        rune_kit::ToastStackState::Collapsed,
+        "a release outside lets go of the stack"
+    );
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Running { .. }
+        ),
+        "and the toast counts again"
+    );
+}
