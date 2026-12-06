@@ -486,9 +486,25 @@ impl App {
     }
 
     /// The toast stack laid out at `rect`, where the next toast mounts even if the stack is
-    /// empty when it arrives.
+    /// empty when it arrives. A stack whose bounds move under a still pointer settles the
+    /// hover itself, because no hover event follows a bounds change: one that grew under the
+    /// pointer pauses and keeps the time each toast had, and one that shrank out from under it
+    /// counts again. A held press or a hidden window keeps its pause through either event.
     pub(crate) fn notice_rect(&mut self, rect: [f32; 4]) {
+        if self.notice_at == rect {
+            return;
+        }
         self.notice_at = rect;
+        if self.notices.entries().is_empty() {
+            return;
+        }
+        let now = self.toast_now();
+        let event = if self.notice_under_pointer() {
+            ToastEvent::PointerOver { now }
+        } else {
+            ToastEvent::PointerLeft { now }
+        };
+        self.notices.step(event);
     }
 
     /// Forgets the hover once an emptied stack has stayed gone through a poll: it leaves the
