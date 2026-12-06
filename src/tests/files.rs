@@ -324,12 +324,13 @@ fn a_filter_that_hides_the_focused_folder_calls_off_its_walk() {
     app.select_id("f:alpha");
     app.calculate_folder_size();
     // A second row the filter still shows keeps its place in the selection.
-    app.selection.insert("f:notes.md".to_owned());
+    app.listing
+        .set_selection(["f:alpha".to_owned(), "f:notes.md".to_owned()].into());
     let walks = app.size_walks_called_off();
 
     // A filter that hides another row leaves this one and its walk alone.
     app.toggle_hidden();
-    assert_eq!(app.selected.as_deref(), Some("f:alpha"));
+    assert_eq!(app.listing.focused(), Some("f:alpha"));
     assert_eq!(
         app.size_walks_called_off(),
         walks,
@@ -340,7 +341,7 @@ fn a_filter_that_hides_the_focused_folder_calls_off_its_walk() {
     app.search.text = "notes".into();
     app.apply_filter();
     assert!(
-        app.selected.is_none(),
+        app.listing.focused().is_none(),
         "the filter hid the row the walk was measuring"
     );
     assert_eq!(
@@ -349,7 +350,7 @@ fn a_filter_that_hides_the_focused_folder_calls_off_its_walk() {
         "hiding the focused row calls off its walk"
     );
     assert_eq!(
-        app.selection.iter().cloned().collect::<Vec<_>>(),
+        app.listing.selected_ids(),
         vec!["f:notes.md".to_owned()],
         "the rows the filter still shows keep their selection"
     );

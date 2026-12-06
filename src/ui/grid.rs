@@ -8,7 +8,7 @@ use rune_kit::{Kit, SortDir, file_icon, glyphs};
 use std::borrow::Cow;
 
 use super::entry_icon;
-use super::table::{HEADER_HEIGHT, browser_style, folder_entrance, sort_label};
+use super::table::{HEADER_HEIGHT, browser_style, folder_entrance, mount, sort_label};
 
 const SORT_BUTTON_HEIGHT: f32 = 20.0;
 // The thumbnail a tile draws, square so the name below it never shifts when one lands.

@@ -84,7 +84,6 @@ impl App {
     }
 
     pub(super) fn focus_id(&mut self, id: &str) {
-    pub(super) fn focus_id(&mut self, id: &str) {
         // A refresh focuses the row it already had. Keep the finished answer on screen while the
         // new read runs, so a reload does not flash "Reading…" over a preview that has not
         // changed; a selection that moves to another row still starts on its placeholder.
@@ -178,7 +177,7 @@ impl App {
         let Some(read) = self.reads.take() else {
             return false;
         };
-        if self.selected.as_deref() != Some(read.id.as_str()) {
+        if self.listing.focused() != Some(read.id.as_str()) {
             return false;
         }
         self.preview = read.preview;
