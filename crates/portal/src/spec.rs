@@ -105,17 +105,25 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
         // A set of names is answered by one folder, each name joined onto it.
         Method::SaveFiles => Mode::Folder,
     };
-    let filters: Vec<Filter> = options
+    let mut filters: Vec<Filter> = options
         .filters
         .iter()
         .map(|(label, rows)| filter(label, rows))
         .collect();
     // The frontend's `current_filter` is one of the filters it sent; match the parsed form so a
     // MIME row widened to globs still finds the filter it came from.
-    let current_filter = options.current_filter.as_ref().and_then(|(label, rows)| {
+    let mut current_filter = options.current_filter.as_ref().and_then(|(label, rows)| {
         let wanted = filter(label, rows);
         filters.iter().position(|filter| *filter == wanted)
     });
+    // A frontend can send a `current_filter` and no `filters` list at all. That filter is then
+    // the only one the request offers, so the dialog starts on it instead of dropping it.
+    if filters.is_empty()
+        && let Some((label, rows)) = &options.current_filter
+    {
+        filters.push(filter(label, rows));
+        current_filter = Some(0);
+    }
     Request {
         mode,
         // A folder request takes one folder whatever the frontend asked.
@@ -249,6 +257,8 @@ pub fn mime_globs(mime: &str) -> &'static [&'static str] {
             "*.yaml",
             "*.yml",
             "*.toml",
+            "*.ics",
+            "*.vcf",
         ],
         "image/*" => &[
             "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.bmp", "*.tif", "*.tiff",
@@ -374,9 +384,9 @@ pub fn validate_names(names: &[PathBuf]) -> Result<(), String> {
         return Err("a SaveFiles request named no files".to_owned());
     }
     for name in names {
-        let mut components = name.components();
-        let single = matches!(components.next(), Some(std::path::Component::Normal(_)))
-            && components.next().is_none();
+        // The whole name compared with its final component: `report.txt` is one name, while
+        // `a/.` ends in a folder component and so names more than a file inside the chosen one.
+        let single = name.file_name() == Some(name.as_os_str());
         let bytes = name.as_os_str().as_encoded_bytes();
         let trailing_separator = bytes
             .last()
@@ -691,6 +701,41 @@ mod tests {
     }
 
     #[test]
+    fn a_current_filter_sent_without_a_filters_list_is_the_only_filter() {
+        let options = Options {
+            current_filter: Some(("Docs".to_owned(), vec![(1, "application/pdf".to_owned())])),
+            ..open()
+        };
+        let request = request(Method::SaveFile, &options, "", "");
+        assert_eq!(request.filters.len(), 1);
+        assert_eq!(request.filters[0].label, "Docs");
+        assert_eq!(request.filters[0].globs, ["*.pdf"]);
+        assert_eq!(request.current_filter, Some(0));
+        let args = child_args(&request);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--filter-encoded" && pair[1] == "Docs:*.pdf"),
+            "the filter it named is the one the dialog shows"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--filter-current" && pair[1] == "0"),
+            "and the one it starts on"
+        );
+    }
+
+    #[test]
+    fn a_text_family_filter_covers_calendar_and_vcard_names() {
+        let filter = filter("Text", &[(1, "text/*".to_owned())]);
+        for glob in ["*.txt", "*.ics", "*.vcf"] {
+            assert!(
+                filter.globs.contains(&glob.to_owned()),
+                "text/* covers {glob}"
+            );
+        }
+    }
+
+    #[test]
     fn a_chosen_path_becomes_the_chose_response() {
         let answer = outcome(Some(0), b"/tmp/a.txt\0/tmp/b c.txt\0");
         assert_eq!(answer.response, CHOSE);
@@ -730,13 +775,23 @@ mod tests {
 
     #[test]
     fn save_files_refuses_a_name_that_could_leave_the_chosen_folder() {
-        for name in ["", ".", "..", "/tmp/x", "a/b", "a\0b"] {
+        for name in ["", ".", "..", "/tmp/x", "a/b", "a/.", "a/..", "a/", "a\0b"] {
             assert!(
                 validate_names(&[PathBuf::from(name)]).is_err(),
                 "{name:?} names a path, not a file in the folder"
             );
         }
         assert!(save_files(Path::new("/tmp"), &[]).is_err());
+    }
+
+    #[test]
+    fn save_files_accepts_one_ordinary_name() {
+        for name in ["report.txt", ".hidden"] {
+            assert!(
+                validate_names(&[PathBuf::from(name)]).is_ok(),
+                "{name:?} is one file name"
+            );
+        }
     }
 
     #[test]

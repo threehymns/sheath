@@ -205,9 +205,10 @@ impl Backend {
             );
         }
         // A `SaveFiles` answered with a folder: the result is each requested name inside it,
-        // in the order the request gave them.
+        // in the order the request gave them. A request the user cancelled chose no folder, and
+        // stays cancelled rather than failing for the folder it never had.
         let mut paths = answer.paths;
-        if method == Method::SaveFiles {
+        if method == Method::SaveFiles && answer.response == spec::CHOSE {
             let Some(folder) = paths.first().cloned() else {
                 eprintln!("sheath: the picker chose no folder to save into");
                 return (spec::FAILED, HashMap::new());
@@ -295,8 +296,18 @@ fn results(paths: &[PathBuf], current_filter: Option<OwnedValue>) -> HashMap<Str
 /// One of the `filters` the frontend sent, untouched, so the answer names the same filter the
 /// app offered rather than the picker's widened copy of it.
 fn raw_filter(options: &HashMap<String, OwnedValue>, index: usize) -> Option<OwnedValue> {
-    let filters = options.get("filters")?;
-    let filters = Vec::<OwnedValue>::try_from(filters.clone()).ok()?;
+    let filters = options
+        .get("filters")
+        .and_then(|value| Vec::<OwnedValue>::try_from(value.clone()).ok())
+        .unwrap_or_default();
+    if filters.is_empty() {
+        // A request that named only a `current_filter` offered that one filter, which the
+        // picker reports at index 0.
+        return options
+            .get("current_filter")
+            .filter(|_| index == 0)
+            .cloned();
+    }
     filters.get(index).cloned()
 }
 
@@ -595,6 +606,23 @@ mod tests {
     }
 
     #[test]
+    fn a_current_filter_sent_without_a_filters_list_is_the_answer() {
+        let filter = filter_value("Docs", &[(0, "*.pdf")]);
+        let mut options = HashMap::new();
+        options.insert(
+            "current_filter".to_owned(),
+            OwnedValue::try_from(Value::Structure(Structure::from(filter.clone()))).unwrap(),
+        );
+        let reported = raw_filter(&options, 0).expect("the filter the frontend named");
+        let reported: (String, Vec<(u32, String)>) = reported.try_into().unwrap();
+        assert_eq!(reported, filter);
+        assert!(
+            raw_filter(&options, 1).is_none(),
+            "the request offered no second filter"
+        );
+    }
+
+    #[test]
     fn the_portal_contract_round_trips_over_a_session_bus() {
         let Some(bus) = TestBus::start() else {
             eprintln!("skipping: no dbus-daemon (set SHEATH_DBUS_DAEMON to one)");
@@ -704,6 +732,27 @@ mod tests {
                     .unwrap();
             assert_eq!(chosen.0, "Docs");
             assert_eq!(chosen.1, vec![(0, "*.pdf".to_owned())]);
+        }
+
+        // A SaveFiles request the user cancels answers cancelled, not failed for the folder it
+        // never chose.
+        {
+            let picker = script(dir.path(), "savefiles-cancel.sh", "#!/bin/sh\nexit 1\n");
+            let connection = connect(&bus);
+            serve(&connection, &picker);
+            let mut options = HashMap::new();
+            options.insert(
+                "files".to_owned(),
+                OwnedValue::try_from(Value::Array(Array::from(vec![b"a.txt\0".to_vec()]))).unwrap(),
+            );
+            let (response, results) = call(
+                &connection,
+                &handle("savefiles_cancel"),
+                "SaveFiles",
+                options,
+            );
+            assert_eq!(response, spec::CANCELLED);
+            assert!(results.is_empty());
         }
 
         // SaveFiles joins each NUL-terminated name onto the chosen folder and numbers a name
