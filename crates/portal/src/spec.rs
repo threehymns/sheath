@@ -110,20 +110,20 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
         .iter()
         .map(|(label, rows)| filter(label, rows))
         .collect();
-    // A frontend's `current_filter` is normally one of the filters it sent; match the parsed
-    // form so a MIME row widened to globs still finds the filter it came from.
-    let mut current_filter = options.current_filter.as_ref().and_then(|(label, rows)| {
-        let wanted = filter(label, rows);
-        filters.iter().position(|filter| *filter == wanted)
-    });
     // A frontend can send a `current_filter` and no `filters` list at all. That filter is then
-    // the only one the request offers, so the dialog starts on it instead of dropping it.
+    // the only one the request offers, so it joins the list the dialog starts from.
     if filters.is_empty()
         && let Some((label, rows)) = &options.current_filter
     {
         filters.push(filter(label, rows));
-        current_filter = Some(0);
     }
+    // A frontend's `current_filter` is normally one of the filters it sent; match the parsed
+    // form so a MIME row widened to globs still finds the filter it came from. A filter that
+    // arrived on its own is the first, and only, one.
+    let current_filter = options.current_filter.as_ref().and_then(|(label, rows)| {
+        let wanted = filter(label, rows);
+        filters.iter().position(|filter| *filter == wanted)
+    });
     Request {
         mode,
         // A folder request takes one folder whatever the frontend asked.
