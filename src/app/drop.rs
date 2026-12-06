@@ -26,6 +26,15 @@ fn inside(rect: [f32; 4], x: f32, y: f32) -> bool {
 
 impl App {
     pub(super) fn aim_drag(&self, drag: &mut FileDrag) {
+        // A picker changes nothing on disk: no folder or sidebar row is a drop target, though
+        // the rows can still be swept and clicked.
+        if self.pick.is_some() {
+            drag.row = None;
+            drag.place = None;
+            drag.place_id = None;
+            drag.insert = None;
+            return;
+        }
         // An archive is read-only, and its folders are not drop targets: nothing can be written
         // into a package.
         if self.in_archive() {

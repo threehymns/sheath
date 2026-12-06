@@ -50,7 +50,12 @@ pub fn launch() {
         ],
         ..AppSpec::new("Sheath", (1180.0, 760.0), app::App::new, ui::view)
     })
-    .on_visibility(app::on_visibility);
+    .on_visibility(app::on_visibility)
+    .on_close(app::on_close);
+    // Every normal quit ends in Rune's fast exit, before `main` can read the picker's status, so
+    // the status has to leave through the exit itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    rune::fast_exit(exit_with_pick_status);
     // A picker for another app's dialog belongs to the window that asked: the portal passes
     // that window's X11 XID or Wayland xdg-foreign handle, and Rune maps the picker as its
     // transient child before the first frame.
@@ -65,7 +70,26 @@ pub fn launch() {
         ),
         None => app,
     };
+    // A picker that cannot start must report that; Rune's own exit for a missing display is 1,
+    // which a picker reserves for cancellation. Every other window keeps the ordinary launch.
+    #[cfg(not(target_arch = "wasm32"))]
+    if app::pick::requested() {
+        if let Err(error) = app.try_run() {
+            eprintln!("sheath: {error}");
+            app::pick::fail();
+        }
+        return;
+    }
     app.run();
+}
+
+/// Ends the process with the picker's status: every normal quit ends in Rune's fast exit, before
+/// `main` can read it.
+#[cfg(not(target_arch = "wasm32"))]
+fn exit_with_pick_status() {
+    if let Some(status) = pick_status() {
+        std::process::exit(status);
+    }
 }
 
 /// The status the picker window chose, so `main` can exit with it after the window closes.

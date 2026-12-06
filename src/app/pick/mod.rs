@@ -64,6 +64,17 @@ pub fn exit_status() -> Option<i32> {
     }
 }
 
+/// Whether the command line asks for a picker, so the launch can report a startup failure instead
+/// of letting Rune exit the process with its own status.
+pub fn requested() -> bool {
+    parse(rune::extra_args()).ok().flatten().is_some()
+}
+
+/// Records that the picker could not start, so the process leaves with the failure status.
+pub(crate) fn fail() {
+    STATUS.store(FAILED, Ordering::Relaxed);
+}
+
 /// What the picker is choosing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -149,6 +160,8 @@ pub struct Pick {
     pub menu_at: usize,
     /// The file a Save would answer with, once Accept has asked whether to replace it.
     pub confirm: Option<PathBuf>,
+    /// The file a double click chose, when that press rather than the field is the answer.
+    pub accept: Option<PathBuf>,
     pub name: TextEdit,
     /// The name the footer last wrote from the selection: text that still matches it is the
     /// mirror's, and anything else was typed by hand and is left alone.
@@ -180,6 +193,7 @@ impl Pick {
             menu: false,
             menu_at: 0,
             confirm: None,
+            accept: None,
             name,
             mirror: String::new(),
             ask: None,
@@ -356,6 +370,18 @@ impl App {
                 .map(|path| vec![path])
                 .unwrap_or_else(|| vec![self.cwd.clone()]),
             Mode::Save => {
+                // A folder the field names is entered, not saved over: an extension a filter
+                // would add must not turn `alpha` into `alpha.pdf` before the folder is seen.
+                let typed = pick.name.text.trim();
+                let named = expand(typed);
+                let named = if named.is_absolute() {
+                    named
+                } else {
+                    self.cwd.join(named)
+                };
+                if !typed.is_empty() && crate::vfs::is_dir(&named) {
+                    return Vec::new();
+                }
                 let name = save_name(&pick.name.text, pick.filter());
                 if name.is_empty() {
                     return Vec::new();
@@ -366,9 +392,8 @@ impl App {
                 } else {
                     self.cwd.join(path)
                 };
-                // A Save names a file in a folder that is already there. A folder the field
-                // names is entered rather than answered, and a path below a folder that is not
-                // there is one the program that asked could never create.
+                // A Save names a file in a folder that is already there. A path below a folder
+                // that is not there is one the program that asked could never create.
                 let folder = path.parent().is_some_and(crate::vfs::is_dir);
                 if folder && !crate::vfs::is_dir(&path) {
                     vec![path]
@@ -401,10 +426,17 @@ impl App {
         match event.key {
             Key::Escape if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt => {
                 pick.ask = Some(Ask::Cancel);
+                pick.accept = None;
                 true
             }
             Key::Enter if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt => {
+                // A held Return is one press: the replacement question it opens must not be
+                // answered by the repeat that follows it.
+                if tx.key_repeat() {
+                    return true;
+                }
                 pick.ask = Some(Ask::Accept);
+                pick.accept = None;
                 true
             }
             Key::Backspace if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt => {
@@ -447,10 +479,44 @@ impl App {
         true
     }
 
-    /// Asks the picker to accept, for a button press or a double click.
+    /// Asks the picker to accept, for a button press or Enter: the field's answer is the choice.
     pub fn ask_accept(&mut self) {
         if let Some(pick) = &mut self.pick {
             pick.ask = Some(Ask::Accept);
+            pick.accept = None;
+        }
+    }
+
+    /// Asks the picker to accept one file the user activated, even when the field holds a path
+    /// typed before that press.
+    pub fn ask_accept_path(&mut self, path: &Path) {
+        if let Some(pick) = &mut self.pick {
+            pick.ask = Some(Ask::Accept);
+            pick.accept = Some(path.to_path_buf());
+        }
+    }
+
+    /// A row click hands the footer's field back to the selection: the selection is the answer
+    /// again, and a path typed before the click is spent.
+    pub(crate) fn pick_adopt_selection(&mut self) {
+        let Some(pick) = &mut self.pick else {
+            return;
+        };
+        if pick.mode != Mode::Open {
+            return;
+        }
+        // Pretending the field still held the mirror makes `sync_pick_name` overwrite it with
+        // the names the clicked rows answer with.
+        pick.mirror = pick.name.text.clone();
+        pick.accept = None;
+        self.sync_pick_name();
+    }
+
+    /// The window closed without a decision: that is a cancellation, and a choice or failure
+    /// already recorded stands.
+    pub(crate) fn pick_closed(&mut self) {
+        if self.pick.is_some() {
+            let _ = STATUS.compare_exchange(-1, CANCELLED, Ordering::Relaxed, Ordering::Relaxed);
         }
     }
 
@@ -484,6 +550,7 @@ impl App {
     pub fn ask_cancel(&mut self) {
         if let Some(pick) = &mut self.pick {
             pick.ask = Some(Ask::Cancel);
+            pick.accept = None;
         }
     }
 

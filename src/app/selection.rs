@@ -109,6 +109,8 @@ impl App {
         }
         self.previewed = focus.clone();
         self.sizer.cancel();
+        // A read for the row before this refresh must not land over the preview this one keeps.
+        self.reads.cancel();
         self.folder_size = None;
         let found = focus
             .as_deref()
@@ -343,6 +345,7 @@ impl App {
 
     pub fn click_row(&mut self, index: usize, mods: Mods, tx: &mut Tx) {
         self.select_at(index, mods);
+        self.pick_adopt_selection();
         if let Some(key) = self.scroll_key(index) {
             tx.scroll_into_view_in("files-table", key);
         }
@@ -422,6 +425,30 @@ impl App {
         } else if let Err(err) = open_external(&path) {
             self.error = Some(err);
         }
+    }
+
+    /// Opens the row a double click hit: in an Open picker that file is the answer itself, even
+    /// when the field still holds a path typed before the click. Enter keeps answering the
+    /// field, and the other picker modes keep their own answer.
+    pub fn activate_id(&mut self, id: &str) {
+        if self
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.mode == super::pick::Mode::Open)
+        {
+            let Some(entry) = self.listing.find(id) else {
+                return;
+            };
+            let (path, is_dir, matches) =
+                (entry.path.clone(), entry.is_dir, self.pick_matches(entry));
+            if is_dir {
+                self.navigate(path);
+            } else if matches {
+                self.ask_accept_path(&path);
+            }
+            return;
+        }
+        self.open_id(id);
     }
 
     pub fn reveal_selected(&mut self) {

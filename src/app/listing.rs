@@ -338,9 +338,13 @@ impl Listing {
             }
             SelectMode::Toggle => self.toggle(&id),
             SelectMode::Extend => {
+                // A first Shift-click is where the range starts, not a one-row range that the
+                // next Shift-click cannot extend.
+                self.anchor.get_or_insert_with(|| id.clone());
                 self.selection = self.range_to(index);
             }
             SelectMode::ExtendToggle => {
+                self.anchor.get_or_insert_with(|| id.clone());
                 let range = self.range_to(index);
                 self.selection.extend(range);
             }

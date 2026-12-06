@@ -210,9 +210,10 @@ impl App {
                     self.move_selection_into(&destination);
                 }
             } else if drag.pending_open {
-                self.open_id(&drag.press);
+                self.activate_id(&drag.press);
             } else if let Some(id) = drag.pending {
                 self.select_id(&id);
+                self.pick_adopt_selection();
             }
             return;
         }
@@ -223,7 +224,7 @@ impl App {
             if !marquee.dragging
                 && let Some(id) = marquee.pending_open
             {
-                self.open_id(&id);
+                self.activate_id(&id);
             }
             return;
         }

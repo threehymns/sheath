@@ -15,6 +15,11 @@ impl App {
         if self.pick.as_ref().is_some_and(|pick| pick.menu) {
             return;
         }
+        // A double click answers the file it hit, whatever the field held before the press.
+        if let Some(path) = self.pick.as_mut().and_then(|pick| pick.accept.take()) {
+            self.finish_pick(&[path], CHOSE, tx);
+            return;
+        }
         let paths = self.pick_answer();
         if paths.is_empty() {
             if let Some(path) = self.pick_folder_to_enter() {

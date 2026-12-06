@@ -5,23 +5,13 @@ use super::{Filter, Mode, Request};
 use std::path::PathBuf;
 
 /// Parses the command line. `Ok(None)` means no picker was asked for.
+///
+/// Each option is read together with its value in one pass, so a name or title that looks like a
+/// picker flag is that option's value and does not change the mode.
 pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
     let mut requested = false;
-    let mut mode = Mode::Open;
-    for arg in args {
-        if arg == "--pick" {
-            requested = true;
-        } else if let Some(value) = arg.strip_prefix("--pick=") {
-            requested = true;
-            mode = Mode::parse(value)
-                .ok_or_else(|| format!("--pick={value} is not open, save or folder"))?;
-        }
-    }
-    if !requested {
-        return Ok(None);
-    }
     let mut request = Request {
-        mode,
+        mode: Mode::Open,
         multiple: false,
         print0: false,
         name: String::new(),
@@ -38,36 +28,49 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             None => (arg.clone(), None),
         };
         match flag.as_str() {
-            "--pick" | "--multiple" | "--print0" => {
-                if flag == "--multiple" {
-                    request.multiple = true;
-                }
-                if flag == "--print0" {
-                    request.print0 = true;
+            "--pick" => {
+                requested = true;
+                if let Some(value) = inline {
+                    request.mode = Mode::parse(&value)
+                        .ok_or_else(|| format!("--pick={value} is not open, save or folder"))?;
                 }
             }
+            "--multiple" => request.multiple = true,
+            "--print0" => request.print0 = true,
             "--name" => request.name = value(flag.as_str(), inline, args, &mut index)?,
             // `--in`, not `--start`: Rune reads `--start SECONDS` for its own frame dumps, and
             // would try to read the folder as a number before this parser ever sees it.
             "--in" => {
                 let path = value(flag.as_str(), inline, args, &mut index)?;
-                request.start = Some(expand(&path));
+                request.start = Some(crate::app::paths::absolute(expand(&path)));
+            }
+            // The portal's own forms: a folder that is not UTF-8, and a filter whose label or
+            // globs hold the separators `--in` and `--filter` divide on.
+            "--in-encoded" => {
+                let path = value(flag.as_str(), inline, args, &mut index)?;
+                request.start = Some(crate::app::paths::absolute(decode_path(&path)));
             }
             "--filter" => {
                 let spec = value(flag.as_str(), inline, args, &mut index)?;
                 request.filters.push(parse_filter(&spec));
             }
+            "--filter-encoded" => {
+                let spec = value(flag.as_str(), inline, args, &mut index)?;
+                request.filters.push(parse_filter_encoded(&spec));
+            }
             "--title" => request.title = named(value(flag.as_str(), inline, args, &mut index)?),
             "--parent-window" => {
                 request.parent_window = named(value(flag.as_str(), inline, args, &mut index)?)
             }
-            _ => {
-                return Err(format!("{arg} is not a picker option"));
-            }
+            // Before the picker flag the arguments are an ordinary command line, which this mode
+            // does not read; after it they are picker arguments or a mistake. Values that look
+            // like flags were consumed with the option that named them.
+            _ if requested => return Err(format!("{arg} is not a picker option")),
+            _ => {}
         }
         index += 1;
     }
-    Ok(Some(request))
+    Ok(requested.then_some(request))
 }
 
 /// The value a flag takes, either inline (`--in=/tmp`) or as the next word.
@@ -107,10 +110,80 @@ fn parse_filter(spec: &str) -> Filter {
     }
 }
 
+/// An encoded filter. Each field decodes on its own, so a literal colon or comma inside a label
+/// or a glob does not divide the fields as the separators do.
+fn parse_filter_encoded(spec: &str) -> Filter {
+    let (label, globs) = match spec.split_once(':') {
+        Some((label, globs)) => (decode_text(label).trim().to_owned(), globs),
+        None => (String::new(), spec),
+    };
+    Filter {
+        label: if label.is_empty() {
+            "Files".to_owned()
+        } else {
+            label
+        },
+        globs: globs
+            .split(',')
+            .map(|glob| decode_text(glob).trim().to_owned())
+            .filter(|glob| !glob.is_empty())
+            .collect(),
+    }
+}
+
 /// A named flag's value, or nothing when it is blank: spaces are no title and no handle.
 fn named(value: String) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Percent-encoded text, as `--filter-encoded` carries it.
+fn decode_text(text: &str) -> String {
+    String::from_utf8_lossy(&decode_bytes(text)).into_owned()
+}
+
+/// Percent-encoded bytes, as `--in-encoded` carries them: a folder need not be UTF-8.
+fn decode_path(text: &str) -> PathBuf {
+    let bytes = decode_bytes(text);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// The bytes a `%XX` field carries; anything that is not an escape is itself.
+fn decode_bytes(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
+        {
+            decoded.push(high * 16 + low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    decoded
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// `~` in a picker argument means the home folder, as it does in the rest of the app.
@@ -126,45 +199,142 @@ pub(super) fn expand(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Whether a name matches a filter's glob, ignoring case. `*` is any run of characters and `?`
-/// is one, the two wildcards portal filters use.
+/// One piece of a filter's glob: a literal character, `?`, `*`, or a bracket class.
+enum Token {
+    Char(char),
+    Any,
+    Star,
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+impl Token {
+    fn matches(&self, character: char) -> bool {
+        match self {
+            Token::Char(wanted) => *wanted == character,
+            Token::Any => true,
+            Token::Star => false,
+            Token::Class { negated, ranges } => {
+                let inside = ranges
+                    .iter()
+                    .any(|(low, high)| (*low..=*high).contains(&character));
+                inside != *negated
+            }
+        }
+    }
+}
+
+/// Whether a name matches a filter's glob, ignoring case. `*` is any run of characters, `?` is
+/// one, and `[abc]`, `[a-z]` and `[!abc]` are the bracket classes the FileChooser contract
+/// allows its filters to use.
 pub fn glob_matches(pattern: &str, name: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+    let tokens = tokens(pattern);
     let name: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
     let (mut p, mut n) = (0, 0);
-    let mut star = None;
-    let mut mark = 0;
+    let mut star: Option<(usize, usize)> = None;
     while n < name.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+        if p < tokens.len() && tokens[p].matches(name[n]) {
             p += 1;
             n += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
-            star = Some(p);
+        } else if p < tokens.len() && matches!(tokens[p], Token::Star) {
+            star = Some((p + 1, n));
             p += 1;
-            mark = n;
-        } else if let Some(at) = star {
-            p = at + 1;
-            mark += 1;
-            n = mark;
+        } else if let Some((after, from)) = star {
+            p = after;
+            n = from + 1;
+            star = Some((after, from + 1));
         } else {
             return false;
         }
     }
-    while p < pattern.len() && pattern[p] == '*' {
+    while p < tokens.len() && matches!(tokens[p], Token::Star) {
         p += 1;
     }
-    p == pattern.len()
+    p == tokens.len()
+}
+
+fn tokens(pattern: &str) -> Vec<Token> {
+    let characters: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < characters.len() {
+        match characters[index] {
+            '*' => {
+                tokens.push(Token::Star);
+                index += 1;
+            }
+            '?' => {
+                tokens.push(Token::Any);
+                index += 1;
+            }
+            '[' => match class_end(&characters, index) {
+                Some(end) => {
+                    tokens.push(class(&characters[index + 1..end]));
+                    index = end + 1;
+                }
+                None => {
+                    tokens.push(Token::Char('['));
+                    index += 1;
+                }
+            },
+            character => {
+                tokens.push(Token::Char(character));
+                index += 1;
+            }
+        }
+    }
+    tokens
+}
+
+/// The `]` that closes a class opened at `open`. A `]` first in the class is a member, as in the
+/// shell, so it does not close one.
+fn class_end(characters: &[char], open: usize) -> Option<usize> {
+    let mut index = open + 1;
+    if matches!(characters.get(index), Some('!' | '^')) {
+        index += 1;
+    }
+    if characters.get(index) == Some(&']') {
+        index += 1;
+    }
+    while index < characters.len() {
+        if characters[index] == ']' {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn class(members: &[char]) -> Token {
+    let (negated, members) = match members.first() {
+        Some('!' | '^') => (true, &members[1..]),
+        _ => (false, members),
+    };
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while index < members.len() {
+        if index + 2 < members.len() && members[index + 1] == '-' {
+            ranges.push((members[index], members[index + 2]));
+            index += 3;
+        } else {
+            ranges.push((members[index], members[index]));
+            index += 1;
+        }
+    }
+    Token::Class { negated, ranges }
 }
 
 /// The name to save, with a trailing separator dropped and the filter's extension added when the
 /// typed name has none. The picker never creates the file: this is only what the request answers
 /// with.
 pub fn save_name(typed: &str, filter: Option<&Filter>) -> String {
-    let typed = typed.trim().trim_end_matches(['/', '\\']);
+    let typed = typed.trim().trim_end_matches(separators());
     if typed.is_empty() {
         return String::new();
     }
-    let bare = typed.rsplit(['/', '\\']).next().unwrap_or(typed);
+    let bare = typed.rsplit(separators()).next().unwrap_or(typed);
     if bare.contains('.') {
         return typed.to_owned();
     }
@@ -177,4 +347,10 @@ pub fn save_name(typed: &str, filter: Option<&Filter>) -> String {
         Some(extension) => format!("{typed}.{extension}"),
         None => typed.to_owned(),
     }
+}
+
+/// The host's path separators: on Unix a backslash is an ordinary filename character, and only
+/// there is it also a separator.
+fn separators() -> &'static [char] {
+    if cfg!(windows) { &['/', '\\'] } else { &['/'] }
 }

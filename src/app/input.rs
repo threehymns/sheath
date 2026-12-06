@@ -148,6 +148,15 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     list_key(s, event, tx)
 }
 
+/// The file viewport's keys. Rune sends a focused element's keys here before the app's own
+/// handler, so a picker takes Escape and Return before the list can collapse a selection.
+pub fn viewport_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.pick.is_some() {
+        return s.pick_key(event, tx);
+    }
+    list_key(s, event, tx)
+}
+
 pub fn list_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let mods = event.mods;
     if matches!(event.key, Key::Escape) {

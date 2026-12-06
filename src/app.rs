@@ -41,7 +41,7 @@ pub use files::Clipboard;
 pub use grid::{
     GRID_PAD, GRID_ROW_HEIGHT, GRID_TOP_MARGIN, Layout, TILE_GAP, TILE_HEIGHT, TILE_WIDTH,
 };
-pub use input::{list_key, on_key};
+pub use input::{list_key, on_key, viewport_key};
 pub use location::Location;
 pub use marquee::Marquee;
 pub use paths::{home_dir, root_dir};
@@ -204,6 +204,12 @@ pub struct App {
 /// frame runs, which is what lets a hidden stretch be measured and handed back.
 pub fn on_visibility(s: &mut App, visible: bool, _: &mut Tx) {
     s.window_visibility(visible);
+}
+
+/// Rune hears the window close, including the window manager's close button: a picker that had
+/// not decided is cancelled.
+pub fn on_close(s: &mut App, _: &mut Tx) {
+    s.pick_closed();
 }
 
 impl App {

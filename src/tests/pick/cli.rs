@@ -94,15 +94,88 @@ fn a_glob_ignores_case_and_matches_across_dots() {
     assert!(pick::glob_matches("*.tar.gz", "backup.tar.gz"));
     assert!(pick::glob_matches("note?.txt", "notes.txt"));
     assert!(pick::glob_matches("*", "anything at all"));
+    assert!(
+        pick::glob_matches("*", "*report.txt"),
+        "a star is a wildcard even when the name starts with one"
+    );
     assert!(!pick::glob_matches("*.pdf", "report.pdf.txt"));
     assert!(!pick::glob_matches("note?.txt", "note10.txt"));
     assert!(!pick::glob_matches("*.md", "notes.txt"));
+    assert!(pick::glob_matches("*.[pP][dD][fF]", "report.PDF"));
+    assert!(!pick::glob_matches("*.[pP][dD][fF]", "report.txt"));
+    assert!(pick::glob_matches("[!a]*.txt", "notes.txt"));
+    assert!(!pick::glob_matches("[!a]*.txt", "a notes.txt"));
+}
+
+#[test]
+fn an_option_value_that_looks_like_a_picker_flag_stays_a_value() {
+    let request = pick::parse(&[
+        "--pick=save".to_owned(),
+        "--name".to_owned(),
+        "--pick=folder".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        request.mode,
+        Mode::Save,
+        "the value did not change the mode"
+    );
+    assert_eq!(request.name, "--pick=folder");
+}
+
+#[test]
+fn an_encoded_filter_keeps_its_colons_and_commas() {
+    let request = pick::parse(&[
+        "--pick".to_owned(),
+        "--filter-encoded".to_owned(),
+        "Images%3A PNG:a%2Cb*.png".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(request.filters[0].label, "Images: PNG");
+    assert_eq!(request.filters[0].globs, ["a,b*.png"]);
+}
+
+#[test]
+fn a_relative_start_is_resolved_against_the_working_directory() {
+    let request = pick::parse(&["--pick".to_owned(), "--in".to_owned(), "docs".to_owned()])
+        .unwrap()
+        .unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(request.start, Some(cwd.join("docs")));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_encoded_start_keeps_the_folders_bytes() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let request = pick::parse(&[
+        "--pick".to_owned(),
+        "--in-encoded".to_owned(),
+        "/tmp/%FF".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        request.start,
+        Some(PathBuf::from(OsString::from_vec(b"/tmp/\xff".to_vec())))
+    );
 }
 
 #[test]
 fn a_save_name_drops_the_trailing_separator() {
     assert_eq!(pick::save_name("report/", Some(&documents())), "report.pdf");
+    #[cfg(windows)]
     assert_eq!(pick::save_name("report\\", None), "report");
+    #[cfg(not(windows))]
+    assert_eq!(
+        pick::save_name("report\\", None),
+        "report\\",
+        "a backslash is part of a Unix filename, not a separator"
+    );
     assert_eq!(
         pick::save_name("/", None),
         "",

@@ -42,7 +42,7 @@ fn cwd() -> PathBuf {
     }
 }
 
-fn absolute(path: PathBuf) -> PathBuf {
+pub(crate) fn absolute(path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         path
     } else {

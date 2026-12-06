@@ -32,7 +32,7 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
                 .min_h(0.0)
                 .focusable(true)
                 .no_focus_ring()
-                .on_key(|s: &mut App, event, tx| crate::app::list_key(s, event, tx))
+                .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
                 .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
                 .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
                 .transition(mount(cut)),
