@@ -292,9 +292,11 @@ fn file_row(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime
     })
 }
 
-// What a row paints: the entry's own content, its two row positions (the parity of the stripe,
-// the drag's drop target), the theme and the clock's day. A commit that changed none of these
-// reuses the built row, which is what keeps a re-windowing commit off the visible rows.
+// What a row paints: the entry's own content, its three row positions (the parity of the stripe,
+// the drag's drop target and the accessible place), the theme and the clock's day. A commit that
+// changed none of these reuses the built row, which is what keeps a re-windowing commit off the
+// visible rows; a row that moved keeps its id and builds again, so a screen reader reads its new
+// place.
 // The thumbnail a list row draws, square so the name after it never shifts when one lands.
 pub(super) const THUMB_BOX: f32 = 20.0;
 
@@ -307,6 +309,7 @@ struct RowVersion<'a> {
     widths: (u32, u32, u32),
     stripe: bool,
     drop: bool,
+    index: usize,
     selected: bool,
     cut: bool,
     name: &'a str,
@@ -346,6 +349,7 @@ fn row_version<'a>(
         ),
         stripe: s.config.zebra_stripes && i % 2 == 1,
         drop: s.drop_row() == Some(i),
+        index: i,
         selected: s.is_selected(&entry.id),
         cut: s.is_cut(&entry.path),
         name: &entry.name,

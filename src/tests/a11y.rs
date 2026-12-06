@@ -231,3 +231,34 @@ fn the_sidebar_grip_takes_focus_and_resizes_from_the_keyboard() {
         "Right widens the sidebar: {before} -> {after}"
     );
 }
+
+#[test]
+fn a_row_that_moved_reads_its_new_place() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    // Reversing the name order moves rows whose stripes keep the same parity, so only the
+    // row's place changed between the two frames.
+    click(&mut rt, "name");
+    rt.frame(0.3);
+    let tree = rt.accessibility_tree();
+    for (place, &index) in rt.state.visible.iter().enumerate() {
+        let entry = &rt.state.entries[index];
+        let row = node(&tree, &entry.id);
+        assert_eq!(
+            row.row_index(),
+            Some(place + 1),
+            "{} now reads as row {}",
+            entry.name,
+            place + 1
+        );
+        let cell = node(&tree, &format!("cell-name-{}", entry.id));
+        assert_eq!(
+            cell.row_index(),
+            Some(place + 1),
+            "{}'s name cell moved with it",
+            entry.name
+        );
+    }
+}
