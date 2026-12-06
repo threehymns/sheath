@@ -5,7 +5,7 @@ use rune_kit::SortDir;
 use std::path::{Path, PathBuf};
 
 use super::listing::Listing;
-use super::scan::{SEARCH_LIMIT, SYNC_SCAN_LIMIT, Scan, contains_folded, sort_rows};
+use super::scan::{SEARCH_LIMIT, Scan};
 
 use super::*;
 
@@ -161,11 +161,7 @@ impl App {
         // A search parks the folder's rows while its matches are on screen. A read that lands
         // during one replaces that parked list, so clearing the field shows the folder as it is
         // now rather than as it was when the search began.
-        if self.parked.is_some() {
-            self.parked = Some(scan.entries);
-        } else {
-            self.listing.adopt(scan.entries);
-        }
+        self.listing.adopt(scan.entries);
         self.error = scan.error;
         self.apply_rules();
         if scan.sort != self.sort || scan.folders_first != self.config.folders_first {
@@ -178,7 +174,7 @@ impl App {
             // would take the selection and the preview back with it. `scan.keep` is the row that
             // was focused when the read was asked for, so the two differing is the change.
             None => match scan.keep {
-                Some(id) if self.selected.as_deref() == Some(id.as_str()) => {
+                Some(id) if self.listing.focused() == Some(id.as_str()) => {
                     if self.is_visible(&id) {
                         self.focus_id(&id);
                     } else {
@@ -230,12 +226,7 @@ impl App {
     // matches keep the order the search ranked them in, so the folder's parked rows are the ones
     // a header sort reorders: clearing the field then finds the order the header shows.
     pub fn sort_entries(&mut self) {
-        let (column, direction) = self.sort.clone();
-        let folders_first = self.config.folders_first;
-        match self.parked.as_mut() {
-            Some(parked) => sort_rows(parked, &column, direction, folders_first),
-            None => self.listing.sort(&self.sort, folders_first),
-        }
+        self.listing.sort(&self.sort, self.config.folders_first);
     }
 
     /// Opens the pane in the chosen folder, or in the folder on screen when the chosen row is a

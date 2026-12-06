@@ -48,6 +48,11 @@ impl Listing {
         self.rows.len()
     }
 
+    // The folder's own row count: the parked rows while a search shows its matches.
+    pub(crate) fn folder_len(&self) -> usize {
+        self.parked.as_ref().map_or(self.rows.len(), Vec::len)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
@@ -387,7 +392,6 @@ impl Listing {
         }
         if self.focused.as_deref().is_some_and(|id| !is_shown(id)) {
             self.focused = None;
-            self.selection.clear();
         }
     }
 

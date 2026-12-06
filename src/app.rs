@@ -75,8 +75,6 @@ pub(crate) use listing::Listing;
 use paths::{default_location, start_location};
 #[cfg(test)]
 pub(crate) use scan::Found;
-#[cfg(test)]
-pub(crate) use scan::SYNC_SCAN_LIMIT;
 use scan::Scan;
 use watch::Watch;
 
@@ -700,7 +698,7 @@ impl App {
     pub fn rule_presentation(&self) -> Resolved {
         // A search parks the folder's rows while its matches are on screen; a rule that counts a
         // folder's items counts those rows, not the matches.
-        self.rules.resolve(&self.cwd, self.listing.rows_len())
+        self.rules.resolve(&self.cwd, self.listing.folder_len())
     }
 
     #[cfg(test)]

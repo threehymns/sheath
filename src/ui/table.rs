@@ -29,6 +29,14 @@ pub(super) fn browser_style(k: &Kit) -> TableStyle {
 ///
 /// Only entrances are cut. A row that leaves on a folder change carries its own
 /// [`Transition::none`], so the old list does not fade out under the new one.
+pub(super) fn mount(cut: bool) -> Transition {
+    if cut {
+        Transition::none()
+    } else {
+        Transition::opacity()
+    }
+}
+
 pub(super) fn folder_entrance(cut: bool, root: El) -> El {
     if cut {
         root.instant_entrances()
@@ -59,7 +67,7 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
             .key("file-table")
             .role("grid")
             .label("Files")
-            .row_count(s.visible.len() + 1)
+            .row_count(s.listing.len() + 1)
             .column_count(visible_columns(s))
             .w_full()
             .h_full()

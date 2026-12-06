@@ -3700,7 +3700,7 @@ version = "0.1.0"
 dependencies = [
  "async-io",
  "tempfile",
- "zbus 5.19.0",
+ "zbus",
 ]
 
 [[package]]
