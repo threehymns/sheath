@@ -188,7 +188,16 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         layers.push(
             region
                 .build(k)
-                .on_layout(|s: &mut App, rect| s.notice_rect(rect))
+                .on_layout_tx(|s: &mut App, rect, tx| {
+                    s.notice_rect(rect);
+                    // A bounds change can resume a paused timer after the poll that would
+                    // have asked for its due frame already ran: ask for that frame here.
+                    if let Some(due) = s.notices.next_due() {
+                        tx.wake_after(std::time::Duration::from_secs_f64(
+                            (due - s.toast_now()).max(0.0),
+                        ));
+                    }
+                })
                 .on_hover_change(|s: &mut App, over, _: &mut rune::Tx| s.notice_hover(over))
                 // A press on the stack holds it until it lets go, inside or outside the stack:
                 // the drag that starts where the press landed ends on release.
