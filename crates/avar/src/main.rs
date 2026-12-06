@@ -251,10 +251,13 @@ pub fn poll(s: &mut Window, t: f64, tx: &mut Tx) -> bool {
     // when that one's shell ends, the way Ghostty's window does when its command ends.
     let (mut redraw, blink) = s.tabs.poll(mono, s.scale.get(), s.wake.as_ref(), dark, tx);
     if s.tabs.is_empty() {
-        // The window is over: give Rune's background GPU work a chance to finish before the
-        // process ends, instead of killing a thread partway through an upload.
-        rune::shutdown_gpu();
-        std::process::exit(0);
+        // The window is over: every shell it held has ended, and the window is its last tab.
+        // Quit through Rune instead of ending the process here: its quit path cancels and
+        // drains the background GPU warm-up, and if a worker is still wedged in a driver call
+        // past the bound it ends the process without running the exit handlers that would
+        // tear the driver down underneath it.
+        tx.quit();
+        return redraw;
     }
     if let Some(wait) = blink {
         tx.wake_after(wait);
