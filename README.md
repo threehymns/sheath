@@ -57,7 +57,8 @@ the names the choice would return, separated by commas.
 
 On Linux the picker can be the desktop's own file dialog. `sheath portal install` writes the
 user-local portal and D-Bus service files (both inert until asked for) and prints the line that
-opts in, to `~/.config/xdg-desktop-portal/portals.conf`:
+opts in, under `$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf` (`~/.config` when that is
+unset):
 
 ```ini
 [preferred]
@@ -67,6 +68,10 @@ org.freedesktop.impl.portal.FileChooser=sheath
 The key is the portal interface's own name, like the `Secret` and `Access` lines around it;
 `FileChooser=sheath` looks reasonable but is not a key xdg-desktop-portal knows, so the
 interface quietly falls back to the `default=` backends.
+
+User-local backend definitions are read by xdg-desktop-portal 1.20.1 and later, and only when
+`XDG_DESKTOP_PORTAL_DIR` is unset. Restart `xdg-desktop-portal` (or log out and back in) after
+installing: it reads both files at startup.
 
 ```sh
 sheath portal uninstall   # removes both files again

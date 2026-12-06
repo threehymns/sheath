@@ -44,12 +44,33 @@ fn install_in(data: &Path) -> Result<(), String> {
     println!("installed {}", service.display());
     println!();
     println!("To make Sheath the file picker, add this to");
-    println!("~/.config/xdg-desktop-portal/portals.conf");
+    println!("{}", portals_conf().display());
     println!();
     println!("[preferred]");
     // The key is the interface xdg-desktop-portal implements, not the short name: a file
     // choosing `FileChooser=sheath` is read as an unknown key and the picker is never asked.
     println!("org.freedesktop.impl.portal.FileChooser={ID}");
+    println!();
+    // A user-local backend definition is only read by newer portals, and never when the session
+    // points the portal at another folder: installing successfully is not the same as being
+    // selectable, so say what the install needs.
+    println!("User-local backend definitions are read by xdg-desktop-portal 1.20.1 and later.");
+    if let Some((major, minor, patch)) = portal_version()
+        && (major, minor, patch) < (1, 20, 1)
+    {
+        println!(
+            "This system has xdg-desktop-portal {major}.{minor}.{patch}, which will not list {ID}."
+        );
+    }
+    if std::env::var_os("XDG_DESKTOP_PORTAL_DIR").is_some_and(|value| !value.is_empty()) {
+        println!(
+            "XDG_DESKTOP_PORTAL_DIR is set: the portal scans that folder instead of this one."
+        );
+    }
+    println!();
+    println!(
+        "Restart xdg-desktop-portal, or log out and back in, so it reads the new configuration."
+    );
     Ok(())
 }
 
@@ -79,12 +100,52 @@ fn service_file(data: &Path) -> PathBuf {
 }
 
 fn data_dir() -> Result<PathBuf, String> {
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(data));
+    // The XDG spec ignores a relative `XDG_DATA_HOME`: installing under the working directory
+    // would leave files the next run cannot find.
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Ok(data);
     }
     crate::app::home_dir()
         .map(|home| home.join(".local").join("share"))
         .ok_or_else(|| "neither XDG_DATA_HOME nor a home folder is set".to_owned())
+}
+
+/// The `portals.conf` the desktop portal reads: under the session's config home, not always
+/// `~/.config`.
+fn portals_conf() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("~/.config"))
+        .join("xdg-desktop-portal")
+        .join("portals.conf")
+}
+
+/// The installed `xdg-desktop-portal`'s version, when it can say.
+fn portal_version() -> Option<(u32, u32, u32)> {
+    let output = std::process::Command::new("xdg-desktop-portal")
+        .arg("--version")
+        .output()
+        .ok()?;
+    version_of(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The first `major.minor.patch` in a version banner.
+fn version_of(text: &str) -> Option<(u32, u32, u32)> {
+    text.split(|character: char| !character.is_ascii_digit() && character != '.')
+        .filter(|part| part.matches('.').count() == 2)
+        .find_map(|part| {
+            let mut numbers = part.split('.').map(str::parse::<u32>);
+            Some((
+                numbers.next()?.ok()?,
+                numbers.next()?.ok()?,
+                numbers.next()?.ok()?,
+            ))
+        })
 }
 
 fn portal_body() -> String {
@@ -98,16 +159,22 @@ fn portal_body() -> String {
 fn service_body() -> Result<String, String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("couldn’t find this binary’s own path: {error}"))?;
+    // The service file is text: a path whose bytes are not UTF-8 cannot be named in it, and a
+    // lossy copy would start a different program.
+    let exe = exe.to_str().ok_or_else(|| {
+        "this binary’s path is not valid UTF-8, which a D-Bus service file cannot name".to_owned()
+    })?;
     Ok(format!(
         "[D-BUS Service]\n\
          Name={BUS}\n\
          Exec={} --portal\n",
-        quote(&exe)
+        quote(Path::new(exe))
     ))
 }
 
-/// A path as the service file's `Exec` field reads it: quoted only when it has to be, with the
-/// characters the shell-like split treats specially escaped.
+/// A path as the service file's `Exec` field reads it: quoted only when it has to be. The field
+/// uses shell-style quoting without expansion, so only the quote and the backslash are escaped;
+/// a `$` or a backtick is an ordinary character to D-Bus.
 fn quote(path: &Path) -> String {
     let text = path.to_string_lossy();
     let simple = text
@@ -118,7 +185,7 @@ fn quote(path: &Path) -> String {
     }
     let mut quoted = String::from("\"");
     for c in text.chars() {
-        if c == '"' || c == '\\' || c == '$' || c == '`' {
+        if c == '"' || c == '\\' {
             quoted.push('\\');
         }
         quoted.push(c);
@@ -189,5 +256,17 @@ mod tests {
     fn a_path_with_spaces_is_quoted_and_a_simple_one_is_not() {
         assert_eq!(quote(Path::new("/usr/bin/sheath")), "/usr/bin/sheath");
         assert_eq!(quote(Path::new("/home/a b/sheath")), "\"/home/a b/sheath\"");
+        assert_eq!(
+            quote(Path::new("/home/a$b/sheath")),
+            "\"/home/a$b/sheath\"",
+            "D-Bus does not expand a dollar sign, so it is not escaped"
+        );
+    }
+
+    #[test]
+    fn a_version_banner_yields_its_numbers() {
+        assert_eq!(version_of("xdg-desktop-portal 1.20.3"), Some((1, 20, 3)));
+        assert_eq!(version_of("1.18.4-1"), Some((1, 18, 4)));
+        assert_eq!(version_of("unknown"), None);
     }
 }
