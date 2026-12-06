@@ -490,13 +490,14 @@ impl App {
     /// hover itself, because no hover event follows a bounds change: one that grew under the
     /// pointer pauses and keeps the time each toast had, and one that shrank out from under it
     /// counts again. A held press or a hidden window keeps its pause through either event.
-    pub(crate) fn notice_rect(&mut self, rect: [f32; 4]) {
+    /// Returns the first timer now due, so the caller can ask for its frame.
+    pub(crate) fn notice_rect(&mut self, rect: [f32; 4]) -> Option<f64> {
         if self.notice_at == rect {
-            return;
+            return None;
         }
         self.notice_at = rect;
         if self.notices.entries().is_empty() {
-            return;
+            return None;
         }
         let now = self.toast_now();
         let event = if self.notice_under_pointer() {
@@ -505,6 +506,18 @@ impl App {
             ToastEvent::PointerLeft { now }
         };
         self.notices.step(event);
+        self.notices.next_due()
+    }
+
+    /// The toast stack laid out at `rect`: settles its hover against the new bounds and asks
+    /// for the frame the earliest running timer needs, which this late in the frame no poll
+    /// has asked for.
+    pub(crate) fn notice_layout(&mut self, rect: [f32; 4], tx: &mut rune::Tx) {
+        if let Some(due) = self.notice_rect(rect) {
+            tx.wake_after(std::time::Duration::from_secs_f64(
+                (due - self.toast_now()).max(0.0),
+            ));
+        }
     }
 
     /// Forgets the hover once an emptied stack has stayed gone through a poll: it leaves the
