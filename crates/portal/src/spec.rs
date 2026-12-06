@@ -110,8 +110,8 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
         .iter()
         .map(|(label, rows)| filter(label, rows))
         .collect();
-    // The frontend's `current_filter` is one of the filters it sent; match the parsed form so a
-    // MIME row widened to globs still finds the filter it came from.
+    // A frontend's `current_filter` is normally one of the filters it sent; match the parsed
+    // form so a MIME row widened to globs still finds the filter it came from.
     let mut current_filter = options.current_filter.as_ref().and_then(|(label, rows)| {
         let wanted = filter(label, rows);
         filters.iter().position(|filter| *filter == wanted)
@@ -725,14 +725,28 @@ mod tests {
     }
 
     #[test]
-    fn a_text_family_filter_covers_calendar_and_vcard_names() {
+    fn a_text_family_filter_keeps_its_names_and_covers_calendar_and_vcard() {
         let filter = filter("Text", &[(1, "text/*".to_owned())]);
-        for glob in ["*.txt", "*.ics", "*.vcf"] {
-            assert!(
-                filter.globs.contains(&glob.to_owned()),
-                "text/* covers {glob}"
-            );
-        }
+        assert_eq!(
+            filter.globs,
+            [
+                "*.txt",
+                "*.text",
+                "*.md",
+                "*.markdown",
+                "*.csv",
+                "*.html",
+                "*.htm",
+                "*.json",
+                "*.xml",
+                "*.yaml",
+                "*.yml",
+                "*.toml",
+                "*.ics",
+                "*.vcf",
+            ],
+            "every text name the app already knew stays, with calendar and vcard added"
+        );
     }
 
     #[test]

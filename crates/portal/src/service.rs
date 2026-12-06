@@ -294,7 +294,8 @@ fn results(paths: &[PathBuf], current_filter: Option<OwnedValue>) -> HashMap<Str
 }
 
 /// One of the `filters` the frontend sent, untouched, so the answer names the same filter the
-/// app offered rather than the picker's widened copy of it.
+/// app offered rather than the picker's widened copy of it. A request that named only a
+/// `current_filter` is answered with that one, which the picker reports at index 0.
 fn raw_filter(options: &HashMap<String, OwnedValue>, index: usize) -> Option<OwnedValue> {
     let filters = options
         .get("filters")
@@ -732,6 +733,48 @@ mod tests {
                     .unwrap();
             assert_eq!(chosen.0, "Docs");
             assert_eq!(chosen.1, vec![(0, "*.pdf".to_owned())]);
+        }
+
+        // A `current_filter` sent without a `filters` list is the one filter the request offers,
+        // and the answer names that filter as the frontend sent it.
+        {
+            let picker = script(
+                dir.path(),
+                "lone-filter.sh",
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do\n\
+                   if [ \"$1\" = \"--filter-out\" ]; then\n\
+                     shift\n\
+                     printf '0' > \"$1\"\n\
+                     shift\n\
+                   else\n\
+                     shift\n\
+                   fi\n\
+                 done\n\
+                 printf '/tmp/chosen.txt\\0'\n",
+            );
+            let connection = connect(&bus);
+            serve(&connection, &picker);
+            let mut options = HashMap::new();
+            options.insert(
+                "current_filter".to_owned(),
+                OwnedValue::try_from(Value::Structure(Structure::from(filter_value(
+                    "Docs",
+                    &[(1, "application/pdf")],
+                ))))
+                .unwrap(),
+            );
+            let (response, results) =
+                call(&connection, &handle("lone_filter"), "SaveFile", options);
+            assert_eq!(response, spec::CHOSE);
+            let chosen: (String, Vec<(u32, String)>) =
+                <(String, Vec<(u32, String)>)>::try_from(results["current_filter"].clone())
+                    .unwrap();
+            assert_eq!(
+                chosen,
+                filter_value("Docs", &[(1, "application/pdf")]),
+                "the answer keeps the MIME row the frontend sent, not the picker's globs"
+            );
         }
 
         // A SaveFiles request the user cancels answers cancelled, not failed for the folder it
