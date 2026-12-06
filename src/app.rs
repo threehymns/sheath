@@ -158,6 +158,16 @@ pub struct App {
     pub favourites_drag: Reorder,
     pub locations_drag: Reorder,
     pub notices: Notices,
+    /// Whether the pointer rests on the toast stack, so a toast closed under it can keep the
+    /// survivor's time paused until the pointer really leaves.
+    notice_over: bool,
+    /// Where the pointer last was in the window, so a stack that has just come back under it
+    /// knows the pointer never left: Rune sends no new hover change for an element that mounts
+    /// under a still pointer.
+    pointer_at: Option<(f32, f32)>,
+    /// The rect the toast stack last laid out in. Kept while the stack is empty, because that
+    /// is where the next toast mounts.
+    notice_at: [f32; 4],
     /// The monotonic clock the toast stack times by, started with the app.
     started: Instant,
     pub keybinds: Keybinds,
@@ -332,6 +342,9 @@ impl App {
             favourites_drag: Reorder::new().gap(PLACE_ROW_GAP),
             locations_drag: Reorder::new().gap(PLACE_ROW_GAP),
             notices: Notices::default(),
+            notice_over: false,
+            pointer_at: None,
+            notice_at: [0.0; 4],
             started: Instant::now(),
             keybinds,
             term: rune_tty::Terminal::new(),
@@ -447,6 +460,53 @@ impl App {
             secs,
             now,
         });
+        self.hold_notice_hover(now);
+    }
+
+    /// Says the pointer still rests on the stack, so the kit pauses it even when a close
+    /// collapsed it down to one toast or a replacement never left the pointer. A stack that
+    /// emptied keeps the hover until the pointer moves away, which is where the next toast
+    /// mounts too.
+    fn hold_notice_hover(&mut self, now: f64) {
+        if self.notice_under_pointer() && !self.notices.entries().is_empty() {
+            self.notices.step(ToastEvent::PointerOver { now });
+        }
+    }
+
+    /// The pointer moved to a window point.
+    pub(crate) fn notice_pointer(&mut self, at: rune::PointerPress) {
+        self.pointer_at = Some((at.x, at.y));
+    }
+
+    /// The pointer left the window: nothing of ours is under it, and the remembered point
+    /// would otherwise make a later toast look hovered.
+    pub(crate) fn notice_pointer_left(&mut self) {
+        self.pointer_at = None;
+        self.notice_over = false;
+    }
+
+    /// The toast stack laid out at `rect`, where the next toast mounts even if the stack is
+    /// empty when it arrives.
+    pub(crate) fn notice_rect(&mut self, rect: [f32; 4]) {
+        self.notice_at = rect;
+    }
+
+    /// Forgets the hover once an emptied stack has stayed gone through a poll: it leaves the
+    /// screen with that frame, and no leave event can reach it there.
+    pub(crate) fn forget_empty_notice_hover(&mut self) {
+        if self.notices.entries().is_empty() {
+            self.notice_over = false;
+        }
+    }
+
+    /// Whether the pointer rests on the stack's place: its own point once it has moved, or
+    /// the kit's hover state before that.
+    fn notice_under_pointer(&self) -> bool {
+        let Some((x, y)) = self.pointer_at else {
+            return self.notice_over;
+        };
+        let [rx, ry, rw, rh] = self.notice_at;
+        rw > 0.0 && rh > 0.0 && x >= rx && x <= rx + rw && y >= ry && y <= ry + rh
     }
 
     pub fn copy_notice(&mut self, id: u64, tx: &mut Tx) {
@@ -475,6 +535,10 @@ impl App {
         let now = self.toast_now();
         self.notices
             .step(ToastEvent::Dismissed { id: Some(id), now });
+        // The kit collapses a stack that drops to its last toast, but the pointer may still
+        // rest on it: keep the survivor's remaining time paused until the pointer really
+        // leaves.
+        self.hold_notice_hover(now);
     }
 
     /// Takes away every toast a file raised.
@@ -506,6 +570,7 @@ impl App {
     /// The pointer came onto the stack or left it. The stack expands under it, and every toast's
     /// timer waits while it is there.
     pub fn notice_hover(&mut self, over: bool) {
+        self.notice_over = over;
         let now = self.toast_now();
         let event = if over {
             ToastEvent::PointerOver { now }

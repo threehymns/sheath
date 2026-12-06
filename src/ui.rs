@@ -188,6 +188,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         layers.push(
             region
                 .build(k)
+                .on_layout(|s: &mut App, rect| s.notice_rect(rect))
                 .on_hover_change(|s: &mut App, over, _: &mut rune::Tx| s.notice_hover(over))
                 // A press on the stack holds it until it lets go, inside or outside the stack:
                 // the drag that starts where the press landed ends on release.
@@ -202,19 +203,26 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     // A mouse's back and forward buttons, and a horizontal two-finger swipe on macOS, which
     // Rune reports as the same two buttons, walk the folder history the way the toolbar does.
-    let root = rune_kit::root(shell, layers).on_button(
-        |s: &mut App, button: PointerButton, _: &mut Tx| match button {
-            PointerButton::Back => {
-                s.back();
-                true
+    let root = rune_kit::root(shell, layers)
+        .on_pointer_move(|s: &mut App, at: rune::PointerPress| s.notice_pointer(at))
+        .on_hover_change(|s: &mut App, inside, _: &mut rune::Tx| {
+            if !inside {
+                s.notice_pointer_left();
             }
-            PointerButton::Forward => {
-                s.forward();
-                true
-            }
-            _ => false,
-        },
-    );
+        })
+        .on_button(
+            |s: &mut App, button: PointerButton, _: &mut Tx| match button {
+                PointerButton::Back => {
+                    s.back();
+                    true
+                }
+                PointerButton::Forward => {
+                    s.forward();
+                    true
+                }
+                _ => false,
+            },
+        );
     // The frame is built: a frame that took far longer than one should is written to the log.
     s.frame_built();
     root
