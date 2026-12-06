@@ -52,10 +52,14 @@ pub struct Options {
     pub name: String,
     /// `filters`: labels with their `(type, value)` rows, 0 a glob and 1 a MIME type.
     pub filters: Vec<(String, Vec<(u32, String)>)>,
+    /// `current_filter`: the filter the frontend wants the dialog to start on, as it sent it.
+    pub current_filter: Option<(String, Vec<(u32, String)>)>,
+    /// `accept_label`: the frontend's own label for the button that answers the dialog.
+    pub accept_label: String,
     /// `current_folder`, already decoded from the path bytes.
     pub current_folder: Option<PathBuf>,
     /// `files`: the names a `SaveFiles` request asks for, in the order it answers them.
-    pub files: Vec<String>,
+    pub files: Vec<PathBuf>,
 }
 
 /// The picker invocation for a request.
@@ -65,13 +69,19 @@ pub struct Request {
     pub multiple: bool,
     pub name: String,
     pub filters: Vec<Filter>,
+    /// The index in `filters` the dialog starts on, when the frontend named one.
+    pub current_filter: Option<usize>,
+    /// The file the picker writes the filter the user settled on to, for the portal's results.
+    pub filter_out: Option<PathBuf>,
+    /// The button label the frontend asked for, when it asked for one.
+    pub accept_label: Option<String>,
     pub start: Option<PathBuf>,
     /// The title the requesting app gave the dialog. Empty means the mode's own title.
     pub title: String,
     /// The handle of the window that asked, in the form the portal passed it.
     pub parent_window: String,
     /// The names a `SaveFiles` request saves, one per answer; empty for the other methods.
-    pub names: Vec<String>,
+    pub names: Vec<PathBuf>,
 }
 
 /// The response a finished picker leaves for the portal, and the paths it chose.
@@ -100,6 +110,12 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
         .iter()
         .map(|(label, rows)| filter(label, rows))
         .collect();
+    // The frontend's `current_filter` is one of the filters it sent; match the parsed form so a
+    // MIME row widened to globs still finds the filter it came from.
+    let current_filter = options.current_filter.as_ref().and_then(|(label, rows)| {
+        let wanted = filter(label, rows);
+        filters.iter().position(|filter| *filter == wanted)
+    });
     Request {
         mode,
         // A folder request takes one folder whatever the frontend asked.
@@ -110,6 +126,12 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
             String::new()
         },
         filters,
+        current_filter,
+        filter_out: None,
+        accept_label: {
+            let label = options.accept_label.trim();
+            (!label.is_empty()).then(|| label.to_owned())
+        },
         start: options.current_folder.clone(),
         // A frontend names the dialog for its own task (“Open Image”, “Export Report”); the
         // picker uses the name rather than deciding one for every app on the desktop.
@@ -153,23 +175,87 @@ pub fn filter(label: &str, rows: &[(u32, String)]) -> Filter {
     }
 }
 
-/// The globs a MIME type stands for, for the types a file picker is asked for in practice.
+/// The globs a MIME type stands for, for the types a file picker is asked for in practice. A
+/// parameter (`; charset=…`) is ignored, and a subtype wildcard covers the common formats of its
+/// family, as the portal allows.
 pub fn mime_globs(mime: &str) -> &'static [&'static str] {
-    match mime {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
         "text/plain" => &["*.txt", "*.text"],
         "text/markdown" => &["*.md", "*.markdown"],
         "text/html" => &["*.html", "*.htm"],
         "text/csv" => &["*.csv"],
         "application/json" => &["*.json"],
+        "application/xml" | "text/xml" => &["*.xml"],
+        "application/yaml" | "text/yaml" => &["*.yaml", "*.yml"],
+        "application/toml" => &["*.toml"],
+        "text/calendar" => &["*.ics"],
+        "text/vcard" => &["*.vcf"],
         "application/pdf" => &["*.pdf"],
+        "application/rtf" => &["*.rtf"],
+        "application/epub+zip" => &["*.epub"],
         "application/zip" => &["*.zip"],
+        "application/x-tar" => &["*.tar"],
+        "application/gzip" => &["*.gz", "*.tgz"],
+        "application/x-7z-compressed" => &["*.7z"],
+        "application/vnd.rar" | "application/x-rar-compressed" => &["*.rar"],
+        "application/x-bzip2" => &["*.bz2"],
+        "application/x-xz" => &["*.xz"],
+        "application/msword" => &["*.doc"],
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => &["*.docx"],
+        "application/vnd.ms-excel" => &["*.xls"],
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => &["*.xlsx"],
+        "application/vnd.ms-powerpoint" => &["*.ppt"],
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => &["*.pptx"],
+        "application/vnd.oasis.opendocument.text" => &["*.odt"],
+        "application/vnd.oasis.opendocument.spreadsheet" => &["*.ods"],
+        "application/vnd.oasis.opendocument.presentation" => &["*.odp"],
         "image/png" => &["*.png"],
         "image/jpeg" => &["*.jpg", "*.jpeg"],
         "image/gif" => &["*.gif"],
         "image/webp" => &["*.webp"],
         "image/svg+xml" => &["*.svg"],
+        "image/bmp" => &["*.bmp"],
+        "image/tiff" => &["*.tif", "*.tiff"],
+        "image/avif" => &["*.avif"],
+        "image/heic" => &["*.heic"],
         "audio/mpeg" => &["*.mp3"],
+        "audio/wav" | "audio/x-wav" => &["*.wav"],
+        "audio/flac" => &["*.flac"],
+        "audio/ogg" => &["*.ogg", "*.oga"],
         "video/mp4" => &["*.mp4"],
+        "video/webm" => &["*.webm"],
+        "video/x-matroska" => &["*.mkv"],
+        "video/quicktime" => &["*.mov"],
+        "font/ttf" => &["*.ttf"],
+        "font/otf" => &["*.otf"],
+        "font/woff" => &["*.woff"],
+        "font/woff2" => &["*.woff2"],
+        "text/*" => &[
+            "*.txt",
+            "*.text",
+            "*.md",
+            "*.markdown",
+            "*.csv",
+            "*.html",
+            "*.htm",
+            "*.json",
+            "*.xml",
+            "*.yaml",
+            "*.yml",
+            "*.toml",
+        ],
+        "image/*" => &[
+            "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.bmp", "*.tif", "*.tiff",
+            "*.avif", "*.heic",
+        ],
+        "audio/*" => &["*.mp3", "*.wav", "*.flac", "*.ogg", "*.oga"],
+        "video/*" => &["*.mp4", "*.webm", "*.mkv", "*.mov"],
         _ => &[],
     }
 }
@@ -205,6 +291,20 @@ pub fn child_args(request: &Request) -> Vec<String> {
             encode_field(&filter.label),
             globs.join(",")
         ));
+    }
+    if let Some(index) = request.current_filter {
+        args.push("--filter-current".to_owned());
+        args.push(index.to_string());
+    }
+    if let Some(label) = &request.accept_label {
+        args.push("--accept-label".to_owned());
+        args.push(label.clone());
+    }
+    if let Some(path) = &request.filter_out
+        && let Some(path) = path.to_str()
+    {
+        args.push("--filter-out".to_owned());
+        args.push(path.to_owned());
     }
     if let Some(start) = &request.start {
         // A folder the portal decoded from bytes need not be UTF-8; that one travels as its
@@ -267,10 +367,84 @@ pub fn paths(stdout: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Checks that a `SaveFiles` request named files and that every name is one file name, not a
+/// path that could leave the folder the user picks.
+pub fn validate_names(names: &[PathBuf]) -> Result<(), String> {
+    if names.is_empty() {
+        return Err("a SaveFiles request named no files".to_owned());
+    }
+    for name in names {
+        let mut components = name.components();
+        let single = matches!(components.next(), Some(std::path::Component::Normal(_)))
+            && components.next().is_none();
+        let bytes = name.as_os_str().as_encoded_bytes();
+        let trailing_separator = bytes
+            .last()
+            .is_some_and(|byte| std::path::is_separator(*byte as char));
+        if !single || trailing_separator || bytes.contains(&0) {
+            return Err(format!(
+                "{} is not a file name inside the chosen folder",
+                name.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The answer to a `SaveFiles` request: each requested name joined onto the folder the picker
-/// chose, in the order the request gave them.
-pub fn save_files(folder: &Path, names: &[String]) -> Vec<PathBuf> {
-    names.iter().map(|name| folder.join(name)).collect()
+/// chose, in the order the request gave them. A name the folder already holds is given a
+/// numbered variant, as desktop save dialogs do, so a second answer never overwrites the first.
+pub fn save_files(folder: &Path, names: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    validate_names(names)?;
+    if !folder.is_dir() {
+        return Err(format!("{} is not a folder", folder.display()));
+    }
+    let mut saved = Vec::with_capacity(names.len());
+    for name in names {
+        let mut path = folder.join(name);
+        let mut suffix = 0;
+        while std::fs::symlink_metadata(&path).is_ok() || saved.contains(&path) {
+            suffix += 1;
+            if suffix > 9999 {
+                return Err(format!("couldn’t find a free name for {}", name.display()));
+            }
+            path = folder.join(unique_name(name, suffix));
+        }
+        saved.push(path);
+    }
+    Ok(saved)
+}
+
+/// `report.pdf` with a numbered suffix before its extension: `report (1).pdf`. The name is
+/// treated as bytes, because a file name the app sent need not be UTF-8.
+#[cfg(unix)]
+fn unique_name(name: &Path, suffix: u32) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let bytes = name.as_os_str().as_bytes();
+    let (stem, extension) = match bytes.iter().rposition(|byte| *byte == b'.') {
+        Some(dot) if dot > 0 && dot + 1 < bytes.len() => (&bytes[..dot], Some(&bytes[dot + 1..])),
+        _ => (bytes, None),
+    };
+    let mut unique = stem.to_vec();
+    unique.extend_from_slice(format!(" ({suffix})").as_bytes());
+    if let Some(extension) = extension {
+        unique.push(b'.');
+        unique.extend_from_slice(extension);
+    }
+    PathBuf::from(OsString::from_vec(unique))
+}
+
+#[cfg(not(unix))]
+fn unique_name(name: &Path, suffix: u32) -> PathBuf {
+    let name = name.to_string_lossy();
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+            PathBuf::from(format!("{stem} ({suffix}).{extension}"))
+        }
+        _ => PathBuf::from(format!("{name} ({suffix})")),
+    }
 }
 
 /// Text as a command-line field that survives a label's colon and a glob's comma.
@@ -441,6 +615,22 @@ mod tests {
     }
 
     #[test]
+    fn an_app_can_name_the_button_that_answers_the_dialog() {
+        let options = Options {
+            accept_label: " Import ".to_owned(),
+            ..open()
+        };
+        let request = request(Method::OpenFile, &options, "", "");
+        assert_eq!(request.accept_label.as_deref(), Some("Import"));
+        assert!(
+            child_args(&request)
+                .windows(2)
+                .any(|pair| pair[0] == "--accept-label" && pair[1] == "Import"),
+            "the picker shows the app's own verb on the accept button"
+        );
+    }
+
+    #[test]
     fn a_mime_type_is_widened_to_its_globs_and_an_unknown_one_adds_nothing() {
         let filter = filter(
             "Images",
@@ -455,6 +645,43 @@ mod tests {
             filter.globs,
             ["*.png", "*.jpg", "*.jpeg"],
             "the glob keeps its place and the duplicate is dropped"
+        );
+    }
+
+    #[test]
+    fn a_mime_family_wildcard_and_parameters_still_name_globs() {
+        let filter = filter(
+            "Pictures",
+            &[
+                (1, "image/*; charset=binary".to_owned()),
+                (1, "application/vnd.oasis.opendocument.text".to_owned()),
+            ],
+        );
+        assert!(filter.globs.contains(&"*.png".to_owned()));
+        assert!(filter.globs.contains(&"*.jpeg".to_owned()));
+        assert!(
+            filter.globs.contains(&"*.odt".to_owned()),
+            "an Office type gets a filter"
+        );
+    }
+
+    #[test]
+    fn a_current_filter_is_the_index_of_the_filter_it_names() {
+        let options = Options {
+            filters: vec![
+                ("Images".to_owned(), vec![(1, "image/png".to_owned())]),
+                ("Docs".to_owned(), vec![(0, "*.pdf".to_owned())]),
+            ],
+            current_filter: Some(("Docs".to_owned(), vec![(0, "*.pdf".to_owned())])),
+            ..open()
+        };
+        let request = request(Method::SaveFile, &options, "", "");
+        assert_eq!(request.current_filter, Some(1));
+        assert!(
+            child_args(&request)
+                .windows(2)
+                .any(|pair| pair[0] == "--filter-current" && pair[1] == "1"),
+            "the picker starts on the filter the frontend asked for"
         );
     }
 
@@ -483,21 +710,47 @@ mod tests {
 
     #[test]
     fn save_files_asks_for_a_folder_and_keeps_each_name_in_order() {
+        let dir = tempfile::tempdir().unwrap();
         let options = Options {
-            files: vec!["a.txt".to_owned(), "b.txt".to_owned()],
+            files: vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")],
             ..open()
         };
         let request = request(Method::SaveFiles, &options, "", "");
         assert_eq!(request.mode, Mode::Folder);
-        assert_eq!(request.names, ["a.txt", "b.txt"]);
         assert_eq!(
-            save_files(Path::new("/tmp/out"), &request.names),
-            [
-                PathBuf::from("/tmp/out/a.txt"),
-                PathBuf::from("/tmp/out/b.txt")
-            ],
+            request.names,
+            [PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+        );
+        assert_eq!(
+            save_files(dir.path(), &request.names).unwrap(),
+            [dir.path().join("a.txt"), dir.path().join("b.txt")],
             "one destination per name, in the order that was asked"
         );
+    }
+
+    #[test]
+    fn save_files_refuses_a_name_that_could_leave_the_chosen_folder() {
+        for name in ["", ".", "..", "/tmp/x", "a/b", "a\0b"] {
+            assert!(
+                validate_names(&[PathBuf::from(name)]).is_err(),
+                "{name:?} names a path, not a file in the folder"
+            );
+        }
+        assert!(save_files(Path::new("/tmp"), &[]).is_err());
+    }
+
+    #[test]
+    fn save_files_numbers_a_name_the_folder_already_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"").unwrap();
+        std::fs::write(dir.path().join("a (1).txt"), b"").unwrap();
+        let saved = save_files(
+            dir.path(),
+            &[PathBuf::from("a.txt"), PathBuf::from("a.txt")],
+        )
+        .unwrap();
+        assert_eq!(saved[0], dir.path().join("a (2).txt"));
+        assert_eq!(saved[1], dir.path().join("a (3).txt"));
     }
 
     #[test]

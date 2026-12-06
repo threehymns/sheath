@@ -101,6 +101,14 @@ impl App {
         if print_paths(paths, print0).is_err() {
             STATUS.store(FAILED, Ordering::Relaxed);
         } else {
+            // The filter is only part of a choice, and only the portal asks for it: a missing
+            // report leaves the filter out of the answer, never the paths that were printed.
+            if status == CHOSE
+                && let Some(pick) = self.pick.as_ref()
+                && let Some(path) = &pick.filter_out
+            {
+                let _ = std::fs::write(path, pick.filter.to_string());
+            }
             STATUS.store(status, Ordering::Relaxed);
         }
         tx.close_window();

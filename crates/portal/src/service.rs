@@ -82,8 +82,30 @@ impl Backend {
         parent_window: &str,
         options: &HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        let options = read_options(options);
-        let request = spec::request(method, &options, title, parent_window);
+        let parsed = read_options(options);
+        let request = spec::request(method, &parsed, title, parent_window);
+        // A `SaveFiles` request whose names are paths cannot be answered inside the folder the
+        // user chooses; refuse it before opening a dialog that could only fail afterwards.
+        if method == Method::SaveFiles
+            && let Err(error) = spec::validate_names(&request.names)
+        {
+            eprintln!("sheath: {error}");
+            return (spec::FAILED, HashMap::new());
+        }
+        // The picker reports the filter the user settled on in a file, because stdout is the
+        // paths and a second pipe would be more machinery than this answer needs.
+        let filter_report = if method != Method::SaveFiles && !request.filters.is_empty() {
+            tempfile::Builder::new()
+                .prefix("sheath-filter-")
+                .tempfile()
+                .ok()
+        } else {
+            None
+        };
+        let mut request = request;
+        if let Some(report) = &filter_report {
+            request.filter_out = Some(report.path().to_path_buf());
+        }
         let args = spec::child_args(&request);
         let mut child = match spawn(&self.exe, &args) {
             Ok(child) => child,
@@ -157,7 +179,9 @@ impl Backend {
         };
         // The window is gone, so the readers are at their end and their buffers can be taken.
         let output = output.join().unwrap_or_default();
-        let mut complaints = complaints.and_then(|reader| reader.join().ok());
+        let complaints = complaints
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
         let cancelled = closed.lock().map(|closed| *closed).unwrap_or(false);
 
         let _ = self
@@ -170,20 +194,42 @@ impl Backend {
         }
         let answer = spec::outcome(status, &output);
         if answer.response == spec::FAILED {
+            eprintln!("sheath: the picker exited with {status:?}");
+        }
+        // The picker's own warnings belong in the journal whether or not it succeeded: this is
+        // the only place a portal-launched window can explain itself.
+        if !complaints.is_empty() {
             eprintln!(
-                "sheath: the picker exited with {status:?}: {}",
-                String::from_utf8_lossy(&complaints.take().unwrap_or_default()).trim()
+                "sheath: picker: {}",
+                String::from_utf8_lossy(&complaints).trim_end()
             );
         }
         // A `SaveFiles` answered with a folder: the result is each requested name inside it,
         // in the order the request gave them.
         let mut paths = answer.paths;
-        if method == Method::SaveFiles
-            && let Some(folder) = paths.first().cloned()
-        {
-            paths = spec::save_files(&folder, &request.names);
+        if method == Method::SaveFiles {
+            let Some(folder) = paths.first().cloned() else {
+                eprintln!("sheath: the picker chose no folder to save into");
+                return (spec::FAILED, HashMap::new());
+            };
+            match spec::save_files(&folder, &request.names) {
+                Ok(joined) => paths = joined,
+                Err(error) => {
+                    eprintln!("sheath: {error}");
+                    return (spec::FAILED, HashMap::new());
+                }
+            }
         }
-        (answer.response, results(&paths))
+        let current_filter = if method == Method::SaveFiles || answer.response != spec::CHOSE {
+            None
+        } else {
+            filter_report
+                .as_ref()
+                .and_then(|report| std::fs::read_to_string(report.path()).ok())
+                .and_then(|index| index.trim().parse::<usize>().ok())
+                .and_then(|index| raw_filter(options, index))
+        };
+        (answer.response, results(&paths, current_filter))
     }
 }
 
@@ -226,8 +272,9 @@ impl RequestObject {
     }
 }
 
-/// The `results` map of an answer: the chosen files as `file://` URIs.
-fn results(paths: &[PathBuf]) -> HashMap<String, OwnedValue> {
+/// The `results` map of an answer: the chosen files as `file://` URIs, and the filter the user
+/// settled on when the picker reported one.
+fn results(paths: &[PathBuf], current_filter: Option<OwnedValue>) -> HashMap<String, OwnedValue> {
     let mut results = HashMap::new();
     if paths.is_empty() {
         return results;
@@ -239,7 +286,18 @@ fn results(paths: &[PathBuf]) -> HashMap<String, OwnedValue> {
     if let Ok(value) = OwnedValue::try_from(Value::Array(Array::from(uris))) {
         results.insert("uris".to_owned(), value);
     }
+    if let Some(filter) = current_filter {
+        results.insert("current_filter".to_owned(), filter);
+    }
     results
+}
+
+/// One of the `filters` the frontend sent, untouched, so the answer names the same filter the
+/// app offered rather than the picker's widened copy of it.
+fn raw_filter(options: &HashMap<String, OwnedValue>, index: usize) -> Option<OwnedValue> {
+    let filters = options.get("filters")?;
+    let filters = Vec::<OwnedValue>::try_from(filters.clone()).ok()?;
+    filters.get(index).cloned()
 }
 
 /// The portal's `a{sv}` options, as the picker understands them.
@@ -255,6 +313,13 @@ fn read_options(options: &HashMap<String, OwnedValue>) -> Options {
             .get("filters")
             .and_then(|value| Vec::<(String, Vec<(u32, String)>)>::try_from(value.clone()).ok())
             .unwrap_or_default(),
+        current_filter: options
+            .get("current_filter")
+            .and_then(|value| <(String, Vec<(u32, String)>)>::try_from(value.clone()).ok()),
+        accept_label: options
+            .get("accept_label")
+            .and_then(|value| String::try_from(value.clone()).ok())
+            .unwrap_or_default(),
         current_folder: options.get("current_folder").and_then(|value| {
             if let Ok(bytes) = Vec::<u8>::try_from(value.clone()) {
                 let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
@@ -262,10 +327,17 @@ fn read_options(options: &HashMap<String, OwnedValue>) -> Options {
             }
             String::try_from(value.clone()).ok().map(PathBuf::from)
         }),
+        // `files` is an `aay`: each file name is NUL-terminated bytes, not a string.
         files: options
             .get("files")
-            .and_then(|value| Vec::<String>::try_from(value.clone()).ok())
-            .unwrap_or_default(),
+            .and_then(|value| Vec::<Vec<u8>>::try_from(value.clone()).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|bytes| {
+                let name = bytes.strip_suffix(&[0]).unwrap_or(bytes.as_slice());
+                spec::path_from_bytes(name)
+            })
+            .collect(),
     }
 }
 
@@ -343,7 +415,145 @@ async fn serve_backend() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
+    use zbus::Connection;
+    use zbus::zvariant::Structure;
+
+    /// A session bus for one test, so no running desktop is needed.
+    struct TestBus {
+        child: Child,
+        address: String,
+        _config: tempfile::TempDir,
+    }
+
+    impl TestBus {
+        fn start() -> Option<TestBus> {
+            let config = tempfile::tempdir().ok()?;
+            let path = config.path().join("bus.conf");
+            std::fs::write(
+                &path,
+                "<busconfig>\n\
+                 <type>session</type>\n\
+                 <listen>unix:tmpdir=/tmp</listen>\n\
+                 <auth>EXTERNAL</auth>\n\
+                 <policy context=\"default\">\n\
+                   <allow send_destination=\"*\" eavesdrop=\"true\"/>\n\
+                   <allow eavesdrop=\"true\"/>\n\
+                   <allow own=\"*\"/>\n\
+                 </policy>\n\
+                 </busconfig>\n",
+            )
+            .ok()?;
+            let daemon = std::env::var_os("SHEATH_DBUS_DAEMON")
+                .unwrap_or_else(|| OsString::from("dbus-daemon"));
+            let mut child = Command::new(daemon)
+                .arg(format!("--config-file={}", path.display()))
+                .args(["--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take()?;
+            let mut address = String::new();
+            BufReader::new(stdout).read_line(&mut address).ok()?;
+            let address = address.trim().to_owned();
+            (!address.is_empty()).then_some(TestBus {
+                child,
+                address,
+                _config: config,
+            })
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn connect(bus: &TestBus) -> Connection {
+        async_io::block_on(async {
+            Builder::address(bus.address.as_str())
+                .expect("a private bus address")
+                .build()
+                .await
+                .expect("a connection to the private bus")
+        })
+    }
+
+    fn serve(connection: &Connection, exe: &Path) {
+        async_io::block_on(async {
+            connection
+                .object_server()
+                .at(
+                    PATH,
+                    Backend {
+                        exe: exe.to_path_buf(),
+                        connection: connection.clone(),
+                    },
+                )
+                .await
+                .expect("the FileChooser object");
+        });
+        // The object server's replies and incoming calls run on the connection's own executor;
+        // a test that only awaits a reply does not otherwise tick it.
+        let connection = connection.clone();
+        std::thread::spawn(move || {
+            async_io::block_on(async move {
+                loop {
+                    // `tick` sleeps until there is a task to run, so this is a driver, not a spin.
+                    connection.executor().tick().await;
+                }
+            });
+        });
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    fn handle(name: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(format!(
+            "/org/freedesktop/portal/desktop/request/test/{name}"
+        ))
+        .unwrap()
+    }
+
+    /// A portal file filter, `(s a(us))`, as the frontend sends it.
+    fn filter_value(label: &str, rows: &[(u32, &str)]) -> (String, Vec<(u32, String)>) {
+        (
+            label.to_owned(),
+            rows.iter()
+                .map(|(kind, glob)| (*kind, (*glob).to_owned()))
+                .collect(),
+        )
+    }
+
+    fn call(
+        connection: &Connection,
+        handle: &OwnedObjectPath,
+        method: &str,
+        options: HashMap<String, OwnedValue>,
+    ) -> (u32, HashMap<String, OwnedValue>) {
+        let destination = connection.unique_name().unwrap().to_string();
+        let reply = async_io::block_on(connection.call_method(
+            Some(destination.as_str()),
+            PATH,
+            Some(INTERFACE),
+            method,
+            &(handle.clone(), "test.app", "", "A test dialog", options),
+        ))
+        .unwrap();
+        reply.body().deserialize().unwrap()
+    }
 
     #[test]
     fn a_runtime_folder_without_a_compositor_names_no_display() {
@@ -365,19 +575,169 @@ mod tests {
 
     #[test]
     fn the_results_carry_the_chosen_paths_as_file_uris() {
-        let chosen = results(&[PathBuf::from("/tmp/a b.txt")]);
+        let chosen = results(&[PathBuf::from("/tmp/a b.txt")], None);
         let uris: Vec<String> = Vec::<String>::try_from(chosen["uris"].clone()).unwrap();
         assert_eq!(uris, ["file:///tmp/a%20b.txt"]);
-        assert!(results(&[]).is_empty(), "a cancel carries no results");
+        assert!(results(&[], None).is_empty(), "a cancel carries no results");
     }
 
     #[test]
     fn save_files_results_carry_every_name_in_the_chosen_folder() {
-        let chosen = results(&[
-            PathBuf::from("/tmp/out/a.txt"),
-            PathBuf::from("/tmp/out/b c.txt"),
-        ]);
+        let chosen = results(
+            &[
+                PathBuf::from("/tmp/out/a.txt"),
+                PathBuf::from("/tmp/out/b c.txt"),
+            ],
+            None,
+        );
         let uris: Vec<String> = Vec::<String>::try_from(chosen["uris"].clone()).unwrap();
         assert_eq!(uris, ["file:///tmp/out/a.txt", "file:///tmp/out/b%20c.txt"]);
+    }
+
+    #[test]
+    fn the_portal_contract_round_trips_over_a_session_bus() {
+        let Some(bus) = TestBus::start() else {
+            eprintln!("skipping: no dbus-daemon (set SHEATH_DBUS_DAEMON to one)");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        // An ordinary OpenFile answers the picker's chosen path.
+        {
+            let picker = script(
+                dir.path(),
+                "open.sh",
+                "#!/bin/sh\nprintf '/tmp/chosen.txt\\0'\n",
+            );
+            let connection = connect(&bus);
+            serve(&connection, &picker);
+            let (response, results) =
+                call(&connection, &handle("open"), "OpenFile", HashMap::new());
+            assert_eq!(response, spec::CHOSE);
+            let uris: Vec<String> = Vec::<String>::try_from(results["uris"].clone()).unwrap();
+            assert_eq!(uris, ["file:///tmp/chosen.txt"]);
+        }
+
+        // Close cancels the pending dialog and leaves no results behind.
+        {
+            let picker = script(dir.path(), "close.sh", "#!/bin/sh\nexec sleep 30\n");
+            let connection = connect(&bus);
+            serve(&connection, &picker);
+            let handle = handle("close");
+            let destination = connection.unique_name().unwrap().to_string();
+            let body = (
+                handle.clone(),
+                "test.app",
+                "",
+                "A test dialog",
+                HashMap::<String, OwnedValue>::new(),
+            );
+            let call = connection.call_method(
+                Some(destination.as_str()),
+                PATH,
+                Some(INTERFACE),
+                "OpenFile",
+                &body,
+            );
+            let close = async {
+                async_io::Timer::after(Duration::from_millis(250)).await;
+                connection
+                    .call_method(
+                        Some(destination.as_str()),
+                        handle.clone(),
+                        Some("org.freedesktop.impl.portal.Request"),
+                        "Close",
+                        &(),
+                    )
+                    .await
+            };
+            let (reply, closed) = async_io::block_on(futures_util::future::join(call, close));
+            let reply = reply.unwrap();
+            closed.unwrap();
+            let (response, results): (u32, HashMap<String, OwnedValue>) =
+                reply.body().deserialize().unwrap();
+            assert_eq!(response, spec::CANCELLED);
+            assert!(results.is_empty());
+        }
+
+        // The filter the picker settled on comes back as the filter the app sent, not the
+        // picker's widened copy of it.
+        {
+            let picker = script(
+                dir.path(),
+                "filter.sh",
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do\n\
+                   if [ \"$1\" = \"--filter-out\" ]; then\n\
+                     shift\n\
+                     printf '1' > \"$1\"\n\
+                     shift\n\
+                   else\n\
+                     shift\n\
+                   fi\n\
+                 done\n\
+                 printf '/tmp/chosen.png\\0'\n",
+            );
+            let connection = connect(&bus);
+            serve(&connection, &picker);
+            let mut options = HashMap::new();
+            options.insert(
+                "filters".to_owned(),
+                OwnedValue::try_from(Value::Array(Array::from(vec![
+                    filter_value("Images", &[(0, "*.png")]),
+                    filter_value("Docs", &[(0, "*.pdf")]),
+                ])))
+                .unwrap(),
+            );
+            options.insert(
+                "current_filter".to_owned(),
+                OwnedValue::try_from(Value::Structure(Structure::from(filter_value(
+                    "Docs",
+                    &[(0, "*.pdf")],
+                ))))
+                .unwrap(),
+            );
+            let (response, results) = call(&connection, &handle("filter"), "SaveFile", options);
+            assert_eq!(response, spec::CHOSE);
+            let chosen: (String, Vec<(u32, String)>) =
+                <(String, Vec<(u32, String)>)>::try_from(results["current_filter"].clone())
+                    .unwrap();
+            assert_eq!(chosen.0, "Docs");
+            assert_eq!(chosen.1, vec![(0, "*.pdf".to_owned())]);
+        }
+
+        // SaveFiles joins each NUL-terminated name onto the chosen folder and numbers a name
+        // that is already there rather than overwriting it.
+        {
+            let folder = tempfile::tempdir().unwrap();
+            std::fs::write(folder.path().join("a.txt"), b"already here").unwrap();
+            let picker = script(
+                dir.path(),
+                "savefiles.sh",
+                &format!("#!/bin/sh\nprintf '%s\\0' '{}'\n", folder.path().display()),
+            );
+            let connection = connect(&bus);
+            serve(&connection, &picker);
+            let mut options = HashMap::new();
+            options.insert(
+                "files".to_owned(),
+                OwnedValue::try_from(Value::Array(Array::from(vec![
+                    b"a.txt\0".to_vec(),
+                    b"b.txt\0".to_vec(),
+                ])))
+                .unwrap(),
+            );
+            let (response, results) = call(&connection, &handle("savefiles"), "SaveFiles", options);
+            assert_eq!(response, spec::CHOSE);
+            let uris: Vec<String> = Vec::<String>::try_from(results["uris"].clone()).unwrap();
+            assert_eq!(
+                uris,
+                [
+                    spec::file_uri(&folder.path().join("a (1).txt")),
+                    spec::file_uri(&folder.path().join("b.txt")),
+                ],
+                "the existing name is numbered, not overwritten"
+            );
+        }
     }
 }

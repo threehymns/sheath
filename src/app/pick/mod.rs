@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! sheath --pick [--pick=MODE] [--multiple] [--print0] [--name NAME]
-//!              [--filter LABEL:GLOB,GLOB] [--in DIR] [--title TITLE]
+//!              [--filter LABEL:GLOB,GLOB] [--filter-current N] [--filter-out PATH]
+//!              [--accept-label LABEL] [--in DIR] [--title TITLE]
 //!              [--parent-window HANDLE]
 //! ```
 //!
@@ -132,6 +133,12 @@ pub struct Request {
     /// The name the Save field starts with.
     pub name: String,
     pub filters: Vec<Filter>,
+    /// The filter the dialog starts on, when the portal asked for one.
+    pub filter_current: Option<usize>,
+    /// The file the chosen filter's index is written to, for the portal's answer.
+    pub filter_out: Option<PathBuf>,
+    /// The button label the caller asked for, when it named one.
+    pub accept_label: Option<String>,
     pub start: Option<PathBuf>,
     /// The title the caller named for the dialog, when it named one.
     pub title: Option<String>,
@@ -154,6 +161,10 @@ pub struct Pick {
     print0: bool,
     pub filters: Vec<Filter>,
     pub filter: usize,
+    /// The file the chosen filter's index is written to, when the portal asked for it.
+    filter_out: Option<PathBuf>,
+    /// The caller's own label for the accept button.
+    pub accept_label: Option<String>,
     /// Whether the filter sheet is open over the rows.
     pub menu: bool,
     /// The sheet's highlighted row: an index into `filters`, or the catch-all past them.
@@ -184,14 +195,20 @@ impl Pick {
         // The field takes the keyboard as the dialog opens, as the desktop pickers do: a name the
         // request carried is there already, selected, so typing replaces it.
         name.focused = true;
+        let filter = request
+            .filter_current
+            .unwrap_or(0)
+            .min(request.filters.len());
         Pick {
             mode: request.mode,
             multiple: request.multiple,
             print0: request.print0,
             filters: request.filters.clone(),
-            filter: 0,
+            filter,
+            filter_out: request.filter_out.clone(),
+            accept_label: request.accept_label.clone(),
             menu: false,
-            menu_at: 0,
+            menu_at: filter,
             confirm: None,
             accept: None,
             name,

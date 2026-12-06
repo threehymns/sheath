@@ -146,6 +146,41 @@ fn a_relative_start_is_resolved_against_the_working_directory() {
     assert_eq!(request.start, Some(cwd.join("docs")));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_portal_arguments_are_the_picker_arguments() {
+    use portal_backend::spec;
+
+    let request = spec::Request {
+        mode: spec::Mode::Save,
+        multiple: false,
+        name: "report".to_owned(),
+        filters: vec![spec::Filter {
+            label: "Images: PNG".to_owned(),
+            globs: vec!["a,b*.png".to_owned(), "*.jpg".to_owned()],
+        }],
+        current_filter: Some(0),
+        filter_out: Some(PathBuf::from("/tmp/filter-index")),
+        accept_label: Some("Import".to_owned()),
+        start: Some(PathBuf::from("/tmp/a b")),
+        title: " Export Report ".to_owned(),
+        parent_window: "x11:0x3a00007".to_owned(),
+        names: Vec::new(),
+    };
+    let args = spec::child_args(&request);
+    let parsed = pick::parse(&args).unwrap().unwrap();
+    assert_eq!(parsed.mode, Mode::Save);
+    assert_eq!(parsed.name, "report");
+    assert_eq!(parsed.filters[0].label, "Images: PNG");
+    assert_eq!(parsed.filters[0].globs, ["a,b*.png", "*.jpg"]);
+    assert_eq!(parsed.filter_current, Some(0));
+    assert_eq!(parsed.filter_out, Some(PathBuf::from("/tmp/filter-index")));
+    assert_eq!(parsed.accept_label.as_deref(), Some("Import"));
+    assert_eq!(parsed.start, Some(PathBuf::from("/tmp/a b")));
+    assert_eq!(parsed.title.as_deref(), Some("Export Report"));
+    assert_eq!(parsed.parent_window.as_deref(), Some("x11:0x3a00007"));
+}
+
 #[cfg(unix)]
 #[test]
 fn an_encoded_start_keeps_the_folders_bytes() {

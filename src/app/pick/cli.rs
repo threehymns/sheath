@@ -16,6 +16,9 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
         print0: false,
         name: String::new(),
         filters: Vec::new(),
+        filter_current: None,
+        filter_out: None,
+        accept_label: None,
         start: None,
         title: None,
         parent_window: None,
@@ -57,6 +60,27 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             "--filter-encoded" => {
                 let spec = value(flag.as_str(), inline, args, &mut index)?;
                 request.filters.push(parse_filter_encoded(&spec));
+            }
+            // The portal's filter answer: start on this filter, and write the filter the user
+            // settles on to this file. Neither is an end-user option.
+            "--filter-current" => {
+                let value = value(flag.as_str(), inline, args, &mut index)?;
+                request.filter_current = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--filter-current needs a number, not {value}"))?,
+                );
+            }
+            "--filter-out" => {
+                request.filter_out = Some(PathBuf::from(value(
+                    flag.as_str(),
+                    inline,
+                    args,
+                    &mut index,
+                )?));
+            }
+            "--accept-label" => {
+                request.accept_label = named(value(flag.as_str(), inline, args, &mut index)?)
             }
             "--title" => request.title = named(value(flag.as_str(), inline, args, &mut index)?),
             "--parent-window" => {
