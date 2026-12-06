@@ -40,15 +40,17 @@ fn the_shell_reads_its_places_controls_and_current_folder() {
 
     let mut app = app(&dir);
     app.places = Places::at(places_file);
-    let rows = app.visible.len();
+    let rows = app.listing.len();
     let columns = 1
         + usize::from(app.config.show_kind)
         + usize::from(app.config.show_size)
         + usize::from(app.config.show_modified);
-    let file2_row = app
-        .visible
-        .iter()
-        .position(|&i| app.entries[i].id == "f:file2.txt")
+    let file2_row = (0..app.listing.len())
+        .find(|&index| {
+            app.listing
+                .row(index)
+                .is_some_and(|entry| entry.id == "f:file2.txt")
+        })
         .expect("the fixture lists file2.txt");
     let mut rt = runtime(app);
     rt.frame(0.0);
@@ -243,8 +245,8 @@ fn a_row_that_moved_reads_its_new_place() {
     click(&mut rt, "name");
     rt.frame(0.3);
     let tree = rt.accessibility_tree();
-    for (place, &index) in rt.state.visible.iter().enumerate() {
-        let entry = &rt.state.entries[index];
+    for place in 0..rt.state.listing.len() {
+        let entry = rt.state.listing.row(place).expect("a shown row");
         let row = node(&tree, &entry.id);
         assert_eq!(
             row.row_index(),

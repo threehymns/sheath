@@ -76,10 +76,9 @@ impl App {
     }
 
     fn on_name_cell(&self, index: usize, at: (f32, f32)) -> bool {
-        let Some(&visible) = self.visible.get(index) else {
+        let Some(entry) = self.listing.row(index) else {
             return false;
         };
-        let entry = &self.entries[visible];
         let cell_right = self.rows_view[0] + self.rows_view[2] - self.size_width - self.date_width;
         let widest = (self.rows_view[0] + NAME_HANDLE_MIN).min(cell_right);
         match self.name_at.get(&entry.id) {
@@ -102,7 +101,7 @@ impl App {
             self.marquee = Some(Marquee::begin(
                 at,
                 self.rows_at(),
-                self.selection.clone(),
+                self.selected_ids().into_iter().collect(),
                 mods.cmd || mods.ctrl,
                 mods.shift,
             ));
@@ -113,7 +112,7 @@ impl App {
             self.marquee = Some(Marquee::begin(
                 at,
                 self.rows_at(),
-                self.selection.clone(),
+                self.selected_ids().into_iter().collect(),
                 mods.cmd || mods.ctrl,
                 mods.shift,
             ));
@@ -124,9 +123,9 @@ impl App {
         };
         let selected = self
             .row_id(index)
-            .is_some_and(|id| self.selection.contains(&id));
+            .is_some_and(|id| self.listing.is_selected(&id));
         if !self.is_grid() && !selected && !self.on_name_cell(index, at) {
-            let base = self.selection.clone();
+            let base = self.selected_ids().into_iter().collect();
             let rows_at = self.rows_at();
             self.file_drag = None;
             self.click_row(index, mods, tx);
@@ -142,7 +141,7 @@ impl App {
         let plain = !mods.shift && !(mods.cmd || mods.ctrl);
         let inside = self
             .row_id(index)
-            .is_some_and(|id| self.selection.len() > 1 && self.selection.contains(&id));
+            .is_some_and(|id| self.listing.selection_len() > 1 && self.listing.is_selected(&id));
         let pending = inside && plain;
         self.marquee = None;
         self.file_drag = self.row_id(index).map(|id| FileDrag {
@@ -228,21 +227,8 @@ impl App {
             }
             return;
         }
-        self.selection = marquee.base;
-        match self
-            .selected
-            .clone()
-            .filter(|id| self.selection.contains(id))
-        {
-            Some(id) => self.focus_id(&id),
-            None => match self.selected_ids().first().cloned() {
-                Some(id) => self.focus_id(&id),
-                None => {
-                    self.selected = None;
-                    self.preview = None;
-                }
-            },
-        }
+        self.listing.set_selection(marquee.base);
+        self.sync_focus();
     }
     pub(super) fn drag_push(&self, dt: f32) -> Option<(&'static str, f32)> {
         let pointer = match (&self.file_drag, &self.marquee) {

@@ -78,9 +78,9 @@ pub(super) fn sort_rows(
 pub(super) const SEARCH_LIMIT: usize = 5_000;
 
 #[derive(Default)]
-pub(super) struct Found {
-    pub(super) entries: Vec<Entry>,
-    pub(super) truncated: bool,
+pub(crate) struct Found {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) truncated: bool,
 }
 
 /// Every entry named like `query`, from `root` and the folders below it. Hidden names are

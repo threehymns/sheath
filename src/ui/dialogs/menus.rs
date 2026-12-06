@@ -105,7 +105,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let Some(at) = s.empty_menu else {
         return;
     };
-    let any = !s.visible.is_empty();
+    let any = !s.listing.is_empty();
     context_menu("empty-menu", el(), Some(at))
         .label("Folder actions")
         .min_width(220.0)
@@ -197,9 +197,9 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
     let count = s.selection_len();
     let many = count > 1;
     let hidden = s
-        .selected
-        .as_ref()
-        .and_then(|id| s.entries.iter().find(|entry| &entry.id == id))
+        .listing
+        .focused()
+        .and_then(|id| s.listing.find(id))
         .is_some_and(|entry| s.entry_hidden(entry));
     context_menu("row-menu", el(), Some(at))
         .label("File actions")

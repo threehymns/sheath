@@ -2,6 +2,7 @@ mod dialogs;
 mod grid;
 mod inspector;
 mod path_bar;
+mod pick;
 mod rule_editor;
 mod rule_picker;
 mod rules;
@@ -45,25 +46,31 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.dark.set(cx.system_dark());
     s.scale.set(cx.env().scale.max(1.0));
     s.begin_view();
+    // The picker's filter sheet is a layer, so the list starts before the body.
+    let mut layers = Vec::new();
+    let slot = col()
+        .key("browser-slot")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(main(s, k));
     let mut content = col()
         .key("browser-split")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(
-            col()
-                .key("browser-slot")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(main(s, k)),
-        );
-    if s.term.is_open() {
-        content = content.child(terminal::pane(s, k));
+        .child(slot);
+    // A picker is a dialog, not a place to run a shell: no pane, and no handle for one either.
+    // The grip is pinned rather than laid out, so leaving it in would draw a resize edge over
+    // the rows for a pane the picker never shows.
+    if s.pick.is_none() {
+        if s.term.is_open() {
+            content = content.child(terminal::pane(s, k));
+        }
+        // Pinned over the pane's edge, not in the flow: the handle is always at the boundary,
+        // and taking it out of the layout is what stops the pane from pushing the rows above it.
+        content = content.child(terminal::grip(s, k));
     }
-    // Pinned over the pane's edge, not in the flow: the handle is always at the boundary, and
-    // taking it out of the layout is what stops the pane from pushing the rows above it.
-    content = content.child(terminal::grip(s, k));
     let shell = SplitView::new(content)
         .sidebar(
             &s.sidebar,
@@ -80,8 +87,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         // The panes' grips are keyboard Tab stops too, so a split can be resized without a
         // pointer.
         .grip_tab_stop(true)
-        .build(k);
-    let mut layers = Vec::new();
+        .build(k)
+        // Grown, not full height: a picker puts its footer under the whole shell, panes and
+        // all, so the shell has to leave it a row at the bottom of the window.
+        .grow(1.0)
+        .min_h(0.0);
+    let mut page = col().key("page").w_full().h_full().min_h(0.0).child(shell);
+    if s.pick.is_some() {
+        page = page.child(pick::bar(s, k, &mut layers));
+    }
     if let Some(box_rect) = s.marquee_rect() {
         let view = s.rows_view;
         layers.push(
@@ -203,7 +217,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     // A mouse's back and forward buttons, and a horizontal two-finger swipe on macOS, which
     // Rune reports as the same two buttons, walk the folder history the way the toolbar does.
-    let root = rune_kit::root(shell, layers)
+    let root = rune_kit::root(page, layers)
         .on_pointer_move(|s: &mut App, at: rune::PointerPress| s.notice_pointer(at))
         .on_hover_change(|s: &mut App, inside, _: &mut rune::Tx| {
             if !inside {
@@ -338,14 +352,16 @@ fn toolbar(s: &App, k: &'static Kit) -> Toolbar {
         .build(k)
         .key("toggle-inspector");
 
-    Toolbar::new()
+    let mut toolbar = Toolbar::new()
         .leading(back)
         .leading(forward)
         .leading(up)
-        .center(search)
-        .trailing(new_folder)
-        .trailing(layout)
-        .trailing(inspector)
+        .center(search);
+    // A picker changes nothing, so it offers no New Folder button.
+    if s.pick.is_none() {
+        toolbar = toolbar.trailing(new_folder);
+    }
+    toolbar.trailing(layout).trailing(inspector)
 }
 
 fn nav_button(
@@ -368,10 +384,12 @@ fn nav_button(
 }
 
 fn main(s: &App, k: &'static Kit) -> El {
+    // Grown, not full height: a picker puts its footer under this column, and a child claiming
+    // the whole slot would leave the footer no row of its own to draw in.
     let mut content = col()
         .key("browser")
         .w_full()
-        .h_full()
+        .grow(1.0)
         .min_h(0.0)
         .child(path_bar::path_bar(s, k));
     if let Some(error) = &s.error {
@@ -396,7 +414,7 @@ fn main(s: &App, k: &'static Kit) -> El {
                 ),
         );
     }
-    if s.visible.is_empty() && !s.is_scanning() && !s.is_indexing() {
+    if s.listing.is_empty() && !s.is_scanning() && !s.is_indexing() {
         content.child(empty_state(s, k).grow(1.0).min_h(0.0))
     } else if s.is_grid() {
         content.child(grid::file_grid(s, k, s.layout_cut).grow(1.0).min_h(0.0))

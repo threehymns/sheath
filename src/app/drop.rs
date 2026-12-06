@@ -76,11 +76,10 @@ impl App {
         let Some(index) = self.index_at(local) else {
             return;
         };
-        if let Some(&entry) = self.visible.get(index) {
-            let entry = &self.entries[entry];
-            if entry.is_dir && entry.path != self.cwd && !self.selection.contains(&entry.id) {
-                drag.row = Some(index);
-            }
+        if self.listing.row(index).is_some_and(|entry| {
+            entry.is_dir && entry.path != self.cwd && !self.listing.is_selected(&entry.id)
+        }) {
+            drag.row = Some(index);
         }
     }
 
@@ -89,9 +88,7 @@ impl App {
             return Some(path.clone());
         }
         let index = drag.row?;
-        self.visible
-            .get(index)
-            .map(|&i| self.entries[i].path.clone())
+        self.listing.row(index).map(|entry| entry.path.clone())
     }
 
     pub fn drop_row(&self) -> Option<usize> {
@@ -169,12 +166,12 @@ impl App {
 
     pub fn drag_preview(&self) -> Option<DragPreview> {
         let drag = self.file_drag.as_ref().filter(|drag| drag.dragging)?;
-        let count = self.selection.len();
+        let count = self.listing.selection_len();
         let first = self
             .selected_ids()
             .into_iter()
             .next()
-            .and_then(|id| self.entries.iter().find(|entry| entry.id == id));
+            .and_then(|id| self.listing.find(&id));
         let icon = match first {
             Some(entry) if entry.is_dir => &glyphs::FOLDER,
             _ => &glyphs::FILE,

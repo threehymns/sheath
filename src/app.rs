@@ -10,9 +10,11 @@ mod files;
 mod find;
 mod grid;
 mod input;
+pub(crate) mod listing;
 mod location;
 mod marquee;
 pub(crate) mod paths;
+pub mod pick;
 mod places;
 pub(crate) mod preview;
 mod reading;
@@ -49,7 +51,7 @@ pub use scrolling::{FILES, poll};
 pub use sheets::{Sheet, SheetKind};
 
 use rune::time::Instant;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rune::{Latest, PointerPress, TextEdit, Tx, Waker};
@@ -69,7 +71,10 @@ use crate::system_icons::SystemIcons;
 use crate::views::Views;
 use actions::Recorder;
 
+pub(crate) use listing::Listing;
 use paths::{default_location, start_location};
+#[cfg(test)]
+pub(crate) use scan::Found;
 use scan::Scan;
 use watch::Watch;
 
@@ -85,15 +90,9 @@ pub struct App {
     // has an archive reader.
     #[cfg(not(target_arch = "wasm32"))]
     archive: Option<archive::Archive>,
-    pub entries: Vec<Entry>,
-    pub visible: Vec<usize>,
-    // Entries no rule or setting hides, whatever the search shows; the path bar's count.
-    pub unhidden: usize,
-    // Bumped when `visible` changes, so Rune can skip re-reading every row's key.
-    keys_version: u64,
-    pub selection: BTreeSet<String>,
-    pub selected: Option<String>,
-    pub anchor: Option<String>,
+    pub(crate) listing: Listing,
+    // The id whose preview is loaded, so a selection change that keeps it pays nothing.
+    previewed: Option<String>,
     pub sort: (String, SortDir),
     pub layout: Layout,
     pub layout_cut: bool,
@@ -120,9 +119,6 @@ pub struct App {
     reads: reading::Reader,
     // The recursive search below the folder on screen, and the index behind it.
     finder: find::Finder,
-    pub search_truncated: bool,
-    // The folder's own rows, parked while a search below it replaces the list.
-    parked: Option<Vec<Entry>>,
     pub sidebar: PaneState,
     pub inspector: PaneState,
     pub search: TextEdit,
@@ -182,6 +178,8 @@ pub struct App {
     wake: Option<Waker>,
     pub session: Session,
     pub recorders: BTreeMap<Action, Recorder>,
+    /// The `--pick` window's own state: `None` in the ordinary browser.
+    pub pick: Option<pick::Pick>,
     pub store: Store,
     pub rows_view: [f32; 4],
     areas: scroll::Areas,
@@ -210,31 +208,45 @@ pub fn on_visibility(s: &mut App, visible: bool, _: &mut Tx) {
 
 impl App {
     pub fn new() -> App {
+        let request = pick::parse(rune::extra_args()).ok().flatten();
         let session = Session::load();
-        let location = start_location();
-        let mut app = match &location {
-            Some((dir, _)) => App::open_in(dir.clone(), session),
+        // A picker starts where its request says, even when the browser would reopen the folder
+        // it was left in.
+        let command_line = start_location();
+        let mut app = match &request {
+            Some(request) => {
+                let start = request.start.clone().unwrap_or_else(default_location);
+                App::open_in(start, session, Some(pick::Pick::new(request)))
+            }
             None => {
-                // Without a folder on the command line, the window reopens where it was left.
-                let remembered = session
-                    .folder()
-                    .filter(|path| crate::vfs::is_dir(path))
-                    .map(Path::to_path_buf);
-                App::open_in(remembered.unwrap_or_else(default_location), session)
+                let start = match &command_line {
+                    Some((dir, _)) => dir.clone(),
+                    // Without a folder on the command line, the window reopens where it was left.
+                    None => session
+                        .folder()
+                        .filter(|path| crate::vfs::is_dir(path))
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(default_location),
+                };
+                App::open_in(start, session, None)
             }
         };
-        if let Some((_, Some(name))) = location {
+        if request.is_none()
+            && let Some((_, Some(name))) = command_line
+        {
             app.pending_select = Some((vec![format!("f:{name}")], false));
         }
         app
     }
 
-    fn open_in(path: PathBuf, session: Session) -> App {
+    fn open_in(path: PathBuf, session: Session, pick: Option<pick::Pick>) -> App {
         let store = Store::open();
         let config = Settings::from_doc(store.doc(config::CONFIG));
         let keybinds = actions_kdl::keybinds::read(store.doc(config::KEYBINDS));
         let mut app = App::blank(config, store, keybinds);
         app.session = session;
+        // Before the first folder is entered, so opening it writes no session or view state.
+        app.pick = pick;
         if let Some([kind, size, date]) = app.session.columns() {
             app.kind_width = kind.clamp(80.0, 320.0);
             app.size_width = size.clamp(64.0, 320.0);
@@ -282,13 +294,8 @@ impl App {
             cwd: PathBuf::new(),
             #[cfg(not(target_arch = "wasm32"))]
             archive: None,
-            entries: Vec::new(),
-            visible: Vec::new(),
-            unhidden: 0,
-            keys_version: 0,
-            selection: BTreeSet::new(),
-            selected: None,
-            anchor: None,
+            listing: Listing::default(),
+            previewed: None,
             sort: ("name".to_owned(), SortDir::Ascending),
             layout,
             layout_cut: true,
@@ -307,8 +314,6 @@ impl App {
             sizer: size::Sizer::default(),
             reads: reading::Reader::default(),
             finder: find::Finder::default(),
-            search_truncated: false,
-            parked: None,
             sidebar: PaneState::new(212.0).range(176.0, 330.0),
             inspector,
             search: TextEdit::new(""),
@@ -352,6 +357,7 @@ impl App {
             scale: std::cell::Cell::new(1.0),
             wake: None,
             session: Session::default(),
+            pick: None,
             recorders,
             store,
             rows_view: [0.0; 4],
@@ -662,6 +668,10 @@ impl App {
     }
 
     pub(super) fn save_session(&mut self, save: impl FnOnce(&mut Session)) {
+        // A picker keeps no state: it is a dialog, not a place the browser was left in.
+        if self.pick.is_some() {
+            return;
+        }
         save(&mut self.session);
         let error = self.session.error().map(str::to_owned);
         self.report_state(crate::session::FILE, error);
@@ -688,8 +698,12 @@ impl App {
     pub fn rule_presentation(&self) -> Resolved {
         // A search parks the folder's rows while its matches are on screen; a rule that counts a
         // folder's items counts those rows, not the matches.
-        let items = self.parked.as_ref().map_or(self.entries.len(), Vec::len);
-        self.rules.resolve(&self.cwd, items)
+        self.rules.resolve(&self.cwd, self.listing.folder_len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected(&self) -> Option<&str> {
+        self.listing.focused()
     }
 
     fn apply_rules(&mut self) {
@@ -710,6 +724,10 @@ impl App {
     }
 
     fn remember_presentation(&mut self) {
+        // A picker changes nothing on disk, the views file included.
+        if self.pick.is_some() {
+            return;
+        }
         let sort = SortKey::from_column(&self.sort.0).unwrap_or(SortKey::Name);
         self.views.set(
             &self.cwd,

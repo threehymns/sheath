@@ -1,0 +1,8 @@
+//! The `--pick` command line, the decisions it makes about rows and names, the footer's field,
+//! and the chrome around them.
+
+mod answer;
+mod cli;
+mod field;
+mod shell;
+mod support;

@@ -74,9 +74,9 @@ pub(super) fn saved_keybinds(dir: &TempDir) -> Keybinds {
 }
 
 pub(super) fn names(app: &App) -> Vec<&str> {
-    app.visible
-        .iter()
-        .map(|&i| app.entries[i].name.as_str())
+    (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .map(|entry| entry.name.as_str())
         .collect()
 }
 

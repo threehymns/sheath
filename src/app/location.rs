@@ -163,13 +163,9 @@ impl App {
         self.clear_typeahead();
         self.search.clear();
         self.clear_selection();
-        self.entries.clear();
-        self.visible.clear();
-        self.unhidden = 0;
+        self.listing.reset();
         self.name_at.clear();
         self.pending_select = None;
-        self.parked = None;
-        self.search_truncated = false;
         self.layout_cut = true;
         match &location {
             Location::Folder(path) => {

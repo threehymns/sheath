@@ -1,4 +1,6 @@
 mod app;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cli;
 mod clock;
 mod config;
 mod drives;
@@ -7,6 +9,8 @@ mod icons;
 mod keybinds;
 mod notice;
 mod places;
+#[cfg(not(target_arch = "wasm32"))]
+mod portal;
 mod rules;
 mod session;
 mod settings;
@@ -28,7 +32,7 @@ use rune::AppSpec;
 pub fn launch() {
     rune::set_app_id("dev.sheath.Sheath");
     let (fonts, families) = rune_tty::fonts::spec();
-    rune::App::new(AppSpec {
+    let app = rune::App::new(AppSpec {
         min_size: Some((1000.0, 600.0)),
         fonts,
         families,
@@ -46,8 +50,28 @@ pub fn launch() {
         ],
         ..AppSpec::new("Sheath", (1180.0, 760.0), app::App::new, ui::view)
     })
-    .on_visibility(app::on_visibility)
-    .run();
+    .on_visibility(app::on_visibility);
+    // A picker for another app's dialog belongs to the window that asked: the portal passes
+    // that window's X11 XID or Wayland xdg-foreign handle, and Rune maps the picker as its
+    // transient child before the first frame.
+    #[cfg(target_os = "linux")]
+    let app = match app::pick::parent_window()
+        .and_then(|identifier| rune::TransientParent::parse_foreign(&identifier))
+    {
+        Some(parent) => app.configured_options(
+            rune::WindowOptions::default()
+                .transient_for(parent)
+                .modal(true),
+        ),
+        None => app,
+    };
+    app.run();
+}
+
+/// The status the picker window chose, so `main` can exit with it after the window closes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pick_status() -> Option<i32> {
+    app::pick::exit_status()
 }
 
 /// Loads the KDL files OPFS kept from the last visit, before the web build opens its window.

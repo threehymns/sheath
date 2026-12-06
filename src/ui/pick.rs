@@ -1,0 +1,249 @@
+//! The picker's footer: the filter dropdown, the name-or-path field, and the buttons that end
+//! the window. It sits on the window's own background, a rule and nothing more above it.
+
+use crate::app::App;
+use crate::app::pick::Mode;
+use rune::{Cursor, El, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput, scrim};
+
+use super::divider;
+
+pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
+    let Some(pick) = &s.pick else {
+        return col();
+    };
+    // The left group takes whatever the buttons leave, so the name field is as wide as the
+    // footer allows instead of a fixed measure with a gap beside it.
+    let mut left = row().gap(8.0).center_y().grow(1.0);
+    if !pick.filters.is_empty() {
+        let label = pick
+            .filter()
+            .map(|filter| filter.label.clone())
+            .unwrap_or_else(|| "All files".to_owned());
+        left = left.child(
+            Button::new(label)
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut App| s.toggle_pick_menu())
+                .build(k)
+                .key("pick-filter"),
+        );
+    }
+    // Every mode has the field: a name to save under, a name or path to open and enter, or the
+    // names a set of rows would answer with.
+    let placeholder = match pick.mode {
+        Mode::Save => "Name",
+        Mode::Open => "Name or path",
+        Mode::Folder => "Folder name or path",
+    };
+    left = left.child(
+        el().key("pick-name-slot").grow(1.0).child(
+            TextInput::new(&pick.name)
+                .placeholder(placeholder)
+                .on_edit(|s: &mut App| s.pick_name())
+                .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
+                // The focused field sees Escape before the app does, and a picker has no layer
+                // under it to close: cancelling is the only answer Escape can give here.
+                .on_key(|s: &mut App, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                    let plain = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt;
+                    if event.key == rune::Key::Escape && plain {
+                        s.ask_cancel();
+                        return true;
+                    }
+                    // The field holds the keys, but Up and Down still walk the rows the picker
+                    // is choosing from, as the desktop pickers do; a single-line field has no
+                    // use for them.
+                    if matches!(
+                        event.key,
+                        rune::Key::Up | rune::Key::Down | rune::Key::PageUp | rune::Key::PageDown
+                    ) && plain
+                    {
+                        return crate::app::list_key(s, event, tx);
+                    }
+                    false
+                })
+                .build(k)
+                .key("pick-name")
+                .w_full(),
+        ),
+    );
+    // The answer itself, so the label and the disabled state cannot promise a choice it would
+    // not print: a folder or a filtered-out row is focused but is not an answer.
+    let chosen = s.pick_answer().len();
+    let accept = if s.pick_replacing().is_some() {
+        // The file is there and the last Accept named it; this press is the answer to that.
+        "Replace".to_owned()
+    } else {
+        match (pick.mode, chosen) {
+            (Mode::Open, many) if pick.multiple && many > 1 => format!("Open {many} Items"),
+            _ => pick.mode.accept_label().to_owned(),
+        }
+    };
+    let right = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut App| s.ask_cancel())
+                .build(k)
+                .key("pick-cancel"),
+        )
+        .child(
+            Button::new(accept)
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .disabled(chosen == 0)
+                .on_press(|s: &mut App| s.ask_accept())
+                .build(k)
+                .key("pick-accept"),
+        );
+    if pick.menu {
+        menu_layer(s, k, layers);
+    }
+    let mut bar = col().key("pick-bar").w_full();
+    if let Some(path) = s.pick_replacing() {
+        bar = bar.child(confirm_line(k, path));
+    }
+    bar.child(divider(k)).child(
+        row()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(12.0)
+            .center_y()
+            .child(left)
+            .child(right),
+    )
+}
+
+/// The one question a Save asks before it answers: the file the path already names.
+fn confirm_line(k: &Kit, path: &std::path::Path) -> El {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    row().key("pick-confirm").w_full().px(12.0).py(10.0).child(
+        text(format!("“{name}” already exists. Replace it?"))
+            .font(k.ty.ui)
+            .color(k.c.text_base)
+            .truncate(),
+    )
+}
+
+/// The filter list, over a scrim: the footer's dropdown opens upward as a sheet rather than a
+/// floating menu, because it is the picker's only list besides the files.
+fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
+    let Some(pick) = &s.pick else {
+        return;
+    };
+    let mut list = col()
+        .key("pick-menu-list")
+        .w_full()
+        .gap(1.0)
+        .px(6.0)
+        .py(6.0);
+    for (index, filter) in pick.filters.iter().enumerate() {
+        let line = filter_line(
+            k,
+            index,
+            &filter.label,
+            &filter.globs.join(", "),
+            index == pick.filter,
+            index == pick.menu_at,
+        );
+        list = list.child(line);
+    }
+    // The catch-all finishes the list, so whichever filter is on can be turned off again from
+    // the row that names none: its index is past the filters, where `filter()` answers nothing.
+    list = list.child(filter_line(
+        k,
+        pick.filters.len(),
+        "All files",
+        "",
+        pick.filter().is_none(),
+        pick.menu_at == pick.filters.len(),
+    ));
+    // A request can carry a long list of types, and the sheet must not grow past the window:
+    // it scrolls, with a row of clearance around the highlight the keyboard walks.
+    let list = scroll::area(
+        s,
+        "pick-menu-scroll",
+        col()
+            .w_full()
+            .max_h(320.0)
+            .scroll_edge_fade(10.0)
+            .scroll_margin(36.0),
+        list,
+    );
+    let panel = col()
+        .key("pick-menu")
+        .w(420.0)
+        .radius(10.0)
+        .fill(if k.dark { k.c.bg_base } else { k.c.layer_02 })
+        .border(1.0, k.c.border_muted)
+        .clip_rounded(10.0)
+        .modal(true, |s: &mut App| s.close_pick_menu())
+        .child(
+            row()
+                .px(12.0)
+                .py(8.0)
+                .child(text("Show").font(k.ty.ui_medium).color(k.c.text_muted)),
+        )
+        .child(
+            el().key("pick-menu-rule")
+                .h(1.0)
+                .w_full()
+                .fill(k.c.border_muted),
+        )
+        .child(list);
+    layers.push(
+        scrim("pick-menu-scrim", |s: &mut App| s.close_pick_menu()).fill(k.alpha(k.c.black, 0.28)),
+    );
+    layers.push(
+        col()
+            .key("pick-menu-slot")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .justify_center()
+            .child(panel),
+    );
+}
+
+/// One line of the filter sheet: the filter's name, its globs faint beside it, and the fill that
+/// says which filter is on.
+fn filter_line(k: &Kit, index: usize, label: &str, globs: &str, active: bool, focused: bool) -> El {
+    let mut line = row()
+        .key(format!("pick-filter-{index}"))
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut App| s.choose_pick_filter(index))
+        .child(
+            text(label.to_owned())
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .truncate(),
+        );
+    if !globs.is_empty() {
+        line = line.child(
+            text(globs.to_owned())
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .truncate(),
+        );
+    }
+    if focused {
+        line = line.fill(k.c.hover).border(1.0, k.c.text_muted);
+    } else if active {
+        line = line.fill(k.c.hover);
+    }
+    line
+}

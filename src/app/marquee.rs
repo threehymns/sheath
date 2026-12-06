@@ -37,30 +37,19 @@ impl Marquee {
 impl App {
     pub(super) fn sweep_box(&mut self, marquee: &Marquee) {
         let swept = self.rows_in_box(self.marquee_start(marquee), marquee.current);
-        self.selection = if marquee.extend {
+        let selection = if marquee.extend {
             marquee.base.union(&swept).cloned().collect()
         } else if marquee.toggle {
             marquee.base.symmetric_difference(&swept).cloned().collect()
         } else {
             swept
         };
-        if self
-            .selected
-            .as_ref()
-            .is_none_or(|id| !self.selection.contains(id))
-        {
-            match self.selected_ids().first().cloned() {
-                Some(id) => self.focus_id(&id),
-                None => {
-                    self.selected = None;
-                    self.preview = None;
-                }
-            }
-        }
+        self.listing.set_selection(selection);
+        self.sync_focus();
     }
 
     fn rows_in_box(&self, a: (f32, f32), b: (f32, f32)) -> BTreeSet<String> {
-        if self.visible.is_empty() {
+        if self.listing.is_empty() {
             return BTreeSet::new();
         }
         let view = self.rows_view;
@@ -81,12 +70,12 @@ impl App {
             let first = self.index_at((0.0, top)).unwrap_or(0);
             let last = self
                 .index_at((0.0, bottom))
-                .unwrap_or(self.visible.len().saturating_sub(1));
-            (first..=last.min(self.visible.len() - 1)).collect()
+                .unwrap_or(self.listing.len().saturating_sub(1));
+            (first..=last.min(self.listing.len() - 1)).collect()
         };
         indices
             .into_iter()
-            .filter_map(|i| self.visible.get(i).map(|&i| self.entries[i].id.clone()))
+            .filter_map(|i| self.listing.row_id(i).map(str::to_owned))
             .collect()
     }
 
