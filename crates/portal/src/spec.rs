@@ -54,6 +54,8 @@ pub struct Options {
     pub filters: Vec<(String, Vec<(u32, String)>)>,
     /// `current_folder`, already decoded from the path bytes.
     pub current_folder: Option<PathBuf>,
+    /// `files`: the names a `SaveFiles` request asks for, in the order it answers them.
+    pub files: Vec<String>,
 }
 
 /// The picker invocation for a request.
@@ -68,6 +70,8 @@ pub struct Request {
     pub title: String,
     /// The handle of the window that asked, in the form the portal passed it.
     pub parent_window: String,
+    /// The names a `SaveFiles` request saves, one per answer; empty for the other methods.
+    pub names: Vec<String>,
 }
 
 /// The response a finished picker leaves for the portal, and the paths it chose.
@@ -87,7 +91,9 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
     let mode = match method {
         Method::OpenFile if options.directory => Mode::Folder,
         Method::OpenFile => Mode::Open,
-        Method::SaveFile | Method::SaveFiles => Mode::Save,
+        Method::SaveFile => Mode::Save,
+        // A set of names is answered by one folder, each name joined onto it.
+        Method::SaveFiles => Mode::Folder,
     };
     let filters: Vec<Filter> = options
         .filters
@@ -109,6 +115,11 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
         // picker uses the name rather than deciding one for every app on the desktop.
         title: title.trim().to_owned(),
         parent_window: parent_window.trim().to_owned(),
+        names: if method == Method::SaveFiles {
+            options.files.clone()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -186,12 +197,28 @@ pub fn child_args(request: &Request) -> Vec<String> {
         args.push(request.name.clone());
     }
     for filter in &request.filters {
-        args.push("--filter".to_owned());
-        args.push(format!("{}:{}", filter.label, filter.globs.join(",")));
+        // Encoded, so a label's own colon and a glob's comma reach the picker unchanged.
+        args.push("--filter-encoded".to_owned());
+        let globs: Vec<String> = filter.globs.iter().map(|glob| encode_field(glob)).collect();
+        args.push(format!(
+            "{}:{}",
+            encode_field(&filter.label),
+            globs.join(",")
+        ));
     }
     if let Some(start) = &request.start {
-        args.push("--in".to_owned());
-        args.push(start.to_string_lossy().into_owned());
+        // A folder the portal decoded from bytes need not be UTF-8; that one travels as its
+        // bytes, so the picker opens the folder that was asked for rather than a replacement.
+        match start.to_str() {
+            Some(text) => {
+                args.push("--in".to_owned());
+                args.push(text.to_owned());
+            }
+            None => {
+                args.push("--in-encoded".to_owned());
+                args.push(encode_bytes(&path_bytes(start)));
+            }
+        }
     }
     args
 }
@@ -199,9 +226,10 @@ pub fn child_args(request: &Request) -> Vec<String> {
 /// What a finished child means to the portal.
 pub fn outcome(status: Option<i32>, stdout: &[u8]) -> Answer {
     match status {
-        // Killed by `Close`, or never started: the frontend asked for it.
+        // No exit code and no `Close`: the picker was killed by a signal, which is a failure.
+        // An explicit `Close` is handled before this, as a cancellation.
         None => Answer {
-            response: CANCELLED,
+            response: FAILED,
             paths: Vec::new(),
         },
         Some(0) => {
@@ -229,13 +257,46 @@ pub fn outcome(status: Option<i32>, stdout: &[u8]) -> Answer {
     }
 }
 
-/// The paths a picker printed, split on NULs or newlines.
+/// The paths a picker printed, NUL-separated because the portal always asks for `--print0`; a
+/// newline inside a name is part of that name, not a separator.
 pub fn paths(stdout: &[u8]) -> Vec<PathBuf> {
     stdout
-        .split(|byte| *byte == 0 || *byte == b'\n')
-        .filter(|line| !line.is_empty())
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
         .map(bytes_path)
         .collect()
+}
+
+/// The answer to a `SaveFiles` request: each requested name joined onto the folder the picker
+/// chose, in the order the request gave them.
+pub fn save_files(folder: &Path, names: &[String]) -> Vec<PathBuf> {
+    names.iter().map(|name| folder.join(name)).collect()
+}
+
+/// Text as a command-line field that survives a label's colon and a glob's comma.
+pub fn encode_field(text: &str) -> String {
+    let mut encoded = String::new();
+    for character in text.chars() {
+        if matches!(character, '%' | ':' | ',') {
+            encoded.push_str(&format!("%{:02X}", character as u8));
+        } else {
+            encoded.push(character);
+        }
+    }
+    encoded
+}
+
+/// Bytes as `%XX` text, for a path that is not UTF-8 and so has no other argument form.
+pub fn encode_bytes(bytes: &[u8]) -> String {
+    let mut encoded = String::new();
+    for byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 #[cfg(unix)]
@@ -333,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_travel_as_label_colon_globs() {
+    fn filters_travel_encoded_as_label_colon_globs() {
         let options = Options {
             filters: vec![
                 (
@@ -348,7 +409,12 @@ mod tests {
         assert_eq!(request.filters[0].label, "Documents");
         assert_eq!(
             child_args(&request)[2..6],
-            ["--filter", "Documents:*.pdf,*.txt", "--filter", "Any:*"]
+            [
+                "--filter-encoded",
+                "Documents:*.pdf,*.txt",
+                "--filter-encoded",
+                "Any:*"
+            ]
         );
     }
 
@@ -408,16 +474,66 @@ mod tests {
     }
 
     #[test]
-    fn a_newline_separated_answer_reads_too() {
+    fn a_newline_inside_a_name_stays_in_the_name() {
         assert_eq!(
-            paths(b"/tmp/a.txt\n/tmp/b.txt\n"),
-            [PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")]
+            paths(b"/tmp/a\nb.txt\0/tmp/c.txt\0"),
+            [PathBuf::from("/tmp/a\nb.txt"), PathBuf::from("/tmp/c.txt")]
+        );
+    }
+
+    #[test]
+    fn save_files_asks_for_a_folder_and_keeps_each_name_in_order() {
+        let options = Options {
+            files: vec!["a.txt".to_owned(), "b.txt".to_owned()],
+            ..open()
+        };
+        let request = request(Method::SaveFiles, &options, "", "");
+        assert_eq!(request.mode, Mode::Folder);
+        assert_eq!(request.names, ["a.txt", "b.txt"]);
+        assert_eq!(
+            save_files(Path::new("/tmp/out"), &request.names),
+            [
+                PathBuf::from("/tmp/out/a.txt"),
+                PathBuf::from("/tmp/out/b.txt")
+            ],
+            "one destination per name, in the order that was asked"
+        );
+    }
+
+    #[test]
+    fn a_filter_label_with_a_colon_and_a_glob_with_a_comma_survive_the_command_line() {
+        let options = Options {
+            filters: vec![("Images: PNG".to_owned(), vec![(0, "a,b*.png".to_owned())])],
+            ..open()
+        };
+        let args = child_args(&request(Method::OpenFile, &options, "", ""));
+        assert_eq!(args[2..4], ["--filter-encoded", "Images%3A PNG:a%2Cb*.png"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_folder_that_is_not_utf8_travels_as_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let options = Options {
+            current_folder: Some(PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff"))),
+            ..open()
+        };
+        let args = child_args(&request(Method::OpenFile, &options, "", ""));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--in-encoded" && pair[1] == "/tmp/%FF"),
+            "the picker is given the bytes, not a replacement character"
         );
     }
 
     #[test]
     fn cancelling_and_failing_are_different_responses() {
-        assert_eq!(outcome(None, b"").response, CANCELLED);
+        assert_eq!(
+            outcome(None, b"").response,
+            FAILED,
+            "no exit code and no Close is a crash, not a cancel"
+        );
         assert_eq!(outcome(Some(1), b"").response, CANCELLED);
         assert_eq!(outcome(Some(2), b"").response, FAILED);
         assert_eq!(

@@ -82,7 +82,8 @@ impl Backend {
         parent_window: &str,
         options: &HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        let request = spec::request(method, &read_options(options), title, parent_window);
+        let options = read_options(options);
+        let request = spec::request(method, &options, title, parent_window);
         let args = spec::child_args(&request);
         let mut child = match spawn(&self.exe, &args) {
             Ok(child) => child,
@@ -98,8 +99,21 @@ impl Backend {
                 return (spec::FAILED, HashMap::new());
             }
         };
-        // Kept so a picker that dies without a word still says why in the journal.
-        let mut complaints = child.stderr.take();
+        // Both pipes are drained while the picker runs: a long set of paths fills the output pipe
+        // before the child exits, and the child would then wait for a reader that is itself
+        // waiting for the child. The stderr read is kept for a picker that dies without a word.
+        let output = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stdout.read_to_end(&mut buffer);
+            buffer
+        });
+        let complaints = child.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = stderr.read_to_end(&mut buffer);
+                buffer
+            })
+        });
         let slot = Arc::new(Mutex::new(Some(child)));
         let closed = Arc::new(Mutex::new(false));
         let object = RequestObject {
@@ -141,14 +155,9 @@ impl Backend {
             async_io::Timer::after(pause).await;
             pause = (pause * 2).min(Duration::from_millis(50));
         };
-        // The window is gone, so both pipes are at their end and read out at once.
-        let mut output = Vec::new();
-        let _ = stdout.read_to_end(&mut output);
-        let mut complaints = complaints.take().map(|mut stderr| {
-            let mut buffer = Vec::new();
-            let _ = stderr.read_to_end(&mut buffer);
-            buffer
-        });
+        // The window is gone, so the readers are at their end and their buffers can be taken.
+        let output = output.join().unwrap_or_default();
+        let mut complaints = complaints.and_then(|reader| reader.join().ok());
         let cancelled = closed.lock().map(|closed| *closed).unwrap_or(false);
 
         let _ = self
@@ -166,7 +175,15 @@ impl Backend {
                 String::from_utf8_lossy(&complaints.take().unwrap_or_default()).trim()
             );
         }
-        (answer.response, results(&answer.paths))
+        // A `SaveFiles` answered with a folder: the result is each requested name inside it,
+        // in the order the request gave them.
+        let mut paths = answer.paths;
+        if method == Method::SaveFiles
+            && let Some(folder) = paths.first().cloned()
+        {
+            paths = spec::save_files(&folder, &request.names);
+        }
+        (answer.response, results(&paths))
     }
 }
 
@@ -245,6 +262,10 @@ fn read_options(options: &HashMap<String, OwnedValue>) -> Options {
             }
             String::try_from(value.clone()).ok().map(PathBuf::from)
         }),
+        files: options
+            .get("files")
+            .and_then(|value| Vec::<String>::try_from(value.clone()).ok())
+            .unwrap_or_default(),
     }
 }
 
@@ -348,5 +369,15 @@ mod tests {
         let uris: Vec<String> = Vec::<String>::try_from(chosen["uris"].clone()).unwrap();
         assert_eq!(uris, ["file:///tmp/a%20b.txt"]);
         assert!(results(&[]).is_empty(), "a cancel carries no results");
+    }
+
+    #[test]
+    fn save_files_results_carry_every_name_in_the_chosen_folder() {
+        let chosen = results(&[
+            PathBuf::from("/tmp/out/a.txt"),
+            PathBuf::from("/tmp/out/b c.txt"),
+        ]);
+        let uris: Vec<String> = Vec::<String>::try_from(chosen["uris"].clone()).unwrap();
+        assert_eq!(uris, ["file:///tmp/out/a.txt", "file:///tmp/out/b%20c.txt"]);
     }
 }
