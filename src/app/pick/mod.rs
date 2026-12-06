@@ -32,6 +32,17 @@ mod cli;
 use cli::expand;
 pub use cli::{glob_matches, parse, save_name};
 
+/// The window that asked for this picker, when the command line named one. On Linux the
+/// picker window is mapped as that window's transient child; other platforms have no foreign
+/// parent to attach to.
+#[cfg(target_os = "linux")]
+pub fn parent_window() -> Option<String> {
+    parse(rune::extra_args())
+        .ok()
+        .flatten()
+        .and_then(|request| request.parent_window)
+}
+
 /// What the last picker in this process decided. Negative until one does, so `main` can tell a
 /// picker that closed from a window that was never one.
 static STATUS: AtomicI32 = AtomicI32::new(-1);
@@ -483,9 +494,9 @@ impl App {
         };
         if let Some(title) = pick.needs_title() {
             tx.set_title(&title);
-            // A request that names the window that asked comes up centred: the toolkit has no
-            // transient-for for the dialog yet, so the middle of the screen is the closest the
-            // picker can come to the window it belongs to.
+            // A request that names the window that asked comes up centred. On Linux the window
+            // is also mapped as that window's transient child, set up before the app runs; on
+            // the other platforms the centre of the screen is the closest it can come to it.
             if pick.parent_window.is_some() {
                 tx.center_window();
             }
