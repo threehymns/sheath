@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use crate::app::pick::Mode;
-use rune::{Cursor, El, col, el, row, text};
+use rune::{Cursor, El, HasPopup, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput, scrim};
 
 use super::divider;
@@ -21,12 +21,14 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             .map(|filter| filter.label.clone())
             .unwrap_or_else(|| "All files".to_owned());
         left = left.child(
-            Button::new(label)
+            Button::new(label.clone())
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
                 .on_press(|s: &mut App| s.toggle_pick_menu())
                 .build(k)
-                .key("pick-filter"),
+                .key("pick-filter")
+                .has_popup(HasPopup::Dialog)
+                .label(format!("File type filter: {label}")),
         );
     }
     // Every mode has the field: a name to save under, a name or path to open and enter, or the
@@ -64,6 +66,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
                 })
                 .build(k)
                 .key("pick-name")
+                .label(placeholder)
                 .w_full(),
         ),
     );
@@ -73,6 +76,9 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     let accept = if s.pick_replacing().is_some() {
         // The file is there and the last Accept named it; this press is the answer to that.
         "Replace".to_owned()
+    } else if let Some(label) = &pick.accept_label {
+        // The app that opened the dialog knows its own verb: “Import” or “Export”.
+        label.clone()
     } else {
         match (pick.mode, chosen) {
             (Mode::Open, many) if pick.multiple && many > 1 => format!("Open {many} Items"),
@@ -179,6 +185,8 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     );
     let panel = col()
         .key("pick-menu")
+        .role("dialog")
+        .label("File type filters")
         .w(420.0)
         .radius(10.0)
         .fill(if k.dark { k.c.bg_base } else { k.c.layer_02 })
@@ -215,8 +223,18 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
 /// One line of the filter sheet: the filter's name, its globs faint beside it, and the fill that
 /// says which filter is on.
 fn filter_line(k: &Kit, index: usize, label: &str, globs: &str, active: bool, focused: bool) -> El {
+    let mut name = if globs.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label}: {globs}")
+    };
+    if active {
+        name.push_str(", selected");
+    }
     let mut line = row()
         .key(format!("pick-filter-{index}"))
+        .role("button")
+        .label(name)
         .w_full()
         .h(36.0)
         .px(10.0)
