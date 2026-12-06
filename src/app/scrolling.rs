@@ -68,6 +68,16 @@ impl App {
         self.told_offset_of(FILES)
     }
 
+    /// Whether the toast stack still holds exactly `ids`, in order. A toast replaced by
+    /// another keeps the count, so only the identities say the stack changed.
+    pub(crate) fn notices_are(&self, ids: &[u64]) -> bool {
+        self.notices
+            .entries()
+            .iter()
+            .map(|entry| entry.id)
+            .eq(ids.iter().copied())
+    }
+
     pub fn overshoot(&self, key: &str) -> f32 {
         self.areas.overshoot(key)
     }
@@ -97,7 +107,12 @@ impl App {
         // A toast slides in and out on the kit's transition. A poll's commit is one no input
         // asked for, which Rune lands at once, so ask for the motion when the set changed by
         // the end of the frame, where every path that can raise or retire one has run.
-        let notices = self.notices.entries().len();
+        let notices: Vec<u64> = self
+            .notices
+            .entries()
+            .iter()
+            .map(|entry| entry.id)
+            .collect();
         let mut redraw = self.land_scan();
         redraw |= self.land_find();
         redraw |= self.land_preview();
@@ -209,9 +224,13 @@ impl App {
         }
         self.follow_drag();
         redraw |= self.poll_terminal(tx);
-        if self.notices.entries().len() != notices {
+        if !self.notices_are(&notices) {
+            // A toast replaced by another keeps the count: it still has to draw, and to slide,
+            // where a poll's commit is one no input asked for and would otherwise land at once.
+            redraw = true;
             tx.animated();
         }
+        self.forget_empty_notice_hover();
         redraw
     }
 }

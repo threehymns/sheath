@@ -3,6 +3,7 @@ use crate::config;
 use crate::notice::{Notice, Notices, SECONDS};
 use rune_kit::{ToastEvent, ToastPage, ToastTimer};
 use std::fs;
+use std::time::Duration;
 
 #[test]
 fn a_notice_for_an_empty_section_waits_instead_of_fading() {
@@ -423,5 +424,365 @@ fn the_report_points_at_a_url_the_reader_can_fetch() {
     assert!(
         report.contains("section: Configuration"),
         "and say where inside it to look: {report}"
+    );
+}
+
+#[test]
+fn closing_a_hovered_toast_keeps_the_survivor_paused_until_the_pointer_leaves() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    for file in ["first", "second"] {
+        app.show_notice(Notice::new(
+            file,
+            "A toast".to_owned(),
+            "The same detail, so the two are the same height.".to_owned(),
+            "report".to_owned(),
+        ));
+    }
+    let closed = app.notices.front().expect("two toasts are stacked").id;
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    let (x, y) = rt
+        .find("notice-second")
+        .expect("the front toast is on screen");
+    rt.pointer_move(x, y);
+    rt.frame(0.01);
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Paused { .. }
+        ),
+        "a resting pointer pauses both toasts"
+    );
+    let ToastTimer::Paused { left } = rt.state.notices.entries()[0].timer else {
+        unreachable!("the toast is paused");
+    };
+
+    // The pointer has not moved, but the toast under it has closed: the kit collapses the
+    // stack down to the survivor, which must not start the time it had left.
+    rt.state.dismiss_notice(closed);
+    rt.frame(0.01);
+    assert_eq!(rt.state.notices.entries().len(), 1);
+    assert_eq!(rt.state.notices.entries()[0].options.file, "first");
+    assert_eq!(
+        rt.state.notices.stack(),
+        rune_kit::ToastStackState::Expanded,
+        "the survivor stays under the pointer"
+    );
+    let ToastTimer::Paused { left: kept } = rt.state.notices.entries()[0].timer else {
+        panic!("the survivor's time keeps waiting");
+    };
+    assert!(
+        (kept - left).abs() < f64::EPSILON,
+        "the survivor keeps the time it had: {left} -> {kept}"
+    );
+
+    rt.pointer_move(5.0, 5.0);
+    rt.frame(0.01);
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Running { .. }
+        ),
+        "a real leave resumes the survivor"
+    );
+}
+
+#[test]
+fn a_stack_that_emptied_and_left_the_screen_forgets_the_hover() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.show_notice(Notice::new(
+        "first",
+        "A toast".to_owned(),
+        "detail".to_owned(),
+        "report".to_owned(),
+    ));
+    let closed = app.notices.front().expect("the toast is on the stack").id;
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    let (x, y) = rt.find("notice-first").expect("the toast is on screen");
+    rt.pointer_move(x, y);
+    rt.frame(0.01);
+
+    // The last toast closes under the pointer and the empty stack leaves the screen, where no
+    // leave event can reach it. The next toasts are not under the pointer, so the closed stack
+    // must not keep them paused.
+    rt.state.dismiss_notice(closed);
+    rt.frame(0.01);
+    rt.pointer_move(5.0, 5.0);
+    rt.frame(0.01);
+    for file in ["second", "third"] {
+        rt.state.show_notice(Notice::new(
+            file,
+            "A toast".to_owned(),
+            "detail".to_owned(),
+            "report".to_owned(),
+        ));
+    }
+    rt.frame(0.01);
+    let closed = rt.state.notices.front().expect("two toasts are stacked").id;
+    rt.state.dismiss_notice(closed);
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Running { .. }
+        ),
+        "the stale hover died with the stack, so the survivor runs"
+    );
+}
+
+#[test]
+fn a_toast_replacing_a_hovered_one_starts_paused() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.show_notice(Notice::new(
+        "first",
+        "A toast".to_owned(),
+        "detail".to_owned(),
+        "report".to_owned(),
+    ));
+    let closed = app.notices.front().expect("the toast is on the stack").id;
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    let (x, y) = rt.find("notice-first").expect("the toast is on screen");
+    rt.pointer_move(x, y);
+    rt.frame(0.01);
+
+    // A reconciliation that drops the hovered toast and raises another in the same poll: no
+    // frame builds in between, so the region never leaves the pointer and no new hover change
+    // arrives. The replacement still starts with its time waiting.
+    rt.state.dismiss_notice(closed);
+    rt.state.show_notice(Notice::new(
+        "second",
+        "A toast".to_owned(),
+        "detail".to_owned(),
+        "report".to_owned(),
+    ));
+    assert_eq!(rt.state.notices.entries().len(), 1);
+    assert_eq!(rt.state.notices.entries()[0].options.file, "second");
+    assert_eq!(
+        rt.state.notices.stack(),
+        rune_kit::ToastStackState::Expanded,
+        "the replacement is under the pointer"
+    );
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Paused { .. }
+        ),
+        "so it starts paused"
+    );
+    rt.frame(0.01);
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Paused { .. }
+        ),
+        "and stays paused while the pointer rests"
+    );
+
+    rt.pointer_move(5.0, 5.0);
+    rt.frame(0.01);
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Running { .. }
+        ),
+        "a real leave starts it"
+    );
+}
+
+#[test]
+fn a_toast_that_mounts_under_a_still_pointer_starts_paused() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.show_notice(Notice::new(
+        "first",
+        "A toast".to_owned(),
+        "The same detail, so the second lands in the same place.".to_owned(),
+        "report".to_owned(),
+    ));
+    let closed = app.notices.front().expect("the toast is on the stack").id;
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    let (x, y) = rt.find("notice-first").expect("the toast is on screen");
+    rt.pointer_move(x, y);
+    rt.frame(0.01);
+
+    // The stack empties and then a toast mounts where the pointer never moved: the region is
+    // new, so only Rune's own hover detection can pause it.
+    rt.state.dismiss_notice(closed);
+    rt.frame(0.01);
+    rt.state.show_notice(Notice::new(
+        "second",
+        "A toast".to_owned(),
+        "The same detail, so the second lands in the same place.".to_owned(),
+        "report".to_owned(),
+    ));
+    rt.invalidate();
+    rt.frame(0.01);
+    // Let the toast finish entering, then check the pointer rests on it.
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (rect, _) = rt
+        .presented("notice-second")
+        .expect("the toast is on screen again");
+    assert!(
+        y >= rect[1] && y <= rect[1] + rect[3],
+        "the still pointer is over the new toast: {rect:?} at {y}"
+    );
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Paused { .. }
+        ),
+        "a toast that mounts under the pointer starts paused"
+    );
+
+    rt.pointer_move(5.0, 5.0);
+    rt.frame(0.01);
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Running { .. }
+        ),
+        "a real leave starts it"
+    );
+}
+
+#[test]
+fn a_toast_raised_after_the_pointer_left_the_window_runs() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.show_notice(Notice::new(
+        "first",
+        "A toast".to_owned(),
+        "The same detail, so the second lands in the same place.".to_owned(),
+        "report".to_owned(),
+    ));
+    let closed = app.notices.front().expect("the toast is on the stack").id;
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    let (x, y) = rt.find("notice-first").expect("the toast is on screen");
+    rt.pointer_move(x, y);
+    rt.frame(0.01);
+    rt.state.dismiss_notice(closed);
+    rt.frame(0.01);
+
+    // The pointer leaves the window while the stack is empty: no move follows, only the
+    // window's own hover change, which has to forget the point it rested at.
+    rt.pointer_leave();
+    rt.frame(0.01);
+    rt.state.show_notice(Notice::new(
+        "second",
+        "A toast".to_owned(),
+        "The same detail, so the second lands in the same place.".to_owned(),
+        "report".to_owned(),
+    ));
+    rt.invalidate();
+    rt.frame(0.01);
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Running { .. }
+        ),
+        "the pointer left the window, so the new toast is not hovered"
+    );
+}
+
+#[test]
+fn a_toast_replaced_by_another_in_one_poll_stays_on_the_stack() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "settings {\n    grid #true\n}\n}\n",
+    )
+    .unwrap();
+    let (mut app, _path) = app_in_config_dir(&dir);
+    assert_eq!(
+        app.notices.entries().len(),
+        1,
+        "the broken settings raise one toast"
+    );
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.store.watch(wake);
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    assert!(rt.find("notice-config.kdl").is_some());
+
+    // One poll's reconciliation drops the settings toast and raises the keybinds one: the
+    // count stays at one, so only the identities say the stack changed. The replacement has
+    // to slide in like any other toast, not land in place.
+    fs::write(
+        dir.path().join("config.kdl"),
+        "settings {\n    grid #true\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("keybinds.kdl"), "keybinds { rename \"f5\"").unwrap();
+
+    let before = rt
+        .state
+        .notices
+        .front()
+        .expect("a toast is on the stack")
+        .id;
+    let mut replaced = None;
+    let mut emptied = false;
+    for _ in 0..200 {
+        rt.frame(1.0 / 60.0);
+        let files: Vec<&str> = rt
+            .state
+            .notices
+            .entries()
+            .iter()
+            .map(|entry| entry.options.file)
+            .collect();
+        emptied |= files.is_empty();
+        if files == [config::KEYBINDS] {
+            replaced = rt.state.notices.front().map(|entry| entry.id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !emptied,
+        "the two toasts have to trade places in one poll, without an empty stack between"
+    );
+    let replaced = replaced.expect("the keybinds toast replaced the settings one");
+    assert_ne!(replaced, before, "the stack holds a new toast");
+    assert!(rt.find("notice-keybinds.kdl").is_some());
+}
+
+#[test]
+fn a_replacement_under_the_same_count_is_a_new_stack() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    for file in ["one", "two"] {
+        app.show_notice(Notice::new(
+            file,
+            "A toast".to_owned(),
+            "detail".to_owned(),
+            "report".to_owned(),
+        ));
+    }
+    let before: Vec<u64> = app.notices.entries().iter().map(|entry| entry.id).collect();
+    let closed = app.notices.front().expect("two toasts are stacked").id;
+    app.dismiss_notice(closed);
+    app.show_notice(Notice::new(
+        "three",
+        "A toast".to_owned(),
+        "detail".to_owned(),
+        "report".to_owned(),
+    ));
+    assert_eq!(
+        app.notices.entries().len(),
+        before.len(),
+        "the count alone says nothing changed"
+    );
+    assert!(
+        !app.notices_are(&before),
+        "the ordered identities say it did"
     );
 }
