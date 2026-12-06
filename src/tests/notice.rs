@@ -786,3 +786,232 @@ fn a_replacement_under_the_same_count_is_a_new_stack() {
         "the ordered identities say it did"
     );
 }
+
+#[test]
+fn a_stack_that_grows_under_a_still_pointer_pauses_its_toasts() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.show_notice(Notice::new(
+        "first",
+        "A toast".to_owned(),
+        "detail".to_owned(),
+        "report".to_owned(),
+    ));
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    let [rx, ry, rw, _] = rt
+        .presented("toast-region")
+        .expect("the stack is on screen")
+        .0;
+    rt.pointer_move(rx + rw / 2.0, ry - 2.0);
+    rt.frame(0.01);
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Running { .. }
+        ),
+        "above the stack, the toast counts down"
+    );
+
+    // A second toast grows the stack upward under the pointer, which never moved.
+    rt.state.show_notice(Notice::new(
+        "second",
+        "A toast".to_owned(),
+        "detail".to_owned(),
+        "report".to_owned(),
+    ));
+    rt.invalidate();
+    for _ in 0..10 {
+        rt.frame(0.01);
+    }
+    assert_eq!(
+        rt.state.notices.stack(),
+        rune_kit::ToastStackState::Expanded,
+        "the stack grew under the pointer"
+    );
+    for entry in rt.state.notices.entries() {
+        assert!(
+            matches!(entry.timer, ToastTimer::Paused { .. }),
+            "every toast waits under the pointer"
+        );
+    }
+    let ToastTimer::Paused { left } = rt.state.notices.entries()[0].timer else {
+        unreachable!("the toast is paused")
+    };
+    assert!(
+        left < SECONDS as f64,
+        "the pause keeps the time it had rather than starting it again: {left}"
+    );
+}
+
+#[test]
+fn a_stack_that_shrinks_out_from_under_a_still_pointer_resumes() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    for file in ["first", "second"] {
+        app.show_notice(Notice::new(
+            file,
+            "A toast".to_owned(),
+            "The same detail, so the two are the same height.".to_owned(),
+            "report".to_owned(),
+        ));
+    }
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    let (x, y) = rt
+        .find("notice-second")
+        .expect("the front toast is on screen");
+    rt.pointer_move(x, y);
+    rt.frame(0.01);
+    let [fx, fy, fw, fh] = rt
+        .presented("notice-first")
+        .expect("the older toast expanded above the front one")
+        .0;
+    rt.pointer_move(fx + fw / 2.0, fy + fh / 2.0);
+    rt.frame(0.01);
+    let upper = rt.state.notices.entries()[0].id;
+    assert_eq!(rt.state.notices.entries()[0].options.file, "first");
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Paused { .. }
+        ),
+        "both toasts wait under the pointer"
+    );
+
+    // The toast under the pointer closes, and the survivor settles below it once the close's
+    // slide ends: no hover event follows the bounds change, so the hover has to be settled
+    // against the new rect.
+    rt.state.dismiss_notice(upper);
+    rt.invalidate();
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.notices.entries().len(), 1);
+    assert_eq!(rt.state.notices.entries()[0].options.file, "second");
+    assert_eq!(
+        rt.state.notices.stack(),
+        rune_kit::ToastStackState::Collapsed,
+        "the pointer is no longer on the survivor"
+    );
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Running { .. }
+        ),
+        "a stack that shrank out from under the pointer counts its time again"
+    );
+}
+
+#[test]
+fn a_bounds_change_does_not_lift_a_held_press() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    for file in ["first", "second"] {
+        app.show_notice(Notice::new(
+            file,
+            "A toast".to_owned(),
+            "The same detail, so the two are the same height.".to_owned(),
+            "report".to_owned(),
+        ));
+    }
+    let mut rt = runtime(app);
+    rt.frame(0.1);
+    let (x, y) = rt
+        .find("notice-second")
+        .expect("the front toast is on screen");
+    rt.pointer_move(x, y);
+    rt.frame(0.01);
+    rt.pointer_down(x, y);
+    rt.frame(0.01);
+    assert_eq!(
+        rt.state.notices.stack(),
+        rune_kit::ToastStackState::Held { left: false },
+        "the press began on the stack"
+    );
+
+    // The toast above the pressed one closes: the stack shrinks under the press, which must
+    // still hold the survivor's time.
+    let upper = rt.state.notices.entries()[0].id;
+    rt.state.dismiss_notice(upper);
+    rt.invalidate();
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.notices.entries().len(), 1);
+    assert_eq!(rt.state.notices.entries()[0].options.file, "second");
+    assert_eq!(
+        rt.state.notices.stack(),
+        rune_kit::ToastStackState::Held { left: false },
+        "a bounds change must not lift a held press"
+    );
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Paused { .. }
+        ),
+        "the press still keeps the survivor's time"
+    );
+
+    rt.pointer_up(x, y);
+    rt.frame(0.01);
+    assert_eq!(
+        rt.state.notices.stack(),
+        rune_kit::ToastStackState::Expanded,
+        "letting go over the stack expands it again"
+    );
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Paused { .. }
+        ),
+        "the pointer still rests on it"
+    );
+
+    rt.pointer_move(5.0, 5.0);
+    rt.frame(0.01);
+    assert_eq!(
+        rt.state.notices.stack(),
+        rune_kit::ToastStackState::Collapsed,
+        "leaving lets go of the stack"
+    );
+    assert!(
+        matches!(
+            rt.state.notices.entries()[0].timer,
+            ToastTimer::Running { .. }
+        ),
+        "and the survivor counts again"
+    );
+}
+
+#[test]
+fn a_bounds_change_leaves_a_hidden_window_paused() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.show_notice(Notice::new(
+        "probe",
+        "A toast".to_owned(),
+        "detail".to_owned(),
+        "report".to_owned(),
+    ));
+    app.notice_pointer(rune::PointerPress { x: 50.0, y: 50.0 });
+    app.notice_rect([0.0, 0.0, 100.0, 100.0]);
+    assert!(
+        matches!(app.notices.entries()[0].timer, ToastTimer::Paused { .. }),
+        "the pointer inside the bounds pauses the toast"
+    );
+
+    app.window_visibility(false);
+    assert_eq!(app.notices.page(), ToastPage::Hidden);
+    app.notice_rect([200.0, 200.0, 100.0, 100.0]);
+    assert!(
+        matches!(app.notices.entries()[0].timer, ToastTimer::Paused { .. }),
+        "bounds that move out from under the pointer do not resume a hidden window"
+    );
+
+    app.window_visibility(true);
+    assert!(
+        matches!(app.notices.entries()[0].timer, ToastTimer::Running { .. }),
+        "showing the window counts again"
+    );
+}
