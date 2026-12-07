@@ -5,7 +5,6 @@ use super::Mode;
 use super::cli::expand;
 use super::save_name;
 use crate::app::{App, Entry};
-use rune::TextEdit;
 use std::path::{Path, PathBuf};
 
 impl App {
@@ -107,24 +106,17 @@ impl App {
         let Some(pick) = &mut self.pick else {
             return false;
         };
-        // Text the footer wrote is pristine and still spells the mirror; anything else is the
-        // user's, including a deletion that leaves the field empty and a retype of the same name.
-        let theirs = pick.name.text != pick.mirror
-            || (!pick.name.text.is_empty() && !pick.name.is_pristine());
-        if pick.typed || theirs {
+        // The same rule the answer uses: text the footer wrote is pristine and still spells the
+        // mirror, while a typed field is the user's from the first keystroke on.
+        if pick.typed_now() {
             pick.typed = true;
             return false;
         }
-        pick.mirror = name;
-        if pick.name.text == pick.mirror {
+        if pick.name.text == name {
+            pick.mirror = name;
             return false;
         }
-        // A new edit keeps the keyboard only if the old one had it: replacing the text must not
-        // take focus back from the list a click just gave it.
-        let focused = pick.name.focused;
-        pick.name = TextEdit::new(pick.mirror.clone());
-        pick.name.focused = focused;
-        pick.name.set_selection(0, pick.name.text.len());
+        pick.show_name(name);
         true
     }
 
@@ -174,99 +166,116 @@ impl App {
         let Some(pick) = &self.pick else {
             return Vec::new();
         };
-        let blank = pick.name.text.trim().is_empty();
-        let named = self.pick_typed();
         match pick.mode {
-            // The rows chosen while the field is still theirs, a folder the field names itself,
-            // or the folder on screen when neither says anything.
-            Mode::Folder => {
-                if !pick.typed_now() {
-                    let folders = if pick.multiple {
-                        self.pick_folders()
-                    } else {
-                        // The row's own path, not the text: a name with spaces around it, or
-                        // bytes that are not UTF-8, does not survive a trip through the field.
-                        self.selected_entry()
-                            .filter(|entry| entry.is_dir)
-                            .map(|entry| vec![entry.path.clone()])
-                            .unwrap_or_default()
-                    };
-                    if !folders.is_empty() {
-                        return folders;
-                    }
-                }
-                named
-                    .filter(|path| crate::vfs::is_dir(path))
-                    .map(|path| vec![path])
-                    .unwrap_or_else(|| vec![self.cwd.clone()])
-            }
-            Mode::Save => {
-                // The name the request carried, still in the field: it names the file by its
-                // own bytes, which a UTF-8 field could only show as a replacement.
-                if pick.typed_now()
-                    && pick.name.text == pick.mirror
-                    && let Some(name) = &pick.name_bytes
-                {
-                    let path = if name.is_absolute() {
-                        name.clone()
-                    } else {
-                        self.cwd.join(name)
-                    };
-                    let folder = path.parent().is_some_and(crate::vfs::is_dir);
-                    return if folder && !crate::vfs::is_dir(&path) {
-                        vec![path]
-                    } else {
-                        Vec::new()
-                    };
-                }
-                // The field still naming the row a click chose is that row's own path, wherever
-                // its folder lies: a name found by a search is no name in the folder on screen.
-                if !pick.typed_now()
-                    && !pick.mirror.is_empty()
-                    && let Some(entry) = self.selected_entry()
-                    && !entry.is_dir
-                    && entry.name == pick.mirror
-                {
-                    return vec![entry.path.clone()];
-                }
-                // A folder the field names is entered, not saved over: an extension a filter
-                // would add must not turn `alpha` into `alpha.pdf` before the folder is seen.
-                let path = expand(&pick.name.text);
-                let path = if path.is_absolute() {
-                    path
-                } else {
-                    self.cwd.join(path)
-                };
-                if !blank && crate::vfs::is_dir(&path) {
-                    return Vec::new();
-                }
-                let name = save_name(&pick.name.text, pick.filter());
-                if name.is_empty() {
-                    return Vec::new();
-                }
-                let path = expand(&name);
-                let path = if path.is_absolute() {
-                    path
-                } else {
-                    self.cwd.join(path)
-                };
-                // A Save names a file in a folder that is already there. A path below a folder
-                // that is not there is one the program that asked could never create.
-                let folder = path.parent().is_some_and(crate::vfs::is_dir);
-                if folder && !crate::vfs::is_dir(&path) {
-                    vec![path]
-                } else {
-                    Vec::new()
-                }
-            }
-            // A name or path typed in the field is the choice, as a row clicked in the list is.
-            // The mirror's own text is no typing: there the selection is still the answer.
-            Mode::Open if pick.typed_now() => named
+            Mode::Open => self.pick_open_answer(),
+            Mode::Save => self.pick_save_answer(),
+            Mode::Folder => self.pick_folder_answer(),
+        }
+    }
+
+    /// An open answers the name or path typed in the field, or else the rows chosen.
+    fn pick_open_answer(&self) -> Vec<PathBuf> {
+        if self.pick.as_ref().is_some_and(|pick| pick.typed_now()) {
+            return self
+                .pick_typed()
                 .filter(|path| crate::vfs::is_file(path))
                 .filter(|path| self.pick_typed_matches(path))
                 .map(|path| vec![path])
-                .unwrap_or_default(),
-            Mode::Open => self.pick_selection(),
+                .unwrap_or_default();
+        }
+        self.pick_selection()
+    }
+
+    /// A folder answers the folders chosen while the field is still theirs, the folder the field
+    /// names, or the one on screen when neither says anything.
+    fn pick_folder_answer(&self) -> Vec<PathBuf> {
+        let Some(pick) = &self.pick else {
+            return Vec::new();
+        };
+        if !pick.typed_now() {
+            let folders = if pick.multiple {
+                self.pick_folders()
+            } else {
+                // The row's own path, not the text: a name with spaces around it, or bytes that
+                // are not UTF-8, does not survive a trip through the field.
+                self.selected_entry()
+                    .filter(|entry| entry.is_dir)
+                    .map(|entry| vec![entry.path.clone()])
+                    .unwrap_or_default()
+            };
+            if !folders.is_empty() {
+                return folders;
+            }
+        }
+        self.pick_typed()
+            .filter(|path| crate::vfs::is_dir(path))
+            .map(|path| vec![path])
+            .unwrap_or_else(|| vec![self.cwd.clone()])
+    }
+
+    /// A save answers the request's own name by its bytes, the row it mirrors by its own path,
+    /// or else the path the field names.
+    fn pick_save_answer(&self) -> Vec<PathBuf> {
+        let Some(pick) = &self.pick else {
+            return Vec::new();
+        };
+        // The name the request carried, still in the field: it names the file by its own bytes,
+        // which a UTF-8 field could only show as a replacement. No filter extension is added:
+        // the request is naming the file it already has.
+        if pick.typed_now()
+            && pick.name.text == pick.mirror
+            && let Some(name) = &pick.name_bytes
+        {
+            let path = if name.is_absolute() {
+                name.clone()
+            } else {
+                self.cwd.join(name)
+            };
+            let folder = path.parent().is_some_and(crate::vfs::is_dir);
+            return if folder && !crate::vfs::is_dir(&path) {
+                vec![path]
+            } else {
+                Vec::new()
+            };
+        }
+        // The field still naming the row a click chose is that row's own path, wherever its
+        // folder lies: a name found by a search is no name in the folder on screen.
+        if !pick.typed_now()
+            && !pick.mirror.is_empty()
+            && let Some(entry) = self.selected_entry()
+            && !entry.is_dir
+            && entry.name == pick.mirror
+        {
+            return vec![entry.path.clone()];
+        }
+        // A folder the field names is entered, not saved over: an extension a filter would add
+        // must not turn `alpha` into `alpha.pdf` before the folder is seen.
+        let path = expand(&pick.name.text);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.cwd.join(path)
+        };
+        if !pick.name.text.trim().is_empty() && crate::vfs::is_dir(&path) {
+            return Vec::new();
+        }
+        let name = save_name(&pick.name.text, pick.filter());
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let path = expand(&name);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.cwd.join(path)
+        };
+        // A Save names a file in a folder that is already there. A path below a folder that is
+        // not there is one the program that asked could never create.
+        let folder = path.parent().is_some_and(crate::vfs::is_dir);
+        if folder && !crate::vfs::is_dir(&path) {
+            vec![path]
+        } else {
+            Vec::new()
         }
     }
 
@@ -287,13 +296,9 @@ impl App {
             pick.typed = false;
             pick.name_bytes = None;
             pick.accept = None;
-            pick.mirror = name;
             // The field is the rows' again, so it holds their name even when it held the name
             // of a row before: the click is an answer, not a suggestion to keep.
-            let focused = pick.name.focused;
-            pick.name = TextEdit::new(pick.mirror.clone());
-            pick.name.focused = focused;
-            pick.name.set_selection(0, pick.name.text.len());
+            pick.show_name(name);
         }
     }
 }

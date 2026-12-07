@@ -502,14 +502,18 @@ fn a_current_file_name_that_is_not_utf8_keeps_its_bytes() {
         Some(PathBuf::from(std::ffi::OsStr::from_bytes(b"caf\xe9.pdf"))),
         "the name travels as the bytes the frontend gave"
     );
-    assert_eq!(
-        save.name, "caf\u{fffd}.pdf",
-        "the field text is only a reading of them"
+    assert!(
+        save.name.is_empty(),
+        "the picker reads the field text from the bytes, so no lossy copy is made here"
     );
     let args = child_args(&save);
     assert!(
         args.contains(&"--name-encoded=caf%E9.pdf".to_owned()),
-        "the picker is handed the bytes, not only the field text: {args:?}"
+        "the picker is handed the bytes: {args:?}"
+    );
+    assert!(
+        !args.iter().any(|arg| arg.starts_with("--name=")),
+        "and no lossy --name travels beside them: {args:?}"
     );
 
     let text = Options {

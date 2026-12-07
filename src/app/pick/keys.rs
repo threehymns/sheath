@@ -1,10 +1,11 @@
 //! The picker's keys and the controls that end it: Escape cancels, Return accepts, the list
 //! keys still walk the rows, and each sheet takes the first keys while it is open.
 
-use super::Ask;
+use super::{Ask, CANCELLED, STATUS};
 use crate::app::App;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 impl App {
     /// The picker's whole key handling: Escape cancels, Return accepts, and the list keys still
@@ -179,12 +180,7 @@ impl App {
     /// already recorded stands.
     pub(crate) fn pick_closed(&mut self) {
         if self.pick.is_some() {
-            let _ = super::STATUS.compare_exchange(
-                -1,
-                super::CANCELLED,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            let _ = STATUS.compare_exchange(-1, CANCELLED, Ordering::Relaxed, Ordering::Relaxed);
         }
     }
 

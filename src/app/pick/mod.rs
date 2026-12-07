@@ -308,6 +308,16 @@ impl Pick {
             || (!self.name.text.is_empty() && !self.name.is_pristine())
     }
 
+    /// Puts `name` in the footer's field as the rows' own text: the keyboard stays where it was
+    /// and the whole name is selected, as the desktop pickers select it.
+    pub(super) fn show_name(&mut self, name: String) {
+        self.mirror = name;
+        let focused = self.name.focused;
+        self.name = TextEdit::new(self.mirror.clone());
+        self.name.focused = focused;
+        self.name.set_selection(0, self.name.text.len());
+    }
+
     /// The filter the dropdown shows, when the request named any.
     pub fn filter(&self) -> Option<&Filter> {
         self.filters.get(self.filter)

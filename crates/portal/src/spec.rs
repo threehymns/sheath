@@ -172,9 +172,18 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
         .flatten();
     let current_name = current_file.and_then(Path::file_name);
     let frontend_named = !options.name.trim().is_empty();
+    // A basename that is not UTF-8 has no field text that spells it, but the picker can still
+    // answer the file: its bytes travel as their own argument, and the picker reads the field's
+    // text from them. An ordinary UTF-8 name keeps travelling as `--name`, unchanged.
+    let name_bytes = current_name
+        .filter(|name| !frontend_named && name.to_str().is_none())
+        .map(|name| PathBuf::from(name.to_os_string()));
     let name = if mode == Mode::Save {
         if frontend_named {
             options.name.clone()
+        } else if name_bytes.is_some() {
+            // The picker derives the text from the bytes, so no lossy copy is made here.
+            String::new()
         } else {
             current_name
                 .map(|name| name.to_string_lossy().into_owned())
@@ -183,12 +192,6 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
     } else {
         String::new()
     };
-    // A basename that is not UTF-8 has no field text that spells it, but the picker can still
-    // answer the file: its bytes travel as their own argument, and the field shows their lossy
-    // reading. An ordinary UTF-8 name keeps travelling as `--name`, as it always has.
-    let name_bytes = current_name
-        .filter(|name| !frontend_named && name.to_str().is_none())
-        .map(|name| PathBuf::from(name.to_os_string()));
     Request {
         mode,
         // A set of names is answered by one destination folder, while an open that names

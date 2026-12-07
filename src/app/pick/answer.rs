@@ -3,7 +3,7 @@
 
 use super::{CANCELLED, CHOSE, FAILED, Mode, STATUS};
 use crate::app::App;
-use rune::{TextEdit, Tx};
+use rune::Tx;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -66,13 +66,10 @@ impl App {
     /// Drops the typed name once the picker has stepped into the folder it named.
     fn reset_pick_name(&mut self) {
         if let Some(pick) = &mut self.pick {
-            let focused = pick.name.focused;
-            pick.name = TextEdit::new(String::new());
-            pick.name.focused = focused;
-            pick.mirror = String::new();
             pick.typed = false;
             pick.name_bytes = None;
             pick.confirm = None;
+            pick.show_name(String::new());
         }
     }
 

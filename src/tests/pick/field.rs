@@ -432,10 +432,12 @@ fn a_typed_name_that_spells_the_mirror_stays_the_users() {
     rt.frame(0.0);
     assert_eq!(rt.state.pick_name().text, "notes.md");
 
-    // Retyping the same name is still an edit: the rows must not take the field back when the
-    // selection changes next.
-    rt.state.pick_name().text = "notes.md".to_owned();
-    rt.state.pick_name().mark_edited();
+    // A keystroke that spells the selected name again is still typing: the rows must not take
+    // the field back when the selection changes next.
+    rt.key(KeyEvent {
+        key: Key::Text("notes.md".into()),
+        mods: Mods::default(),
+    });
     rt.frame(0.0);
     rt.state.select_id("f:file2.txt");
     rt.frame(0.0);

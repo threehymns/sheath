@@ -607,7 +607,7 @@ fn a_name_that_is_not_utf8_round_trips_through_the_portal_arguments() {
         mode: spec::Mode::Save,
         multiple: false,
         modal: true,
-        name: name.to_string_lossy().into_owned(),
+        name: String::new(),
         name_bytes: Some(PathBuf::from(&name)),
         filters: Vec::new(),
         current_filter: None,
@@ -622,7 +622,12 @@ fn a_name_that_is_not_utf8_round_trips_through_the_portal_arguments() {
     let parsed = pick::parse(&spec::child_args(&request)).unwrap().unwrap();
     assert_eq!(
         parsed.name_bytes,
-        Some(PathBuf::from(name)),
+        Some(PathBuf::from(name.clone())),
         "the picker gets the name's bytes back, not their replacement characters"
+    );
+    assert_eq!(
+        parsed.name,
+        name.to_string_lossy(),
+        "and the field shows the reading those bytes have"
     );
 }
