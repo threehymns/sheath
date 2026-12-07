@@ -1,7 +1,11 @@
+use super::session::{pick_display, wayland_session};
 use super::*;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use zbus::Connection;
 use zbus::zvariant::Structure;
 
