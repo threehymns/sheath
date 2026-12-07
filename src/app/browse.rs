@@ -346,14 +346,14 @@ impl App {
     }
 
     pub fn reset_setting(&mut self, setting: Setting) {
-        // A picker changes nothing in the config file, a reset included.
-        if self.pick.is_some() {
-            return;
-        }
         self.config.reset(setting);
-        let _ = self.store.edit(crate::config::CONFIG, |doc| {
-            crate::settings::Settings::clear(doc, setting)
-        });
+        // A picker changes nothing in the config file, a reset included: the setting goes back
+        // to its default for the dialog alone, as a toggle there moves without being written.
+        if self.pick.is_none() {
+            let _ = self.store.edit(crate::config::CONFIG, |doc| {
+                crate::settings::Settings::clear(doc, setting)
+            });
+        }
         self.apply_rules();
         self.sort_entries();
         self.apply_filter();

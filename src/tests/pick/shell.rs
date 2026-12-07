@@ -402,41 +402,70 @@ fn more_choices_than_fit_stay_reachable_side_by_side() {
         "the line runs past the window, where it scrolls: {}",
         last[0]
     );
+
+    // And the wheel actually moves it, so the controls past the edge can be reached.
+    let (line, _) = rt
+        .presented("pick-choices")
+        .expect("the choices line is on screen");
+    rt.wheel_event(
+        rune::WheelEvent::new(-300.0, 0.0).at(line[0] + line[2] * 0.5, line[1] + line[3] * 0.5),
+    );
+    rt.frame(0.1);
+    let (scrolled, _) = rt
+        .presented("pick-choice-19")
+        .expect("the last control is still laid out");
+    assert!(
+        scrolled[0] < last[0],
+        "the wheel moves the line sideways: {} was {}",
+        scrolled[0],
+        last[0]
+    );
 }
 
 #[test]
-fn a_picker_writes_no_rule_or_setting_to_the_config() {
+fn a_picker_writes_no_rule_setting_or_binding() {
     let dir = fixture();
     let config = dir.path().join("config.kdl");
     std::fs::write(
         &config,
         format!(
-            "folder-rule \"here\" {{\n    match path=\"{}\"\n    layout grid\n}}\n",
+            "settings {{\n    show-hidden #true\n}}\n\
+             folder-rule \"first\" {{\n    match path=\"{}\"\n    layout grid\n}}\n\
+             folder-rule \"second\" {{\n    match path=\"/nowhere\"\n    layout list\n}}\n",
             dir.path().display()
         ),
     )
     .unwrap();
     let (mut app, _keybinds) = app_in_config_dir(&dir);
+    // A chord the browser wrote: the picker's reset must leave it in the file.
+    app.set_binding(Action::Rename, Some(&"f5".parse().unwrap()))
+        .expect("f5 is a free chord");
+    let keybinds = dir.path().join("keybinds.kdl");
+    let before_keybinds = std::fs::read_to_string(&keybinds).unwrap();
     app.pick = Some(Pick::new(&request(Mode::Open, false)));
     let before = std::fs::read_to_string(&config).unwrap();
 
     app.delete_rule(0);
+    app.move_rule(0, 1);
+    app.open_rule_edit(0);
+    app.rule_fields_mut()
+        .get_mut("name")
+        .expect("the name field")
+        .text = "renamed".to_owned();
+    app.apply_rule_fields();
+    app.save_rule_edit();
     app.reset_setting(crate::settings::Setting::ShowHidden);
     app.select_id("f:notes.md");
     app.pin_entry(false);
+    app.reset_binding(Action::Rename);
 
     assert_eq!(
         std::fs::read_to_string(&config).unwrap(),
         before,
         "the dialog writes nothing to the file the browser reads"
     );
-
-    // The keybinds page is a settings writer too, in its own file.
-    let keybinds = dir.path().join("keybinds.kdl");
-    let before_keybinds = std::fs::read_to_string(&keybinds).unwrap_or_default();
-    app.reset_binding(Action::SelectAll);
     assert_eq!(
-        std::fs::read_to_string(&keybinds).unwrap_or_default(),
+        std::fs::read_to_string(&keybinds).unwrap(),
         before_keybinds,
         "and nothing to the keybinds file"
     );

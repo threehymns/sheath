@@ -310,6 +310,26 @@ pub(super) fn typed_path(cwd: &Path, text: &str) -> PathBuf {
     normalize(path)
 }
 
+/// A resolved path as the picker shows it. `canonicalize` answers a verbatim `\\?\…` path on
+/// Windows, while the dialog and its caller both want the ordinary spelling.
+fn plain_path(path: PathBuf) -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        path
+    }
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) => PathBuf::from(rest),
+            None => path,
+        }
+    }
+}
+
 /// A path with its `.` and `..` steps resolved. A `..` out of a link names the folder the link
 /// points at, not the folder that holds it, so that one step is resolved through the filesystem;
 /// every other step is lexical, so a name that is not there yet still resolves as the path it
@@ -330,7 +350,7 @@ fn normalize(path: PathBuf) -> PathBuf {
                     && meta.file_type().is_symlink()
                     && let Ok(target) = crate::vfs::canonicalize(&out)
                 {
-                    out = target;
+                    out = plain_path(target);
                 }
                 let popped = out.pop();
                 if !popped && !absolute {

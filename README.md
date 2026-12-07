@@ -59,7 +59,8 @@ the names the choice would return, separated by commas. The field completes the 
 being typed: the folder's names, or the entries of any folder the path names, with folders
 first, only folders in a `folder` dialog, only the filter's files in an `open`, and every file
 in a `save`. Tab takes the name the keyboard is on, Up and Down choose another, and a folder's
-completion ends in a separator and shows what is inside it. A name that begins with a dot
+completion ends in a separator and shows what is inside it. The panel shows the first eight
+names that fit, a shortlist rather than the folder's whole list. A name that begins with a dot
 completes once its dot is typed, whether or not hidden files are shown; otherwise the folder's
 hidden names stay out until Show Hidden Files is on. Escape closes the completion panel
 before it reaches the replace question. The dialog answers the browser's view shortcuts — Select
