@@ -244,17 +244,19 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                     s.close_menu();
                     s.reveal_selected();
                 }),
-        )
-        .item(
-            MenuItem::new("Open Terminal Here")
-                .icon(&icons::TERMINAL)
-                .on_select(|s: &mut App| {
-                    s.close_menu();
-                    s.open_terminal_in_selection();
-                }),
         );
     if !picker {
+        // A picker draws no terminal pane, so a shell started here would run where nobody can
+        // see it. The browser keeps it above the first separator, where it always was.
         menu = menu
+            .item(
+                MenuItem::new("Open Terminal Here")
+                    .icon(&icons::TERMINAL)
+                    .on_select(|s: &mut App| {
+                        s.close_menu();
+                        s.open_terminal_in_selection();
+                    }),
+            )
             .separator()
             .item(
                 MenuItem::new(if many {

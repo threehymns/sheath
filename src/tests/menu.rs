@@ -287,24 +287,16 @@ fn a_pickers_row_menu_leaves_out_the_actions_that_change_things() {
     right_click(&mut rt, "f:notes.md");
     assert!(rt.find("row-menu-item0").is_some(), "Open is still offered");
     assert!(
+        rt.find("row-menu-item1").is_some(),
+        "Reveal in File Manager follows it"
+    );
+    assert!(
         rt.find("row-menu-item2").is_some(),
-        "Open Terminal Here is still offered"
+        "and Copy Path ends the menu, since a picker draws no terminal pane"
     );
     assert!(
-        rt.find("row-menu-item3").is_some(),
-        "Copy Path follows them straight away"
-    );
-    assert!(
-        rt.find("row-menu-item4").is_none(),
-        "Rename is left out of a picker's menu"
-    );
-    assert!(
-        rt.find("row-menu-item8").is_none(),
-        "so is Delete Permanently"
-    );
-    assert!(
-        rt.find("row-menu-item16").is_none(),
-        "and the rules that would write the config"
+        rt.find("row-menu-item3").is_none(),
+        "nothing after it is offered: no shell, rename, move, trash, delete, cut, paste,\n         duplicate, alias or rule writes something"
     );
 }
 

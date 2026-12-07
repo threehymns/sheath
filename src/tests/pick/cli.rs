@@ -207,7 +207,6 @@ fn a_relative_start_is_resolved_against_the_working_directory() {
     assert_eq!(request.start, Some(cwd.join("docs")));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_inline_picker_value_leaves_the_word_after_it_to_rune() {
     if rune::tooling::Args::flags().is_empty() {
@@ -241,6 +240,7 @@ fn a_picker_option_before_the_pick_flag_is_still_the_pickers() {
     assert!(rune.is_empty(), "nothing here is Rune's");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_portal_arguments_are_the_picker_arguments() {
     use portal_backend::spec;
@@ -280,6 +280,7 @@ fn the_portal_arguments_are_the_picker_arguments() {
     assert_eq!(parsed.parent_window.as_deref(), Some("x11:0x3a00007"));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_non_modal_request_tells_the_picker_so() {
     use portal_backend::spec;
