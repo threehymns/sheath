@@ -51,6 +51,45 @@ impl App {
         naming.then_some(asked)
     }
 
+    /// Forgets the replace question once the answer names something else, so coming back to the
+    /// same name asks again rather than answering on the strength of the first question.
+    pub(crate) fn forget_stale_pick_confirmation(&mut self) {
+        if self.pick.as_ref().is_none_or(|pick| pick.confirm.is_none()) {
+            return;
+        }
+        let answer = self.pick_answer();
+        if let Some(pick) = &mut self.pick
+            && pick
+                .confirm
+                .as_ref()
+                .is_some_and(|asked| !answer.iter().any(|path| path == asked))
+        {
+            pick.confirm = None;
+        }
+    }
+
+    /// The accept button's text: the question a Save is asking, the frontend's own verb, or the
+    /// mode's, counting the rows a multi-selection would answer.
+    pub fn pick_accept_label(&self) -> String {
+        let Some(pick) = &self.pick else {
+            return String::new();
+        };
+        if self.pick_replacing().is_some() {
+            return "Replace".to_owned();
+        }
+        if let Some(label) = &pick.accept_label {
+            return label.clone();
+        }
+        let chosen = self.pick_answer().len();
+        match (pick.mode, chosen) {
+            (Mode::Open, many) if pick.multiple && many > 1 => format!("Open {many} Items"),
+            (Mode::Folder, many) if pick.multiple && many > 1 => {
+                format!("Select {many} Folders")
+            }
+            _ => pick.mode.accept_label().to_owned(),
+        }
+    }
+
     /// The path a Save would overwrite, when Accept has to ask before it answers it.
     pub(crate) fn save_confirmation(&self, paths: &[PathBuf]) -> Option<PathBuf> {
         let pick = self.pick.as_ref()?;

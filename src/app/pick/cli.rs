@@ -99,6 +99,8 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             }
             "--accept-label" => {
                 request.accept_label = named(value(flag.as_str(), inline, args, &mut index)?)
+                    .map(|label| without_mnemonic(&label))
+                    .filter(|label| !label.trim().is_empty())
             }
             "--title" => request.title = named(value(flag.as_str(), inline, args, &mut index)?),
             "--parent-window" => {
@@ -209,6 +211,22 @@ fn parse_choice_encoded(spec: &str) -> Result<Choice, String> {
 fn named(value: String) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// A portal accept label without its mnemonic marks: the character after `_` is kept and the
+/// mark is not, while `__` is one literal underscore. Rune draws no underline, so keeping the
+/// mark would show `_Open` where the frontend asked for “Open”.
+fn without_mnemonic(label: &str) -> String {
+    let mut plain = String::with_capacity(label.len());
+    let mut characters = label.chars();
+    while let Some(character) = characters.next() {
+        if character != '_' {
+            plain.push(character);
+        } else if let Some(next) = characters.next() {
+            plain.push(next);
+        }
+    }
+    plain
 }
 
 /// Percent-encoded text, as `--filter-encoded` carries it.

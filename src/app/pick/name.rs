@@ -5,7 +5,7 @@ use super::cli::expand;
 use super::save_name;
 use super::{Mode, Pick};
 use crate::app::{App, Entry};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 impl App {
     /// Whether a row passes the picker's filter. Folders always do, so a picker can be navigated.
@@ -129,12 +129,7 @@ impl App {
         if pick.name.text.trim().is_empty() {
             return None;
         }
-        let path = expand(&pick.name.text);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            self.cwd.join(path)
-        };
+        let path = typed_path(&self.cwd, &pick.name.text);
         crate::vfs::exists(&path).then_some(path)
     }
 
@@ -226,6 +221,7 @@ impl App {
             } else {
                 self.cwd.join(name)
             };
+            let path = normalize(path);
             let folder = path.parent().is_some_and(crate::vfs::is_dir);
             return if folder && !crate::vfs::is_dir(&path) {
                 vec![path]
@@ -245,12 +241,7 @@ impl App {
         }
         // A folder the field names is entered, not saved over: an extension a filter would add
         // must not turn `alpha` into `alpha.pdf` before the folder is seen.
-        let path = expand(&pick.name.text);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            self.cwd.join(path)
-        };
+        let path = typed_path(&self.cwd, &pick.name.text);
         if !pick.name.text.trim().is_empty() && crate::vfs::is_dir(&path) {
             return Vec::new();
         }
@@ -258,12 +249,7 @@ impl App {
         if name.is_empty() {
             return Vec::new();
         }
-        let path = expand(&name);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            self.cwd.join(path)
-        };
+        let path = typed_path(&self.cwd, &name);
         // A Save names a file in a folder that is already there. A path below a folder that is
         // not there is one the program that asked could never create.
         let folder = path.parent().is_some_and(crate::vfs::is_dir);
@@ -296,4 +282,36 @@ impl App {
             pick.show_name(name);
         }
     }
+}
+
+/// The path a typed field names: `~` expanded, a relative name joined to the folder on screen,
+/// and `.`/`..` resolved before it is looked up or answered. A dialog that walked into `..` would
+/// show its own steps in the path bar, and a caller would receive a path that walks them.
+fn typed_path(cwd: &Path, text: &str) -> PathBuf {
+    let path = expand(text);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    };
+    normalize(path)
+}
+
+/// A path with its `.` and `..` steps resolved lexically. Nothing is looked up: a name is
+/// answered as the path it spells, not as the disk would resolve it.
+fn normalize(path: PathBuf) -> PathBuf {
+    let absolute = path.is_absolute();
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !absolute {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }

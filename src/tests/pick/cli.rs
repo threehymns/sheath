@@ -5,6 +5,35 @@ use crate::app::pick::{self, Filter, Mode};
 use std::path::PathBuf;
 
 #[test]
+fn the_portals_mnemonic_marks_do_not_reach_the_button() {
+    let request = pick::parse(&[
+        "--pick".to_owned(),
+        "--accept-label".to_owned(),
+        "_Save _As".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(request.accept_label.as_deref(), Some("Save As"));
+
+    let doubled = pick::parse(&["--pick".to_owned(), "--accept-label=A__B".to_owned()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        doubled.accept_label.as_deref(),
+        Some("A_B"),
+        "`__` is one literal underscore"
+    );
+
+    let mark_only = pick::parse(&["--pick".to_owned(), "--accept-label=_".to_owned()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mark_only.accept_label, None,
+        "a label that is only a mark says nothing"
+    );
+}
+
+#[test]
 fn a_command_line_without_pick_asks_for_the_browser() {
     assert!(pick::parse(&[]).unwrap().is_none());
     assert!(pick::parse(&["/tmp".to_owned()]).unwrap().is_none());

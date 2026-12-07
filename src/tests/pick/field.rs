@@ -2,6 +2,7 @@
 
 use super::support::{markdown, request};
 use crate::app::pick::{Mode, Pick, Request};
+use crate::keybinds::Action;
 use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods};
 
@@ -287,9 +288,28 @@ fn another_name_takes_the_replace_question_back() {
     );
     assert!(
         rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_none()),
+        "the question is forgotten, not left to answer a later name"
+    );
+    assert!(
+        rt.state
             .save_confirmation(&rt.state.pick_answer())
             .is_none(),
         "a name that is not there asks nothing"
+    );
+
+    // Back on the same name, the question is asked again: the file is only replaced because
+    // the user answered for it, not because they once did.
+    rt.state.pick_name().text = "notes.md".to_owned();
+    rt.state.pick_name().mark_edited();
+    rt.invalidate();
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.save_confirmation(&rt.state.pick_answer()),
+        Some(dir.path().join("notes.md")),
+        "the same name asks again"
     );
 }
 
@@ -392,6 +412,168 @@ fn down_still_walks_the_rows_from_the_focused_field() {
     assert!(
         rt.state.listing.focused().is_some(),
         "Down still walks the list while the field has the keyboard"
+    );
+}
+
+#[test]
+fn typing_after_a_row_click_selects_the_name_it_starts() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "f:file2.txt");
+    assert_eq!(rt.state.pick_name().text, "file2.txt");
+    rt.key(KeyEvent {
+        key: Key::Text("n".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.selected_ids(),
+        ["f:notes.md"],
+        "a letter after a click still jumps to the name it starts"
+    );
+    assert_eq!(
+        rt.state.pick_name().text,
+        "notes.md",
+        "and the field mirrors the row it chose"
+    );
+}
+
+#[test]
+fn a_picker_keeps_the_view_shortcuts_of_the_browser() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        multiple: true,
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    assert!(!rt.state.listing.is_shown("f:.secret"));
+
+    // Ctrl+A is the list's, as it is in the browser: the files can be chosen from the keyboard
+    // without a pointer, and the footer counts them.
+    let select_all = event_for(&rt.state, Action::SelectAll, Key::Command('a'));
+    rt.key(select_all);
+    rt.frame(0.1);
+    assert_eq!(rt.state.selection_len(), 4, "every row is chosen");
+    assert_eq!(
+        rt.state.pick_answer().len(),
+        3,
+        "the folder is a row, not a file the dialog returns"
+    );
+
+    // Ctrl+Shift+Period shows the dotfile, so a hidden folder is reachable from the keyboard.
+    let toggle = event_for(&rt.state, Action::ToggleHidden, Key::Text(".".to_owned()));
+    rt.key(toggle);
+    rt.frame(0.1);
+    assert!(
+        rt.state.listing.is_shown("f:.secret"),
+        "the dotfile appears"
+    );
+}
+
+#[test]
+fn a_dialog_answers_no_command_that_changes_a_file() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.state.select_id("f:notes.md");
+    rt.frame(0.0);
+
+    // Ctrl+Backspace moves a file to the trash in the browser; in a dialog it must answer
+    // nothing, because the program that asked chose nothing yet.
+    let trash = event_for(&rt.state, Action::Trash, Key::Backspace);
+    rt.key(trash);
+    rt.frame(0.1);
+    assert!(
+        dir.path().join("notes.md").exists(),
+        "the dialog moved the file it was only showing"
+    );
+    assert!(rt.state.pick.is_some(), "the dialog stays up");
+}
+
+#[test]
+fn return_in_the_search_field_does_not_answer_the_dialog() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        mode: Mode::Save,
+        name: "notes.md".to_owned(),
+        ..request(Mode::Save, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "search");
+    rt.key(KeyEvent {
+        key: Key::Text("no".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state.pick.is_some(),
+        "Return searched; it did not answer"
+    );
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_none()),
+        "nor did it ask to replace the name the field still holds"
+    );
+}
+
+#[test]
+fn escape_closes_the_replace_question_before_the_dialog() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.pick_name().text = "notes.md".to_owned();
+    rt.invalidate();
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_some()),
+        "the first Return asks about the file that is there"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert!(
+        rt.state.pick.is_some(),
+        "Escape backs out of the question, not the dialog"
+    );
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_none()),
+        "the question is gone"
     );
 }
 

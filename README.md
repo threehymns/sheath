@@ -53,7 +53,11 @@ takes a name in the folder on screen or a path anywhere: Enter enters a folder a
 file, and a name the filter rejects stays unanswerable. In `save` it is the file to write, and
 in `folder` it names the folder to answer with, falling back to the one on screen. Clicking a
 row puts that row's name in the field, which typing then takes over from; a set of rows lists
-the names the choice would return, separated by commas.
+the names the choice would return, separated by commas. The dialog answers the browser's view
+shortcuts — Select All, Show Hidden Files, Back, Forward and Refresh — and none of the commands
+that would change a file: no rename, trash or new folder reaches the rows it shows. A letter
+typed over the rows jumps to the name it starts, as the browser does. A Save over a file that is
+already there asks first, and Escape closes that question before the dialog.
 
 On Linux the picker can be the desktop's own file dialog. `sheath portal install` writes the
 user-local portal and D-Bus service files (both inert until asked for) and prints the line that

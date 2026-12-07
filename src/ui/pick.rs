@@ -49,7 +49,16 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
                 .on_key(|s: &mut App, event: &rune::KeyEvent, tx: &mut rune::Tx| {
                     let plain = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt;
                     if event.key == rune::Key::Escape && plain {
-                        s.ask_cancel();
+                        // Escape backs out of the replace question first; only the next one
+                        // closes the dialog.
+                        if !s.dismiss_pick_confirmation() {
+                            s.ask_cancel();
+                        }
+                        return true;
+                    }
+                    // Ctrl+A would otherwise select the field's text: in a dialog it chooses
+                    // the rows, as the view shortcuts do everywhere else.
+                    if s.pick_view_key(event, tx) {
                         return true;
                     }
                     // The field holds the keys, but Up and Down still walk the rows the picker
@@ -73,18 +82,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     // The answer itself, so the label and the disabled state cannot promise a choice it would
     // not print: a folder or a filtered-out row is focused but is not an answer.
     let chosen = s.pick_answer().len();
-    let accept = if s.pick_replacing().is_some() {
-        // The file is there and the last Accept named it; this press is the answer to that.
-        "Replace".to_owned()
-    } else if let Some(label) = &pick.accept_label {
-        // The app that opened the dialog knows its own verb: “Import” or “Export”.
-        label.clone()
-    } else {
-        match (pick.mode, chosen) {
-            (Mode::Open, many) if pick.multiple && many > 1 => format!("Open {many} Items"),
-            _ => pick.mode.accept_label().to_owned(),
-        }
-    };
+    let accept = s.pick_accept_label();
     let right = row()
         .gap(8.0)
         .center_y()

@@ -468,6 +468,69 @@ fn a_typed_name_that_spells_the_mirror_is_the_typed_path() {
     assert_eq!(app.pick_answer(), [elsewhere.path().join("notes.md")]);
 }
 
+#[test]
+fn a_typed_parent_step_is_resolved_before_it_is_answered() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    app.pick_name().text = "alpha/../notes.md".to_owned();
+    app.pick_name().mark_edited();
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join("notes.md")],
+        "the answer is the file the path spells, not a path that walks to it"
+    );
+
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    app.pick_name().text = "alpha/../report.md".to_owned();
+    app.pick_name().mark_edited();
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join("report.md")],
+        "a Save answers without the step through alpha either"
+    );
+    assert_eq!(
+        app.pick_name().text,
+        "alpha/../report.md",
+        "the field keeps the text the user typed"
+    );
+}
+
+#[test]
+fn the_accept_button_counts_what_a_multi_choice_returns() {
+    let dir = fixture();
+    std::fs::create_dir(dir.path().join("beta")).unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        mode: Mode::Folder,
+        multiple: true,
+        ..request(Mode::Folder, true)
+    }));
+    app.listing.set_selection(
+        ["f:alpha".to_owned(), "f:beta".to_owned()]
+            .into_iter()
+            .collect(),
+    );
+    assert_eq!(app.pick_answer().len(), 2);
+    assert_eq!(
+        app.pick_accept_label(),
+        "Select 2 Folders",
+        "the button names the answer it hands over"
+    );
+
+    app.pick = Some(Pick::new(&Request {
+        multiple: true,
+        ..request(Mode::Open, false)
+    }));
+    app.select_all();
+    assert_eq!(app.pick_answer().len(), 3);
+    assert_eq!(app.pick_accept_label(), "Open 3 Items");
+
+    // The app that opened the dialog knows its own verb, and it wins over the count.
+    app.pick.as_mut().unwrap().accept_label = Some("Import".to_owned());
+    assert_eq!(app.pick_accept_label(), "Import");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_save_keeps_the_bytes_of_a_name_that_is_not_utf8() {

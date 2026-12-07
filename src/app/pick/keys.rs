@@ -3,9 +3,26 @@
 
 use super::{Ask, CANCELLED, STATUS};
 use crate::app::App;
+use crate::keybinds::Action;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use std::path::Path;
 use std::sync::atomic::Ordering;
+
+/// The browser commands a dialog still answers: choosing rows, showing a hidden entry and moving
+/// through folders change what the picker shows, never anything on disk. Every other command
+/// stays with the browser, because a picker makes no files and writes no state.
+const VIEW_ACTIONS: [Action; 10] = [
+    Action::SelectAll,
+    Action::DeselectAll,
+    Action::InvertSelection,
+    Action::ToggleHidden,
+    Action::Back,
+    Action::Forward,
+    Action::EnclosingFolder,
+    Action::Refresh,
+    Action::ToggleLayout,
+    Action::ToggleInspector,
+];
 
 impl App {
     /// The picker's whole key handling: Escape cancels, Return accepts, and the list keys still
@@ -22,14 +39,41 @@ impl App {
         if self.pick_menu_key(event, tx) {
             return true;
         }
+        if self.pick_view_key(event, tx) {
+            return true;
+        }
+        let search_typing = self.search.focused;
+        // A letter typed with the rows in front selects the name it starts, as the browser
+        // does: a row click must not cost the dialog its type-to-select, and the field then
+        // mirrors the row the letters chose.
+        if !search_typing
+            && let Key::Text(text) = &event.key
+            && !text.is_empty()
+            && !event.mods.cmd
+            && !event.mods.ctrl
+            && !event.mods.alt
+            && self.typeahead_select(text, tx)
+        {
+            return true;
+        }
         let pick = self.pick.as_mut().expect("a picker");
         match event.key {
             Key::Escape if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt => {
+                // The replace question closes before the dialog does: Escape backs out of the
+                // question, and the next Escape cancels, as the desktop save dialogs answer.
+                if pick.confirm.take().is_some() {
+                    return true;
+                }
                 pick.ask = Some(Ask::Cancel);
                 pick.accept = None;
                 true
             }
             Key::Enter if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt => {
+                // Return in the search field is the field's: looking for a name and pressing
+                // Return must not answer the dialog with whatever was selected first.
+                if search_typing {
+                    return false;
+                }
                 // A held Return is one press: the replacement question it opens must not be
                 // answered by the repeat that follows it.
                 if tx.key_repeat() {
@@ -45,6 +89,36 @@ impl App {
             }
             _ => crate::app::list_key(self, event, tx),
         }
+    }
+
+    /// The browser's view shortcuts, which a dialog keeps: a set of rows is chosen from the
+    /// keyboard, and a dotfile is shown and hidden, without either touching disk. The footer's
+    /// own field takes Ctrl+A from the editor before it can select its text, so it asks this
+    /// first; a field also owns the letters typed into it, so a chord bound to a bare key stays
+    /// text there. True when the key was one of the shortcuts.
+    pub fn pick_view_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.pick.is_none() {
+            return false;
+        }
+        let searching = self.search.focused;
+        let naming = self.pick.as_ref().is_some_and(|pick| pick.name.focused);
+        let bare_text = !event.mods.cmd
+            && !event.mods.ctrl
+            && !event.mods.alt
+            && matches!(event.key, Key::Text(_));
+        let Some(action) = VIEW_ACTIONS.iter().copied().find(|action| {
+            !(searching
+                && matches!(
+                    action,
+                    Action::SelectAll | Action::DeselectAll | Action::InvertSelection
+                ))
+                && !(naming && bare_text)
+                && self.keybinds.matches(*action, event)
+        }) else {
+            return false;
+        };
+        self.perform(action, tx);
+        true
     }
 
     /// The filter sheet's keys: Up and Down walk it, Return picks the row it is on and Escape
@@ -212,6 +286,16 @@ impl App {
         }
     }
 
+    /// Takes the replace question away without ending the dialog, so Escape can back out of the
+    /// question and leave the save it was asking about in front of the user. True when a question
+    /// was open.
+    pub fn dismiss_pick_confirmation(&mut self) -> bool {
+        self.pick
+            .as_mut()
+            .and_then(|pick| pick.confirm.take())
+            .is_some()
+    }
+
     /// Asks the picker to cancel, for the Cancel button.
     pub fn ask_cancel(&mut self) {
         if let Some(pick) = &mut self.pick {
@@ -222,9 +306,13 @@ impl App {
 
     /// Sets the picker's title once, and carries out what a handler asked for.
     pub(crate) fn land_pick(&mut self, tx: &mut Tx) -> bool {
-        let Some(pick) = &mut self.pick else {
+        if self.pick.is_none() {
             return false;
-        };
+        }
+        // A row click or a keystroke after the replace question is another answer: the question
+        // belongs to the name it asked about, not to every later one.
+        self.forget_stale_pick_confirmation();
+        let pick = self.pick.as_mut().expect("a picker");
         if let Some(title) = pick.needs_title() {
             tx.set_title(&title);
             // A request that names the window that asked comes up centred. On Linux the window
