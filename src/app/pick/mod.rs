@@ -37,21 +37,35 @@ mod cli;
 use cli::expand;
 pub use cli::{glob_matches, parse, save_name};
 
-/// The command line in its two halves, worked out once so the launch, the window and the app
-/// all read the same split.
-static ARGUMENTS: OnceLock<(Vec<String>, Vec<String>)> = OnceLock::new();
+/// The command line as the picker, Rune and a mistyped flag each read it, worked out once so the
+/// launch, the window and the app read the same split.
+static ARGUMENTS: OnceLock<Reading> = OnceLock::new();
 
-/// The process command line, as the picker's arguments and the ones Rune reads.
-fn arguments() -> &'static (Vec<String>, Vec<String>) {
+/// The command line in its three parts.
+struct Reading {
+    /// The picker's own arguments.
+    picker: Vec<String>,
+    /// The arguments Rune reads.
+    rune: Vec<String>,
+    /// The first `--flag` neither of them reads, if there is one.
+    unknown: Option<String>,
+}
+
+/// The process command line, read once.
+fn reading() -> &'static Reading {
     ARGUMENTS.get_or_init(|| {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            split(&std::env::args().skip(1).collect::<Vec<String>>())
+            classify(&std::env::args().skip(1).collect::<Vec<String>>())
         }
         #[cfg(target_arch = "wasm32")]
         {
             // The page hands Rune its arguments; there is no process command line to split.
-            (rune::extra_args().to_vec(), Vec::new())
+            Reading {
+                picker: rune::extra_args().to_vec(),
+                rune: Vec::new(),
+                unknown: None,
+            }
         }
     })
 }
@@ -63,12 +77,18 @@ fn arguments() -> &'static (Vec<String>, Vec<String>) {
 /// end the process before the picker ran. Splitting the two apart first keeps every picker value
 /// with the option that named it, and Rune is handed the rest through `App::args`.
 pub fn command_line() -> &'static [String] {
-    &arguments().0
+    &reading().picker
 }
 
 /// The arguments Rune reads: the command line without the picker's own.
 pub fn rune_args() -> &'static [String] {
-    &arguments().1
+    &reading().rune
+}
+
+/// The first `--flag` on the process command line that neither the picker nor Rune reads, so a
+/// misspelt option is refused rather than reaching Rune's unused extras.
+pub(crate) fn unknown_flag() -> Option<&'static str> {
+    reading().unknown.as_deref()
 }
 
 /// The picker request the command line asks for, when it asks for one.
@@ -76,14 +96,32 @@ pub fn request() -> Option<Request> {
     parse(command_line()).ok().flatten()
 }
 
-/// Splits `args` into the picker's arguments and the ones Rune keeps.
-///
-/// The command line's two owners. A picker option is the picker's wherever it appears, with the
-/// word it reads; Rune's own flags stay with Rune, and everything else after `--pick` is the
-/// picker's too.
+/// The two halves of `args`, as the window and the app read them.
+#[cfg(test)]
 pub(crate) fn split(args: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut picker = Vec::new();
-    let mut rune = Vec::new();
+    let reading = classify(args);
+    (reading.picker, reading.rune)
+}
+
+/// The first `--flag` in `args` that neither the picker nor Rune reads.
+#[cfg(test)]
+pub(crate) fn unknown(args: &[String]) -> Option<String> {
+    classify(args).unknown
+}
+
+/// Reads `args` into the picker's arguments, Rune's, and the first flag neither of them owns.
+///
+/// A picker option is the picker's wherever it appears, with the word it reads; Rune's own flags
+/// stay with Rune, with the word each of them reads; everything else after `--pick` is the
+/// picker's too, and `parse` refuses it when it is not one of its options. Before `--pick` a bare
+/// word is a folder to open or a word Rune passes on, while a `--flag` no one reads is a
+/// misspelling worth naming rather than dropping.
+fn classify(args: &[String]) -> Reading {
+    let mut reading = Reading {
+        picker: Vec::new(),
+        rune: Vec::new(),
+        unknown: None,
+    };
     let mut asked = false;
     // The picker option just read wants the word after it, whatever that word looks like.
     let mut wanted = false;
@@ -92,7 +130,7 @@ pub(crate) fn split(args: &[String]) -> (Vec<String>, Vec<String>) {
         let arg = &args[index];
         let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
         if wanted {
-            picker.push(arg.clone());
+            reading.picker.push(arg.clone());
             wanted = false;
             index += 1;
             continue;
@@ -100,51 +138,61 @@ pub(crate) fn split(args: &[String]) -> (Vec<String>, Vec<String>) {
         if name == "--pick" {
             // From here on every word that is not Rune's is the picker's.
             asked = true;
-            picker.push(arg.clone());
+            reading.picker.push(arg.clone());
             index += 1;
             continue;
         }
         if picker_option(name) {
             // `--in /tmp --pick` names the folder before it names the dialog.
             wanted = picker_value(name) && !arg.contains('=');
-            picker.push(arg.clone());
+            reading.picker.push(arg.clone());
             index += 1;
             continue;
         }
-        if !asked {
-            rune.push(arg.clone());
+        if passed_through(name) {
+            // Rune hands this one to the app instead of reading it, before or after `--pick`.
+            reading.rune.push(arg.clone());
             index += 1;
             continue;
         }
-        match rune_flag(name) {
-            Some(RuneFlag::None) => rune.push(arg.clone()),
-            Some(kind) => {
-                rune.push(arg.clone());
-                let inline = arg.contains('=');
-                // An optional value is only Rune's when the next word is not another flag.
-                let takes_next = !inline
-                    && match kind {
-                        RuneFlag::Required => true,
-                        RuneFlag::Optional => args
-                            .get(index + 1)
-                            .is_some_and(|next| !next.starts_with('-')),
-                        RuneFlag::None => false,
-                    };
-                if takes_next {
-                    index += 1;
-                    if let Some(value) = args.get(index) {
-                        rune.push(value.clone());
-                    }
+        if let Some(kind) = rune_flag(name) {
+            reading.rune.push(arg.clone());
+            let inline = arg.contains('=');
+            // An optional value is only Rune's when the next word is not another flag.
+            let takes_next = !inline
+                && match kind {
+                    RuneFlag::Required => true,
+                    RuneFlag::Optional => args
+                        .get(index + 1)
+                        .is_some_and(|next| !next.starts_with('-')),
+                    RuneFlag::None => false,
+                };
+            if takes_next {
+                index += 1;
+                if let Some(value) = args.get(index) {
+                    reading.rune.push(value.clone());
                 }
             }
-            None => {
-                wanted = picker_value(name);
-                picker.push(arg.clone());
-            }
+            index += 1;
+            continue;
+        }
+        if !asked && reading.unknown.is_none() && name.starts_with("--") && name != "--" {
+            reading.unknown = Some(name.to_owned());
+        }
+        if asked {
+            reading.picker.push(arg.clone());
+        } else {
+            reading.rune.push(arg.clone());
         }
         index += 1;
     }
-    (picker, rune)
+    reading
+}
+
+/// Whether Rune passes `name` on to the app instead of reading it. `--version` is the one flag
+/// every launcher understands, and Rune leaves it in `extra_args`, so it is not a misspelling.
+fn passed_through(name: &str) -> bool {
+    name == "--version"
 }
 
 /// Whether `name` is one of the picker's options at all, switch or value.

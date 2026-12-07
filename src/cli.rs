@@ -20,6 +20,12 @@ pub fn run() -> Option<i32> {
     if let Some(command) = trailer(&args) {
         return Some(command);
     }
+    // A flag neither the picker nor Rune reads is a misspelling: name it here instead of
+    // handing it to Rune, which passes unknown words on to an app argument nobody reads back.
+    if let Some(flag) = crate::app::pick::unknown_flag() {
+        eprintln!("sheath: {flag} is not an option");
+        return Some(crate::app::pick::FAILED);
+    }
     // The picker's own arguments, not Rune's: a tooling flag after `--pick` is Rune's and is
     // no reason to refuse the dialog.
     match crate::app::pick::parse(crate::app::pick::command_line()) {

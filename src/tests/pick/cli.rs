@@ -155,6 +155,82 @@ fn the_picker_arguments_are_kept_apart_from_runes_own() {
 }
 
 #[test]
+fn a_flag_no_one_reads_is_named() {
+    let words = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(
+        pick::unknown(&words(&["--bogus"])).as_deref(),
+        Some("--bogus"),
+        "a flag nothing reads is named"
+    );
+    assert_eq!(
+        pick::unknown(&words(&["--mutilple", "--pick"])).as_deref(),
+        Some("--mutilple"),
+        "a misspelt picker option before `--pick` is named too"
+    );
+    assert_eq!(
+        pick::unknown(&words(&["--bogus", "--pick"])).as_deref(),
+        Some("--bogus"),
+        "and so is a flag before the dialog is asked for"
+    );
+    assert!(
+        pick::unknown(&words(&["--pick", "--bogus"])).is_none(),
+        "after `--pick`, `parse` is the one that refuses it"
+    );
+    assert!(
+        pick::unknown(&words(&["/tmp"])).is_none(),
+        "a folder to open is not a flag"
+    );
+    assert!(
+        pick::unknown(&words(&["--title", "--help"])).is_none(),
+        "a picker value spelled like one of Rune's flags is a value"
+    );
+    if !rune::tooling::Args::flags().is_empty() {
+        assert!(
+            pick::unknown(&words(&["--snap", "out.png"])).is_none(),
+            "Rune's own flag and the word it reads are not misspellings"
+        );
+    }
+}
+
+#[test]
+fn runes_options_reach_rune_before_and_after_the_pick_flag() {
+    if rune::tooling::Args::flags().is_empty() {
+        return;
+    }
+    let cases: &[(&str, Option<&str>)] = &[
+        ("--snap", Some("out.png")),
+        ("--keys", None),
+        ("--playground", None),
+        ("--list-stories", None),
+        ("--version", None),
+        ("--help", None),
+    ];
+    for (word, value) in cases {
+        let mut expected: Vec<String> = vec![(*word).to_owned()];
+        if let Some(value) = value {
+            expected.push((*value).to_owned());
+        }
+
+        let mut before: Vec<String> = expected.clone();
+        before.push("--pick".to_owned());
+        let (picker, rune) = pick::split(&before);
+        assert_eq!(picker, ["--pick"], "{word} is not the picker's");
+        assert_eq!(rune, expected, "{word} stays Rune's before `--pick`");
+
+        let mut after: Vec<String> = vec!["--pick".to_owned()];
+        after.extend(expected.iter().cloned());
+        let (picker, rune) = pick::split(&after);
+        assert_eq!(picker, ["--pick"]);
+        assert_eq!(rune, expected, "{word} after `--pick` is still Rune's");
+    }
+}
+
+#[test]
 fn a_tooling_flag_after_the_pick_flag_is_still_runes() {
     if rune::tooling::Args::flags().is_empty() {
         return;
