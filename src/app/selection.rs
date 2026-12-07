@@ -407,11 +407,16 @@ impl App {
             return;
         };
         let (path, is_dir) = (entry.path.clone(), entry.is_dir);
-        // A picker opens folders, because a file dialog cannot return one; a file is the answer.
+        // A picker opens folders, because a file dialog cannot return one; a file is the answer
+        // — except in a folder picker, where a file is never the thing being chosen.
         if self.pick.is_some() {
             if is_dir {
                 self.navigate(path);
-            } else {
+            } else if !self
+                .pick
+                .as_ref()
+                .is_some_and(|pick| pick.mode == super::pick::Mode::Folder)
+            {
                 self.ask_accept();
             }
             return;

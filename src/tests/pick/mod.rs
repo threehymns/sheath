@@ -3,6 +3,7 @@
 
 mod answer;
 mod cli;
+mod confirm;
 mod field;
 mod portal;
 mod shell;

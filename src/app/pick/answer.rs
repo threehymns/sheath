@@ -11,8 +11,12 @@ impl App {
     /// Accepts the picker's choice. A folder the field names, or one focused in `open` mode, is
     /// stepped into the way a double click opens it, since a file dialog cannot return one.
     pub(super) fn pick_accept(&mut self, tx: &mut Tx) {
-        // The filter sheet's Return picks a filter, so it never ends the dialog.
-        if self.pick.as_ref().is_some_and(|pick| pick.menu) {
+        // A sheet's Return picks its row, so it never ends the dialog.
+        if self
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.menu || pick.choice_menu.is_some())
+        {
             return;
         }
         // A double click answers the file it hit, whatever the field held before the press.
@@ -41,14 +45,19 @@ impl App {
         self.finish_pick(&paths, CHOSE, tx);
     }
 
-    /// The file a Save's last Accept asked about, while the answer still names it. The field
-    /// can be edited or a row chosen after the question, and that is another answer: the file
-    /// it names has not been asked about.
-    pub fn pick_replacing(&self) -> Option<&Path> {
+    /// The file a Save's last Accept asked about, while `answer` still names it. The field can
+    /// be edited or a row chosen after the question, and that is another answer: the file it
+    /// names has not been asked about. `pick_replacing` measures the answer itself; the footer
+    /// has already measured it and passes the one it counted.
+    pub fn pick_replacing_in(&self, answer: &[PathBuf]) -> Option<&Path> {
         let pick = self.pick.as_ref()?;
         let asked = pick.confirm.as_deref()?;
-        let naming = self.pick_answer().iter().any(|answer| answer == asked);
-        naming.then_some(asked)
+        answer.iter().any(|path| path == asked).then_some(asked)
+    }
+
+    /// The file a Save's last Accept asked about, while the answer still names it.
+    pub fn pick_replacing(&self) -> Option<&Path> {
+        self.pick_replacing_in(&self.pick_answer())
     }
 
     /// Forgets the replace question once the answer names something else, so coming back to the
@@ -118,7 +127,9 @@ impl App {
         if !pick.name.text.trim().is_empty() {
             return self.pick_typed().filter(|path| crate::vfs::is_dir(path));
         }
-        if pick.mode != Mode::Open {
+        // A folder picker already answers the folder it is in, so a file row is no way in. Open
+        // and Save both enter a folder the keyboard moved to.
+        if pick.mode == Mode::Folder {
             return None;
         }
         self.selected_entry()
