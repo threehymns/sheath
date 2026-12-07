@@ -45,6 +45,29 @@ impl App {
         self.finish_pick(&paths, CHOSE, tx);
     }
 
+    /// A folder the dialog made: the picker's next place or its answer. A Save steps into it so
+    /// the file being named lands inside it; Open and Folder hand the folder to the field, so the
+    /// answer is the folder just made rather than the text that was typed over it. False when no
+    /// picker made it, so the browser keeps its own behavior.
+    pub(crate) fn pick_created_folder(&mut self, path: PathBuf, name: &str) -> bool {
+        let Some(pick) = &self.pick else {
+            return false;
+        };
+        if pick.mode == Mode::Save {
+            self.navigate(path);
+            return true;
+        }
+        if let Some(pick) = &mut self.pick {
+            pick.typed = false;
+            pick.name_bytes = None;
+            pick.confirm = None;
+            pick.show_name(name.to_owned());
+        }
+        self.pending_select = Some((vec![format!("f:{name}")], true));
+        self.reload();
+        true
+    }
+
     /// The file a Save's last Accept asked about, while `answer` still names it. The field can
     /// be edited or a row chosen after the question, and that is another answer: the file it
     /// names has not been asked about. `pick_replacing` measures the answer itself; the footer

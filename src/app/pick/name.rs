@@ -245,6 +245,11 @@ impl App {
         if !pick.name.text.trim().is_empty() && crate::vfs::is_dir(&path) {
             return Vec::new();
         }
+        // A name typed in full that is a file already there is that file, whatever extension a
+        // filter adds to a new name: completing `Makefile` must not answer `Makefile.pdf`.
+        if typed && crate::vfs::is_file(&path) {
+            return vec![path];
+        }
         let name = save_name(&pick.name.text, pick.filter());
         if name.is_empty() {
             return Vec::new();

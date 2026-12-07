@@ -9,10 +9,11 @@ use rune::{Key, KeyEvent, TextEdit, Tx};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-/// The browser commands a dialog still answers: choosing rows, showing a hidden entry, moving
-/// through folders and making a folder to move into. Every other command stays with the browser,
-/// because a picker writes nothing on disk beyond that one folder.
-const VIEW_ACTIONS: [Action; 11] = [
+/// The browser commands a dialog answers: choosing rows, showing a hidden entry, moving through
+/// folders and making a folder to move into. Every other command stays with the browser, because
+/// a picker writes nothing on disk beyond that one folder. This is the whole allowlist; a new
+/// command that changes anything belongs here only after the dialog's answer accounts for it.
+const PICK_ACTIONS: [Action; 11] = [
     Action::SelectAll,
     Action::DeselectAll,
     Action::InvertSelection,
@@ -27,8 +28,9 @@ const VIEW_ACTIONS: [Action; 11] = [
 ];
 
 impl App {
-    /// The picker's whole key handling: Escape cancels, Return accepts, and the list keys still
-    /// move the selection. Every other command is left out, because a picker changes nothing.
+    /// The picker's whole key handling: Escape cancels, Return accepts, the list keys still move
+    /// the selection, and New Folder is the one command that writes. Every other command is left
+    /// out, because a picker changes nothing else.
     pub fn pick_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.pick.is_none() {
             return false;
@@ -97,7 +99,7 @@ impl App {
             return false;
         }
         let searching = self.search.focused;
-        let Some(action) = VIEW_ACTIONS.iter().copied().find(|action| {
+        let Some(action) = PICK_ACTIONS.iter().copied().find(|action| {
             !(searching
                 && matches!(
                     action,
@@ -129,16 +131,34 @@ impl App {
             let mut complete = false;
             let mut moved = false;
             match event.key {
+                // The first arrow takes the row the panel shows; no row is filled until one
+                // is chosen, so a plain Return is still the dialog's.
+                Key::Up if !pick.suggestion_moved => {
+                    pick.suggestion_at = last;
+                    moved = true;
+                }
                 Key::Up => {
                     pick.suggestion_at = pick.suggestion_at.saturating_sub(1);
+                    moved = true;
+                }
+                Key::Down if !pick.suggestion_moved => {
+                    pick.suggestion_at = 0;
                     moved = true;
                 }
                 Key::Down => {
                     pick.suggestion_at = (pick.suggestion_at + 1).min(last);
                     moved = true;
                 }
+                Key::PageUp if !pick.suggestion_moved => {
+                    pick.suggestion_at = 0;
+                    moved = true;
+                }
                 Key::PageUp => {
                     pick.suggestion_at = pick.suggestion_at.saturating_sub(5);
+                    moved = true;
+                }
+                Key::PageDown if !pick.suggestion_moved => {
+                    pick.suggestion_at = last;
                     moved = true;
                 }
                 Key::PageDown => {

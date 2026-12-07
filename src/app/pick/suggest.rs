@@ -219,12 +219,8 @@ fn completed_text(dir_text: &str, name: &str, is_dir: bool, sep: char) -> String
     text
 }
 
-/// Folders first, then by name without case; a tie keeps the name's own order.
+/// Folders first, then by name without case; a tie keeps the name's own order. The sort keys
+/// are lowered once rather than once per comparison.
 fn sort(list: &mut [Suggestion]) {
-    list.sort_by(|a, b| {
-        b.dir
-            .cmp(&a.dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    list.sort_by_cached_key(|s| (!s.dir, s.name.to_lowercase(), s.name.clone()));
 }

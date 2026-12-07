@@ -1,7 +1,7 @@
 //! The footer's completion: the names a typed prefix offers, the keys that take one, and the
 //! text a folder's completion leaves for the next.
 
-use super::support::{markdown, request};
+use super::support::{documents, markdown, request};
 use crate::app::App;
 use crate::app::pick::{Mode, Pick, Request};
 use crate::tests::helpers::*;
@@ -235,8 +235,58 @@ fn a_plain_return_answers_while_a_chosen_name_is_taken() {
     rt.frame(0.1);
     assert_eq!(
         rt.state.pick_name().text,
-        "file2.txt",
-        "Return takes the name Down moved to"
+        "file10.txt",
+        "Return takes the first name the arrow chose"
+    );
+}
+
+#[test]
+fn a_save_takes_an_exact_existing_name_over_the_filter_extension() {
+    let dir = fixture();
+    fs::write(dir.path().join("Makefile"), "all:\n").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        filters: vec![documents()],
+        ..request(Mode::Save, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "Makefile");
+    assert_eq!(
+        rt.state.pick_answer(),
+        [dir.path().join("Makefile")],
+        "the file that is there, not Makefile.pdf"
+    );
+
+    rt.state.pick_name().text = "report".into();
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_answer(),
+        [dir.path().join("report.pdf")],
+        "a new name still takes the filter's extension"
+    );
+}
+
+#[test]
+fn an_absolute_path_completes_from_its_own_folder() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let prefix = dir.path().to_string_lossy().into_owned();
+    type_text(&mut rt, &format!("{prefix}/al"));
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_name().text,
+        format!("{prefix}/alpha/"),
+        "the absolute prefix is kept"
     );
 }
 

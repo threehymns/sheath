@@ -1,9 +1,12 @@
-//! The picker's footer: the filter dropdown, the name-or-path field, and the buttons that end
-//! the window. It sits on the window's own background, a rule and nothing more above it.
+//! The picker's footer: New Folder, the filter dropdown, the name-or-path field with the
+//! completion panel it floats, and the buttons that end the window. It sits on the window's own
+//! background, a rule and nothing more above it.
+
+mod suggest;
 
 use crate::app::App;
 use crate::app::pick::Mode;
-use rune::{Cursor, El, HasPopup, col, el, row, text};
+use rune::{AutoComplete, Cursor, El, HasPopup, col, el, row, text};
 use rune_kit::headless::Popover;
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, Switch, TextInput, scrim};
 
@@ -105,10 +108,12 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
         .build(k)
         .key("pick-name")
         .label(placeholder)
+        .has_popup(HasPopup::Listbox)
+        .auto_complete(AutoComplete::List)
         .w_full();
     let anchor = Popover::new("pick-suggest")
         .trigger(el().key("pick-name-slot").grow(1.0).child(field))
-        .content_with(|| suggestion_panel(s, k))
+        .content_with(|| suggest::panel(s, k))
         .open(pick.suggestions_open())
         .placement(Placement::TopStart)
         .gap(6.0)
@@ -168,82 +173,6 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             .child(left)
             .child(right),
     )
-}
-
-/// The names the field completes to, over the rows above the footer: one line each, folder
-/// names ending in a separator, the keyboard's row filled. A press takes the name and gives the
-/// field the keyboard back.
-fn suggestion_panel(s: &App, k: &Kit) -> El {
-    let Some(pick) = &s.pick else {
-        return col();
-    };
-    let mut list = col()
-        .key("pick-suggest-list")
-        .w_full()
-        .gap(1.0)
-        .px(6.0)
-        .py(6.0);
-    for (at, suggestion) in pick.suggestions.iter().enumerate() {
-        let mut name = suggestion.name.clone();
-        if suggestion.dir {
-            name.push(std::path::MAIN_SEPARATOR);
-        }
-        let mut line = row()
-            .key(format!("pick-suggest-{at}"))
-            .role("option")
-            .label(name.clone())
-            .w_full()
-            .h(32.0)
-            .px(10.0)
-            .gap(8.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut App, tx: &mut rune::Tx| {
-                s.choose_pick_suggestion(at);
-                // The press may have moved focus to the row; the next letter is the name's.
-                tx.focus("pick-name", true);
-            })
-            .child(
-                text(name)
-                    .font(k.ty.ui)
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .truncate(),
-            );
-        if at == pick.suggestion_at {
-            line = line.fill(k.c.hover).border(1.0, k.c.text_muted);
-        }
-        list = list.child(line);
-    }
-    let list = scroll::area(
-        s,
-        "pick-suggest-scroll",
-        col().w_full().max_h(232.0).scroll_edge_fade(8.0),
-        list,
-    );
-    col()
-        .key("pick-suggest-panel")
-        .w(440.0)
-        .radius(10.0)
-        .fill(if k.dark { k.c.bg_base } else { k.c.layer_02 })
-        .border(1.0, k.c.border_muted)
-        .clip_rounded(10.0)
-        .child(list)
-        .child(
-            el().key("pick-suggest-rule")
-                .h(1.0)
-                .w_full()
-                .fill(k.c.border_muted),
-        )
-        .child(
-            row().px(10.0).py(6.0).child(
-                text("Tab completes it. Up and Down choose another.")
-                    .font(k.ty.caption())
-                    .color(k.c.text_muted)
-                    .truncate(),
-            ),
-        )
 }
 
 /// The controls a request's choices ask for: a switch for the protocol's boolean case, and a

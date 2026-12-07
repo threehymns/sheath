@@ -1,10 +1,19 @@
 //! The picker window's chrome: the field's size, the filter sheet, and the pane a picker hides.
 
 use super::support::{documents, encoding, markdown, reencode, request};
+use crate::app::App;
 use crate::app::pick::{Mode, Pick, Request};
 use crate::keybinds::Action;
 use crate::tests::helpers::*;
-use rune::{Key, KeyEvent, Mods};
+use rune::{Key, KeyEvent, Mods, Runtime};
+
+fn type_text(rt: &mut Runtime<App>, text: &str) {
+    rt.key(KeyEvent {
+        key: Key::Text(text.into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+}
 
 #[test]
 fn a_sheet_keeps_the_chords_from_the_rows_behind_it() {
@@ -61,6 +70,77 @@ fn a_picker_creates_a_folder_from_the_footer_and_selects_it() {
         "so a folder dialog can answer with it"
     );
     assert_eq!(rt.state.pick_name().text, "New Folder");
+}
+
+#[test]
+fn a_folder_dialog_answers_with_the_folder_it_made_over_a_typed_prefix() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "New");
+    click(&mut rt, "pick-new-folder");
+    rt.state.settle_scan();
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "New Folder",
+        "the folder just made takes the field from the text typed before it"
+    );
+    assert_eq!(
+        rt.state.pick_answer(),
+        [dir.path().join("New Folder")],
+        "so Accept answers the folder, not the prefix"
+    );
+}
+
+#[test]
+fn an_open_dialog_enters_the_folder_it_made_over_a_typed_prefix() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "New");
+    click(&mut rt, "pick-new-folder");
+    rt.state.settle_scan();
+    rt.frame(0.1);
+    assert_eq!(rt.state.pick_name().text, "New Folder");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert_eq!(rt.state.cwd, dir.path().join("New Folder"));
+}
+
+#[test]
+fn a_save_keeps_the_typed_name_when_it_makes_a_folder() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "report.txt");
+    click(&mut rt, "pick-new-folder");
+    rt.state.settle_scan();
+    rt.frame(0.1);
+    assert_eq!(rt.state.cwd, dir.path().join("New Folder"));
+    assert_eq!(
+        rt.state.pick_name().text,
+        "report.txt",
+        "the name being saved is still the name"
+    );
+    assert_eq!(
+        rt.state.pick_answer(),
+        [dir.path().join("New Folder").join("report.txt")],
+        "and it now names a file inside the folder just made"
+    );
 }
 
 #[test]

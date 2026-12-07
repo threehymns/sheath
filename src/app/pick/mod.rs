@@ -385,6 +385,12 @@ impl Pick {
             && self.choice_menu.is_none()
     }
 
+    /// The row the panel fills, once the keyboard has moved through it. No row is filled while
+    /// the panel first shows, so a plain Return is still the dialog's.
+    pub fn suggestion_highlight(&self) -> Option<usize> {
+        (self.suggestion_moved && self.suggestions_open()).then_some(self.suggestion_at)
+    }
+
     /// Stops completion without changing the text: the field went back to mirroring the rows,
     /// or the name it took is now the answer itself.
     pub(super) fn stop_suggesting(&mut self) {

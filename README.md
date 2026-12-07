@@ -46,8 +46,9 @@ contain a newline). The exit status is `0` for a choice, `1` for a cancel and `2
 picker could not run. `--multiple` allows a set, and `--filter NAME:GLOB,GLOB` adds a filter
 row whose non-matching files are drawn faint and left out of the answer. A picker writes no
 state and changes nothing on disk beyond New Folder, which makes one folder in the folder on
-screen: Open and Folder select it, and Save steps into it so the name being saved lands there. A
-Save only answers with a path; the program that asked creates the file.
+screen: Open and Folder select it, and Save steps into it so the name being saved lands there.
+The folder takes the first free name, New Folder, New Folder 2 and so on, as the browser's New
+Folder does. A Save only answers with a path; the program that asked creates the file.
 
 The footer carries a name-or-path field in every mode, as the desktop dialogs do. In `open` it
 takes a name in the folder on screen or a path anywhere: Enter enters a folder and answers a
@@ -58,9 +59,9 @@ the names the choice would return, separated by commas. The field completes the 
 being typed: the folder's names, or the entries of any folder the path names, with folders
 first, only folders in a `folder` dialog, only the filter's files in an `open`, and every file
 in a `save`. Tab takes the name the keyboard is on, Up and Down choose another, and a folder's
-completion ends in a separator and shows what is inside it. A typed dot reaches a hidden name
-whether or not hidden files are shown; otherwise the folder's hidden names stay out until Show
-Hidden Files is on. Escape closes the completion panel
+completion ends in a separator and shows what is inside it. A name that begins with a dot
+completes once its dot is typed, whether or not hidden files are shown; otherwise the folder's
+hidden names stay out until Show Hidden Files is on. Escape closes the completion panel
 before it reaches the replace question. The dialog answers the browser's view shortcuts — Select
 All, Show Hidden Files, Back, Forward, Refresh and New Folder — and none of the other commands
 that would change a file: no rename or trash reaches the rows it shows. A letter typed over the

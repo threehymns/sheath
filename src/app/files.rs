@@ -1,5 +1,4 @@
 use crate::app::App;
-use crate::app::pick::Mode;
 use crate::vfs as fs;
 use rune::Tx;
 use std::io;
@@ -154,16 +153,7 @@ impl App {
         match fs::create_dir(&path) {
             Ok(()) => {
                 self.error = None;
-                // A picker makes the folder its next place or its answer. A Save steps into it,
-                // so the file is saved inside the folder that was just made; Open and Folder
-                // select it, so the field names it and Folder can answer with it.
-                if self
-                    .pick
-                    .as_ref()
-                    .is_some_and(|pick| pick.mode == Mode::Save)
-                {
-                    self.navigate(path);
-                } else {
+                if !self.pick_created_folder(path, &name) {
                     self.pending_select = Some((vec![format!("f:{name}")], true));
                     self.reload();
                 }
