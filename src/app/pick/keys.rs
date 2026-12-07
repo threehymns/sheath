@@ -52,7 +52,7 @@ impl App {
         {
             return true;
         }
-        if self.pick_view_key(event, tx) {
+        if self.pick_action_key(event, tx) {
             return true;
         }
         let pick = self.pick.as_mut().expect("a picker");
@@ -90,11 +90,11 @@ impl App {
         }
     }
 
-    /// The browser's view shortcuts, which a dialog keeps: a set of rows is chosen from the
-    /// keyboard, and a dotfile is shown and hidden, without either touching disk. The name
+    /// The browser actions a dialog allows: a set of rows is chosen from the keyboard, a dotfile
+    /// is shown and hidden, and New Folder makes the one change the dialog permits. The name
     /// field does not ask this: Ctrl+A there belongs to its editor, as it does in every text
-    /// field. True when the key was one of the shortcuts.
-    pub fn pick_view_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+    /// field. True when the key was one of them.
+    pub fn pick_action_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.pick.is_none() {
             return false;
         }

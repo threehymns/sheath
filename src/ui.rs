@@ -357,7 +357,7 @@ fn toolbar(s: &App, k: &'static Kit) -> Toolbar {
         .leading(forward)
         .leading(up)
         .center(search);
-    // A picker changes nothing, so it offers no New Folder button.
+    // The picker's footer carries New Folder, so the toolbar's button stays out of the dialog.
     if s.pick.is_none() {
         toolbar = toolbar.trailing(new_folder);
     }

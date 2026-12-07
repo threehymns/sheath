@@ -139,7 +139,7 @@ impl App {
         tx.copy(paths.join("\n"));
         self.error = None;
     }
-    pub fn new_folder(&mut self, _tx: &mut Tx) {
+    pub fn new_folder(&mut self, tx: &mut Tx) {
         if self.archive_read_only() {
             return;
         }
@@ -153,7 +153,7 @@ impl App {
         match fs::create_dir(&path) {
             Ok(()) => {
                 self.error = None;
-                if !self.pick_created_folder(path, &name) {
+                if !self.pick_created_folder(path, &name, tx) {
                     self.pending_select = Some((vec![format!("f:{name}")], true));
                     self.reload();
                 }

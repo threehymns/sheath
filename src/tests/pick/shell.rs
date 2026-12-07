@@ -89,6 +89,10 @@ fn a_folder_dialog_answers_with_the_folder_it_made_over_a_typed_prefix() {
         "New Folder",
         "the folder just made takes the field from the text typed before it"
     );
+    assert!(
+        rt.state.pick_name().focused,
+        "and the keyboard goes back to the field, not the button that was pressed"
+    );
     assert_eq!(
         rt.state.pick_answer(),
         [dir.path().join("New Folder")],
@@ -141,6 +145,46 @@ fn a_save_keeps_the_typed_name_when_it_makes_a_folder() {
         [dir.path().join("New Folder").join("report.txt")],
         "and it now names a file inside the folder just made"
     );
+}
+
+#[test]
+fn a_new_folder_answers_before_the_rescan_lands() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+    app.select_id("f:alpha");
+
+    // No frame and no settle: the old folder is still the row on screen and the reload that
+    // selects the new one has not landed, which is the window the answer must survive.
+    app.new_folder(&mut rune::Tx::default());
+    assert_eq!(app.pick_name().text, "New Folder");
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join("New Folder")],
+        "the folder just made, not the one that was chosen before it"
+    );
+}
+
+#[test]
+fn an_open_dialogs_button_enters_the_folder_it_names() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "f:alpha");
+    assert!(
+        rt.state.pick_answer().is_empty(),
+        "a folder is no open answer"
+    );
+    click(&mut rt, "pick-accept");
+    assert_eq!(
+        rt.state.cwd,
+        dir.path().join("alpha"),
+        "the button steps into the folder Return would"
+    );
+    assert!(rt.state.pick.is_some(), "the dialog stays open");
 }
 
 #[test]

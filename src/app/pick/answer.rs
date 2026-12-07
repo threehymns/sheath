@@ -46,25 +46,33 @@ impl App {
     }
 
     /// A folder the dialog made: the picker's next place or its answer. A Save steps into it so
-    /// the file being named lands inside it; Open and Folder hand the folder to the field, so the
-    /// answer is the folder just made rather than the text that was typed over it. False when no
+    /// the file being named lands inside it; Open and Folder hand the folder to the field, where
+    /// it is the typed answer at once, before the rescan that selects it lands. False when no
     /// picker made it, so the browser keeps its own behavior.
-    pub(crate) fn pick_created_folder(&mut self, path: PathBuf, name: &str) -> bool {
+    pub(crate) fn pick_created_folder(&mut self, path: PathBuf, name: &str, tx: &mut Tx) -> bool {
         let Some(pick) = &self.pick else {
             return false;
         };
         if pick.mode == Mode::Save {
             self.navigate(path);
-            return true;
+        } else {
+            // The rows behind the field still answer until the new read lands; the made folder
+            // is the answer now, so the old selection and the old mirror both go.
+            self.clear_selection();
+            if let Some(pick) = &mut self.pick {
+                pick.name_bytes = None;
+                pick.confirm = None;
+                pick.show_name(name.to_owned());
+                pick.typed = true;
+                pick.name.focused = true;
+            }
+            self.pending_select = Some((vec![format!("f:{name}")], true));
+            self.reload();
         }
         if let Some(pick) = &mut self.pick {
-            pick.typed = false;
-            pick.name_bytes = None;
-            pick.confirm = None;
-            pick.show_name(name.to_owned());
+            pick.name.focused = true;
         }
-        self.pending_select = Some((vec![format!("f:{name}")], true));
-        self.reload();
+        tx.focus("pick-name", true);
         true
     }
 
@@ -141,6 +149,16 @@ impl App {
             pick.confirm = None;
             pick.show_name(String::new());
         }
+    }
+
+    /// Whether Accept has a folder to step into rather than an answer: an Open whose field names
+    /// a folder, or whose focused row is one. The button enables on the rule Return follows, so
+    /// the primary action is not dead while a folder is the obvious next place.
+    pub fn pick_would_enter(&self) -> bool {
+        self.pick
+            .as_ref()
+            .is_some_and(|pick| pick.mode == Mode::Open)
+            && self.pick_folder_to_enter().is_some()
     }
 
     /// The folder an empty answer steps into: the one the field names, when the answer is empty

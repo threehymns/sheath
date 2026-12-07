@@ -32,6 +32,9 @@ pub(super) fn panel(s: &App, k: &Kit) -> El {
             .center_y()
             .radius(k.radius.sm)
             .cursor(Cursor::Pointer)
+            // The field keeps the keyboard: a press on a row must not take focus, or the panel
+            // (which shows only while the field has it) would unmount under the press.
+            .focusable(false)
             .on_press_tx(move |s: &mut App, tx: &mut rune::Tx| {
                 s.choose_pick_suggestion(at);
                 // The press may have moved focus to the row; the next letter is the name's.

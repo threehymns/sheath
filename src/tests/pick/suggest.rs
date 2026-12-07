@@ -269,6 +269,31 @@ fn a_save_takes_an_exact_existing_name_over_the_filter_extension() {
 }
 
 #[test]
+fn a_lone_dot_dot_and_tilde_complete_the_folder_they_name() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "..");
+    assert_eq!(
+        suggestions(&rt),
+        ["../"],
+        "the parent folder completes to the path whose contents follow"
+    );
+
+    rt.state.pick_name().text.clear();
+    rt.frame(0.1);
+    type_text(&mut rt, "~");
+    assert_eq!(
+        suggestions(&rt),
+        ["~/"],
+        "a lone tilde completes the home folder"
+    );
+}
+
+#[test]
 fn an_absolute_path_completes_from_its_own_folder() {
     let dir = fixture();
     let mut app = app(&dir);
@@ -321,6 +346,38 @@ fn escape_closes_the_panel_before_the_dialog() {
         "fil",
         "and the text it was completing is still there"
     );
+}
+
+#[test]
+fn a_pointer_press_takes_the_name_it_lands_on() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "fil");
+    let [x, y, w, h] = rt
+        .presented("pick-suggest-content")
+        .expect("the panel is on screen")
+        .0;
+    assert!(
+        w > 0.0 && h > 0.0,
+        "the panel draws real rows, not an empty surface: {w} x {h}"
+    );
+    let [rx, ry, rw, rh] = rt
+        .presented("pick-suggest-0")
+        .expect("the first row is on screen")
+        .0;
+    assert!(
+        rx >= x && ry >= y && rx + rw <= x + w && rh > 0.0,
+        "the row is drawn inside the panel it floats in"
+    );
+    // The host's own press sequence moves first, then presses and releases; a panel that
+    // unmounts between down and up would lose the name.
+    rt.click("pick-suggest-0");
+    assert_eq!(rt.state.pick_name().text, "file10.txt");
+    assert!(rt.state.pick_name().focused);
 }
 
 #[test]

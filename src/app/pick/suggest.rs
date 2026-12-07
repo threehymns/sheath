@@ -30,11 +30,7 @@ impl App {
             return false;
         };
         let showing = pick.suggestions_open();
-        pick.suggesting = false;
-        pick.suggestions.clear();
-        pick.suggested_for.clear();
-        pick.suggestion_at = 0;
-        pick.suggestion_moved = false;
+        pick.stop_suggesting();
         showing
     }
 
@@ -73,10 +69,7 @@ impl App {
         }
         if !pick.suggesting || pick.menu || pick.choice_menu.is_some() {
             let stale = !pick.suggestions.is_empty() || pick.suggestion_at != 0;
-            pick.suggestions.clear();
-            pick.suggested_for.clear();
-            pick.suggestion_at = 0;
-            pick.suggestion_moved = false;
+            pick.stop_suggesting();
             return stale;
         }
         let text = pick.name.text.clone();
@@ -109,8 +102,26 @@ fn suggestions(
     filter: Option<&Filter>,
     show_hidden: bool,
 ) -> Vec<Suggestion> {
-    if text.is_empty() || text == "." || text == ".." {
+    if text.is_empty() {
         return Vec::new();
+    }
+    // A lone `~`, `.` or `..` names a folder rather than asking what is inside one; completing
+    // it to `~/` or `./` is what puts the contents next. `~` keeps a slash because that is the
+    // one spelling `expand` knows.
+    let sep = separator(text);
+    if text == "~" {
+        return vec![Suggestion {
+            text: "~/".to_owned(),
+            name: "~".to_owned(),
+            dir: true,
+        }];
+    }
+    if text == "." || text == ".." {
+        return vec![Suggestion {
+            text: format!("{text}{sep}"),
+            name: text.to_owned(),
+            dir: true,
+        }];
     }
     let (dir_text, base) = split(text);
     let dir = super::name::typed_path(cwd, dir_text);
@@ -120,7 +131,6 @@ fn suggestions(
     let Ok(entries) = vfs::read_dir(&dir) else {
         return Vec::new();
     };
-    let sep = separator(text);
     let base_folded = base.to_lowercase();
     let mut exact: Vec<Suggestion> = Vec::new();
     let mut folded: Vec<Suggestion> = Vec::new();
@@ -219,8 +229,8 @@ fn completed_text(dir_text: &str, name: &str, is_dir: bool, sep: char) -> String
     text
 }
 
-/// Folders first, then by name without case; a tie keeps the name's own order. The sort keys
-/// are lowered once rather than once per comparison.
+/// Folders first, then by name without case; a tie keeps the read's own order. The sort keys are
+/// lowered once rather than once per comparison.
 fn sort(list: &mut [Suggestion]) {
-    list.sort_by_cached_key(|s| (!s.dir, s.name.to_lowercase(), s.name.clone()));
+    list.sort_by_cached_key(|s| (!s.dir, s.name.to_lowercase()));
 }

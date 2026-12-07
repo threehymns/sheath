@@ -113,8 +113,10 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
         .w_full();
     let anchor = Popover::new("pick-suggest")
         .trigger(el().key("pick-name-slot").grow(1.0).child(field))
-        .content_with(|| suggest::panel(s, k))
+        // Open first: `content_with` builds only while open, so the other order mounts an empty
+        // surface that looks right in the state and never draws a row.
         .open(pick.suggestions_open())
+        .content_with(|| suggest::panel(s, k))
         .placement(Placement::TopStart)
         .gap(6.0)
         .has_popup(Some(HasPopup::Listbox))
@@ -130,6 +132,9 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     let chosen = answer.len();
     let replacing = s.pick_replacing_in(&answer);
     let accept = s.pick_accept_label(chosen, replacing.is_some());
+    // An Open with a folder in front of it has no file to answer, but Accept still steps into
+    // the folder, as Return does; only a mode with nothing to do keeps the button disabled.
+    let enters = s.pick_would_enter();
     let right = row()
         .gap(8.0)
         .center_y()
@@ -145,7 +150,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             Button::new(accept)
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
-                .disabled(chosen == 0)
+                .disabled(chosen == 0 && !enters)
                 .on_press(|s: &mut App| s.ask_accept())
                 .build(k)
                 .key("pick-accept"),

@@ -98,7 +98,8 @@ pub enum Mode {
     /// Files, from the folder on screen.
     #[default]
     Open,
-    /// A name in the folder on screen; nothing is created.
+    /// A name in the folder on screen; the save itself creates nothing, though New Folder can
+    /// make a folder to hold the name.
     Save,
     /// The folder on screen itself.
     Folder,
