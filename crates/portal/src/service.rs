@@ -317,10 +317,24 @@ fn read_options(options: &HashMap<String, OwnedValue>) -> Options {
     Options {
         directory: flag(options.get("directory")),
         multiple: flag(options.get("multiple")),
+        // `modal` defaults to yes: only a frontend that says `false` wants a dialog that does
+        // not take the input of the window that asked.
+        non_modal: options
+            .get("modal")
+            .and_then(|value| bool::try_from(value.clone()).ok())
+            == Some(false),
         name: options
             .get("current_name")
             .and_then(|value| String::try_from(value.clone()).ok())
             .unwrap_or_default(),
+        // `current_file` is an `ay` like `current_folder`: a NUL-terminated path, not a URI.
+        current_file: options.get("current_file").and_then(|value| {
+            if let Ok(bytes) = Vec::<u8>::try_from(value.clone()) {
+                let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+                return (!bytes.is_empty()).then(|| spec::path_from_bytes(bytes));
+            }
+            String::try_from(value.clone()).ok().map(PathBuf::from)
+        }),
         filters: options
             .get("filters")
             .and_then(|value| Vec::<(String, Vec<(u32, String)>)>::try_from(value.clone()).ok())
@@ -607,6 +621,36 @@ mod tests {
     }
 
     #[test]
+    fn a_request_is_modal_and_names_no_current_file_unless_it_says_so() {
+        let mut options = HashMap::new();
+        let read = read_options(&options);
+        assert!(
+            !read.non_modal,
+            "a request that says nothing about modality is modal"
+        );
+        assert!(read.current_file.is_none());
+
+        options.insert(
+            "modal".to_owned(),
+            OwnedValue::try_from(Value::Bool(false)).unwrap(),
+        );
+        options.insert(
+            "current_file".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(b"/tmp/report.pdf\0".to_vec()))).unwrap(),
+        );
+        let read = read_options(&options);
+        assert!(
+            read.non_modal,
+            "the frontend asked for a dialog that lets go"
+        );
+        assert_eq!(
+            read.current_file,
+            Some(PathBuf::from("/tmp/report.pdf")),
+            "the path's own bytes, without the NUL"
+        );
+    }
+
+    #[test]
     fn a_current_filter_sent_without_a_filters_list_is_the_answer() {
         let filter = filter_value("Docs", &[(0, "*.pdf")]);
         let mut options = HashMap::new();
@@ -696,14 +740,10 @@ mod tests {
                 dir.path(),
                 "filter.sh",
                 "#!/bin/sh\n\
-                 while [ $# -gt 0 ]; do\n\
-                   if [ \"$1\" = \"--filter-out\" ]; then\n\
-                     shift\n\
-                     printf '1' > \"$1\"\n\
-                     shift\n\
-                   else\n\
-                     shift\n\
-                   fi\n\
+                 for arg in \"$@\"; do\n\
+                   case \"$arg\" in\n\
+                     --filter-out=*) printf '1' > \"${arg#--filter-out=}\" ;;\n\
+                   esac\n\
                  done\n\
                  printf '/tmp/chosen.png\\0'\n",
             );
@@ -742,14 +782,10 @@ mod tests {
                 dir.path(),
                 "lone-filter.sh",
                 "#!/bin/sh\n\
-                 while [ $# -gt 0 ]; do\n\
-                   if [ \"$1\" = \"--filter-out\" ]; then\n\
-                     shift\n\
-                     printf '0' > \"$1\"\n\
-                     shift\n\
-                   else\n\
-                     shift\n\
-                   fi\n\
+                 for arg in \"$@\"; do\n\
+                   case \"$arg\" in\n\
+                     --filter-out=*) printf '0' > \"${arg#--filter-out=}\" ;;\n\
+                   esac\n\
                  done\n\
                  printf '/tmp/chosen.txt\\0'\n",
             );

@@ -48,8 +48,12 @@ pub struct Options {
     pub directory: bool,
     /// `multiple`: the request accepts more than one file.
     pub multiple: bool,
+    /// `modal=false`: the dialog should not take the input of the window that asked.
+    pub non_modal: bool,
     /// `current_name`: the name the Save field starts with.
     pub name: String,
+    /// `current_file`: the file a Save is saving over, already decoded from the path bytes.
+    pub current_file: Option<PathBuf>,
     /// `filters`: labels with their `(type, value)` rows, 0 a glob and 1 a MIME type.
     pub filters: Vec<(String, Vec<(u32, String)>)>,
     /// `current_filter`: the filter the frontend wants the dialog to start on, as it sent it.
@@ -67,6 +71,8 @@ pub struct Options {
 pub struct Request {
     pub mode: Mode,
     pub multiple: bool,
+    /// Whether the dialog takes the input of the window that asked, which it does by default.
+    pub modal: bool,
     pub name: String,
     pub filters: Vec<Filter>,
     /// The index in `filters` the dialog starts on, when the frontend named one.
@@ -117,22 +123,45 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
     {
         filters.push(filter(label, rows));
     }
-    // A frontend's `current_filter` is normally one of the filters it sent; match the parsed
-    // form so a MIME row widened to globs still finds the filter it came from. A filter that
-    // arrived on its own is the first, and only, one.
-    let current_filter = options.current_filter.as_ref().and_then(|(label, rows)| {
-        let wanted = filter(label, rows);
-        filters.iter().position(|filter| *filter == wanted)
+    // A frontend's `current_filter` is normally one of the filters it sent, and it wants that
+    // filter's place in its own list: the untouched rows are matched first, because two rows
+    // can widen to the same globs and only the row says which one the frontend meant. A filter
+    // that arrived on its own is the first, and only, one; one that matches no row is looked
+    // for by its parsed form, so a MIME row widened to globs still finds its filter.
+    let current_filter = options.current_filter.as_ref().and_then(|wanted| {
+        options
+            .filters
+            .iter()
+            .position(|filter| filter == wanted)
+            .or_else(|| {
+                let wanted = filter(&wanted.0, &wanted.1);
+                filters.iter().position(|filter| *filter == wanted)
+            })
     });
+    // A save dialog starts at the file it is saving over: the frontend's own name when it sent
+    // one, otherwise the current file's name, in the folder that holds it.
+    let current_file = (mode == Mode::Save)
+        .then_some(options.current_file.as_deref())
+        .flatten();
+    let name = if mode == Mode::Save {
+        if options.name.trim().is_empty() {
+            current_file
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            options.name.clone()
+        }
+    } else {
+        String::new()
+    };
     Request {
         mode,
-        // A folder request takes one folder whatever the frontend asked.
-        multiple: options.multiple && mode != Mode::Folder,
-        name: if mode == Mode::Save {
-            options.name.clone()
-        } else {
-            String::new()
-        },
+        // A set of names is answered by one destination folder, while an open that names
+        // several folders answers every folder chosen.
+        multiple: options.multiple && method != Method::SaveFiles,
+        modal: !options.non_modal,
+        name,
         filters,
         current_filter,
         filter_out: None,
@@ -140,7 +169,10 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
             let label = options.accept_label.trim();
             (!label.is_empty()).then(|| label.to_owned())
         },
-        start: options.current_folder.clone(),
+        start: options
+            .current_folder
+            .clone()
+            .or_else(|| current_file.and_then(Path::parent).map(Path::to_path_buf)),
         // A frontend names the dialog for its own task (“Open Image”, “Export Report”); the
         // picker uses the name rather than deciding one for every app on the desktop.
         title: title.trim().to_owned(),
@@ -280,54 +312,44 @@ pub fn child_args(request: &Request) -> Vec<String> {
     if request.multiple {
         args.push("--multiple".to_owned());
     }
+    // Every value travels inline (`--name=report.pdf`), so a title, a name or a path that
+    // starts with `--` is the value of the option that named it and not a flag of the tooling
+    // parser the picker shares its command line with.
     if !request.title.is_empty() {
-        args.push("--title".to_owned());
-        args.push(request.title.clone());
+        args.push(format!("--title={}", request.title));
     }
     if !request.parent_window.is_empty() {
-        args.push("--parent-window".to_owned());
-        args.push(request.parent_window.clone());
+        args.push(format!("--parent-window={}", request.parent_window));
     }
     if !request.name.is_empty() {
-        args.push("--name".to_owned());
-        args.push(request.name.clone());
+        args.push(format!("--name={}", request.name));
     }
     for filter in &request.filters {
         // Encoded, so a label's own colon and a glob's comma reach the picker unchanged.
-        args.push("--filter-encoded".to_owned());
         let globs: Vec<String> = filter.globs.iter().map(|glob| encode_field(glob)).collect();
         args.push(format!(
-            "{}:{}",
+            "--filter-encoded={}:{}",
             encode_field(&filter.label),
             globs.join(",")
         ));
     }
     if let Some(index) = request.current_filter {
-        args.push("--filter-current".to_owned());
-        args.push(index.to_string());
+        args.push(format!("--filter-current={index}"));
     }
     if let Some(label) = &request.accept_label {
-        args.push("--accept-label".to_owned());
-        args.push(label.clone());
+        args.push(format!("--accept-label={label}"));
     }
     if let Some(path) = &request.filter_out
         && let Some(path) = path.to_str()
     {
-        args.push("--filter-out".to_owned());
-        args.push(path.to_owned());
+        args.push(format!("--filter-out={path}"));
     }
     if let Some(start) = &request.start {
         // A folder the portal decoded from bytes need not be UTF-8; that one travels as its
         // bytes, so the picker opens the folder that was asked for rather than a replacement.
         match start.to_str() {
-            Some(text) => {
-                args.push("--in".to_owned());
-                args.push(text.to_owned());
-            }
-            None => {
-                args.push("--in-encoded".to_owned());
-                args.push(encode_bytes(&path_bytes(start)));
-            }
+            Some(text) => args.push(format!("--in={text}")),
+            None => args.push(format!("--in-encoded={}", encode_bytes(&path_bytes(start)))),
         }
     }
     args
@@ -554,8 +576,67 @@ mod tests {
         let request = request(Method::OpenFile, &options, "", "");
         assert_eq!(request.mode, Mode::Folder);
         assert!(
-            !request.multiple,
-            "one folder is chosen, however many files the frontend would take"
+            request.multiple,
+            "several folders are chosen when the frontend accepts several"
+        );
+        let save = super::request(Method::SaveFiles, &options, "", "");
+        assert!(
+            !save.multiple,
+            "a set of names is answered by one destination folder"
+        );
+    }
+
+    #[test]
+    fn a_dialog_is_modal_unless_the_frontend_says_otherwise() {
+        let modal = request(Method::OpenFile, &open(), "", "");
+        assert!(
+            modal.modal,
+            "a request that says nothing about modality is modal"
+        );
+        let non_modal = request(
+            Method::OpenFile,
+            &Options {
+                non_modal: true,
+                ..open()
+            },
+            "",
+            "",
+        );
+        assert!(!non_modal.modal);
+    }
+
+    #[test]
+    fn a_save_starts_at_the_current_file_when_the_frontend_names_one() {
+        let options = Options {
+            current_file: Some(PathBuf::from("/tmp/reports/q3.pdf")),
+            ..open()
+        };
+        let save = request(Method::SaveFile, &options, "", "");
+        assert_eq!(save.name, "q3.pdf", "the name the file already has");
+        assert_eq!(save.start, Some(PathBuf::from("/tmp/reports")));
+
+        // A name of its own is the suggestion, and a folder of its own is where it starts.
+        let named = Options {
+            name: "export.pdf".to_owned(),
+            current_folder: Some(PathBuf::from("/tmp/out")),
+            ..options
+        };
+        let save = request(Method::SaveFile, &named, "", "");
+        assert_eq!(save.name, "export.pdf");
+        assert_eq!(save.start, Some(PathBuf::from("/tmp/out")));
+
+        let opened = request(
+            Method::OpenFile,
+            &Options {
+                current_file: Some(PathBuf::from("/tmp/q3.pdf")),
+                ..open()
+            },
+            "",
+            "",
+        );
+        assert!(
+            opened.name.is_empty() && opened.start.is_none(),
+            "an open names no file and starts nowhere on a current file's account"
         );
     }
 
@@ -567,10 +648,10 @@ mod tests {
         };
         let save = request(Method::SaveFile, &options, "", "");
         assert_eq!(save_mode(&save), Mode::Save);
-        assert!(child_args(&save).contains(&"report.pdf".to_owned()));
+        assert!(child_args(&save).contains(&"--name=report.pdf".to_owned()));
         let opened = request(Method::OpenFile, &options, "", "");
         assert!(opened.name.is_empty());
-        assert!(!child_args(&opened).contains(&"report.pdf".to_owned()));
+        assert!(!child_args(&opened).contains(&"--name=report.pdf".to_owned()));
     }
 
     fn save_mode(request: &Request) -> Mode {
@@ -592,12 +673,10 @@ mod tests {
         let request = request(Method::OpenFile, &options, "", "");
         assert_eq!(request.filters[0].label, "Documents");
         assert_eq!(
-            child_args(&request)[2..6],
+            child_args(&request)[2..4],
             [
-                "--filter-encoded",
-                "Documents:*.pdf,*.txt",
-                "--filter-encoded",
-                "Any:*"
+                "--filter-encoded=Documents:*.pdf,*.txt",
+                "--filter-encoded=Any:*"
             ]
         );
     }
@@ -615,10 +694,8 @@ mod tests {
             [
                 "--pick=save",
                 "--print0",
-                "--title",
-                "Export Report",
-                "--parent-window",
-                "x11:0x3a00007",
+                "--title=Export Report",
+                "--parent-window=x11:0x3a00007",
             ],
             "the child is told what to call itself and which window asked"
         );
@@ -633,9 +710,7 @@ mod tests {
         let request = request(Method::OpenFile, &options, "", "");
         assert_eq!(request.accept_label.as_deref(), Some("Import"));
         assert!(
-            child_args(&request)
-                .windows(2)
-                .any(|pair| pair[0] == "--accept-label" && pair[1] == "Import"),
+            child_args(&request).contains(&"--accept-label=Import".to_owned()),
             "the picker shows the app's own verb on the accept button"
         );
     }
@@ -688,10 +763,29 @@ mod tests {
         let request = request(Method::SaveFile, &options, "", "");
         assert_eq!(request.current_filter, Some(1));
         assert!(
-            child_args(&request)
-                .windows(2)
-                .any(|pair| pair[0] == "--filter-current" && pair[1] == "1"),
+            child_args(&request).contains(&"--filter-current=1".to_owned()),
             "the picker starts on the filter the frontend asked for"
+        );
+    }
+
+    #[test]
+    fn a_current_filter_keeps_its_own_index_among_the_filters_that_look_alike() {
+        // The two rows widen to the very same filter, so only the rows themselves say which
+        // one the frontend named; the second is the one it meant.
+        let options = Options {
+            filters: vec![
+                ("PNG".to_owned(), vec![(0, "*.png".to_owned())]),
+                ("PNG".to_owned(), vec![(1, "image/png".to_owned())]),
+            ],
+            current_filter: Some(("PNG".to_owned(), vec![(1, "image/png".to_owned())])),
+            ..open()
+        };
+        let request = request(Method::OpenFile, &options, "", "");
+        assert_eq!(request.filters[0], request.filters[1]);
+        assert_eq!(
+            request.current_filter,
+            Some(1),
+            "the row the frontend sent, not the first row that looks like it"
         );
     }
 
@@ -713,13 +807,11 @@ mod tests {
         assert_eq!(request.current_filter, Some(0));
         let args = child_args(&request);
         assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "--filter-encoded" && pair[1] == "Docs:*.pdf"),
+            args.contains(&"--filter-encoded=Docs:*.pdf".to_owned()),
             "the filter it named is the one the dialog shows"
         );
         assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "--filter-current" && pair[1] == "0"),
+            args.contains(&"--filter-current=0".to_owned()),
             "and the one it starts on"
         );
     }
@@ -829,7 +921,7 @@ mod tests {
             ..open()
         };
         let args = child_args(&request(Method::OpenFile, &options, "", ""));
-        assert_eq!(args[2..4], ["--filter-encoded", "Images%3A PNG:a%2Cb*.png"]);
+        assert_eq!(args[2], "--filter-encoded=Images%3A PNG:a%2Cb*.png");
     }
 
     #[cfg(unix)]
@@ -843,8 +935,7 @@ mod tests {
         };
         let args = child_args(&request(Method::OpenFile, &options, "", ""));
         assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "--in-encoded" && pair[1] == "/tmp/%FF"),
+            args.contains(&"--in-encoded=/tmp/%FF".to_owned()),
             "the picker is given the bytes, not a replacement character"
         );
     }
