@@ -195,14 +195,18 @@ impl App {
         } else {
             // The filter and the choices are only part of a choice, and only the portal asks
             // for them: a missing report leaves them out of the answer, never the paths that
-            // were printed.
-            if status == CHOSE
+            // were printed. A report the picker could not write is no answer at all, though:
+            // the portal asked for it, so the status says the request failed and the portal
+            // fails the result rather than accepting the paths it already has.
+            let wrote = if status == CHOSE
                 && let Some(pick) = self.pick.as_ref()
                 && let Some(path) = &pick.filter_out
             {
-                let _ = std::fs::write(path, report(pick));
-            }
-            STATUS.store(status, Ordering::Relaxed);
+                std::fs::write(path, report(pick)).is_ok()
+            } else {
+                true
+            };
+            STATUS.store(if wrote { status } else { FAILED }, Ordering::Relaxed);
         }
         tx.close_window();
     }

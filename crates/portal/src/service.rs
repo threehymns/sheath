@@ -226,11 +226,33 @@ impl Backend {
                 }
             }
         }
-        let report = report
+        let reported = report
             .as_ref()
             .and_then(|report| std::fs::read_to_string(report.path()).ok())
-            .map(|text| spec::report(&text))
-            .unwrap_or_default();
+            .map(|text| spec::report(&text));
+        // A request that asked for choices expects every one back. A report the picker never
+        // wrote, or one that lost a control, would answer the frontend with a success whose
+        // values are missing; that is a failure instead. A request without choices keeps its
+        // old answer, where only the filter could be left out.
+        let needs_choices = !request.choices.is_empty() && answer.response == spec::CHOSE;
+        if needs_choices {
+            match &reported {
+                None => {
+                    eprintln!("sheath: the picker reported no choices");
+                    return (spec::FAILED, HashMap::new());
+                }
+                Some(report) if report.choices.len() != request.choices.len() => {
+                    eprintln!(
+                        "sheath: the picker reported {} of {} choices",
+                        report.choices.len(),
+                        request.choices.len()
+                    );
+                    return (spec::FAILED, HashMap::new());
+                }
+                Some(_) => {}
+            }
+        }
+        let report = reported.unwrap_or_default();
         let current_filter = if method == Method::SaveFiles || answer.response != spec::CHOSE {
             None
         } else {

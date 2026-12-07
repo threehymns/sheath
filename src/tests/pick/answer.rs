@@ -562,3 +562,53 @@ fn a_save_keeps_the_bytes_of_a_name_that_is_not_utf8() {
     app.pick_name().text = "report.txt".to_owned();
     assert_eq!(app.pick_answer(), [dir.path().join("report.txt")]);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_edit_takes_the_name_back_from_the_requests_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = fixture();
+    let mut app = app(&dir);
+    let name = std::path::PathBuf::from(OsStr::from_bytes(b"caf\xe9.txt"));
+    app.pick = Some(Pick::new(&Request {
+        mode: Mode::Save,
+        name: name.to_string_lossy().into_owned(),
+        name_bytes: Some(name),
+        ..request(Mode::Save, false)
+    }));
+
+    // Typing over it is an edit of the field, and from then on the text is the name; a request
+    // nobody edited keeps the bytes it gave.
+    app.pick.as_mut().unwrap().name.text.push('x');
+    app.sync_pick_name();
+    app.pick.as_mut().unwrap().name.text.pop();
+    app.sync_pick_name();
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join("caf\u{fffd}.txt")],
+        "the text the field spells is the name after an edit"
+    );
+}
+
+#[test]
+fn a_report_that_cannot_be_written_fails_the_picker() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        choices: vec![encoding()],
+        ..request(Mode::Open, false)
+    }));
+    app.select_id("f:notes.md");
+    // A folder that is not there leaves the report nowhere to go: the portal asked for it, so
+    // the picker must not leave the success status behind for an answer whose choices are gone.
+    app.pick.as_mut().unwrap().filter_out = Some(dir.path().join("gone").join("report"));
+    app.ask_accept();
+    let mut tx = Tx::default();
+    app.land_pick(&mut tx);
+    assert_eq!(
+        crate::app::pick::exit_status(),
+        Some(crate::app::pick::FAILED)
+    );
+}

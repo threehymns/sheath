@@ -1,0 +1,367 @@
+//! The portal's contract over a real session bus: a picker script stands in for the dialog, and
+//! every answer the frontend reads is the one the protocol promises.
+
+use super::super::{INTERFACE, PATH};
+use super::{TestBus, call, connect, filter_value, handle, script, serve};
+use crate::spec;
+use std::collections::HashMap;
+use std::time::Duration;
+use zbus::zvariant::{Array, OwnedValue, Structure, Value};
+
+#[test]
+fn the_portal_contract_round_trips_over_a_session_bus() {
+    let Some(bus) = TestBus::start() else {
+        eprintln!("skipping: no dbus-daemon (set SHEATH_DBUS_DAEMON to one)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // An ordinary OpenFile answers the picker's chosen path.
+    {
+        let picker = script(
+            dir.path(),
+            "open.sh",
+            "#!/bin/sh\nprintf '/tmp/chosen.txt\\0'\n",
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let (response, results) = call(&connection, &handle("open"), "OpenFile", HashMap::new());
+        assert_eq!(response, spec::CHOSE);
+        let uris: Vec<String> = Vec::<String>::try_from(results["uris"].clone()).unwrap();
+        assert_eq!(uris, ["file:///tmp/chosen.txt"]);
+    }
+
+    // Close cancels the pending dialog and leaves no results behind.
+    {
+        let picker = script(dir.path(), "close.sh", "#!/bin/sh\nexec sleep 30\n");
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let handle = handle("close");
+        let destination = connection.unique_name().unwrap().to_string();
+        let body = (
+            handle.clone(),
+            "test.app",
+            "",
+            "A test dialog",
+            HashMap::<String, OwnedValue>::new(),
+        );
+        let call = connection.call_method(
+            Some(destination.as_str()),
+            PATH,
+            Some(INTERFACE),
+            "OpenFile",
+            &body,
+        );
+        let close = async {
+            async_io::Timer::after(Duration::from_millis(250)).await;
+            connection
+                .call_method(
+                    Some(destination.as_str()),
+                    handle.clone(),
+                    Some("org.freedesktop.impl.portal.Request"),
+                    "Close",
+                    &(),
+                )
+                .await
+        };
+        let (reply, closed) = async_io::block_on(futures_util::future::join(call, close));
+        let reply = reply.unwrap();
+        closed.unwrap();
+        let (response, results): (u32, HashMap<String, OwnedValue>) =
+            reply.body().deserialize().unwrap();
+        assert_eq!(response, spec::CANCELLED);
+        assert!(results.is_empty());
+    }
+
+    // The filter the picker settled on comes back as the filter the app sent, not the
+    // picker's widened copy of it.
+    {
+        let picker = script(
+            dir.path(),
+            "filter.sh",
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 --filter-out=*) printf '1' > \"${arg#--filter-out=}\" ;;\n\
+               esac\n\
+             done\n\
+             printf '/tmp/chosen.png\\0'\n",
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "filters".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(vec![
+                filter_value("Images", &[(0, "*.png")]),
+                filter_value("Docs", &[(0, "*.pdf")]),
+            ])))
+            .unwrap(),
+        );
+        options.insert(
+            "current_filter".to_owned(),
+            OwnedValue::try_from(Value::Structure(Structure::from(filter_value(
+                "Docs",
+                &[(0, "*.pdf")],
+            ))))
+            .unwrap(),
+        );
+        let (response, results) = call(&connection, &handle("filter"), "SaveFile", options);
+        assert_eq!(response, spec::CHOSE);
+        let chosen: (String, Vec<(u32, String)>) =
+            <(String, Vec<(u32, String)>)>::try_from(results["current_filter"].clone()).unwrap();
+        assert_eq!(chosen.0, "Docs");
+        assert_eq!(chosen.1, vec![(0, "*.pdf".to_owned())]);
+    }
+
+    // A `current_filter` sent without a `filters` list is the one filter the request offers,
+    // and the answer names that filter as the frontend sent it.
+    {
+        let picker = script(
+            dir.path(),
+            "lone-filter.sh",
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 --filter-out=*) printf '0' > \"${arg#--filter-out=}\" ;;\n\
+               esac\n\
+             done\n\
+             printf '/tmp/chosen.txt\\0'\n",
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "current_filter".to_owned(),
+            OwnedValue::try_from(Value::Structure(Structure::from(filter_value(
+                "Docs",
+                &[(1, "application/pdf")],
+            ))))
+            .unwrap(),
+        );
+        let (response, results) = call(&connection, &handle("lone_filter"), "SaveFile", options);
+        assert_eq!(response, spec::CHOSE);
+        let chosen: (String, Vec<(u32, String)>) =
+            <(String, Vec<(u32, String)>)>::try_from(results["current_filter"].clone()).unwrap();
+        assert_eq!(
+            chosen,
+            filter_value("Docs", &[(1, "application/pdf")]),
+            "the answer keeps the MIME row the frontend sent, not the picker's globs"
+        );
+    }
+
+    // A request's choices come back as the protocol's pairs: one id and one selected value
+    // for every control the frontend offered.
+    {
+        let picker = script(
+            dir.path(),
+            "choices.sh",
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 --filter-out=*) printf 'filter 2\\nchoice encoding\\tutf8\\nchoice reencode\\ttrue\\n' > \"${arg#--filter-out=}\" ;;\n\
+               esac\n\
+             done\n\
+             printf '/tmp/chosen.txt\\0'\n",
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "choices".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(vec![
+                (
+                    "encoding".to_owned(),
+                    "Encoding".to_owned(),
+                    vec![
+                        ("utf8".to_owned(), "Unicode (UTF-8)".to_owned()),
+                        ("latin1".to_owned(), "Western".to_owned()),
+                    ],
+                    "latin1".to_owned(),
+                ),
+                (
+                    "reencode".to_owned(),
+                    "Reencode".to_owned(),
+                    Vec::<(String, String)>::new(),
+                    "false".to_owned(),
+                ),
+            ])))
+            .unwrap(),
+        );
+        let (response, results) = call(&connection, &handle("choices"), "OpenFile", options);
+        assert_eq!(response, spec::CHOSE);
+        let choices: Vec<(String, String)> =
+            Vec::<(String, String)>::try_from(results["choices"].clone()).unwrap();
+        assert_eq!(
+            choices,
+            [
+                ("encoding".to_owned(), "utf8".to_owned()),
+                ("reencode".to_owned(), "true".to_owned()),
+            ],
+            "the values the dialog was left holding, by the ids the request named"
+        );
+    }
+
+    // A request that asked for choices cannot succeed without them: a picker that answers a
+    // path and leaves the report empty is a failure, not a choice with its values missing.
+    {
+        let picker = script(
+            dir.path(),
+            "choices-no-report.sh",
+            "#!/bin/sh\nprintf '/tmp/chosen.txt\\0'\n",
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "choices".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(vec![(
+                "encoding".to_owned(),
+                "Encoding".to_owned(),
+                vec![("utf8".to_owned(), "Unicode (UTF-8)".to_owned())],
+                "utf8".to_owned(),
+            )])))
+            .unwrap(),
+        );
+        let (response, results) = call(
+            &connection,
+            &handle("choices_no_report"),
+            "OpenFile",
+            options,
+        );
+        assert_eq!(response, spec::FAILED);
+        assert!(
+            results.is_empty(),
+            "a failure carries no paths, so the frontend cannot take a half answer"
+        );
+    }
+
+    // A report that lost one of the request's controls is the same omission.
+    {
+        let picker = script(
+            dir.path(),
+            "choices-partial.sh",
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 --filter-out=*) printf 'filter 0\\nchoice encoding\\tutf8\\n' > \"${arg#--filter-out=}\" ;;\n\
+               esac\n\
+             done\n\
+             printf '/tmp/chosen.txt\\0'\n",
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "choices".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(vec![
+                (
+                    "encoding".to_owned(),
+                    "Encoding".to_owned(),
+                    vec![("utf8".to_owned(), "Unicode (UTF-8)".to_owned())],
+                    "utf8".to_owned(),
+                ),
+                (
+                    "reencode".to_owned(),
+                    "Reencode".to_owned(),
+                    Vec::<(String, String)>::new(),
+                    "false".to_owned(),
+                ),
+            ])))
+            .unwrap(),
+        );
+        let (response, results) =
+            call(&connection, &handle("choices_partial"), "OpenFile", options);
+        assert_eq!(response, spec::FAILED);
+        assert!(results.is_empty());
+    }
+
+    // A request without choices keeps its old answer: a report the picker did not write only
+    // leaves out the filter, never the paths.
+    {
+        let picker = script(
+            dir.path(),
+            "filter-no-report.sh",
+            "#!/bin/sh\nprintf '/tmp/chosen.txt\\0'\n",
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "filters".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(vec![filter_value(
+                "Docs",
+                &[(0, "*.pdf")],
+            )])))
+            .unwrap(),
+        );
+        let (response, results) = call(
+            &connection,
+            &handle("filter_no_report"),
+            "OpenFile",
+            options,
+        );
+        assert_eq!(response, spec::CHOSE);
+        let uris: Vec<String> = Vec::<String>::try_from(results["uris"].clone()).unwrap();
+        assert_eq!(uris, ["file:///tmp/chosen.txt"]);
+        assert!(
+            !results.contains_key("current_filter"),
+            "the filter was not reported, so the answer names none"
+        );
+    }
+
+    // A SaveFiles request the user cancels answers cancelled, not failed for the folder it
+    // never chose.
+    {
+        let picker = script(dir.path(), "savefiles-cancel.sh", "#!/bin/sh\nexit 1\n");
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "files".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(vec![b"a.txt\0".to_vec()]))).unwrap(),
+        );
+        let (response, results) = call(
+            &connection,
+            &handle("savefiles_cancel"),
+            "SaveFiles",
+            options,
+        );
+        assert_eq!(response, spec::CANCELLED);
+        assert!(results.is_empty());
+    }
+
+    // SaveFiles joins each NUL-terminated name onto the chosen folder and numbers a name
+    // that is already there rather than overwriting it.
+    {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.txt"), b"already here").unwrap();
+        let picker = script(
+            dir.path(),
+            "savefiles.sh",
+            &format!("#!/bin/sh\nprintf '%s\\0' '{}'\n", folder.path().display()),
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "files".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(vec![
+                b"a.txt\0".to_vec(),
+                b"b.txt\0".to_vec(),
+            ])))
+            .unwrap(),
+        );
+        let (response, results) = call(&connection, &handle("savefiles"), "SaveFiles", options);
+        assert_eq!(response, spec::CHOSE);
+        let uris: Vec<String> = Vec::<String>::try_from(results["uris"].clone()).unwrap();
+        assert_eq!(
+            uris,
+            [
+                spec::file_uri(&folder.path().join("a (1).txt")),
+                spec::file_uri(&folder.path().join("b.txt")),
+            ],
+            "the existing name is numbered, not overwritten"
+        );
+    }
+}
