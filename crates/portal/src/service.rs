@@ -431,7 +431,10 @@ fn wayland_display() -> Option<OsString> {
 /// Whether the active session is a Wayland one, so a compositor may be looked for. logind names
 /// the session in `XDG_SESSION_TYPE`; without that word, a session with no `DISPLAY` is the
 /// Wayland one that lost both variables, while a `DISPLAY` names the X11 session whose runtime
-/// folder may still hold a nested compositor's socket that this dialog does not belong on.
+/// folder may still hold a nested compositor's socket that this dialog does not belong on. The
+/// cost is a Wayland session that runs XWayland and lost both variables: it looks exactly like
+/// X11 and gets no socket, so the picker falls back to X11 rather than opening a stranger's
+/// display.
 fn wayland_session(session: Option<&OsStr>, display: Option<&OsStr>) -> bool {
     match session {
         Some(kind) => kind.to_str() == Some("wayland"),

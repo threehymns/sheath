@@ -48,7 +48,8 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             "--print0" => request.print0 = true,
             "--name" => request.name = value(flag.as_str(), inline, args, &mut index)?,
             // The portal's form of a name that is not UTF-8: the bytes come back here, and the
-            // field shows their lossy reading.
+            // field shows their lossy reading. Only Unix has bytes to keep; another target
+            // reads the name the way `--name` does.
             "--name-encoded" => {
                 let name = decode_path(&value(flag.as_str(), inline, args, &mut index)?);
                 request.name = name.to_string_lossy().into_owned();

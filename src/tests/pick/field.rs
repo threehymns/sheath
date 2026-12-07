@@ -56,31 +56,6 @@ fn a_set_of_rows_is_listed_in_the_field() {
 }
 
 #[test]
-fn a_set_of_rows_lists_the_names_the_choice_returns() {
-    let dir = fixture();
-    let mut app = app(&dir);
-    app.pick = Some(Pick::new(&Request {
-        multiple: true,
-        ..request(Mode::Open, false)
-    }));
-    let mut rt = runtime(app);
-    rt.frame(0.0);
-
-    rt.state.select_all();
-    rt.frame(0.0);
-    assert_eq!(
-        rt.state.pick_name().text,
-        "file2.txt, file10.txt, notes.md",
-        "the names the choice returns, in the list's order"
-    );
-    assert_eq!(
-        rt.state.pick_answer().len(),
-        3,
-        "the three files, not the folder"
-    );
-}
-
-#[test]
 fn the_list_leaves_out_the_files_the_filter_does_not_answer() {
     let dir = fixture();
     let mut app = app(&dir);

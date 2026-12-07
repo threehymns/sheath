@@ -1,9 +1,9 @@
 //! What the footer's field holds and what Accept would answer: the names the rows mirror, the
 //! path a typed name resolves to, and the exact paths the current answer is made of.
 
-use super::Mode;
 use super::cli::expand;
 use super::save_name;
+use super::{Mode, Pick};
 use crate::app::{App, Entry};
 use std::path::{Path, PathBuf};
 
@@ -167,15 +167,15 @@ impl App {
             return Vec::new();
         };
         match pick.mode {
-            Mode::Open => self.pick_open_answer(),
-            Mode::Save => self.pick_save_answer(),
-            Mode::Folder => self.pick_folder_answer(),
+            Mode::Open => self.pick_open_answer(pick),
+            Mode::Save => self.pick_save_answer(pick),
+            Mode::Folder => self.pick_folder_answer(pick),
         }
     }
 
     /// An open answers the name or path typed in the field, or else the rows chosen.
-    fn pick_open_answer(&self) -> Vec<PathBuf> {
-        if self.pick.as_ref().is_some_and(|pick| pick.typed_now()) {
+    fn pick_open_answer(&self, pick: &Pick) -> Vec<PathBuf> {
+        if pick.typed_now() {
             return self
                 .pick_typed()
                 .filter(|path| crate::vfs::is_file(path))
@@ -188,10 +188,7 @@ impl App {
 
     /// A folder answers the folders chosen while the field is still theirs, the folder the field
     /// names, or the one on screen when neither says anything.
-    fn pick_folder_answer(&self) -> Vec<PathBuf> {
-        let Some(pick) = &self.pick else {
-            return Vec::new();
-        };
+    fn pick_folder_answer(&self, pick: &Pick) -> Vec<PathBuf> {
         if !pick.typed_now() {
             let folders = if pick.multiple {
                 self.pick_folders()
@@ -215,14 +212,12 @@ impl App {
 
     /// A save answers the request's own name by its bytes, the row it mirrors by its own path,
     /// or else the path the field names.
-    fn pick_save_answer(&self) -> Vec<PathBuf> {
-        let Some(pick) = &self.pick else {
-            return Vec::new();
-        };
+    fn pick_save_answer(&self, pick: &Pick) -> Vec<PathBuf> {
+        let typed = pick.typed_now();
         // The name the request carried, still in the field: it names the file by its own bytes,
         // which a UTF-8 field could only show as a replacement. No filter extension is added:
         // the request is naming the file it already has.
-        if pick.typed_now()
+        if typed
             && pick.name.text == pick.mirror
             && let Some(name) = &pick.name_bytes
         {
@@ -240,7 +235,7 @@ impl App {
         }
         // The field still naming the row a click chose is that row's own path, wherever its
         // folder lies: a name found by a search is no name in the folder on screen.
-        if !pick.typed_now()
+        if !typed
             && !pick.mirror.is_empty()
             && let Some(entry) = self.selected_entry()
             && !entry.is_dir

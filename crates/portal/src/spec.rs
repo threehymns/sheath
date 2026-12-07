@@ -8,9 +8,11 @@
 use std::path::{Path, PathBuf};
 
 mod args;
+mod report;
 
-use args::{bytes_path, decode_field};
+use args::bytes_path;
 pub use args::{child_args, encode_bytes, encode_field, file_uri, path_from_bytes};
+pub use report::{Report, report};
 
 /// The FileChooser method a request arrived on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +100,8 @@ pub struct Request {
     pub name: String,
     /// The name's exact bytes when it is not UTF-8: the picker shows their lossy reading in the
     /// field and answers with these instead, so the file the frontend named is the file chosen.
+    /// It is answered as the name it is, without the filter's extension a typed name would get:
+    /// the request is naming the file it already has.
     pub name_bytes: Option<PathBuf>,
     pub filters: Vec<Filter>,
     /// The index in `filters` the dialog starts on, when the frontend named one.
@@ -222,36 +226,6 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
         },
         choices: options.choices.clone(),
     }
-}
-
-/// The picks a finished picker reported over the private report file: the filter index it
-/// settled on, and the value it left each choice holding.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Report {
-    /// The index in the request's filters the dialog closed on.
-    pub filter: Option<usize>,
-    /// The choices' answers, as the ids and values the results carry.
-    pub choices: Vec<(String, String)>,
-}
-
-/// Reads the report a picker wrote: one `filter` line carrying the index it settled on, then a
-/// `choice` line per choice carrying its id and value as `%XX`-encoded fields. A report that is
-/// just an index, as a picker that only answered filters writes, is that index.
-pub fn report(text: &str) -> Report {
-    let mut report = Report::default();
-    for line in text.lines() {
-        if let Some(index) = line.strip_prefix("filter ") {
-            report.filter = index.trim().parse().ok();
-        } else if let Some(rest) = line.strip_prefix("choice ") {
-            let Some((id, value)) = rest.split_once('\t') else {
-                continue;
-            };
-            report.choices.push((decode_field(id), decode_field(value)));
-        } else if let Ok(index) = line.trim().parse() {
-            report.filter = Some(index);
-        }
-    }
-    report
 }
 
 /// A filter row list as the picker's dropdown shows it. Rows of MIME types are widened to the

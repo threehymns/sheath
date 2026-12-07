@@ -4,6 +4,7 @@
 mod answer;
 mod cli;
 mod field;
+mod portal;
 mod shell;
 mod state;
 mod support;
