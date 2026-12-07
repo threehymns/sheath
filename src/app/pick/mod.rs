@@ -77,8 +77,9 @@ pub fn request() -> Option<Request> {
 
 /// Splits `args` into the picker's arguments and the ones Rune keeps.
 ///
-/// Everything from `--pick` on is the picker's, except Rune's own flags, which stay with Rune
-/// wherever they appear, with the word each of them reads.
+/// The command line's two owners. A picker option is the picker's wherever it appears, with the
+/// word it reads; Rune's own flags stay with Rune, and everything else after `--pick` is the
+/// picker's too.
 pub(crate) fn split(args: &[String]) -> (Vec<String>, Vec<String>) {
     let mut picker = Vec::new();
     let mut rune = Vec::new();
@@ -95,13 +96,22 @@ pub(crate) fn split(args: &[String]) -> (Vec<String>, Vec<String>) {
             index += 1;
             continue;
         }
+        if name == "--pick" {
+            // From here on every word that is not Rune's is the picker's.
+            asked = true;
+            picker.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if picker_option(name) {
+            // `--in /tmp --pick` names the folder before it names the dialog.
+            wanted = picker_value(name) && !arg.contains('=');
+            picker.push(arg.clone());
+            index += 1;
+            continue;
+        }
         if !asked {
-            asked = name == "--pick";
-            if asked {
-                picker.push(arg.clone());
-            } else {
-                rune.push(arg.clone());
-            }
+            rune.push(arg.clone());
             index += 1;
             continue;
         }
@@ -134,6 +144,11 @@ pub(crate) fn split(args: &[String]) -> (Vec<String>, Vec<String>) {
         index += 1;
     }
     (picker, rune)
+}
+
+/// Whether `name` is one of the picker's options at all, switch or value.
+fn picker_option(name: &str) -> bool {
+    matches!(name, "--multiple" | "--non-modal" | "--print0") || picker_value(name)
 }
 
 /// Whether the picker option `name` reads the word after it, as `cli::parse` reads them. A value

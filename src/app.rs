@@ -735,13 +735,17 @@ impl App {
             layout: Some(self.layout),
             sort: Some(sort),
             direction: Some(self.sort.1),
-            show_hidden: self.visit.show_hidden,
+            show_hidden: None,
         };
-        // A picker changes nothing on disk, the views file included. The dialog keeps what was
-        // chosen for it all the same: a config reload while it is open must not put the rules'
-        // presentation back under the rows.
-        self.visit = resolved;
         if self.pick.is_some() {
+            // A picker changes nothing on disk, the views file included. The dialog keeps what
+            // was chosen for it all the same: a config reload while it is open must not put the
+            // rules' presentation back under the rows. Only the dialog records a visit: in the
+            // browser a click is what the folder's rule, if it has one, gets to overrule.
+            self.visit = Resolved {
+                show_hidden: self.visit.show_hidden,
+                ..resolved
+            };
             return;
         }
         self.views.set(&self.cwd, resolved);

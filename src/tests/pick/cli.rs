@@ -207,6 +207,39 @@ fn a_relative_start_is_resolved_against_the_working_directory() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn an_inline_picker_value_leaves_the_word_after_it_to_rune() {
+    if rune::tooling::Args::flags().is_empty() {
+        return;
+    }
+    let args: Vec<String> = ["--pick", "--in=/tmp", "--snap", "out.png"]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    let (picker, rune) = pick::split(&args);
+    assert_eq!(picker, ["--pick", "--in=/tmp"]);
+    assert_eq!(
+        rune,
+        ["--snap", "out.png"],
+        "a value already given inline reads no word of its own"
+    );
+}
+
+#[test]
+fn a_picker_option_before_the_pick_flag_is_still_the_pickers() {
+    let args: Vec<String> = ["--in", "/tmp", "--pick", "--print0"]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    let (picker, rune) = pick::split(&args);
+    assert_eq!(
+        picker,
+        ["--in", "/tmp", "--pick", "--print0"],
+        "the folder is named before the dialog and still opens it there"
+    );
+    assert!(rune.is_empty(), "nothing here is Rune's");
+}
+
+#[test]
 fn the_portal_arguments_are_the_picker_arguments() {
     use portal_backend::spec;
 
@@ -243,6 +276,38 @@ fn the_portal_arguments_are_the_picker_arguments() {
     assert_eq!(parsed.start, Some(start));
     assert_eq!(parsed.title.as_deref(), Some("Export Report"));
     assert_eq!(parsed.parent_window.as_deref(), Some("x11:0x3a00007"));
+}
+
+#[test]
+fn a_non_modal_request_tells_the_picker_so() {
+    use portal_backend::spec;
+
+    let request = spec::Request {
+        mode: spec::Mode::Open,
+        multiple: false,
+        modal: false,
+        name: String::new(),
+        filters: Vec::new(),
+        current_filter: None,
+        filter_out: None,
+        accept_label: None,
+        start: Some(std::env::temp_dir()),
+        title: String::new(),
+        parent_window: "x11:0x3a00007".to_owned(),
+        names: Vec::new(),
+    };
+    let args = spec::child_args(&request);
+    assert!(
+        args.contains(&"--non-modal".to_owned()),
+        "the flag is how a frontend's modal=false reaches the picker"
+    );
+    let parsed = pick::parse(&args).unwrap().unwrap();
+    assert!(!parsed.modal, "and the dialog is not modal");
+    assert_eq!(
+        parsed.parent_window.as_deref(),
+        Some("x11:0x3a00007"),
+        "the window that asked still owns it, so it can be kept in front"
+    );
 }
 
 #[cfg(unix)]

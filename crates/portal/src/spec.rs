@@ -312,6 +312,11 @@ pub fn child_args(request: &Request) -> Vec<String> {
     if request.multiple {
         args.push("--multiple".to_owned());
     }
+    if !request.modal {
+        // The frontend asked for a dialog that does not take its window's input, which only
+        // this flag can say on a command line.
+        args.push("--non-modal".to_owned());
+    }
     // Every value travels inline (`--name=report.pdf`), so a title, a name or a path that
     // starts with `--` is the value of the option that named it and not a flag of the tooling
     // parser the picker shares its command line with.
