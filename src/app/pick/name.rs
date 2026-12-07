@@ -312,6 +312,7 @@ pub(super) fn typed_path(cwd: &Path, text: &str) -> PathBuf {
 
 /// A resolved path as the picker shows it. `canonicalize` answers a verbatim `\\?\…` path on
 /// Windows, while the dialog and its caller both want the ordinary spelling.
+#[cfg(not(target_arch = "wasm32"))]
 fn plain_path(path: PathBuf) -> PathBuf {
     #[cfg(not(windows))]
     {
@@ -319,14 +320,26 @@ fn plain_path(path: PathBuf) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        let text = path.to_string_lossy();
-        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
+        use std::path::{Component, Prefix};
+
+        let mut components = path.components();
+        let Some(Component::Prefix(prefix)) = components.next() else {
+            return path;
+        };
+        let mut plain = PathBuf::new();
+        match prefix.kind() {
+            Prefix::VerbatimDisk(disk) => plain.push(format!("{}:", disk as char)),
+            Prefix::VerbatimUNC(server, share) => {
+                plain.push("\\\\");
+                plain.push(server);
+                plain.push(share);
+            }
+            _ => return path,
         }
-        match text.strip_prefix(r"\\?\") {
-            Some(rest) => PathBuf::from(rest),
-            None => path,
+        for component in components {
+            plain.push(component.as_os_str());
         }
+        plain
     }
 }
 
