@@ -6,7 +6,7 @@
 
 const USAGE: &str = "\
 usage: sheath [FOLDER|FILE]
-       sheath --pick [--pick=open|save|folder] [--multiple] [--print0]
+       sheath --pick [--pick=open|save|folder] [--multiple] [--non-modal] [--print0]
                      [--name NAME] [--filter LABEL:GLOB,GLOB] [--in DIR]
                      [--title TITLE] [--parent-window HANDLE]
        sheath portal install
@@ -20,7 +20,9 @@ pub fn run() -> Option<i32> {
     if let Some(command) = trailer(&args) {
         return Some(command);
     }
-    match crate::app::pick::parse(&args) {
+    // The picker's own arguments, not Rune's: a tooling flag after `--pick` is Rune's and is
+    // no reason to refuse the dialog.
+    match crate::app::pick::parse(crate::app::pick::command_line()) {
         Ok(_) => None,
         Err(error) => {
             eprintln!("sheath: {error}");

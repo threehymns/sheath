@@ -13,6 +13,7 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
     let mut request = Request {
         mode: Mode::Open,
         multiple: false,
+        modal: true,
         print0: false,
         name: String::new(),
         filters: Vec::new(),
@@ -39,6 +40,9 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
                 }
             }
             "--multiple" => request.multiple = true,
+            // The portal's `modal=false`: the dialog keeps the window that asked as its parent
+            // but stops taking that window's input.
+            "--non-modal" => request.modal = false,
             "--print0" => request.print0 = true,
             "--name" => request.name = value(flag.as_str(), inline, args, &mut index)?,
             // `--in`, not `--start`: Rune reads `--start SECONDS` for its own frame dumps, and
@@ -351,11 +355,12 @@ fn class(members: &[char]) -> Token {
 }
 
 /// The name to save, with a trailing separator dropped and the filter's extension added when the
-/// typed name has none. The picker never creates the file: this is only what the request answers
-/// with.
+/// typed name has none. Only spaces are how the field says it holds no name: any other text is
+/// the name itself, spaces and all, because a file name may begin or end with one. The picker
+/// never creates the file: this is only what the request answers with.
 pub fn save_name(typed: &str, filter: Option<&Filter>) -> String {
-    let typed = typed.trim().trim_end_matches(separators());
-    if typed.is_empty() {
+    let typed = typed.trim_end_matches(separators());
+    if typed.trim().is_empty() {
         return String::new();
     }
     let bare = typed.rsplit(separators()).next().unwrap_or(typed);

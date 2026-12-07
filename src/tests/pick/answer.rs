@@ -82,13 +82,92 @@ fn a_save_answer_needs_a_name_and_takes_the_filter_extension() {
 }
 
 #[test]
-fn a_folder_answer_is_the_folder_on_screen_whatever_is_selected() {
+fn a_folder_answer_is_the_folder_chosen_or_the_one_on_screen() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&request(Mode::Folder, false)));
 
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().to_path_buf()],
+        "nothing chosen is the folder on screen"
+    );
+
     app.select_id("f:alpha");
-    assert_eq!(app.pick_answer(), [dir.path().to_path_buf()]);
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join("alpha")],
+        "the folder a click chose is the answer"
+    );
+}
+
+#[test]
+fn a_folder_request_that_accepts_several_answers_every_folder_chosen() {
+    let dir = fixture();
+    std::fs::create_dir(dir.path().join("beta")).unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, true)));
+    app.reload();
+    app.settle_scan();
+
+    app.select_all();
+    app.sync_pick_name();
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join("alpha"), dir.path().join("beta")],
+        "the folders chosen, in the list's order"
+    );
+    assert_eq!(
+        app.pick_name().text,
+        "alpha, beta",
+        "the field lists the folders the answer holds"
+    );
+
+    app.select_id("f:notes.md");
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().to_path_buf()],
+        "a file is no folder, so nothing chosen falls back to the folder on screen"
+    );
+}
+
+#[test]
+fn a_folder_whose_name_has_spaces_is_answered_from_the_row_itself() {
+    let dir = fixture();
+    std::fs::create_dir(dir.path().join(" spaced ")).unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+    app.reload();
+    app.settle_scan();
+
+    app.select_id("f: spaced ");
+    app.sync_pick_name();
+    assert_eq!(
+        app.pick_name().text,
+        " spaced ",
+        "the name keeps its spaces"
+    );
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join(" spaced ")],
+        "the row's own path, spaces and all"
+    );
+}
+
+#[test]
+fn a_save_answer_keeps_the_spaces_a_name_has() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+
+    app.pick_name().text = " report.txt ".to_owned();
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join(" report.txt ")],
+        "only spaces name nothing; a name's own spaces are its own"
+    );
+    app.pick_name().text = "   ".to_owned();
+    assert!(app.pick_answer().is_empty());
 }
 
 #[test]

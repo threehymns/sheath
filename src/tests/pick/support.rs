@@ -7,6 +7,7 @@ pub(super) fn request(mode: Mode, multiple: bool) -> Request {
     Request {
         mode,
         multiple,
+        modal: true,
         print0: false,
         name: String::new(),
         filters: Vec::new(),

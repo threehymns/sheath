@@ -108,6 +108,65 @@ fn a_glob_ignores_case_and_matches_across_dots() {
 }
 
 #[test]
+fn a_non_modal_request_says_the_dialog_lets_go() {
+    let modal = pick::parse(&["--pick".to_owned()]).unwrap().unwrap();
+    assert!(
+        modal.modal,
+        "a dialog is modal unless the caller says otherwise"
+    );
+    let non_modal = pick::parse(&["--pick".to_owned(), "--non-modal".to_owned()])
+        .unwrap()
+        .unwrap();
+    assert!(!non_modal.modal);
+}
+
+#[test]
+fn the_picker_arguments_are_kept_apart_from_runes_own() {
+    let args: Vec<String> = [
+        "--snap", "out.png", "--pick", "--title", "--help", "--in", "/tmp",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect();
+    let (picker, rune) = pick::split(&args);
+    assert_eq!(
+        rune.first().map(String::as_str),
+        Some("--snap"),
+        "a tooling flag before `--pick` stays Rune's"
+    );
+    assert!(
+        picker.contains(&"--help".to_owned()),
+        "a title of `--help` is the picker's value, not Rune's help"
+    );
+    assert!(
+        !rune.contains(&"--help".to_owned()),
+        "Rune is never handed the picker's value"
+    );
+    if !rune::tooling::Args::flags().is_empty() {
+        assert_eq!(
+            rune,
+            ["--snap", "out.png"],
+            "Rune keeps the word its flag reads"
+        );
+        assert_eq!(picker, ["--pick", "--title", "--help", "--in", "/tmp"]);
+    }
+}
+
+#[test]
+fn a_tooling_flag_after_the_pick_flag_is_still_runes() {
+    if rune::tooling::Args::flags().is_empty() {
+        return;
+    }
+    let args: Vec<String> = ["--pick", "--in", "/tmp", "--snap", "out.png"]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    let (picker, rune) = pick::split(&args);
+    assert_eq!(picker, ["--pick", "--in", "/tmp"]);
+    assert_eq!(rune, ["--snap", "out.png"]);
+}
+
+#[test]
 fn an_option_value_that_looks_like_a_picker_flag_stays_a_value() {
     let request = pick::parse(&[
         "--pick=save".to_owned(),
@@ -151,18 +210,23 @@ fn a_relative_start_is_resolved_against_the_working_directory() {
 fn the_portal_arguments_are_the_picker_arguments() {
     use portal_backend::spec;
 
+    // The platform's own temp folder: a test that only passes where `/tmp` exists tests the
+    // machine, not the picker.
+    let start = std::env::temp_dir().join("a b");
+    let filter_out = std::env::temp_dir().join("filter-index");
     let request = spec::Request {
         mode: spec::Mode::Save,
         multiple: false,
+        modal: true,
         name: "report".to_owned(),
         filters: vec![spec::Filter {
             label: "Images: PNG".to_owned(),
             globs: vec!["a,b*.png".to_owned(), "*.jpg".to_owned()],
         }],
         current_filter: Some(0),
-        filter_out: Some(PathBuf::from("/tmp/filter-index")),
+        filter_out: Some(filter_out.clone()),
         accept_label: Some("Import".to_owned()),
-        start: Some(PathBuf::from("/tmp/a b")),
+        start: Some(start.clone()),
         title: " Export Report ".to_owned(),
         parent_window: "x11:0x3a00007".to_owned(),
         names: Vec::new(),
@@ -174,9 +238,9 @@ fn the_portal_arguments_are_the_picker_arguments() {
     assert_eq!(parsed.filters[0].label, "Images: PNG");
     assert_eq!(parsed.filters[0].globs, ["a,b*.png", "*.jpg"]);
     assert_eq!(parsed.filter_current, Some(0));
-    assert_eq!(parsed.filter_out, Some(PathBuf::from("/tmp/filter-index")));
+    assert_eq!(parsed.filter_out, Some(filter_out));
     assert_eq!(parsed.accept_label.as_deref(), Some("Import"));
-    assert_eq!(parsed.start, Some(PathBuf::from("/tmp/a b")));
+    assert_eq!(parsed.start, Some(start));
     assert_eq!(parsed.title.as_deref(), Some("Export Report"));
     assert_eq!(parsed.parent_window.as_deref(), Some("x11:0x3a00007"));
 }
@@ -197,6 +261,21 @@ fn an_encoded_start_keeps_the_folders_bytes() {
     assert_eq!(
         request.start,
         Some(PathBuf::from(OsString::from_vec(b"/tmp/\xff".to_vec())))
+    );
+}
+
+#[test]
+fn a_save_name_keeps_its_spaces_and_only_spaces_are_no_name() {
+    assert_eq!(
+        pick::save_name(" report.pdf ", None),
+        " report.pdf ",
+        "a file name may begin or end with a space"
+    );
+    assert_eq!(pick::save_name("   ", Some(&documents())), "");
+    assert_eq!(
+        pick::save_name(" report", Some(&documents())),
+        " report.pdf",
+        "the space at the front survives the extension the filter adds"
     );
 }
 

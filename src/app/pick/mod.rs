@@ -5,13 +5,15 @@
 //! `FileChooser` backend in `crates/portal` runs for every request.
 //!
 //! ```text
-//! sheath --pick [--pick=MODE] [--multiple] [--print0] [--name NAME]
+//! sheath --pick [--pick=MODE] [--multiple] [--non-modal] [--print0] [--name NAME]
 //!              [--filter LABEL:GLOB,GLOB] [--filter-current N] [--filter-out PATH]
 //!              [--accept-label LABEL] [--in DIR] [--title TITLE]
 //!              [--parent-window HANDLE]
 //! ```
 //!
-//! `MODE` is `open` (the default), `save` or `folder`. Chosen paths go to stdout, one per line
+//! `MODE` is `open` (the default), `save` or `folder`. Everything after `--pick` is the picker's
+//! own command line and Rune is handed the rest, so a title of `--help` is a title rather than
+//! the tooling parser's help. Chosen paths go to stdout, one per line
 //! (`--print0` ends them with NULs instead). The exit status says how it went: `0` chose
 //! something, `1` was cancelled, `2` could not run at all.
 //!
@@ -24,6 +26,7 @@
 use crate::app::{App, Entry};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 mod answer;
@@ -33,15 +36,145 @@ mod cli;
 use cli::expand;
 pub use cli::{glob_matches, parse, save_name};
 
-/// The window that asked for this picker, when the command line named one. On Linux the
-/// picker window is mapped as that window's transient child; other platforms have no foreign
-/// parent to attach to.
-#[cfg(target_os = "linux")]
-pub fn parent_window() -> Option<String> {
-    parse(rune::extra_args())
-        .ok()
-        .flatten()
-        .and_then(|request| request.parent_window)
+/// The command line in its two halves, worked out once so the launch, the window and the app
+/// all read the same split.
+static ARGUMENTS: OnceLock<(Vec<String>, Vec<String>)> = OnceLock::new();
+
+/// The process command line, as the picker's arguments and the ones Rune reads.
+fn arguments() -> &'static (Vec<String>, Vec<String>) {
+    ARGUMENTS.get_or_init(|| {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            split(&std::env::args().skip(1).collect::<Vec<String>>())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The page hands Rune its arguments; there is no process command line to split.
+            (rune::extra_args().to_vec(), Vec::new())
+        }
+    })
+}
+
+/// The picker's own arguments: everything from `--pick` on, less Rune's flags.
+///
+/// Rune reads its developer flags from the same command line, wherever they appear, and takes a
+/// `--help` in a value's place as its own: a dialog titled `--help` would print Rune's help and
+/// end the process before the picker ran. Splitting the two apart first keeps every picker value
+/// with the option that named it, and Rune is handed the rest through `App::args`.
+pub fn command_line() -> &'static [String] {
+    &arguments().0
+}
+
+/// The arguments Rune reads: the command line without the picker's own.
+pub fn rune_args() -> &'static [String] {
+    &arguments().1
+}
+
+/// The picker request the command line asks for, when it asks for one.
+pub fn request() -> Option<Request> {
+    parse(command_line()).ok().flatten()
+}
+
+/// Splits `args` into the picker's arguments and the ones Rune keeps.
+///
+/// Everything from `--pick` on is the picker's, except Rune's own flags, which stay with Rune
+/// wherever they appear, with the word each of them reads.
+pub(crate) fn split(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut picker = Vec::new();
+    let mut rune = Vec::new();
+    let mut asked = false;
+    // The picker option just read wants the word after it, whatever that word looks like.
+    let mut wanted = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        if wanted {
+            picker.push(arg.clone());
+            wanted = false;
+            index += 1;
+            continue;
+        }
+        if !asked {
+            asked = name == "--pick";
+            if asked {
+                picker.push(arg.clone());
+            } else {
+                rune.push(arg.clone());
+            }
+            index += 1;
+            continue;
+        }
+        match rune_flag(name) {
+            Some(RuneFlag::None) => rune.push(arg.clone()),
+            Some(kind) => {
+                rune.push(arg.clone());
+                let inline = arg.contains('=');
+                // An optional value is only Rune's when the next word is not another flag.
+                let takes_next = !inline
+                    && match kind {
+                        RuneFlag::Required => true,
+                        RuneFlag::Optional => args
+                            .get(index + 1)
+                            .is_some_and(|next| !next.starts_with('-')),
+                        RuneFlag::None => false,
+                    };
+                if takes_next {
+                    index += 1;
+                    if let Some(value) = args.get(index) {
+                        rune.push(value.clone());
+                    }
+                }
+            }
+            None => {
+                wanted = picker_value(name);
+                picker.push(arg.clone());
+            }
+        }
+        index += 1;
+    }
+    (picker, rune)
+}
+
+/// Whether the picker option `name` reads the word after it, as `cli::parse` reads them. A value
+/// is the picker's even when it is spelled like one of Rune's flags: a dialog titled `--help`
+/// is a dialog titled `--help`.
+fn picker_value(name: &str) -> bool {
+    matches!(
+        name,
+        "--name"
+            | "--in"
+            | "--in-encoded"
+            | "--filter"
+            | "--filter-encoded"
+            | "--filter-current"
+            | "--filter-out"
+            | "--accept-label"
+            | "--title"
+            | "--parent-window"
+    )
+}
+
+/// The words one of Rune's own flags reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuneFlag {
+    None,
+    Required,
+    Optional,
+}
+
+/// Which of Rune's flags `name` is, when it is one at all. A release build with no tooling
+/// lists none, which is what Rune parses there too.
+fn rune_flag(name: &str) -> Option<RuneFlag> {
+    let flag = rune::tooling::Args::flags()
+        .iter()
+        .find(|flag| flag.name == name || flag.short == Some(name))?;
+    match flag.value {
+        rune::tooling::FlagValue::None => Some(RuneFlag::None),
+        rune::tooling::FlagValue::Required(_) => Some(RuneFlag::Required),
+        rune::tooling::FlagValue::Optional(_) => Some(RuneFlag::Optional),
+        _ => Some(RuneFlag::Required),
+    }
 }
 
 /// What the last picker in this process decided. Negative until one does, so `main` can tell a
@@ -68,7 +201,7 @@ pub fn exit_status() -> Option<i32> {
 /// Whether the command line asks for a picker, so the launch can report a startup failure instead
 /// of letting Rune exit the process with its own status.
 pub fn requested() -> bool {
-    parse(rune::extra_args()).ok().flatten().is_some()
+    request().is_some()
 }
 
 /// Records that the picker could not start, so the process leaves with the failure status.
@@ -129,6 +262,9 @@ pub struct Filter {
 pub struct Request {
     pub mode: Mode,
     pub multiple: bool,
+    /// Whether the dialog takes the input of the window that asked; the portal's `modal` option
+    /// defaults to yes, and `--non-modal` is the frontend saying otherwise.
+    pub modal: bool,
     pub print0: bool,
     /// The name the Save field starts with.
     pub name: String,
@@ -258,7 +394,7 @@ impl App {
                 .any(|glob| glob_matches(glob, &entry.name))
     }
 
-    /// The rows a choice would return: selected, visible, and passing the filter.
+    /// The files a choice would return: selected, visible, and passing the filter.
     fn pick_selection(&self) -> Vec<PathBuf> {
         if !self.pick.as_ref().is_some_and(|pick| pick.multiple) {
             return self
@@ -268,10 +404,21 @@ impl App {
                 .into_iter()
                 .collect();
         }
-        self.selected_ids()
-            .iter()
-            .filter_map(|id| self.listing.find(id))
+        // The rows are already in display order, so walking them once says which ones are
+        // chosen without looking every chosen id up in the whole listing again.
+        self.listing
+            .selected_rows()
             .filter(|entry| !entry.is_dir && self.pick_matches(entry))
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    /// The folders chosen in a `folder` request that accepts several: the selected rows that are
+    /// folders, in the list's order.
+    fn pick_folders(&self) -> Vec<PathBuf> {
+        self.listing
+            .selected_rows()
+            .filter(|entry| entry.is_dir)
             .map(|entry| entry.path.clone())
             .collect()
     }
@@ -283,9 +430,15 @@ impl App {
         let Some(pick) = &self.pick else {
             return String::new();
         };
-        if pick.mode == Mode::Open {
-            let names: Vec<String> = self
-                .pick_selection()
+        // `open` lists the files it would answer with, and so does a `folder` request that
+        // answers several folders; every other mode names the one row it chose.
+        if pick.mode == Mode::Open || (pick.mode == Mode::Folder && pick.multiple) {
+            let paths = if pick.mode == Mode::Folder {
+                self.pick_folders()
+            } else {
+                self.pick_selection()
+            };
+            let names: Vec<String> = paths
                 .iter()
                 .filter_map(|path| path.file_name())
                 .map(|name| name.to_string_lossy().into_owned())
@@ -340,11 +493,12 @@ impl App {
     /// it does elsewhere in the app, and a bare name is looked for here first.
     fn pick_typed(&self) -> Option<PathBuf> {
         let pick = self.pick.as_ref()?;
-        let text = pick.name.text.trim();
-        if text.is_empty() {
+        // Only spaces name nothing here; any other text is the path itself, spaces and all,
+        // because a folder's name may begin or end with one.
+        if pick.name.text.trim().is_empty() {
             return None;
         }
-        let path = expand(text);
+        let path = expand(&pick.name.text);
         let path = if path.is_absolute() {
             path
         } else {
@@ -378,25 +532,42 @@ impl App {
         let Some(pick) = &self.pick else {
             return Vec::new();
         };
-        let typed = pick.name.text.trim();
+        let blank = pick.name.text.trim().is_empty();
         let named = self.pick_typed();
         match pick.mode {
-            // The folder on screen, unless the field names another one.
-            Mode::Folder => named
-                .filter(|path| crate::vfs::is_dir(path))
-                .map(|path| vec![path])
-                .unwrap_or_else(|| vec![self.cwd.clone()]),
+            // The rows chosen while the field still mirrors them, a folder the field names itself,
+            // or the folder on screen when neither says anything.
+            Mode::Folder => {
+                if pick.name.text == pick.mirror {
+                    let folders = if pick.multiple {
+                        self.pick_folders()
+                    } else {
+                        // The row's own path, not the text: a name with spaces around it, or
+                        // bytes that are not UTF-8, does not survive a trip through the field.
+                        self.selected_entry()
+                            .filter(|entry| entry.is_dir)
+                            .map(|entry| vec![entry.path.clone()])
+                            .unwrap_or_default()
+                    };
+                    if !folders.is_empty() {
+                        return folders;
+                    }
+                }
+                named
+                    .filter(|path| crate::vfs::is_dir(path))
+                    .map(|path| vec![path])
+                    .unwrap_or_else(|| vec![self.cwd.clone()])
+            }
             Mode::Save => {
                 // A folder the field names is entered, not saved over: an extension a filter
                 // would add must not turn `alpha` into `alpha.pdf` before the folder is seen.
-                let typed = pick.name.text.trim();
-                let named = expand(typed);
-                let named = if named.is_absolute() {
-                    named
+                let path = expand(&pick.name.text);
+                let path = if path.is_absolute() {
+                    path
                 } else {
-                    self.cwd.join(named)
+                    self.cwd.join(path)
                 };
-                if !typed.is_empty() && crate::vfs::is_dir(&named) {
+                if !blank && crate::vfs::is_dir(&path) {
                     return Vec::new();
                 }
                 let name = save_name(&pick.name.text, pick.filter());
@@ -420,7 +591,7 @@ impl App {
             }
             // A name or path typed in the field is the choice, as a row clicked in the list is.
             // The mirror's own text is no typing: there the selection is still the answer.
-            Mode::Open if !typed.is_empty() && pick.name.text != pick.mirror => named
+            Mode::Open if !blank && pick.name.text != pick.mirror => named
                 .filter(|path| crate::vfs::is_file(path))
                 .filter(|path| self.pick_typed_matches(path))
                 .map(|path| vec![path])
@@ -516,16 +687,21 @@ impl App {
     /// A row click hands the footer's field back to the selection: the selection is the answer
     /// again, and a path typed before the click is spent.
     pub(crate) fn pick_adopt_selection(&mut self) {
-        let Some(pick) = &mut self.pick else {
+        let Some(pick) = self.pick.as_ref() else {
             return;
         };
-        if pick.mode != Mode::Open {
+        // A `save` click on a folder, or a `folder` click on a file, has no name this mode could
+        // put in the field, so the field keeps the text it held. `open` takes any row's name,
+        // folder or not: Enter on it steps into the folder.
+        if pick.mode != Mode::Open && self.pick_mirror_name().is_empty() {
             return;
         }
-        // Pretending the field still held the mirror makes `sync_pick_name` overwrite it with
-        // the names the clicked rows answer with.
-        pick.mirror = pick.name.text.clone();
-        pick.accept = None;
+        if let Some(pick) = &mut self.pick {
+            // Pretending the field still held the mirror makes `sync_pick_name` overwrite it
+            // with the names the clicked rows answer with.
+            pick.mirror = pick.name.text.clone();
+            pick.accept = None;
+        }
         self.sync_pick_name();
     }
 

@@ -129,6 +129,86 @@ fn a_name_typed_over_the_mirror_is_kept() {
 }
 
 #[test]
+fn a_save_click_names_the_file_it_landed_on() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.pick_name().text = "report".to_owned();
+    rt.frame(0.0);
+    click(&mut rt, "f:notes.md");
+    assert_eq!(
+        rt.state.pick_name().text,
+        "notes.md",
+        "a click names the row it landed on, as it does in open mode"
+    );
+    assert_eq!(rt.state.pick_answer(), [dir.path().join("notes.md")]);
+}
+
+#[test]
+fn a_save_click_on_a_folder_keeps_the_name_it_had() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.pick_name().text = "report".to_owned();
+    rt.frame(0.0);
+    click(&mut rt, "f:alpha");
+    assert_eq!(
+        rt.state.pick_name().text,
+        "report",
+        "a folder has no name a save could write, so the field keeps its own"
+    );
+}
+
+#[test]
+fn a_folder_click_names_the_folder_it_landed_on() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "f:alpha");
+    assert_eq!(rt.state.pick_name().text, "alpha");
+    assert_eq!(rt.state.pick_answer(), [dir.path().join("alpha")]);
+}
+
+#[test]
+fn a_swept_box_is_the_answer_after_a_typed_path() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        multiple: true,
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.pick_name().text = "notes.md".to_owned();
+    rt.frame(0.0);
+    drag_box(&mut rt, "f:file2.txt", Mods::default());
+    assert_eq!(
+        rt.state.pick_name().text,
+        "file2.txt, file10.txt, notes.md",
+        "a swept box names the rows it chose, as a click does"
+    );
+    assert_eq!(
+        rt.state.pick_answer(),
+        [
+            dir.path().join("file2.txt"),
+            dir.path().join("file10.txt"),
+            dir.path().join("notes.md")
+        ],
+        "Accept answers the rows the box swept, not the path typed before it"
+    );
+}
+
+#[test]
 fn a_folder_pick_mirrors_the_folder_chosen() {
     let dir = fixture();
     let mut app = app(&dir);

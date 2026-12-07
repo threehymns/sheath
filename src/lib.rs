@@ -52,6 +52,11 @@ pub fn launch() {
     })
     .on_visibility(app::on_visibility)
     .on_close(app::on_close);
+    // Rune reads its developer flags from the process command line. The picker's own arguments
+    // are kept apart from them and read here, so a dialog titled `--help` is a title rather than
+    // the tooling parser's help, and a title is never mistaken for one of Rune's flags.
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app.args(app::pick::rune_args().iter().cloned());
     // Every normal quit ends in Rune's fast exit, before `main` can read the picker's status, so
     // the status has to leave through the exit itself.
     #[cfg(not(target_arch = "wasm32"))]
@@ -60,27 +65,34 @@ pub fn launch() {
     // that window's X11 XID or Wayland xdg-foreign handle, and Rune maps the picker as its
     // transient child before the first frame.
     #[cfg(target_os = "linux")]
-    let app = match app::pick::parent_window()
-        .and_then(|identifier| rune::TransientParent::parse_foreign(&identifier))
-    {
-        Some(parent) => app
-            .configured_options(
-                rune::WindowOptions::default()
-                    .transient_for(parent)
-                    .modal(true),
-            )
-            .on_window(|window| {
-                // A compositor without the xdg-foreign importer, or a parent that has gone,
-                // leaves the picker merely centred. Say so: otherwise the fallback is silent
-                // and a bug report cannot tell it from a picker that never tried.
-                if let Some(outcome) = window.transient_outcome()
-                    && !outcome.is_applied()
-                {
-                    eprintln!(
-                        "sheath: couldn’t parent the picker to the window that asked: {outcome:?}"
-                    );
-                }
-            }),
+    let app = match app::pick::request() {
+        Some(request) => match request
+            .parent_window
+            .as_deref()
+            .and_then(rune::TransientParent::parse_foreign)
+        {
+            Some(parent) => app
+                .configured_options(
+                    rune::WindowOptions::default()
+                        .transient_for(parent)
+                        // A frontend can ask for a dialog that keeps its place beside the window
+                        // that asked without taking that window's input.
+                        .modal(request.modal),
+                )
+                .on_window(|window| {
+                    // A compositor without the xdg-foreign importer, or a parent that has gone,
+                    // leaves the picker merely centred. Say so: otherwise the fallback is silent
+                    // and a bug report cannot tell it from a picker that never tried.
+                    if let Some(outcome) = window.transient_outcome()
+                        && !outcome.is_applied()
+                    {
+                        eprintln!(
+                            "sheath: couldn’t parent the picker to the window that asked: {outcome:?}"
+                        );
+                    }
+                }),
+            None => app,
+        },
         None => app,
     };
     // A picker that cannot start must report that; Rune's own exit for a missing display is 1,
