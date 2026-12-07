@@ -8,10 +8,12 @@
 use std::path::{Path, PathBuf};
 
 mod args;
+mod mime;
 mod report;
 
 use args::bytes_path;
 pub use args::{child_args, encode_bytes, encode_field, file_uri, path_from_bytes};
+pub use mime::mime_globs;
 pub use report::{Report, report};
 
 /// The FileChooser method a request arrived on.
@@ -255,93 +257,6 @@ pub fn filter(label: &str, rows: &[(u32, String)]) -> Filter {
             label.trim().to_owned()
         },
         globs,
-    }
-}
-
-/// The globs a MIME type stands for, for the types a file picker is asked for in practice. A
-/// parameter (`; charset=…`) is ignored, and a subtype wildcard covers the common formats of its
-/// family, as the portal allows.
-pub fn mime_globs(mime: &str) -> &'static [&'static str] {
-    let mime = mime
-        .split(';')
-        .next()
-        .unwrap_or(mime)
-        .trim()
-        .to_ascii_lowercase();
-    match mime.as_str() {
-        "text/plain" => &["*.txt", "*.text"],
-        "text/markdown" => &["*.md", "*.markdown"],
-        "text/html" => &["*.html", "*.htm"],
-        "text/csv" => &["*.csv"],
-        "application/json" => &["*.json"],
-        "application/xml" | "text/xml" => &["*.xml"],
-        "application/yaml" | "text/yaml" => &["*.yaml", "*.yml"],
-        "application/toml" => &["*.toml"],
-        "text/calendar" => &["*.ics"],
-        "text/vcard" => &["*.vcf"],
-        "application/pdf" => &["*.pdf"],
-        "application/rtf" => &["*.rtf"],
-        "application/epub+zip" => &["*.epub"],
-        "application/zip" => &["*.zip"],
-        "application/x-tar" => &["*.tar"],
-        "application/gzip" => &["*.gz", "*.tgz"],
-        "application/x-7z-compressed" => &["*.7z"],
-        "application/vnd.rar" | "application/x-rar-compressed" => &["*.rar"],
-        "application/x-bzip2" => &["*.bz2"],
-        "application/x-xz" => &["*.xz"],
-        "application/msword" => &["*.doc"],
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => &["*.docx"],
-        "application/vnd.ms-excel" => &["*.xls"],
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => &["*.xlsx"],
-        "application/vnd.ms-powerpoint" => &["*.ppt"],
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => &["*.pptx"],
-        "application/vnd.oasis.opendocument.text" => &["*.odt"],
-        "application/vnd.oasis.opendocument.spreadsheet" => &["*.ods"],
-        "application/vnd.oasis.opendocument.presentation" => &["*.odp"],
-        "image/png" => &["*.png"],
-        "image/jpeg" => &["*.jpg", "*.jpeg"],
-        "image/gif" => &["*.gif"],
-        "image/webp" => &["*.webp"],
-        "image/svg+xml" => &["*.svg"],
-        "image/bmp" => &["*.bmp"],
-        "image/tiff" => &["*.tif", "*.tiff"],
-        "image/avif" => &["*.avif"],
-        "image/heic" => &["*.heic"],
-        "audio/mpeg" => &["*.mp3"],
-        "audio/wav" | "audio/x-wav" => &["*.wav"],
-        "audio/flac" => &["*.flac"],
-        "audio/ogg" => &["*.ogg", "*.oga"],
-        "video/mp4" => &["*.mp4"],
-        "video/webm" => &["*.webm"],
-        "video/x-matroska" => &["*.mkv"],
-        "video/quicktime" => &["*.mov"],
-        "font/ttf" => &["*.ttf"],
-        "font/otf" => &["*.otf"],
-        "font/woff" => &["*.woff"],
-        "font/woff2" => &["*.woff2"],
-        "text/*" => &[
-            "*.txt",
-            "*.text",
-            "*.md",
-            "*.markdown",
-            "*.csv",
-            "*.html",
-            "*.htm",
-            "*.json",
-            "*.xml",
-            "*.yaml",
-            "*.yml",
-            "*.toml",
-            "*.ics",
-            "*.vcf",
-        ],
-        "image/*" => &[
-            "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.bmp", "*.tif", "*.tiff",
-            "*.avif", "*.heic",
-        ],
-        "audio/*" => &["*.mp3", "*.wav", "*.flac", "*.ogg", "*.oga"],
-        "video/*" => &["*.mp4", "*.webm", "*.mkv", "*.mov"],
-        _ => &[],
     }
 }
 

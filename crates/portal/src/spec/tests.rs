@@ -201,6 +201,39 @@ fn a_mime_family_wildcard_and_parameters_still_name_globs() {
 }
 
 #[test]
+fn source_archive_and_font_types_get_the_extensions_their_files_have() {
+    let source = filter(
+        "Source",
+        &[
+            (1, "text/x-python".to_owned()),
+            (1, "application/javascript".to_owned()),
+            (1, "text/x-rust".to_owned()),
+        ],
+    );
+    assert_eq!(source.globs, ["*.py", "*.js", "*.mjs", "*.cjs", "*.rs"]);
+
+    let archives = filter(
+        "Archives",
+        &[
+            (1, "application/x-gzip".to_owned()),
+            (1, "application/zstd".to_owned()),
+            (1, "application/x-iso9660-image".to_owned()),
+        ],
+    );
+    assert_eq!(archives.globs, ["*.gz", "*.tgz", "*.zst", "*.iso"]);
+
+    let pictures = filter(
+        "Pictures",
+        &[(1, "font/*".to_owned()), (1, "image/x-icon".to_owned())],
+    );
+    assert_eq!(
+        pictures.globs,
+        ["*.ttf", "*.otf", "*.woff", "*.woff2", "*.ico"],
+        "a family wildcard covers the formats a picker is asked for"
+    );
+}
+
+#[test]
 fn a_current_filter_is_the_index_of_the_filter_it_names() {
     let options = Options {
         filters: vec![
