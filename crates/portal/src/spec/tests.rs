@@ -360,15 +360,19 @@ fn the_json_types_name_their_own_extensions() {
     let linked = filter("Linked data", &[(1, "application/ld+json".to_owned())]);
     assert_eq!(
         linked.globs,
-        ["*.jsonld", "*.json"],
-        "a linked-data request reaches the `.jsonld` files, and keeps the `.json` ones it had"
+        ["*.json", "*.jsonld"],
+        "a linked-data request reaches the `.jsonld` files, and keeps `.json` first for a save"
     );
 }
 
 #[test]
 fn xhtml_names_its_own_extensions_and_keeps_the_html_ones() {
     let xhtml = filter("XHTML", &[(1, "application/xhtml+xml".to_owned())]);
-    assert_eq!(xhtml.globs, ["*.xhtml", "*.xht", "*.html", "*.htm"]);
+    assert_eq!(
+        xhtml.globs,
+        ["*.html", "*.htm", "*.xhtml", "*.xht"],
+        "the HTML names stay first, so a save still adds `.html`"
+    );
 
     let html = filter("HTML", &[(1, "text/html".to_owned())]);
     assert_eq!(html.globs, ["*.html", "*.htm"]);

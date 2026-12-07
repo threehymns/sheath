@@ -21,15 +21,17 @@ pub fn mime_globs(mime: &str) -> &'static [&'static str] {
         "text/plain" => &["*.txt", "*.text"],
         "text/markdown" | "text/x-markdown" => &["*.md", "*.markdown"],
         "text/html" => &["*.html", "*.htm"],
-        // XHTML is HTML that may also be written as `.xhtml` or `.xht`.
-        "application/xhtml+xml" => &["*.xhtml", "*.xht", "*.html", "*.htm"],
+        // XHTML is HTML that may also be written as `.xhtml` or `.xht`. The HTML names stay
+        // first: a Save adds the first glob's extension, and that stays `.html`.
+        "application/xhtml+xml" => &["*.html", "*.htm", "*.xhtml", "*.xht"],
         "text/css" => &["*.css"],
         "text/csv" => &["*.csv"],
         "application/xml" | "text/xml" => &["*.xml"],
         "application/json" => &["*.json"],
         // A linked-data document is JSON, but a `.jsonld` file is not a plain `.json` one: the
-        // type matches both, while a plain `application/json` request stays `.json` only.
-        "application/ld+json" => &["*.jsonld", "*.json"],
+        // type matches both, while a plain `application/json` request stays `.json` only. The
+        // `.json` name stays first so a Save keeps adding `.json`.
+        "application/ld+json" => &["*.json", "*.jsonld"],
         "application/yaml" | "application/x-yaml" | "text/yaml" => &["*.yaml", "*.yml"],
         "application/toml" | "text/x-toml" => &["*.toml"],
         "text/calendar" => &["*.ics"],

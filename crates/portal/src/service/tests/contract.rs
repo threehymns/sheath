@@ -8,6 +8,26 @@ use std::collections::HashMap;
 use std::time::Duration;
 use zbus::zvariant::{Array, OwnedValue, Structure, Value};
 
+/// The `choices` option as a frontend sends it: each row is an id, a label, a combo's values
+/// and the value selected first. No values is the protocol's boolean check button.
+fn choices_value(rows: &[(&str, &str, &[(&str, &str)], &str)]) -> OwnedValue {
+    let rows: Vec<(String, String, Vec<(String, String)>, String)> = rows
+        .iter()
+        .map(|(id, label, values, selected)| {
+            (
+                (*id).to_owned(),
+                (*label).to_owned(),
+                values
+                    .iter()
+                    .map(|(value, text)| ((*value).to_owned(), (*text).to_owned()))
+                    .collect(),
+                (*selected).to_owned(),
+            )
+        })
+        .collect();
+    OwnedValue::try_from(Value::Array(Array::from(rows))).unwrap()
+}
+
 #[test]
 fn the_portal_contract_round_trips_over_a_session_bus() {
     let Some(bus) = TestBus::start() else {
@@ -169,24 +189,15 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         let mut options = HashMap::new();
         options.insert(
             "choices".to_owned(),
-            OwnedValue::try_from(Value::Array(Array::from(vec![
+            choices_value(&[
                 (
-                    "encoding".to_owned(),
-                    "Encoding".to_owned(),
-                    vec![
-                        ("utf8".to_owned(), "Unicode (UTF-8)".to_owned()),
-                        ("latin1".to_owned(), "Western".to_owned()),
-                    ],
-                    "latin1".to_owned(),
+                    "encoding",
+                    "Encoding",
+                    &[("utf8", "Unicode (UTF-8)"), ("latin1", "Western")],
+                    "latin1",
                 ),
-                (
-                    "reencode".to_owned(),
-                    "Reencode".to_owned(),
-                    Vec::<(String, String)>::new(),
-                    "false".to_owned(),
-                ),
-            ])))
-            .unwrap(),
+                ("reencode", "Reencode", &[], "false"),
+            ]),
         );
         let (response, results) = call(&connection, &handle("choices"), "OpenFile", options);
         assert_eq!(response, spec::CHOSE);
@@ -215,13 +226,12 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         let mut options = HashMap::new();
         options.insert(
             "choices".to_owned(),
-            OwnedValue::try_from(Value::Array(Array::from(vec![(
-                "encoding".to_owned(),
-                "Encoding".to_owned(),
-                vec![("utf8".to_owned(), "Unicode (UTF-8)".to_owned())],
-                "utf8".to_owned(),
-            )])))
-            .unwrap(),
+            choices_value(&[(
+                "encoding",
+                "Encoding",
+                &[("utf8", "Unicode (UTF-8)")],
+                "utf8",
+            )]),
         );
         let (response, results) = call(
             &connection,
@@ -254,24 +264,49 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         let mut options = HashMap::new();
         options.insert(
             "choices".to_owned(),
-            OwnedValue::try_from(Value::Array(Array::from(vec![
+            choices_value(&[
                 (
-                    "encoding".to_owned(),
-                    "Encoding".to_owned(),
-                    vec![("utf8".to_owned(), "Unicode (UTF-8)".to_owned())],
-                    "utf8".to_owned(),
+                    "encoding",
+                    "Encoding",
+                    &[("utf8", "Unicode (UTF-8)")],
+                    "utf8",
                 ),
-                (
-                    "reencode".to_owned(),
-                    "Reencode".to_owned(),
-                    Vec::<(String, String)>::new(),
-                    "false".to_owned(),
-                ),
-            ])))
-            .unwrap(),
+                ("reencode", "Reencode", &[], "false"),
+            ]),
         );
         let (response, results) =
             call(&connection, &handle("choices_partial"), "OpenFile", options);
+        assert_eq!(response, spec::FAILED);
+        assert!(results.is_empty());
+    }
+
+    // A report file the picker removed is the same as one it never wrote.
+    {
+        let picker = script(
+            dir.path(),
+            "choices-no-file.sh",
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 --filter-out=*) rm -f \"${arg#--filter-out=}\" ;;\n\
+               esac\n\
+             done\n\
+             printf '/tmp/chosen.txt\\0'\n",
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "choices".to_owned(),
+            choices_value(&[(
+                "encoding",
+                "Encoding",
+                &[("utf8", "Unicode (UTF-8)")],
+                "utf8",
+            )]),
+        );
+        let (response, results) =
+            call(&connection, &handle("choices_no_file"), "OpenFile", options);
         assert_eq!(response, spec::FAILED);
         assert!(results.is_empty());
     }
