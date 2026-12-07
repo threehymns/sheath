@@ -185,18 +185,29 @@ fn a_mime_type_is_widened_to_its_globs_and_an_unknown_one_adds_nothing() {
 
 #[test]
 fn a_mime_family_wildcard_and_parameters_still_name_globs() {
-    let filter = filter(
+    let matched = filter(
         "Pictures",
         &[
             (1, "image/*; charset=binary".to_owned()),
             (1, "application/vnd.oasis.opendocument.text".to_owned()),
         ],
     );
-    assert!(filter.globs.contains(&"*.png".to_owned()));
-    assert!(filter.globs.contains(&"*.jpeg".to_owned()));
+    assert!(matched.globs.contains(&"*.png".to_owned()));
+    assert!(matched.globs.contains(&"*.jpeg".to_owned()));
     assert!(
-        filter.globs.contains(&"*.odt".to_owned()),
+        matched.globs.contains(&"*.odt".to_owned()),
         "an Office type gets a filter"
+    );
+
+    let pictures = filter("Pictures", &[(1, "image/*".to_owned())]);
+    assert!(
+        pictures.globs.contains(&"*.ico".to_owned()),
+        "a family wildcard covers the concrete types the table knows"
+    );
+    let text = filter("Text", &[(1, "text/*".to_owned())]);
+    assert!(
+        text.globs.contains(&"*.css".to_owned()),
+        "and its own subtype family"
     );
 }
 
@@ -334,8 +345,10 @@ fn a_text_family_filter_keeps_its_names_and_covers_calendar_and_vcard() {
             "*.toml",
             "*.ics",
             "*.vcf",
+            "*.css",
+            "*.rtf",
         ],
-        "every text name the app already knew stays, with calendar and vcard added"
+        "every text name the app already knew stays, with calendar, vcard and style added"
     );
 }
 

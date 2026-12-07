@@ -2,8 +2,41 @@
 
 use super::support::{documents, encoding, markdown, reencode, request};
 use crate::app::pick::{Mode, Pick, Request};
+use crate::keybinds::Action;
 use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods};
+
+#[test]
+fn a_sheet_keeps_the_chords_from_the_rows_behind_it() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        multiple: true,
+        filters: vec![documents()],
+        ..request(Mode::Open, true)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "f:notes.md");
+    assert_eq!(rt.state.selection_len(), 1);
+    rt.state.toggle_pick_menu();
+    rt.frame(0.1);
+    assert!(rt.state.pick.as_ref().is_some_and(|pick| pick.menu));
+
+    let select_all = event_for(&rt.state, Action::SelectAll, Key::Command('a'));
+    rt.key(select_all);
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.selection_len(),
+        1,
+        "the sheet kept the chord from the rows behind it"
+    );
+    assert!(
+        rt.state.pick.as_ref().is_some_and(|pick| pick.menu),
+        "and stays open"
+    );
+}
 
 #[test]
 fn every_mode_draws_the_name_or_path_field() {

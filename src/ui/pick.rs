@@ -82,7 +82,8 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     // The answer itself, so the label and the disabled state cannot promise a choice it would
     // not print: a folder or a filtered-out row is focused but is not an answer.
     let chosen = s.pick_answer().len();
-    let accept = s.pick_accept_label(chosen);
+    let replacing = s.pick_replacing();
+    let accept = s.pick_accept_label(chosen, replacing.is_some());
     let right = row()
         .gap(8.0)
         .center_y()
@@ -110,7 +111,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
         choice_menu_layer(s, k, layers);
     }
     let mut bar = col().key("pick-bar").w_full();
-    if let Some(path) = s.pick_replacing() {
+    if let Some(path) = replacing {
         bar = bar.child(confirm_line(k, path));
     }
     if !pick.choices.is_empty() {

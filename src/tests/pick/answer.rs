@@ -513,9 +513,14 @@ fn the_accept_button_counts_what_a_multi_choice_returns() {
     );
     assert_eq!(app.pick_answer().len(), 2);
     assert_eq!(
-        app.pick_accept_label(2),
+        app.pick_accept_label(2, false),
         "Select 2 Folders",
         "the button names the answer it hands over"
+    );
+    assert_eq!(
+        app.pick_accept_label(2, true),
+        "Replace",
+        "a question the user is answering is the button's whole word"
     );
 
     app.pick = Some(Pick::new(&Request {
@@ -524,11 +529,11 @@ fn the_accept_button_counts_what_a_multi_choice_returns() {
     }));
     app.select_all();
     assert_eq!(app.pick_answer().len(), 3);
-    assert_eq!(app.pick_accept_label(3), "Open 3 Items");
+    assert_eq!(app.pick_accept_label(3, false), "Open 3 Items");
 
     // The app that opened the dialog knows its own verb, and it wins over the count.
     app.pick.as_mut().unwrap().accept_label = Some("Import".to_owned());
-    assert_eq!(app.pick_accept_label(3), "Import");
+    assert_eq!(app.pick_accept_label(3, false), "Import");
 }
 
 #[cfg(unix)]

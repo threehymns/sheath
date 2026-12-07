@@ -133,10 +133,12 @@ pub fn mime_globs(mime: &str) -> &'static [&'static str] {
             "*.toml",
             "*.ics",
             "*.vcf",
+            "*.css",
+            "*.rtf",
         ],
         "image/*" => &[
             "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.bmp", "*.tif", "*.tiff",
-            "*.avif", "*.heic",
+            "*.avif", "*.heic", "*.ico", "*.xcf", "*.psd",
         ],
         "audio/*" => &[
             "*.mp3", "*.wav", "*.flac", "*.ogg", "*.oga", "*.m4a", "*.aac", "*.opus",

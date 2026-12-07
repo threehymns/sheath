@@ -39,14 +39,16 @@ impl App {
         if self.pick_menu_key(event, tx) {
             return true;
         }
-        if self.pick_view_key(event, tx) {
+        // A sheet keeps every key while it is open: a chord with a modifier is not the sheet's,
+        // but it is not the rows' either until the sheet closes.
+        if self
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.menu || pick.choice_menu.is_some())
+        {
             return true;
         }
-        let search_typing = self.search.focused;
-        // A letter typed with the rows in front selects the name it starts: a row click must
-        // not cost the dialog its type-to-select, and the field then mirrors the row the
-        // letters chose.
-        if !search_typing && self.typeahead_key(event, tx) {
+        if self.pick_view_key(event, tx) {
             return true;
         }
         let pick = self.pick.as_mut().expect("a picker");
@@ -64,7 +66,7 @@ impl App {
             Key::Enter if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt => {
                 // Return in the search field is the field's: looking for a name and pressing
                 // Return must not answer the dialog with whatever was selected first.
-                if search_typing {
+                if self.search.focused {
                     return false;
                 }
                 // A held Return is one press: the replacement question it opens must not be

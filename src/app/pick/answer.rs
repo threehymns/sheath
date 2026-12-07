@@ -70,11 +70,11 @@ impl App {
 
     /// The accept button's text: the question a Save is asking, the frontend's own verb, or the
     /// mode's, naming the count the footer already measured.
-    pub fn pick_accept_label(&self, chosen: usize) -> String {
+    pub fn pick_accept_label(&self, chosen: usize, replacing: bool) -> String {
         let Some(pick) = &self.pick else {
             return String::new();
         };
-        if self.pick_replacing().is_some() {
+        if replacing {
             return "Replace".to_owned();
         }
         if let Some(label) = &pick.accept_label {

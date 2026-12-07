@@ -6,8 +6,10 @@ use rune::{Key, KeyEvent, Tx};
 pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     // A picker has no commands beyond choosing: Escape, Return, the list keys and the view
     // shortcuts are all it answers, so no rename or trash chord can reach the rows it shows.
+    // Typeahead stays here, after the picker's own keys: the rows' viewport also calls
+    // `pick_key` first, and a letter it declines must be matched once, not buffered twice.
     if s.pick.is_some() {
-        return s.pick_key(event, tx);
+        return s.pick_key(event, tx) || s.typeahead_key(event, tx);
     }
     if s.palette.is_some() {
         return s.palette_key(event, tx);
