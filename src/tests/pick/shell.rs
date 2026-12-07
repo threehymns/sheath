@@ -39,6 +39,66 @@ fn a_sheet_keeps_the_chords_from_the_rows_behind_it() {
 }
 
 #[test]
+fn a_picker_creates_a_folder_from_the_footer_and_selects_it() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "pick-new-folder");
+    rt.state.settle_scan();
+    rt.frame(0.1);
+    assert!(dir.path().join("New Folder").is_dir());
+    assert_eq!(
+        rt.state.listing.focused(),
+        Some("f:New Folder"),
+        "the folder it made is the row it chose"
+    );
+    assert_eq!(
+        rt.state.pick_answer(),
+        [dir.path().join("New Folder")],
+        "so a folder dialog can answer with it"
+    );
+    assert_eq!(rt.state.pick_name().text, "New Folder");
+}
+
+#[test]
+fn a_save_enters_the_folder_the_footer_creates() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "pick-new-folder");
+    rt.state.settle_scan();
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.cwd,
+        dir.path().join("New Folder"),
+        "the name about to be saved belongs inside the folder just made"
+    );
+    assert!(rt.state.pick.is_some(), "the dialog stays open");
+    assert!(rt.state.pick_name().text.is_empty());
+}
+
+#[test]
+fn the_new_folder_chord_reaches_a_picker() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let new_folder = event_for(&rt.state, Action::NewFolder, Key::Text("n".into()));
+    rt.key(new_folder);
+    rt.state.settle_scan();
+    rt.frame(0.1);
+    assert!(dir.path().join("New Folder").is_dir());
+}
+
+#[test]
 fn every_mode_draws_the_name_or_path_field() {
     for mode in [Mode::Open, Mode::Save, Mode::Folder] {
         let dir = fixture();

@@ -8,4 +8,5 @@ mod field;
 mod portal;
 mod shell;
 mod state;
+mod suggest;
 mod support;

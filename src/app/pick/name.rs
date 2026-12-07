@@ -287,7 +287,7 @@ impl App {
 /// The path a typed field names: `~` expanded, a relative name joined to the folder on screen,
 /// and `.`/`..` resolved before it is looked up or answered. A dialog that walked into `..` would
 /// show its own steps in the path bar, and a caller would receive a path that walks them.
-fn typed_path(cwd: &Path, text: &str) -> PathBuf {
+pub(super) fn typed_path(cwd: &Path, text: &str) -> PathBuf {
     let path = expand(text);
     let path = if path.is_absolute() {
         path

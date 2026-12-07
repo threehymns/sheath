@@ -116,6 +116,7 @@ impl App {
         let mut redraw = self.land_scan();
         redraw |= self.land_pick(tx);
         redraw |= self.sync_pick_name();
+        redraw |= self.sync_pick_suggestions();
         redraw |= self.land_find();
         redraw |= self.land_preview();
         redraw |= self.land_read();

@@ -1,4 +1,5 @@
 use crate::app::App;
+use crate::app::pick::Mode;
 use crate::vfs as fs;
 use rune::Tx;
 use std::io;
@@ -89,8 +90,8 @@ impl App {
     }
 
     pub fn new_file(&mut self, _tx: &mut Tx) {
-        // A picker changes nothing on disk: its menus leave this out, and the guard keeps a
-        // stale menu or a bound chord from reaching it.
+        // A picker writes no files: making a folder is the one change its dialog allows, and
+        // this guard keeps a stale menu or a bound chord from reaching the rest.
         if self.pick.is_some() {
             return;
         }
@@ -140,11 +141,6 @@ impl App {
         self.error = None;
     }
     pub fn new_folder(&mut self, _tx: &mut Tx) {
-        // A picker changes nothing on disk: its menus leave this out, and the guard keeps a
-        // stale menu or a bound chord from reaching it.
-        if self.pick.is_some() {
-            return;
-        }
         if self.archive_read_only() {
             return;
         }
@@ -157,9 +153,20 @@ impl App {
         let path = self.cwd.join(&name);
         match fs::create_dir(&path) {
             Ok(()) => {
-                self.pending_select = Some((vec![format!("f:{name}")], true));
-                self.reload();
                 self.error = None;
+                // A picker makes the folder its next place or its answer. A Save steps into it,
+                // so the file is saved inside the folder that was just made; Open and Folder
+                // select it, so the field names it and Folder can answer with it.
+                if self
+                    .pick
+                    .as_ref()
+                    .is_some_and(|pick| pick.mode == Mode::Save)
+                {
+                    self.navigate(path);
+                } else {
+                    self.pending_select = Some((vec![format!("f:{name}")], true));
+                    self.reload();
+                }
             }
             Err(err) => self.error = Some(format!("Couldn’t create “{name}”: {err}")),
         }

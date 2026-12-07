@@ -1,8 +1,8 @@
 //! The `--pick` mode: the browser as a file picker, for scripts and the portal backend.
 //!
-//! A picker is the ordinary browser with three differences: it writes no state files, it changes
-//! nothing on disk, and closing it prints the choice and ends the process. That is what the
-//! `FileChooser` backend in `crates/portal` runs for every request.
+//! A picker is the ordinary browser with three differences: it writes no state files, it can
+//! create a folder but changes nothing else on disk, and closing it prints the choice and ends
+//! the process. That is what the `FileChooser` backend in `crates/portal` runs for every request.
 //!
 //! ```text
 //! sheath --pick [--pick=MODE] [--multiple] [--non-modal] [--print0] [--name NAME]
@@ -23,7 +23,9 @@
 //! is looked for in the folder on screen and a path may point anywhere. `open` enters a folder
 //! the field names and answers a file; `save` answers the name's path; `folder` answers the
 //! folder the field names, or the one on screen. A set of rows is listed in the field, its names
-//! separated by commas.
+//! separated by commas. Typing in the field completes the name or path from the folder it names:
+//! Tab takes the highlighted name and a folder's completion keeps the panel open for what is
+//! inside it, while New Folder makes the folder the dialog's next place or its answer.
 
 use rune::TextEdit;
 use std::path::PathBuf;
@@ -34,6 +36,7 @@ mod args;
 mod cli;
 mod keys;
 mod name;
+mod suggest;
 
 pub use args::{command_line, rune_args, unknown_flag};
 #[cfg(test)]
@@ -179,6 +182,19 @@ pub struct Request {
     pub choices: Vec<Choice>,
 }
 
+/// One name the footer's field completes to as its user types. The text keeps whatever path
+/// prefix was typed (a `~`, an absolute folder), and a folder's text ends with a separator so
+/// the next completion looks inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    /// What the field holds once this name is taken.
+    pub text: String,
+    /// The name itself, the one part the panel shows.
+    pub name: String,
+    /// Whether the name is a folder.
+    pub dir: bool,
+}
+
 /// What the picker's closing decision is, taken in a handler and carried out in `poll` where a
 /// `Tx` is at hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +244,21 @@ pub struct Pick {
     pub choice_menu: Option<usize>,
     /// The menu's highlighted row: an index into the open combo's values.
     pub choice_at: usize,
+    /// The names the field completes to while its user types; empty when nothing fits.
+    pub suggestions: Vec<Suggestion>,
+    /// The suggestion the keyboard is on.
+    pub suggestion_at: usize,
+    /// The text the list was built for, so a frame that types nothing costs no read.
+    pub(super) suggested_for: String,
+    /// The folder the list was built in: a path typed in one folder means another in the next.
+    pub(super) suggested_in: PathBuf,
+    /// Whether hidden names were shown when the list was built: showing them changes it.
+    pub(super) suggested_hidden: bool,
+    /// Whether typing has asked for completion. A row's name or a finished file turns it off.
+    pub(super) suggesting: bool,
+    /// Whether Up or Down moved through the list, so Return takes the row rather than answering
+    /// the dialog.
+    pub(super) suggestion_moved: bool,
     // Whether the window title has been set to the mode's; `AppSpec` only carries a fixed one.
     titled: bool,
 }
@@ -307,6 +338,13 @@ impl Pick {
             choices: request.choices.iter().map(PickChoice::new).collect(),
             choice_menu: None,
             choice_at: 0,
+            suggestions: Vec::new(),
+            suggestion_at: 0,
+            suggested_for: String::new(),
+            suggested_in: PathBuf::new(),
+            suggested_hidden: false,
+            suggesting: false,
+            suggestion_moved: false,
             titled: false,
         }
     }
@@ -323,6 +361,7 @@ impl Pick {
     /// Puts `name` in the footer's field as the rows' own text: the keyboard stays where it was
     /// and the whole name is selected, as the desktop pickers select it.
     pub(super) fn show_name(&mut self, name: String) {
+        self.stop_suggesting();
         self.mirror = name;
         let focused = self.name.focused;
         self.name = TextEdit::new(self.mirror.clone());
@@ -333,6 +372,44 @@ impl Pick {
     /// The filter the dropdown shows, when the request named any.
     pub fn filter(&self) -> Option<&Filter> {
         self.filters.get(self.filter)
+    }
+
+    /// Whether the completion panel is up now: the user is typing, names fit, and no sheet or
+    /// row choice has taken the window over.
+    pub fn suggestions_open(&self) -> bool {
+        self.suggesting
+            && self.name.focused
+            && !self.name.text.is_empty()
+            && !self.suggestions.is_empty()
+            && !self.menu
+            && self.choice_menu.is_none()
+    }
+
+    /// Stops completion without changing the text: the field went back to mirroring the rows,
+    /// or the name it took is now the answer itself.
+    pub(super) fn stop_suggesting(&mut self) {
+        self.suggesting = false;
+        self.suggestions.clear();
+        self.suggested_for.clear();
+        self.suggestion_at = 0;
+        self.suggestion_moved = false;
+    }
+
+    /// Puts a completed name in the field, the caret after it. A file's name is the name; a
+    /// folder's keeps the panel open for the names inside it, as a shell's completion does.
+    pub(super) fn complete_to(&mut self, suggestion: &Suggestion) {
+        let focused = self.name.focused;
+        self.name = TextEdit::new(suggestion.text.clone());
+        self.name.focused = focused;
+        let end = self.name.text.len();
+        self.name.set_selection(end, end);
+        self.typed = true;
+        self.name_bytes = None;
+        self.confirm = None;
+        self.suggesting = suggestion.dir;
+        self.suggestion_at = 0;
+        self.suggestion_moved = false;
+        self.suggested_for.clear();
     }
 
     /// Whether the title still has to be set: the one the request named, else the mode's.

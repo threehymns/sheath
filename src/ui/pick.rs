@@ -4,7 +4,8 @@
 use crate::app::App;
 use crate::app::pick::Mode;
 use rune::{Cursor, El, HasPopup, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextInput, scrim};
+use rune_kit::headless::Popover;
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, Switch, TextInput, scrim};
 
 use super::divider;
 
@@ -39,46 +40,85 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
         Mode::Folder => "Folder name or path",
     };
     left = left.child(
-        el().key("pick-name-slot").grow(1.0).child(
-            TextInput::new(&pick.name)
-                .placeholder(placeholder)
-                .on_edit(|s: &mut App| s.pick_name())
-                .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
-                // The focused field sees Escape before the app does, and a picker has no layer
-                // under it to close: cancelling is the only answer Escape can give here.
-                .on_key(|s: &mut App, event: &rune::KeyEvent, tx: &mut rune::Tx| {
-                    let plain = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt;
-                    if event.key == rune::Key::Escape && plain {
-                        // Escape backs out of the replace question first; only the next one
-                        // closes the dialog.
-                        if !s.dismiss_pick_confirmation() {
-                            s.ask_cancel();
-                        }
-                        return true;
-                    }
-                    // A held Return is one press. The editor submits on every repeat, and the
-                    // second submit would answer the replace question the first one opened.
-                    if event.key == rune::Key::Enter && tx.key_repeat() {
-                        return true;
-                    }
-                    // The field holds the keys, but Up and Down still walk the rows the picker
-                    // is choosing from, as the desktop pickers do; a single-line field has no
-                    // use for them.
-                    if matches!(
-                        event.key,
-                        rune::Key::Up | rune::Key::Down | rune::Key::PageUp | rune::Key::PageDown
-                    ) && plain
-                    {
-                        return crate::app::list_key(s, event, tx);
-                    }
-                    false
-                })
-                .build(k)
-                .key("pick-name")
-                .label(placeholder)
-                .w_full(),
-        ),
+        Button::new("New Folder")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .on_press_tx(|s: &mut App, tx: &mut rune::Tx| s.new_folder(tx))
+            .build(k)
+            .key("pick-new-folder")
+            .label("New Folder"),
     );
+    // The field completes the name being typed. The panel floats over the rows above the footer,
+    // anchored to the field, and takes no scrim: the field keeps the keyboard while it shows.
+    let field = TextInput::new(&pick.name)
+        .placeholder(placeholder)
+        .on_edit(|s: &mut App| s.pick_name())
+        .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
+        // The focused field sees Escape before the app does, and a picker has no layer under it
+        // to close: the completion panel, the replace question and then the dialog take it.
+        .on_key(|s: &mut App, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+            let plain = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt;
+            // A held Return is one press. The editor submits on every repeat, and the second
+            // submit would answer the replace question the first one opened.
+            if event.key == rune::Key::Enter && tx.key_repeat() {
+                return true;
+            }
+            if event.key == rune::Key::Escape && plain {
+                if s.close_pick_suggestions() {
+                    return true;
+                }
+                if !s.dismiss_pick_confirmation() {
+                    s.ask_cancel();
+                }
+                return true;
+            }
+            // The panel takes the arrows and Tab while it is up, before they reach the rows.
+            if plain && s.pick_suggestion_key(event, tx) {
+                return true;
+            }
+            // The field holds the keys, but Up and Down still walk the rows the picker is
+            // choosing from, as the desktop pickers do; a single-line field has no use for them.
+            if matches!(
+                event.key,
+                rune::Key::Up | rune::Key::Down | rune::Key::PageUp | rune::Key::PageDown
+            ) && plain
+            {
+                return crate::app::list_key(s, event, tx);
+            }
+            // Typing asks for the names that fit; the panel appears while any do.
+            if plain
+                && !matches!(
+                    event.key,
+                    rune::Key::Escape
+                        | rune::Key::Enter
+                        | rune::Key::Tab
+                        | rune::Key::Up
+                        | rune::Key::Down
+                        | rune::Key::PageUp
+                        | rune::Key::PageDown
+                )
+            {
+                s.begin_pick_suggestions();
+            }
+            false
+        })
+        .build(k)
+        .key("pick-name")
+        .label(placeholder)
+        .w_full();
+    let anchor = Popover::new("pick-suggest")
+        .trigger(el().key("pick-name-slot").grow(1.0).child(field))
+        .content_with(|| suggestion_panel(s, k))
+        .open(pick.suggestions_open())
+        .placement(Placement::TopStart)
+        .gap(6.0)
+        .has_popup(Some(HasPopup::Listbox))
+        .role("listbox")
+        .modal(false)
+        .focus_return(false)
+        .label("Name suggestions")
+        .build(layers);
+    left = left.child(anchor.grow(1.0));
     // The answer itself, so the label and the disabled state cannot promise a choice it would
     // not print: a folder or a filtered-out row is focused but is not an answer.
     let answer = s.pick_answer();
@@ -128,6 +168,82 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             .child(left)
             .child(right),
     )
+}
+
+/// The names the field completes to, over the rows above the footer: one line each, folder
+/// names ending in a separator, the keyboard's row filled. A press takes the name and gives the
+/// field the keyboard back.
+fn suggestion_panel(s: &App, k: &Kit) -> El {
+    let Some(pick) = &s.pick else {
+        return col();
+    };
+    let mut list = col()
+        .key("pick-suggest-list")
+        .w_full()
+        .gap(1.0)
+        .px(6.0)
+        .py(6.0);
+    for (at, suggestion) in pick.suggestions.iter().enumerate() {
+        let mut name = suggestion.name.clone();
+        if suggestion.dir {
+            name.push(std::path::MAIN_SEPARATOR);
+        }
+        let mut line = row()
+            .key(format!("pick-suggest-{at}"))
+            .role("option")
+            .label(name.clone())
+            .w_full()
+            .h(32.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(move |s: &mut App, tx: &mut rune::Tx| {
+                s.choose_pick_suggestion(at);
+                // The press may have moved focus to the row; the next letter is the name's.
+                tx.focus("pick-name", true);
+            })
+            .child(
+                text(name)
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .truncate(),
+            );
+        if at == pick.suggestion_at {
+            line = line.fill(k.c.hover).border(1.0, k.c.text_muted);
+        }
+        list = list.child(line);
+    }
+    let list = scroll::area(
+        s,
+        "pick-suggest-scroll",
+        col().w_full().max_h(232.0).scroll_edge_fade(8.0),
+        list,
+    );
+    col()
+        .key("pick-suggest-panel")
+        .w(440.0)
+        .radius(10.0)
+        .fill(if k.dark { k.c.bg_base } else { k.c.layer_02 })
+        .border(1.0, k.c.border_muted)
+        .clip_rounded(10.0)
+        .child(list)
+        .child(
+            el().key("pick-suggest-rule")
+                .h(1.0)
+                .w_full()
+                .fill(k.c.border_muted),
+        )
+        .child(
+            row().px(10.0).py(6.0).child(
+                text("Tab completes it. Up and Down choose another.")
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted)
+                    .truncate(),
+            ),
+        )
 }
 
 /// The controls a request's choices ask for: a switch for the protocol's boolean case, and a

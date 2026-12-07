@@ -1,5 +1,6 @@
 //! The picker's keys and the controls that end it: Escape cancels, Return accepts, the list
-//! keys still walk the rows, and each sheet takes the first keys while it is open.
+//! keys still walk the rows, the completion panel takes the arrows and Tab, and each sheet takes
+//! the first keys while it is open.
 
 use super::{Ask, CANCELLED, STATUS};
 use crate::app::App;
@@ -8,10 +9,10 @@ use rune::{Key, KeyEvent, TextEdit, Tx};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-/// The browser commands a dialog still answers: choosing rows, showing a hidden entry and moving
-/// through folders change what the picker shows, never anything on disk. Every other command
-/// stays with the browser, because a picker makes no files and writes no state.
-const VIEW_ACTIONS: [Action; 10] = [
+/// The browser commands a dialog still answers: choosing rows, showing a hidden entry, moving
+/// through folders and making a folder to move into. Every other command stays with the browser,
+/// because a picker writes nothing on disk beyond that one folder.
+const VIEW_ACTIONS: [Action; 11] = [
     Action::SelectAll,
     Action::DeselectAll,
     Action::InvertSelection,
@@ -20,6 +21,7 @@ const VIEW_ACTIONS: [Action; 10] = [
     Action::Forward,
     Action::EnclosingFolder,
     Action::Refresh,
+    Action::NewFolder,
     Action::ToggleLayout,
     Action::ToggleInspector,
 ];
@@ -106,6 +108,63 @@ impl App {
             return false;
         };
         self.perform(action, tx);
+        true
+    }
+
+    /// The completion panel's keys: Up and Down choose a name, Tab completes the highlighted one,
+    /// and Return does the same once the keyboard has moved to a name rather than starting on
+    /// the first. A plain Return is still the dialog's, so a finished path answers at once.
+    pub fn pick_suggestion_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        let (at, complete) = {
+            let Some(pick) = &mut self.pick else {
+                return false;
+            };
+            if !pick.suggestions_open() {
+                return false;
+            }
+            if event.mods.cmd || event.mods.ctrl || event.mods.alt {
+                return false;
+            }
+            let last = pick.suggestions.len().saturating_sub(1);
+            let mut complete = false;
+            let mut moved = false;
+            match event.key {
+                Key::Up => {
+                    pick.suggestion_at = pick.suggestion_at.saturating_sub(1);
+                    moved = true;
+                }
+                Key::Down => {
+                    pick.suggestion_at = (pick.suggestion_at + 1).min(last);
+                    moved = true;
+                }
+                Key::PageUp => {
+                    pick.suggestion_at = pick.suggestion_at.saturating_sub(5);
+                    moved = true;
+                }
+                Key::PageDown => {
+                    pick.suggestion_at = (pick.suggestion_at + 5).min(last);
+                    moved = true;
+                }
+                // A backwards Tab completes the name before the one on screen, so the keyboard
+                // can walk the list without leaving the field.
+                Key::Tab if event.mods.shift => {
+                    pick.suggestion_at = pick.suggestion_at.saturating_sub(1);
+                    complete = true;
+                }
+                Key::Tab => complete = true,
+                Key::Enter => complete = pick.suggestion_moved,
+                _ => return false,
+            }
+            if moved {
+                pick.suggestion_moved = true;
+            }
+            (pick.suggestion_at, complete)
+        };
+        if complete {
+            return self.complete_pick_suggestion(None);
+        }
+        // The panel scrolls, so a highlight past its edge is brought into view.
+        tx.scroll_into_view_in("pick-suggest-scroll", format!("pick-suggest-{at}"));
         true
     }
 

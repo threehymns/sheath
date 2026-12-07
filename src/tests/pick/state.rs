@@ -1,5 +1,6 @@
-//! A picker changes nothing: the folder it shows, the settings its toolbar toggles, the places
-//! its sidebar offers and the buttons it puts in an empty folder all stop at the dialog.
+//! A picker changes almost nothing: its one write is the folder New Folder makes, and the
+//! settings its toolbar toggles, the places its sidebar offers and the files it does not create
+//! all stop at the dialog.
 
 use super::support::request;
 use crate::app::pick::{Mode, Pick};
@@ -7,7 +8,7 @@ use crate::tests::helpers::*;
 use rune::Tx;
 
 #[test]
-fn a_picker_makes_no_folder_and_no_file() {
+fn a_picker_makes_a_folder_but_no_file() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&request(Mode::Open, false)));
@@ -17,8 +18,8 @@ fn a_picker_makes_no_folder_and_no_file() {
     app.new_file(&mut tx);
     app.settle_scan();
     assert!(
-        !dir.path().join("New Folder").exists(),
-        "a dialog creates no folder"
+        dir.path().join("New Folder").is_dir(),
+        "New Folder is the one write a dialog allows"
     );
     assert!(
         !dir.path().join("New File.txt").exists(),
@@ -51,7 +52,7 @@ fn a_picker_offers_no_new_folder_in_an_empty_folder() {
 
     assert!(
         rt.find("empty-new-folder").is_none(),
-        "a dialog cannot make a folder here, so it offers no button that would"
+        "the footer carries New Folder, so the browser's empty-folder button stays out"
     );
 }
 
