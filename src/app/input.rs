@@ -136,16 +136,27 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if let Key::Text(text) = &event.key
-        && !text.is_empty()
-        && !mods.cmd
-        && !mods.ctrl
-        && !mods.alt
-        && s.typeahead_select(text, tx)
-    {
+    if s.typeahead_key(event, tx) {
         return true;
     }
     list_key(s, event, tx)
+}
+
+impl App {
+    /// A plain letter with the rows in front selects the name it starts, as file lists do.
+    pub fn typeahead_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        let mods = event.mods;
+        if let Key::Text(text) = &event.key
+            && !text.is_empty()
+            && !mods.cmd
+            && !mods.ctrl
+            && !mods.alt
+            && self.typeahead_select(text, tx)
+        {
+            return true;
+        }
+        false
+    }
 }
 
 /// The file viewport's keys. Rune sends a focused element's keys here before the app's own

@@ -40,17 +40,21 @@ pub use args::{command_line, rune_args, unknown_flag};
 pub(crate) use args::{split, unknown};
 pub use cli::{glob_matches, parse, save_name};
 
-/// The picker request the command line asks for, when it asks for one. Its start is a folder
-/// that exists now: a frontend can remember one that has since gone, and the dialog opens the
-/// nearest surviving folder rather than a window stuck on a place that is no longer there.
+/// The picker request the command line asks for, when it asks for one.
 pub fn request() -> Option<Request> {
-    let mut request = parse(command_line()).ok().flatten()?;
+    Some(settle_start(parse(command_line()).ok().flatten()?))
+}
+
+/// A request's start must be a folder that exists now: a frontend can remember one that has
+/// since gone, and the dialog opens the nearest surviving folder rather than a window stuck on
+/// a place that is no longer there.
+pub(crate) fn settle_start(mut request: Request) -> Request {
     let start = request
         .start
         .as_deref()
         .and_then(crate::app::paths::nearest_folder);
     request.start = start.or(request.start);
-    Some(request)
+    request
 }
 
 /// What the last picker in this process decided. Negative until one does, so `main` can tell a

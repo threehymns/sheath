@@ -4,7 +4,7 @@ use super::support::{markdown, request};
 use crate::app::pick::{Mode, Pick, Request};
 use crate::keybinds::Action;
 use crate::tests::helpers::*;
-use rune::{Key, KeyEvent, Mods};
+use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode};
 
 #[test]
 fn the_field_fills_with_the_name_of_the_row_chosen() {
@@ -416,6 +416,78 @@ fn down_still_walks_the_rows_from_the_focused_field() {
 }
 
 #[test]
+fn ctrl_a_in_the_name_field_selects_its_text() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        mode: Mode::Save,
+        name: "report.txt".to_owned(),
+        ..request(Mode::Save, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.pick_name().set_selection(0, 0);
+    let select_all = event_for(&rt.state, Action::SelectAll, Key::Command('a'));
+    rt.key(select_all);
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_name().selected(),
+        "report.txt",
+        "the name field's own text is what Ctrl+A selects"
+    );
+    assert_eq!(
+        rt.state.selection_len(),
+        0,
+        "the field, not the rows, took the key"
+    );
+}
+
+#[test]
+fn a_held_return_does_not_answer_the_replace_question() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.pick_name().text = "notes.md".to_owned();
+    rt.invalidate();
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_some()),
+        "the first Return asks about the file that is there"
+    );
+
+    // The held key's next repeat reaches the editor's submit; it must not be the answer.
+    rt.physical_input(PhysicalInput::Key {
+        key: PhysicalKeyCode::Enter,
+        mods: Mods::default(),
+        pressed: true,
+        repeat: true,
+        text: None,
+        consumed_mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(rt.state.pick.is_some(), "the dialog is still up");
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_some()),
+        "the repeat did not replace the file"
+    );
+}
+
+#[test]
 fn typing_after_a_row_click_selects_the_name_it_starts() {
     let dir = fixture();
     let mut app = app(&dir);
@@ -454,8 +526,9 @@ fn a_picker_keeps_the_view_shortcuts_of_the_browser() {
     rt.frame(0.0);
     assert!(!rt.state.listing.is_shown("f:.secret"));
 
-    // Ctrl+A is the list's, as it is in the browser: the files can be chosen from the keyboard
-    // without a pointer, and the footer counts them.
+    // With the rows in front, Ctrl+A is the list's, as it is in the browser: the files can be
+    // chosen from the keyboard without a pointer, and the footer counts them.
+    click(&mut rt, "f:file2.txt");
     let select_all = event_for(&rt.state, Action::SelectAll, Key::Command('a'));
     rt.key(select_all);
     rt.frame(0.1);
@@ -483,8 +556,7 @@ fn a_dialog_answers_no_command_that_changes_a_file() {
     app.pick = Some(Pick::new(&request(Mode::Open, false)));
     let mut rt = runtime(app);
     rt.frame(0.0);
-    rt.state.select_id("f:notes.md");
-    rt.frame(0.0);
+    click(&mut rt, "f:notes.md");
 
     // Ctrl+Backspace moves a file to the trash in the browser; in a dialog it must answer
     // nothing, because the program that asked chose nothing yet.
@@ -574,6 +646,33 @@ fn escape_closes_the_replace_question_before_the_dialog() {
             .as_ref()
             .is_some_and(|pick| pick.confirm.is_none()),
         "the question is gone"
+    );
+
+    // With the pointer on the footer's button, the dialog's own key handler answers instead.
+    click(&mut rt, "pick-accept");
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_some()),
+        "the button asks again"
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert!(
+        rt.state.pick.is_some(),
+        "Escape still backs out of the question"
+    );
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_none())
     );
 }
 

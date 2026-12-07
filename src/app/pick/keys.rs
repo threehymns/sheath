@@ -43,17 +43,10 @@ impl App {
             return true;
         }
         let search_typing = self.search.focused;
-        // A letter typed with the rows in front selects the name it starts, as the browser
-        // does: a row click must not cost the dialog its type-to-select, and the field then
-        // mirrors the row the letters chose.
-        if !search_typing
-            && let Key::Text(text) = &event.key
-            && !text.is_empty()
-            && !event.mods.cmd
-            && !event.mods.ctrl
-            && !event.mods.alt
-            && self.typeahead_select(text, tx)
-        {
+        // A letter typed with the rows in front selects the name it starts: a row click must
+        // not cost the dialog its type-to-select, and the field then mirrors the row the
+        // letters chose.
+        if !search_typing && self.typeahead_key(event, tx) {
             return true;
         }
         let pick = self.pick.as_mut().expect("a picker");
@@ -92,27 +85,20 @@ impl App {
     }
 
     /// The browser's view shortcuts, which a dialog keeps: a set of rows is chosen from the
-    /// keyboard, and a dotfile is shown and hidden, without either touching disk. The footer's
-    /// own field takes Ctrl+A from the editor before it can select its text, so it asks this
-    /// first; a field also owns the letters typed into it, so a chord bound to a bare key stays
-    /// text there. True when the key was one of the shortcuts.
+    /// keyboard, and a dotfile is shown and hidden, without either touching disk. The name
+    /// field does not ask this: Ctrl+A there belongs to its editor, as it does in every text
+    /// field. True when the key was one of the shortcuts.
     pub fn pick_view_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.pick.is_none() {
             return false;
         }
         let searching = self.search.focused;
-        let naming = self.pick.as_ref().is_some_and(|pick| pick.name.focused);
-        let bare_text = !event.mods.cmd
-            && !event.mods.ctrl
-            && !event.mods.alt
-            && matches!(event.key, Key::Text(_));
         let Some(action) = VIEW_ACTIONS.iter().copied().find(|action| {
             !(searching
                 && matches!(
                     action,
                     Action::SelectAll | Action::DeselectAll | Action::InvertSelection
                 ))
-                && !(naming && bare_text)
                 && self.keybinds.matches(*action, event)
         }) else {
             return false;

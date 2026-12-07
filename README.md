@@ -45,8 +45,8 @@ Chosen paths go to stdout, one per line (`--print0` separates them with NULs, fo
 contain a newline). The exit status is `0` for a choice, `1` for a cancel and `2` when the
 picker could not run. `--multiple` allows a set, and `--filter NAME:GLOB,GLOB` adds a filter
 row whose non-matching files are drawn faint and left out of the answer. A picker writes no
-state and changes nothing on disk, and a Save only answers with a path: the program that asked
-creates the file.
+state and changes nothing on disk: there is no New Folder, and a Save only answers with a path —
+the program that asked creates the file.
 
 The footer carries a name-or-path field in every mode, as the desktop dialogs do. In `open` it
 takes a name in the folder on screen or a path anywhere: Enter enters a folder and answers a

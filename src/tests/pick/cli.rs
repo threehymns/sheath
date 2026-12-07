@@ -1,8 +1,23 @@
 //! The command line, its globs, and the name a Save answers with.
 
-use super::support::documents;
+use super::support::{documents, request};
 use crate::app::pick::{self, Filter, Mode};
 use std::path::PathBuf;
+
+#[test]
+fn a_request_start_that_has_gone_is_settled_on_a_folder_that_has_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("a").join("b");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let mut gone = request(Mode::Open, false);
+    gone.start = Some(nested.join("gone").join("deeper"));
+    assert_eq!(
+        pick::settle_start(gone).start,
+        Some(nested),
+        "a window opens the nearest folder that is still there"
+    );
+}
 
 #[test]
 fn the_portals_mnemonic_marks_do_not_reach_the_button() {

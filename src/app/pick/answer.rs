@@ -69,8 +69,8 @@ impl App {
     }
 
     /// The accept button's text: the question a Save is asking, the frontend's own verb, or the
-    /// mode's, counting the rows a multi-selection would answer.
-    pub fn pick_accept_label(&self) -> String {
+    /// mode's, naming the count the footer already measured.
+    pub fn pick_accept_label(&self, chosen: usize) -> String {
         let Some(pick) = &self.pick else {
             return String::new();
         };
@@ -80,7 +80,6 @@ impl App {
         if let Some(label) = &pick.accept_label {
             return label.clone();
         }
-        let chosen = self.pick_answer().len();
         match (pick.mode, chosen) {
             (Mode::Open, many) if pick.multiple && many > 1 => format!("Open {many} Items"),
             (Mode::Folder, many) if pick.multiple && many > 1 => {

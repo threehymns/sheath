@@ -56,9 +56,9 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
                         }
                         return true;
                     }
-                    // Ctrl+A would otherwise select the field's text: in a dialog it chooses
-                    // the rows, as the view shortcuts do everywhere else.
-                    if s.pick_view_key(event, tx) {
+                    // A held Return is one press. The editor submits on every repeat, and the
+                    // second submit would answer the replace question the first one opened.
+                    if event.key == rune::Key::Enter && tx.key_repeat() {
                         return true;
                     }
                     // The field holds the keys, but Up and Down still walk the rows the picker
@@ -82,7 +82,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     // The answer itself, so the label and the disabled state cannot promise a choice it would
     // not print: a folder or a filtered-out row is focused but is not an answer.
     let chosen = s.pick_answer().len();
-    let accept = s.pick_accept_label();
+    let accept = s.pick_accept_label(chosen);
     let right = row()
         .gap(8.0)
         .center_y()

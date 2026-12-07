@@ -231,6 +231,21 @@ fn source_archive_and_font_types_get_the_extensions_their_files_have() {
         ["*.ttf", "*.otf", "*.woff", "*.woff2", "*.ico"],
         "a family wildcard covers the formats a picker is asked for"
     );
+
+    let aliases = filter(
+        "Aliases",
+        &[
+            (1, "application/x-zip-compressed".to_owned()),
+            (1, "application/x-sh".to_owned()),
+            (1, "image/jpg".to_owned()),
+            (1, "application/ogg".to_owned()),
+        ],
+    );
+    assert_eq!(
+        aliases.globs,
+        ["*.zip", "*.sh", "*.jpg", "*.jpeg", "*.ogg", "*.oga"],
+        "the aliases frontends send stand for the same files"
+    );
 }
 
 #[test]
