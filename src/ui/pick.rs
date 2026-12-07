@@ -56,6 +56,12 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     let field = TextInput::new(&pick.name)
         .placeholder(placeholder)
         .on_edit(|s: &mut App| s.pick_name())
+        // A paste is not a typed key, so it asks for the names that fit here; the text lands
+        // after this handler, and the next poll completes from it.
+        .on_input_paste(|s: &mut App, _, _| {
+            s.begin_pick_suggestions();
+            false
+        })
         .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
         // The focused field sees Escape before the app does, and a picker has no layer under it
         // to close: the completion panel, the replace question and then the dialog take it.
@@ -105,12 +111,25 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             }
             false
         })
+        // The highlighted row is the field's active descendant, so a screen reader follows the
+        // arrow keys without the focus leaving the field.
+        .active_descendant(
+            pick.suggestion_highlight()
+                .map(|at| format!("pick-suggest-{at}")),
+        )
         .build(k)
         .key("pick-name")
         .label(placeholder)
         .has_popup(HasPopup::Listbox)
         .auto_complete(AutoComplete::List)
         .w_full();
+    let field = if pick.suggestions_open() {
+        // The listbox floats at the root, outside the field's subtree; say which element the
+        // field completes into.
+        field.controls("pick-suggest-content")
+    } else {
+        field
+    };
     let anchor = Popover::new("pick-suggest")
         .trigger(el().key("pick-name-slot").grow(1.0).child(field))
         // Open first: `content_with` builds only while open, so the other order mounts an empty

@@ -172,7 +172,10 @@ impl App {
                     complete = true;
                 }
                 Key::Tab => complete = true,
-                Key::Enter => complete = pick.suggestion_moved,
+                // A Return the keyboard has not moved to a row is the dialog's own submit: it
+                // must fall through to the field, not be swallowed here doing nothing.
+                Key::Enter if !pick.suggestion_moved => return false,
+                Key::Enter => complete = true,
                 _ => return false,
             }
             if moved {

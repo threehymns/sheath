@@ -39,6 +39,9 @@ impl App {
         if let Some(path) = self.save_confirmation(&paths) {
             if let Some(pick) = &mut self.pick {
                 pick.confirm = Some(path);
+                // The question takes the room over the footer; a panel still floating there
+                // would cover it, and the field's Return is what asked it.
+                pick.stop_suggesting();
             }
             return;
         }

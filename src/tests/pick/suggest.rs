@@ -269,6 +269,24 @@ fn a_save_takes_an_exact_existing_name_over_the_filter_extension() {
 }
 
 #[test]
+fn a_folder_that_matched_without_case_still_comes_before_a_file() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("Alpha")).unwrap();
+    fs::write(dir.path().join("alpine.txt"), "peak").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "al");
+    assert_eq!(
+        suggestions(&rt),
+        ["alpha/", "Alpha/", "alpine.txt"],
+        "folders first, then the files, with an exact match before a folded one among equals"
+    );
+}
+
+#[test]
 fn a_lone_dot_dot_and_tilde_complete_the_folder_they_name() {
     let dir = fixture();
     let mut app = app(&dir);
@@ -345,6 +363,37 @@ fn escape_closes_the_panel_before_the_dialog() {
         rt.state.pick_name().text,
         "fil",
         "and the text it was completing is still there"
+    );
+}
+
+#[test]
+fn the_replace_question_puts_the_completion_panel_away() {
+    let dir = fixture();
+    fs::write(dir.path().join("report.pdf"), "old").unwrap();
+    let mut req = request(Mode::Save, false);
+    req.filters = vec![documents()];
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&req));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "report");
+    assert!(
+        !suggestions(&rt).is_empty(),
+        "the panel is up over the footer before the question"
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+
+    let expected = dir.path().join("report.pdf");
+    let pick = rt.state.pick.as_ref().expect("the dialog is still open");
+    assert_eq!(pick.confirm.as_deref(), Some(expected.as_path()));
+    assert!(
+        !pick.suggestions_open(),
+        "no panel floats over the replace question"
     );
 }
 
