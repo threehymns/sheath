@@ -11,9 +11,10 @@
 //!              [--parent-window HANDLE]
 //! ```
 //!
-//! `MODE` is `open` (the default), `save` or `folder`. Everything after `--pick` is the picker's
-//! own command line and Rune is handed the rest, so a title of `--help` is a title rather than
-//! the tooling parser's help. Chosen paths go to stdout, one per line
+//! `MODE` is `open` (the default), `save` or `folder`. A picker option is the picker's wherever
+//! it stands, with the word it reads; everything else after `--pick` is the picker's too, while
+//! Rune's own flags stay with Rune, so a title of `--help` is a title rather than the tooling
+//! parser's help. Chosen paths go to stdout, one per line
 //! (`--print0` ends them with NULs instead). The exit status says how it went: `0` chose
 //! something, `1` was cancelled, `2` could not run at all.
 //!

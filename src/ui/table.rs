@@ -599,6 +599,7 @@ fn modified_cell(
 
 pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
     let searching = !s.search.text.trim().is_empty();
+    let picker = s.pick.is_some();
     let (glyph, title, subtitle) = if s.error.is_some() {
         (
             &glyphs::FOLDER,
@@ -621,7 +622,12 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
         (
             &glyphs::FOLDER_OPEN,
             "This folder is empty",
-            "Use New Folder to put something here.",
+            // A dialog has no New Folder button to point at.
+            if picker {
+                "It holds no files or folders."
+            } else {
+                "Use New Folder to put something here."
+            },
         )
     };
     let mut state = col()
@@ -639,8 +645,8 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
                 .color(k.c.text_faint)
                 .align(Align::Center),
         );
-    // An empty folder's one obvious next step is the button for it.
-    if s.error.is_none() && !searching && !s.in_archive() {
+    // An empty folder's one obvious next step is the button for it, which a dialog has not.
+    if !picker && s.error.is_none() && !searching && !s.in_archive() {
         state = state.child(
             Button::new("New Folder")
                 .variant(ButtonVariant::Outline)

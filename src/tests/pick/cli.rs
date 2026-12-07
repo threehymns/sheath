@@ -33,6 +33,8 @@ fn each_mode_has_a_word_and_no_other_word_is_one() {
 
 #[test]
 fn a_save_request_reads_its_name_its_filters_and_where_to_start() {
+    // The platform's own temp folder, not one that only exists on some machines.
+    let start = std::env::temp_dir();
     let request = pick::parse(&[
         "--pick=save".to_owned(),
         "--name".to_owned(),
@@ -42,7 +44,7 @@ fn a_save_request_reads_its_name_its_filters_and_where_to_start() {
         "--filter".to_owned(),
         "*.md".to_owned(),
         "--in".to_owned(),
-        "/tmp".to_owned(),
+        start.display().to_string(),
         "--multiple".to_owned(),
         "--print0".to_owned(),
     ])
@@ -55,7 +57,7 @@ fn a_save_request_reads_its_name_its_filters_and_where_to_start() {
         request.filters[1].label, "Files",
         "a filter with no label is the catch-all"
     );
-    assert_eq!(request.start, Some(PathBuf::from("/tmp")));
+    assert_eq!(request.start, Some(start));
     assert!(request.multiple);
     assert!(request.print0);
 }

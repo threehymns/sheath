@@ -1,5 +1,5 @@
-//! A picker changes nothing: the folder it shows, the settings its toolbar toggles and the
-//! places its sidebar offers all stop at the dialog.
+//! A picker changes nothing: the folder it shows, the settings its toolbar toggles, the places
+//! its sidebar offers and the buttons it puts in an empty folder all stop at the dialog.
 
 use super::support::request;
 use crate::app::pick::{Mode, Pick};
@@ -23,6 +23,35 @@ fn a_picker_makes_no_folder_and_no_file() {
     assert!(
         !dir.path().join("New File.txt").exists(),
         "a dialog creates no file"
+    );
+}
+
+#[test]
+fn a_picker_adds_no_place_to_the_sidebar() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let places = dir.path().join("places.kdl");
+    app.places = crate::places::Places::at(places.clone());
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+
+    app.add_current_place();
+    assert!(
+        !places.exists(),
+        "the places of the session behind the dialog are not rewritten"
+    );
+}
+
+#[test]
+fn a_picker_offers_no_new_folder_in_an_empty_folder() {
+    let empty = tempfile::tempdir().unwrap();
+    let mut app = app(&empty);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("empty-new-folder").is_none(),
+        "a dialog cannot make a folder here, so it offers no button that would"
     );
 }
 
