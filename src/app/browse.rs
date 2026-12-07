@@ -170,19 +170,16 @@ impl App {
         self.apply_filter();
         match self.pending_select.take() {
             Some((ids, reveal)) => self.select_after_read(ids, reveal),
-            // A click while the read ran has chosen another row: focusing the captured one again
-            // would take the selection and the preview back with it. `scan.keep` is the row that
-            // was focused when the read was asked for, so the two differing is the change.
-            None => match scan.keep {
-                Some(id) if self.listing.focused() == Some(id.as_str()) => {
-                    if self.is_visible(&id) {
-                        self.focus_id(&id);
-                    } else {
-                        self.clear_selection();
-                    }
-                }
-                _ => {}
+            // A refresh answers for the row focused when the new rows land, which a click during
+            // the read can have changed. `focus_id` keeps the finished preview on screen while
+            // the read for it runs again, so reloading the same row does not flash a placeholder
+            // and a row whose contents changed is read again.
+            None if scan.keep.is_some() => match self.listing.focused().map(str::to_owned) {
+                Some(id) if self.is_visible(&id) => self.focus_id(&id),
+                Some(_) => self.clear_selection(),
+                None => {}
             },
+            None => {}
         }
         true
     }

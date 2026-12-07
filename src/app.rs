@@ -214,7 +214,7 @@ pub fn on_close(s: &mut App, _: &mut Tx) {
 
 impl App {
     pub fn new() -> App {
-        let request = pick::parse(rune::extra_args()).ok().flatten();
+        let request = pick::request();
         let session = Session::load();
         // A picker starts where its request says, even when the browser would reopen the folder
         // it was left in.
@@ -730,25 +730,32 @@ impl App {
     }
 
     fn remember_presentation(&mut self) {
-        // A picker changes nothing on disk, the views file included.
+        let sort = SortKey::from_column(&self.sort.0).unwrap_or(SortKey::Name);
+        let resolved = Resolved {
+            layout: Some(self.layout),
+            sort: Some(sort),
+            direction: Some(self.sort.1),
+            show_hidden: self.visit.show_hidden,
+        };
+        // A picker changes nothing on disk, the views file included. The dialog keeps what was
+        // chosen for it all the same: a config reload while it is open must not put the rules'
+        // presentation back under the rows.
+        self.visit = resolved;
         if self.pick.is_some() {
             return;
         }
-        let sort = SortKey::from_column(&self.sort.0).unwrap_or(SortKey::Name);
-        self.views.set(
-            &self.cwd,
-            Resolved {
-                layout: Some(self.layout),
-                sort: Some(sort),
-                direction: Some(self.sort.1),
-                show_hidden: None,
-            },
-        );
+        self.views.set(&self.cwd, resolved);
         let error = self.views.error().map(str::to_owned);
         self.report_state(crate::views::FILE, error);
     }
 
     fn save_setting(&mut self, changed: crate::settings::Setting) {
+        // A picker changes nothing on disk, the config file included: the toolbar's inspector
+        // toggle, a column kept from the header menu and a setting in the settings pane all move
+        // for the dialog without being written down.
+        if self.pick.is_some() {
+            return;
+        }
         let _ = self
             .store
             .edit(config::CONFIG, |doc| self.config.write(doc, changed));

@@ -174,6 +174,11 @@ impl App {
     }
 
     pub fn drag_preview(&self) -> Option<DragPreview> {
+        // A picker has nowhere to put a dragged row: the rows are swept and clicked, and a
+        // preview that said “Move…” would promise a change the dialog never makes.
+        if self.pick.is_some() {
+            return None;
+        }
         let drag = self.file_drag.as_ref().filter(|drag| drag.dragging)?;
         let count = self.listing.selection_len();
         let first = self

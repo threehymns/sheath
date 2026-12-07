@@ -273,6 +273,70 @@ fn right_clicking_past_the_last_row_opens_the_folders_own_menu() {
 }
 
 #[test]
+fn a_pickers_row_menu_leaves_out_the_actions_that_change_things() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(crate::app::pick::Pick::new(
+        &crate::app::pick::parse(&["--pick".to_owned()])
+            .unwrap()
+            .unwrap(),
+    ));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    right_click(&mut rt, "f:notes.md");
+    assert!(rt.find("row-menu-item0").is_some(), "Open is still offered");
+    assert!(
+        rt.find("row-menu-item2").is_some(),
+        "Open Terminal Here is still offered"
+    );
+    assert!(
+        rt.find("row-menu-item3").is_some(),
+        "Copy Path follows them straight away"
+    );
+    assert!(
+        rt.find("row-menu-item4").is_none(),
+        "Rename is left out of a picker's menu"
+    );
+    assert!(
+        rt.find("row-menu-item8").is_none(),
+        "so is Delete Permanently"
+    );
+    assert!(
+        rt.find("row-menu-item16").is_none(),
+        "and the rules that would write the config"
+    );
+}
+
+#[test]
+fn a_pickers_folder_menu_offers_no_new_folder() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(crate::app::pick::Pick::new(
+        &crate::app::pick::parse(&["--pick".to_owned()])
+            .unwrap()
+            .unwrap(),
+    ));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let ([x, y, w, h], _) = rt.presented("files-table").expect("the list is on screen");
+    let (at_x, at_y) = (x + w * 0.5, y + h - 24.0);
+    rt.secondary_down(at_x, at_y);
+    rt.secondary_up(at_x, at_y);
+    rt.frame(0.1);
+    assert!(rt.state.empty_menu.is_some(), "the folder's menu opens");
+
+    // The first row is Select All in a dialog: making a folder is left out, not merely moved.
+    click(&mut rt, "empty-menu-item0");
+    assert!(!dir.path().join("New Folder").exists());
+    assert!(
+        rt.state.selection_len() > 0,
+        "the first row is Select All, as its position promises"
+    );
+}
+
+#[test]
 fn right_clicking_a_header_keeps_or_drops_a_column() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));

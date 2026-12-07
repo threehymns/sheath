@@ -43,8 +43,9 @@ sheath --pick=folder --in ~/Pictures                    # the folder itself
 
 Chosen paths go to stdout, one per line (`--print0` separates them with NULs, for names that
 contain a newline). The exit status is `0` for a choice, `1` for a cancel and `2` when the
-picker could not run. `--multiple` allows a set, and `--filter NAME:GLOB,GLOB` adds a filter
-row whose non-matching files are drawn faint and left out of the answer. A picker writes no
+picker could not run. `--multiple` allows a set, `--non-modal` opens a dialog that does not
+take the input of the window it belongs to, and `--filter NAME:GLOB,GLOB` adds a filter row
+whose non-matching files are drawn faint and left out of the answer. A picker writes no
 state and changes nothing on disk, and a Save only answers with a path: the program that asked
 creates the file.
 
@@ -71,7 +72,8 @@ interface quietly falls back to the `default=` backends.
 
 User-local backend definitions are read by xdg-desktop-portal 1.20.1 and later, and only when
 `XDG_DESKTOP_PORTAL_DIR` is unset. Restart `xdg-desktop-portal` (or log out and back in) after
-installing: it reads both files at startup.
+installing: it reads both files at startup. A `sheath --portal` backend that is already running
+keeps the binary it started with, so stop that process too before relying on the new install.
 
 ```sh
 sheath portal uninstall   # removes both files again

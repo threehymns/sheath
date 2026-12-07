@@ -89,6 +89,11 @@ impl App {
     }
 
     pub fn new_file(&mut self, _tx: &mut Tx) {
+        // A picker changes nothing on disk: its menus leave this out, and the guard keeps a
+        // stale menu or a bound chord from reaching it.
+        if self.pick.is_some() {
+            return;
+        }
         if self.archive_read_only() {
             return;
         }
@@ -135,6 +140,11 @@ impl App {
         self.error = None;
     }
     pub fn new_folder(&mut self, _tx: &mut Tx) {
+        // A picker changes nothing on disk: its menus leave this out, and the guard keeps a
+        // stale menu or a bound chord from reaching it.
+        if self.pick.is_some() {
+            return;
+        }
         if self.archive_read_only() {
             return;
         }

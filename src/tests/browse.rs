@@ -206,6 +206,35 @@ fn a_reload_keeps_the_preview_it_already_showed() {
 }
 
 #[test]
+fn a_reload_answers_for_the_row_focused_when_it_lands() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:notes.md");
+    app.settle_read();
+
+    // The read is asked for while `notes.md` is focused, and the window moves to another file
+    // before it lands.
+    app.reload();
+    app.select_id("f:file2.txt");
+    app.settle_read();
+    fs::write(
+        dir.path().join("file2.txt"),
+        "changed while the read was out",
+    )
+    .unwrap();
+    app.settle_scan();
+    app.settle_read();
+
+    let Some(Preview::Text(body)) = &app.preview else {
+        panic!("the focused file has its text on screen")
+    };
+    assert!(
+        body.contains("changed while the read was out"),
+        "the row the window is on when the read lands is the one read again: {body:?}"
+    );
+}
+
+#[test]
 fn refreshing_keeps_a_selection_of_several_rows() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));

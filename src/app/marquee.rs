@@ -46,6 +46,9 @@ impl App {
         };
         self.listing.set_selection(selection);
         self.sync_focus();
+        // A sweep chooses the rows it covers, as a click does: the field goes back to naming
+        // them, so a path typed before the sweep is not what Accept answers with.
+        self.pick_adopt_selection();
     }
 
     fn rows_in_box(&self, a: (f32, f32), b: (f32, f32)) -> BTreeSet<String> {

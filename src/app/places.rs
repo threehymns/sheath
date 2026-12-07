@@ -27,6 +27,11 @@ impl App {
     /// Writes the sidebar and reports a failed write, so a reorder the next launch will not see
     /// is not lost silently.
     fn save_places(&mut self) {
+        // A picker changes nothing on disk, the sidebar file included: a place taken out of the
+        // dialog's sidebar, or added to it, is not a change for the browser's next launch.
+        if self.pick.is_some() {
+            return;
+        }
         self.places.save();
         let error = self.places.error().map(str::to_owned);
         self.report_state(crate::places::FILE, error);

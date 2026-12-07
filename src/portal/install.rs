@@ -71,6 +71,10 @@ fn install_in(data: &Path) -> Result<(), String> {
     println!(
         "Restart xdg-desktop-portal, or log out and back in, so it reads the new configuration."
     );
+    println!(
+        "A sheath --portal backend that is already running is not restarted with it: stop that"
+    );
+    println!("process, or log out and back in, before relying on this installation.");
     Ok(())
 }
 
@@ -168,8 +172,32 @@ fn service_body() -> Result<String, String> {
         "[D-BUS Service]\n\
          Name={BUS}\n\
          Exec={} --portal\n",
-        quote(Path::new(exe))
+        exec_path(Path::new(exe))
     ))
+}
+
+/// A path as the service file's `Exec` field carries it: quoted for argv first, then escaped for
+/// the key file the field lives in. The file's reader decodes its escapes before the shell-style
+/// parser splits the command, so a quote, a newline or a backslash reaches the backend as the
+/// path itself.
+fn exec_path(path: &Path) -> String {
+    escape(&quote(path))
+}
+
+/// Text as a key-file value: the reader turns `\n`, `\r`, `\t` and `\\` back into the characters
+/// they stand for, so each one is doubled here and what it reads back is this text.
+fn escape(text: &str) -> String {
+    let mut escaped = String::new();
+    for c in text.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            _ => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 /// A path as the service file's `Exec` field reads it: quoted only when it has to be. The field
@@ -260,6 +288,58 @@ mod tests {
             quote(Path::new("/home/a$b/sheath")),
             "\"/home/a$b/sheath\"",
             "D-Bus does not expand a dollar sign, so it is not escaped"
+        );
+    }
+
+    /// The text a key-file reader hands on, after decoding the escapes [`escape`] writes.
+    fn unescape(value: &str) -> String {
+        let mut text = String::new();
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                text.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => text.push('\n'),
+                Some('r') => text.push('\r'),
+                Some('t') => text.push('\t'),
+                Some(other) => text.push(other),
+                None => text.push('\\'),
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_path_with_quotes_newlines_and_backslashes_survives_the_service_file() {
+        for path in [
+            Path::new("/home/a\"b/sheath"),
+            Path::new("/home/a\\b/sheath"),
+            Path::new("/home/a\nb/sheath"),
+            Path::new("/home/a\tb/sheath"),
+            Path::new("/home/a\\\"\nb\\/sheath"),
+        ] {
+            let escaped = exec_path(path);
+            assert!(
+                !escaped.contains(['\n', '\r', '\t']),
+                "{path:?} keeps its value on one line"
+            );
+            assert_eq!(
+                unescape(&escaped),
+                quote(path),
+                "{path:?} is the argv word the backend is started with"
+            );
+        }
+    }
+
+    #[test]
+    fn the_service_file_is_three_lines_whatever_the_path_holds() {
+        let body = service_body().unwrap();
+        assert_eq!(body.lines().count(), 3);
+        assert!(
+            body.lines().all(|line| !line.contains('\t')),
+            "no field spills onto another line"
         );
     }
 
