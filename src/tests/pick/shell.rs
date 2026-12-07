@@ -426,13 +426,14 @@ fn more_choices_than_fit_stay_reachable_side_by_side() {
 fn a_picker_writes_no_rule_setting_or_binding() {
     let dir = fixture();
     let config = dir.path().join("config.kdl");
+    // KDL reads a backslash as an escape, so a Windows path's separators are doubled.
+    let path = dir.path().display().to_string().replace('\\', "\\\\");
     std::fs::write(
         &config,
         format!(
             "settings {{\n    show-hidden #true\n}}\n\
-             folder-rule \"first\" {{\n    match path=\"{}\"\n    layout grid\n}}\n\
-             folder-rule \"second\" {{\n    match path=\"/nowhere\"\n    layout list\n}}\n",
-            dir.path().display()
+             folder-rule \"first\" {{\n    match path=\"{path}\"\n    layout grid\n}}\n\
+             folder-rule \"second\" {{\n    match path=\"/nowhere\"\n    layout list\n}}\n"
         ),
     )
     .unwrap();

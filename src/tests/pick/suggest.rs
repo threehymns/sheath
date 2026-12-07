@@ -187,7 +187,7 @@ fn a_folder_picker_completes_only_folders() {
     type_text(&mut rt, ".s");
     assert_eq!(
         suggestions(&rt),
-        [".secret/"],
+        [format!(".secret{}", std::path::MAIN_SEPARATOR)],
         "a typed dot reaches a hidden folder, as a shell's completion does"
     );
 

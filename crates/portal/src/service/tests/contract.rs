@@ -29,7 +29,7 @@ fn choices_value(rows: &[(&str, &str, &[(&str, &str)], &str)]) -> OwnedValue {
 }
 
 /// A picker script that writes `report` to the private report file and prints `path`. `%b`
-/// reads the report's `\n` and `\t` escapes as written, so no line splits; a report holding a
+/// reads a `\n` or `\t` escape too and leaves real characters alone; a report holding a
 /// single quote would need a script of its own.
 fn reporting_script(report: &str, path: &str) -> String {
     format!(
@@ -180,7 +180,7 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
             dir.path(),
             "choices.sh",
             &reporting_script(
-                "filter 2\\nchoice encoding\\tutf8\\nchoice reencode\\ttrue\\n",
+                "filter 2\nchoice encoding\tutf8\nchoice reencode\ttrue\n",
                 "/tmp/chosen.txt",
             ),
         );
@@ -251,7 +251,7 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         let picker = script(
             dir.path(),
             "choices-partial.sh",
-            &reporting_script("filter 0\\nchoice encoding\\tutf8\\n", "/tmp/chosen.txt"),
+            "filter 0\nchoice encoding\tutf8\n",
         );
         let connection = connect(&bus);
         serve(&connection, &picker);
