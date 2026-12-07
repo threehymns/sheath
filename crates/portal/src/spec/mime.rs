@@ -20,11 +20,16 @@ pub fn mime_globs(mime: &str) -> &'static [&'static str] {
         // Documents and text.
         "text/plain" => &["*.txt", "*.text"],
         "text/markdown" | "text/x-markdown" => &["*.md", "*.markdown"],
-        "text/html" | "application/xhtml+xml" => &["*.html", "*.htm"],
+        "text/html" => &["*.html", "*.htm"],
+        // XHTML is HTML that may also be written as `.xhtml` or `.xht`.
+        "application/xhtml+xml" => &["*.xhtml", "*.xht", "*.html", "*.htm"],
         "text/css" => &["*.css"],
         "text/csv" => &["*.csv"],
         "application/xml" | "text/xml" => &["*.xml"],
-        "application/json" | "application/ld+json" => &["*.json"],
+        "application/json" => &["*.json"],
+        // A linked-data document is JSON, but a `.jsonld` file is not a plain `.json` one: the
+        // type matches both, while a plain `application/json` request stays `.json` only.
+        "application/ld+json" => &["*.jsonld", "*.json"],
         "application/yaml" | "application/x-yaml" | "text/yaml" => &["*.yaml", "*.yml"],
         "application/toml" | "text/x-toml" => &["*.toml"],
         "text/calendar" => &["*.ics"],

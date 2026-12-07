@@ -353,6 +353,28 @@ fn a_text_family_filter_keeps_its_names_and_covers_calendar_and_vcard() {
 }
 
 #[test]
+fn the_json_types_name_their_own_extensions() {
+    let plain = filter("JSON", &[(1, "application/json".to_owned())]);
+    assert_eq!(plain.globs, ["*.json"]);
+
+    let linked = filter("Linked data", &[(1, "application/ld+json".to_owned())]);
+    assert_eq!(
+        linked.globs,
+        ["*.jsonld", "*.json"],
+        "a linked-data request reaches the `.jsonld` files, and keeps the `.json` ones it had"
+    );
+}
+
+#[test]
+fn xhtml_names_its_own_extensions_and_keeps_the_html_ones() {
+    let xhtml = filter("XHTML", &[(1, "application/xhtml+xml".to_owned())]);
+    assert_eq!(xhtml.globs, ["*.xhtml", "*.xht", "*.html", "*.htm"]);
+
+    let html = filter("HTML", &[(1, "text/html".to_owned())]);
+    assert_eq!(html.globs, ["*.html", "*.htm"]);
+}
+
+#[test]
 fn a_chosen_path_becomes_the_chose_response() {
     let answer = outcome(Some(0), b"/tmp/a.txt\0/tmp/b c.txt\0");
     assert_eq!(answer.response, CHOSE);
