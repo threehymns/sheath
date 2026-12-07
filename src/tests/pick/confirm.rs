@@ -132,6 +132,10 @@ fn a_held_return_does_not_answer_the_replace_question() {
         consumed_mods: Mods::default(),
     });
     rt.frame(0.1);
+    assert!(
+        rt.shell_request.is_none(),
+        "the repeat did not close the window"
+    );
     assert!(rt.state.pick.is_some(), "the dialog is still up");
     assert!(
         rt.state

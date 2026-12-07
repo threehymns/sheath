@@ -249,6 +249,10 @@ impl App {
     }
 
     fn write_rule_edit(&mut self) -> bool {
+        // A picker changes nothing in the config file: a rule edit writes nothing there.
+        if self.pick.is_some() {
+            return false;
+        }
         let Some(edit) = &self.rule_edit else {
             return false;
         };

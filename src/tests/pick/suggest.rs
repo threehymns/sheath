@@ -85,12 +85,12 @@ fn a_folder_completion_stays_open_for_the_names_inside_it() {
     rt.frame(0.1);
     assert_eq!(
         rt.state.pick_name().text,
-        "alpha/",
+        format!("alpha{}", std::path::MAIN_SEPARATOR),
         "a folder's completion keeps the separator"
     );
     assert_eq!(
         suggestions(&rt),
-        ["alpha/inner.txt"],
+        [format!("alpha{}inner.txt", std::path::MAIN_SEPARATOR)],
         "and the panel shows what the folder holds"
     );
 
@@ -99,7 +99,10 @@ fn a_folder_completion_stays_open_for_the_names_inside_it() {
         mods: Mods::default(),
     });
     rt.frame(0.1);
-    assert_eq!(rt.state.pick_name().text, "alpha/inner.txt");
+    assert_eq!(
+        rt.state.pick_name().text,
+        format!("alpha{}inner.txt", std::path::MAIN_SEPARATOR)
+    );
     assert_eq!(
         rt.state.pick_answer(),
         [dir.path().join("alpha").join("inner.txt")]
@@ -271,7 +274,9 @@ fn a_save_takes_an_exact_existing_name_over_the_filter_extension() {
 #[test]
 fn a_folder_that_matched_without_case_still_comes_before_a_file() {
     let dir = fixture();
-    fs::create_dir(dir.path().join("Alpha")).unwrap();
+    // A name that folds differently from the fixture's `alpha`, so the test means the same on
+    // a case-insensitive filesystem as on a case-sensitive one.
+    fs::create_dir(dir.path().join("Albatross")).unwrap();
     fs::write(dir.path().join("alpine.txt"), "peak").unwrap();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&request(Mode::Open, false)));
@@ -281,7 +286,11 @@ fn a_folder_that_matched_without_case_still_comes_before_a_file() {
     type_text(&mut rt, "al");
     assert_eq!(
         suggestions(&rt),
-        ["alpha/", "Alpha/", "alpine.txt"],
+        [
+            format!("alpha{}", std::path::MAIN_SEPARATOR),
+            format!("Albatross{}", std::path::MAIN_SEPARATOR),
+            "alpine.txt".to_owned(),
+        ],
         "folders first, then the files, with an exact match before a folded one among equals"
     );
 }
@@ -297,7 +306,7 @@ fn a_lone_dot_dot_and_tilde_complete_the_folder_they_name() {
     type_text(&mut rt, "..");
     assert_eq!(
         suggestions(&rt),
-        ["../"],
+        [format!("..{}", std::path::MAIN_SEPARATOR)],
         "the parent folder completes to the path whose contents follow"
     );
 

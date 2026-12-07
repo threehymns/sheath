@@ -46,7 +46,12 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             // but stops taking that window's input.
             "--non-modal" => request.modal = false,
             "--print0" => request.print0 = true,
-            "--name" => request.name = value(flag.as_str(), inline, args, &mut index)?,
+            // A plain name is the text it spells, so it takes over from bytes an earlier
+            // `--name-encoded` left: the last name option on the line is the name.
+            "--name" => {
+                request.name = value(flag.as_str(), inline, args, &mut index)?;
+                request.name_bytes = None;
+            }
             // The portal's form of a name that is not UTF-8: the bytes come back here, and the
             // field shows their lossy reading. Only Unix has bytes to keep; another target
             // reads the name the way `--name` does.
@@ -446,4 +451,40 @@ pub fn save_name(typed: &str, filter: Option<&Filter>) -> String {
 /// there is it also a separator.
 fn separators() -> &'static [char] {
     if cfg!(windows) { &['/', '\\'] } else { &['/'] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn a_plain_name_takes_over_from_encoded_bytes() {
+        let request = parse(&[
+            "--pick=save".to_owned(),
+            "--name-encoded".to_owned(),
+            "caf%C3%A9.txt".to_owned(),
+            "--name".to_owned(),
+            "report.txt".to_owned(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(request.name, "report.txt");
+        assert!(
+            request.name_bytes.is_none(),
+            "the plain name is the one the field and the answer spell"
+        );
+    }
+
+    #[test]
+    fn encoded_only_requests_keep_their_bytes() {
+        let request = parse(&[
+            "--pick=save".to_owned(),
+            "--name-encoded".to_owned(),
+            "report.txt".to_owned(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(request.name, "report.txt");
+        assert!(request.name_bytes.is_some());
+    }
 }

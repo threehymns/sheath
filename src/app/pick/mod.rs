@@ -52,11 +52,16 @@ pub fn request() -> Option<Request> {
 /// since gone, and the dialog opens the nearest surviving folder rather than a window stuck on
 /// a place that is no longer there.
 pub(crate) fn settle_start(mut request: Request) -> Request {
-    let start = request
-        .start
-        .as_deref()
-        .and_then(crate::app::paths::nearest_folder);
-    request.start = start.or(request.start);
+    if let Some(start) = request.start.as_deref() {
+        // A folder that has gone opens the nearest one that survives. When nothing at or above
+        // it survives, the dialog still needs somewhere to open, so it takes the home folder,
+        // or the root the app's paths hang from.
+        request.start = Some(
+            crate::app::paths::nearest_folder(start)
+                .or_else(crate::app::home_dir)
+                .unwrap_or_else(crate::app::paths::root_dir),
+        );
+    }
     request
 }
 

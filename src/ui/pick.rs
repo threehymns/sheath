@@ -205,13 +205,17 @@ fn choices_line(s: &App, k: &Kit) -> El {
     let Some(pick) = &s.pick else {
         return row();
     };
+    // A request may ask for more controls than the footer's width holds. The line stays one
+    // side-by-side row, and scrolls sideways when they do not fit, so every control is still
+    // reachable rather than squeezed to nothing or pushed off the edge.
     let mut line = row()
         .key("pick-choices")
         .w_full()
         .px(12.0)
         .py(8.0)
         .gap(16.0)
-        .center_y();
+        .center_y()
+        .scroll_x();
     for (index, choice) in pick.choices.iter().enumerate() {
         if choice.choice.values.is_empty() {
             line = line.child(

@@ -363,6 +363,86 @@ fn two_choice_controls_share_the_line_the_request_asks_for() {
 }
 
 #[test]
+fn more_choices_than_fit_stay_reachable_side_by_side() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let choices: Vec<_> = (0..20)
+        .map(|at| {
+            let mut choice = reencode();
+            choice.id = format!("choice-{at}");
+            choice.label = format!("A choice that needs room {at}");
+            choice
+        })
+        .collect();
+    app.pick = Some(Pick::new(&Request {
+        choices,
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let (first, _) = rt
+        .presented("pick-choice-0")
+        .expect("the first control is on screen");
+    let (last, _) = rt
+        .presented("pick-choice-19")
+        .expect("the last control is still laid out");
+    assert!(
+        first[2] > 0.0 && last[2] > 0.0,
+        "no control is squeezed to nothing: {} and {}",
+        first[2],
+        last[2]
+    );
+    assert!(
+        first[0] + first[2] <= last[0],
+        "the controls stay side by side instead of overlapping"
+    );
+    assert!(
+        last[0] > 1180.0,
+        "the line runs past the window, where it scrolls: {}",
+        last[0]
+    );
+}
+
+#[test]
+fn a_picker_writes_no_rule_or_setting_to_the_config() {
+    let dir = fixture();
+    let config = dir.path().join("config.kdl");
+    std::fs::write(
+        &config,
+        format!(
+            "folder-rule \"here\" {{\n    match path=\"{}\"\n    layout grid\n}}\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    let (mut app, _keybinds) = app_in_config_dir(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let before = std::fs::read_to_string(&config).unwrap();
+
+    app.delete_rule(0);
+    app.reset_setting(crate::settings::Setting::ShowHidden);
+    app.select_id("f:notes.md");
+    app.pin_entry(false);
+
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        before,
+        "the dialog writes nothing to the file the browser reads"
+    );
+
+    // The keybinds page is a settings writer too, in its own file.
+    let keybinds = dir.path().join("keybinds.kdl");
+    let before_keybinds = std::fs::read_to_string(&keybinds).unwrap_or_default();
+    app.reset_binding(Action::SelectAll);
+    assert_eq!(
+        std::fs::read_to_string(&keybinds).unwrap_or_default(),
+        before_keybinds,
+        "and nothing to the keybinds file"
+    );
+}
+
+#[test]
 fn escape_and_the_scrim_close_a_combo_sheet_without_cancelling_the_dialog() {
     let dir = fixture();
     let mut app = app(&dir);

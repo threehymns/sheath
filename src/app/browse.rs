@@ -346,6 +346,10 @@ impl App {
     }
 
     pub fn reset_setting(&mut self, setting: Setting) {
+        // A picker changes nothing in the config file, a reset included.
+        if self.pick.is_some() {
+            return;
+        }
         self.config.reset(setting);
         let _ = self.store.edit(crate::config::CONFIG, |doc| {
             crate::settings::Settings::clear(doc, setting)

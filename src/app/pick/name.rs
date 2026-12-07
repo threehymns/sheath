@@ -110,6 +110,12 @@ impl App {
         // mirror, while a typed field is the user's from the first keystroke on.
         if pick.typed_now() {
             pick.typed = true;
+            // The request's exact bytes stood for the name as it was given. Text the field now
+            // reads differently is the name it spells, so the bytes stop applying and an edit
+            // resolves as the text that was typed.
+            if pick.name.text != pick.mirror {
+                pick.name_bytes = None;
+            }
             return false;
         }
         if pick.name.text == name {
@@ -293,6 +299,8 @@ impl App {
 /// and `.`/`..` resolved before it is looked up or answered. A dialog that walked into `..` would
 /// show its own steps in the path bar, and a caller would receive a path that walks them.
 pub(super) fn typed_path(cwd: &Path, text: &str) -> PathBuf {
+    // A path the field names is answered as the place it really is: `here/link/../new` walks
+    // out of the folder the link points at, not the folder that holds the link.
     let path = expand(text);
     let path = if path.is_absolute() {
         path
@@ -302,8 +310,10 @@ pub(super) fn typed_path(cwd: &Path, text: &str) -> PathBuf {
     normalize(path)
 }
 
-/// A path with its `.` and `..` steps resolved lexically. Nothing is looked up: a name is
-/// answered as the path it spells, not as the disk would resolve it.
+/// A path with its `.` and `..` steps resolved. A `..` out of a link names the folder the link
+/// points at, not the folder that holds it, so that one step is resolved through the filesystem;
+/// every other step is lexical, so a name that is not there yet still resolves as the path it
+/// spells.
 fn normalize(path: PathBuf) -> PathBuf {
     let absolute = path.is_absolute();
     let mut out = PathBuf::new();
@@ -311,7 +321,19 @@ fn normalize(path: PathBuf) -> PathBuf {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() && !absolute {
+                // Resolve the step through the filesystem when the component walked out of is a
+                // link. A name that is not there yet, or a plain folder, pops lexically, which
+                // keeps ordinary `.` and `..` navigation working for a path that does not
+                // exist. The browser build has no links in its demo tree, so it stays lexical.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Ok(meta) = crate::vfs::symlink_metadata(&out)
+                    && meta.file_type().is_symlink()
+                    && let Ok(target) = crate::vfs::canonicalize(&out)
+                {
+                    out = target;
+                }
+                let popped = out.pop();
+                if !popped && !absolute {
                     out.push("..");
                 }
             }
@@ -319,4 +341,40 @@ fn normalize(path: PathBuf) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typed_path;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_step_out_of_a_link_keeps_the_folder_the_link_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere").join("target");
+        std::fs::create_dir_all(target.join("inner")).unwrap();
+        std::fs::create_dir(dir.path().join("here")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("here").join("link")).unwrap();
+        let elsewhere = std::fs::canonicalize(dir.path().join("elsewhere")).unwrap();
+        assert_eq!(
+            typed_path(dir.path(), "here/link/../new.txt"),
+            elsewhere.join("new.txt"),
+            "`..` walks out of the folder the link points at, not the one holding it"
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_there_still_walks_its_dots() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            typed_path(dir.path(), "gone/../new.txt"),
+            dir.path().join("new.txt"),
+            "a step through a folder that does not exist is still lexical"
+        );
+        assert_eq!(
+            typed_path(dir.path(), "./new.txt"),
+            dir.path().join("new.txt"),
+            "a leading `.` is the folder on screen"
+        );
+    }
 }

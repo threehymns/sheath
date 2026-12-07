@@ -64,6 +64,11 @@ impl App {
     }
 
     pub(super) fn append_rule(&mut self, rule: &Rule) -> bool {
+        // A picker changes nothing in the config file, the rules included: pinning a row or
+        // adding a rule from its settings leaves the file as it was.
+        if self.pick.is_some() {
+            return false;
+        }
         let kind = rule.kind;
         let index = self
             .rules
@@ -111,7 +116,7 @@ impl App {
 
     pub fn delete_rule(&mut self, index: usize) {
         self.rule_delete_ask = None;
-        if self.rule_error.is_some() {
+        if self.pick.is_some() || self.rule_error.is_some() {
             return;
         }
         self.close_rule_edit();
@@ -124,7 +129,7 @@ impl App {
     }
 
     pub fn move_rule(&mut self, from: usize, to: usize) {
-        if from == to || self.rule_error.is_some() {
+        if self.pick.is_some() || from == to || self.rule_error.is_some() {
             return;
         }
         self.close_rule_edit();

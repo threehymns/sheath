@@ -20,6 +20,20 @@ fn a_request_start_that_has_gone_is_settled_on_a_folder_that_has_not() {
 }
 
 #[test]
+fn a_start_with_no_surviving_folder_still_opens_a_folder() {
+    let mut gone = request(Mode::Open, false);
+    gone.start = Some(PathBuf::new());
+    let start = pick::settle_start(gone)
+        .start
+        .expect("the dialog always opens somewhere");
+    assert!(
+        start.is_dir(),
+        "the fallback is a folder that is there: {}",
+        start.display()
+    );
+}
+
+#[test]
 fn the_portals_mnemonic_marks_do_not_reach_the_button() {
     let request = pick::parse(&[
         "--pick".to_owned(),
