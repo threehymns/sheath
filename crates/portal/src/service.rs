@@ -92,18 +92,21 @@ impl Backend {
             eprintln!("sheath: {error}");
             return (spec::FAILED, HashMap::new());
         }
-        // The picker reports the filter the user settled on in a file, because stdout is the
-        // paths and a second pipe would be more machinery than this answer needs.
-        let filter_report = if method != Method::SaveFiles && !request.filters.is_empty() {
+        // The picker reports the filter it settled on and the values it left its choices
+        // holding in a file, because stdout is the paths and a second pipe would be more
+        // machinery than this answer needs.
+        let wants_report = (method != Method::SaveFiles && !request.filters.is_empty())
+            || !request.choices.is_empty();
+        let report = if wants_report {
             tempfile::Builder::new()
-                .prefix("sheath-filter-")
+                .prefix("sheath-report-")
                 .tempfile()
                 .ok()
         } else {
             None
         };
         let mut request = request;
-        if let Some(report) = &filter_report {
+        if let Some(report) = &report {
             request.filter_out = Some(report.path().to_path_buf());
         }
         let args = spec::child_args(&request);
@@ -221,16 +224,24 @@ impl Backend {
                 }
             }
         }
+        let report = report
+            .as_ref()
+            .and_then(|report| std::fs::read_to_string(report.path()).ok())
+            .map(|text| spec::report(&text))
+            .unwrap_or_default();
         let current_filter = if method == Method::SaveFiles || answer.response != spec::CHOSE {
             None
         } else {
-            filter_report
-                .as_ref()
-                .and_then(|report| std::fs::read_to_string(report.path()).ok())
-                .and_then(|index| index.trim().parse::<usize>().ok())
-                .and_then(|index| raw_filter(options, index))
+            report.filter.and_then(|index| raw_filter(options, index))
         };
-        (answer.response, results(&paths, current_filter))
+        // A cancelled or failed request chose no option either, so only a choice carries the
+        // choices the dialog left holding values.
+        let choices = if answer.response == spec::CHOSE {
+            report.choices
+        } else {
+            Vec::new()
+        };
+        (answer.response, results(&paths, current_filter, &choices))
     }
 }
 
@@ -273,9 +284,13 @@ impl RequestObject {
     }
 }
 
-/// The `results` map of an answer: the chosen files as `file://` URIs, and the filter the user
-/// settled on when the picker reported one.
-fn results(paths: &[PathBuf], current_filter: Option<OwnedValue>) -> HashMap<String, OwnedValue> {
+/// The `results` map of an answer: the chosen files as `file://` URIs, the filter the user
+/// settled on when the picker reported one, and the value every choice was left holding.
+fn results(
+    paths: &[PathBuf],
+    current_filter: Option<OwnedValue>,
+    choices: &[(String, String)],
+) -> HashMap<String, OwnedValue> {
     let mut results = HashMap::new();
     if paths.is_empty() {
         return results;
@@ -289,6 +304,13 @@ fn results(paths: &[PathBuf], current_filter: Option<OwnedValue>) -> HashMap<Str
     }
     if let Some(filter) = current_filter {
         results.insert("current_filter".to_owned(), filter);
+    }
+    // The protocol's answer is `a(ss)`: one id and one selected value per choice the request
+    // offered, in the order it offered them.
+    if !choices.is_empty()
+        && let Ok(value) = OwnedValue::try_from(Value::Array(Array::from(choices.to_vec())))
+    {
+        results.insert("choices".to_owned(), value);
     }
     results
 }
@@ -362,6 +384,22 @@ fn read_options(options: &HashMap<String, OwnedValue>) -> Options {
             .map(|bytes| {
                 let name = bytes.strip_suffix(&[0]).unwrap_or(bytes.as_slice());
                 spec::path_from_bytes(name)
+            })
+            .collect(),
+        // `choices` is an `a(ssa(ss)s)`: an id, a label, the combo's own values and the value
+        // the frontend wants selected first.
+        choices: options
+            .get("choices")
+            .and_then(|value| {
+                Vec::<(String, String, Vec<(String, String)>, String)>::try_from(value.clone()).ok()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, label, values, selected)| spec::Choice {
+                id,
+                label,
+                values,
+                selected,
             })
             .collect(),
     }
@@ -601,10 +639,13 @@ mod tests {
 
     #[test]
     fn the_results_carry_the_chosen_paths_as_file_uris() {
-        let chosen = results(&[PathBuf::from("/tmp/a b.txt")], None);
+        let chosen = results(&[PathBuf::from("/tmp/a b.txt")], None, &[]);
         let uris: Vec<String> = Vec::<String>::try_from(chosen["uris"].clone()).unwrap();
         assert_eq!(uris, ["file:///tmp/a%20b.txt"]);
-        assert!(results(&[], None).is_empty(), "a cancel carries no results");
+        assert!(
+            results(&[], None, &[]).is_empty(),
+            "a cancel carries no results"
+        );
     }
 
     #[test]
@@ -615,6 +656,7 @@ mod tests {
                 PathBuf::from("/tmp/out/b c.txt"),
             ],
             None,
+            &[],
         );
         let uris: Vec<String> = Vec::<String>::try_from(chosen["uris"].clone()).unwrap();
         assert_eq!(uris, ["file:///tmp/out/a.txt", "file:///tmp/out/b%20c.txt"]);
@@ -629,6 +671,7 @@ mod tests {
             "a request that says nothing about modality is modal"
         );
         assert!(read.current_file.is_none());
+        assert!(read.choices.is_empty(), "and names no choices");
 
         options.insert(
             "modal".to_owned(),
@@ -647,6 +690,76 @@ mod tests {
             read.current_file,
             Some(PathBuf::from("/tmp/report.pdf")),
             "the path's own bytes, without the NUL"
+        );
+    }
+
+    #[test]
+    fn a_requests_choices_keep_their_labels_values_and_start() {
+        let mut options = HashMap::new();
+        options.insert(
+            "choices".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(vec![
+                (
+                    "encoding".to_owned(),
+                    "Encoding".to_owned(),
+                    vec![
+                        ("utf8".to_owned(), "Unicode (UTF-8)".to_owned()),
+                        ("latin1".to_owned(), "Western".to_owned()),
+                    ],
+                    "latin1".to_owned(),
+                ),
+                (
+                    "reencode".to_owned(),
+                    "Reencode".to_owned(),
+                    Vec::<(String, String)>::new(),
+                    "false".to_owned(),
+                ),
+            ])))
+            .unwrap(),
+        );
+        let read = read_options(&options);
+        assert_eq!(
+            read.choices,
+            [
+                spec::Choice {
+                    id: "encoding".to_owned(),
+                    label: "Encoding".to_owned(),
+                    values: vec![
+                        ("utf8".to_owned(), "Unicode (UTF-8)".to_owned()),
+                        ("latin1".to_owned(), "Western".to_owned()),
+                    ],
+                    selected: "latin1".to_owned(),
+                },
+                spec::Choice {
+                    id: "reencode".to_owned(),
+                    label: "Reencode".to_owned(),
+                    values: Vec::new(),
+                    selected: "false".to_owned(),
+                },
+            ],
+            "the frontend's controls reach the dialog as they were sent"
+        );
+    }
+
+    #[test]
+    fn a_choice_is_answered_with_its_id_and_the_value_it_holds() {
+        let chosen = results(
+            &[PathBuf::from("/tmp/a.txt")],
+            None,
+            &[
+                ("encoding".to_owned(), "utf8".to_owned()),
+                ("a b".to_owned(), "true".to_owned()),
+            ],
+        );
+        let choices: Vec<(String, String)> =
+            Vec::<(String, String)>::try_from(chosen["choices"].clone()).unwrap();
+        assert_eq!(
+            choices,
+            [
+                ("encoding".to_owned(), "utf8".to_owned()),
+                ("a b".to_owned(), "true".to_owned()),
+            ],
+            "the protocol's a(ss) of ids and selected values"
         );
     }
 
@@ -810,6 +923,58 @@ mod tests {
                 chosen,
                 filter_value("Docs", &[(1, "application/pdf")]),
                 "the answer keeps the MIME row the frontend sent, not the picker's globs"
+            );
+        }
+
+        // A request's choices come back as the protocol's pairs: one id and one selected value
+        // for every control the frontend offered.
+        {
+            let picker = script(
+                dir.path(),
+                "choices.sh",
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do\n\
+                   case \"$arg\" in\n\
+                     --filter-out=*) printf 'filter 2\\nchoice encoding\\tutf8\\nchoice reencode\\ttrue\\n' > \"${arg#--filter-out=}\" ;;\n\
+                   esac\n\
+                 done\n\
+                 printf '/tmp/chosen.txt\\0'\n",
+            );
+            let connection = connect(&bus);
+            serve(&connection, &picker);
+            let mut options = HashMap::new();
+            options.insert(
+                "choices".to_owned(),
+                OwnedValue::try_from(Value::Array(Array::from(vec![
+                    (
+                        "encoding".to_owned(),
+                        "Encoding".to_owned(),
+                        vec![
+                            ("utf8".to_owned(), "Unicode (UTF-8)".to_owned()),
+                            ("latin1".to_owned(), "Western".to_owned()),
+                        ],
+                        "latin1".to_owned(),
+                    ),
+                    (
+                        "reencode".to_owned(),
+                        "Reencode".to_owned(),
+                        Vec::<(String, String)>::new(),
+                        "false".to_owned(),
+                    ),
+                ])))
+                .unwrap(),
+            );
+            let (response, results) = call(&connection, &handle("choices"), "OpenFile", options);
+            assert_eq!(response, spec::CHOSE);
+            let choices: Vec<(String, String)> =
+                Vec::<(String, String)>::try_from(results["choices"].clone()).unwrap();
+            assert_eq!(
+                choices,
+                [
+                    ("encoding".to_owned(), "utf8".to_owned()),
+                    ("reencode".to_owned(), "true".to_owned()),
+                ],
+                "the values the dialog was left holding, by the ids the request named"
             );
         }
 

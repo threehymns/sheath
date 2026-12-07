@@ -124,8 +124,16 @@ fn a_non_modal_request_says_the_dialog_lets_go() {
 
 #[test]
 fn the_picker_arguments_are_kept_apart_from_runes_own() {
+    // The platform's own temp folder: an `--in` only some machines have tests the machine.
+    let start = std::env::temp_dir().display().to_string();
     let args: Vec<String> = [
-        "--snap", "out.png", "--pick", "--title", "--help", "--in", "/tmp",
+        "--snap",
+        "out.png",
+        "--pick",
+        "--title",
+        "--help",
+        "--in",
+        start.as_str(),
     ]
     .iter()
     .map(|arg| (*arg).to_owned())
@@ -150,7 +158,10 @@ fn the_picker_arguments_are_kept_apart_from_runes_own() {
             ["--snap", "out.png"],
             "Rune keeps the word its flag reads"
         );
-        assert_eq!(picker, ["--pick", "--title", "--help", "--in", "/tmp"]);
+        assert_eq!(
+            picker,
+            ["--pick", "--title", "--help", "--in", start.as_str()]
+        );
     }
 }
 
@@ -235,12 +246,13 @@ fn a_tooling_flag_after_the_pick_flag_is_still_runes() {
     if rune::tooling::Args::flags().is_empty() {
         return;
     }
-    let args: Vec<String> = ["--pick", "--in", "/tmp", "--snap", "out.png"]
+    let start = std::env::temp_dir().display().to_string();
+    let args: Vec<String> = ["--pick", "--in", start.as_str(), "--snap", "out.png"]
         .iter()
         .map(|arg| (*arg).to_owned())
         .collect();
     let (picker, rune) = pick::split(&args);
-    assert_eq!(picker, ["--pick", "--in", "/tmp"]);
+    assert_eq!(picker, ["--pick", "--in", start.as_str()]);
     assert_eq!(rune, ["--snap", "out.png"]);
 }
 
@@ -259,6 +271,67 @@ fn an_option_value_that_looks_like_a_picker_flag_stays_a_value() {
         "the value did not change the mode"
     );
     assert_eq!(request.name, "--pick=folder");
+}
+
+#[test]
+fn an_encoded_choice_keeps_its_fields_and_values_apart() {
+    let request = pick::parse(&[
+        "--pick".to_owned(),
+        "--choice-encoded".to_owned(),
+        "a%3Ab:A%2C B:latin1,utf8:Unicode (UTF-8),latin1:Western".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(request.choices[0].id, "a:b");
+    assert_eq!(request.choices[0].label, "A, B");
+    assert_eq!(
+        request.choices[0].values,
+        [
+            ("utf8".to_owned(), "Unicode (UTF-8)".to_owned()),
+            ("latin1".to_owned(), "Western".to_owned()),
+        ]
+    );
+    assert_eq!(request.choices[0].selected, "latin1");
+
+    let boolean = pick::parse(&[
+        "--pick".to_owned(),
+        "--choice-encoded".to_owned(),
+        "reencode:Reencode:true".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert!(
+        boolean.choices[0].values.is_empty(),
+        "no values is the protocol's boolean check button"
+    );
+    assert_eq!(boolean.choices[0].selected, "true");
+    assert!(
+        pick::parse(&[
+            "--pick".to_owned(),
+            "--choice-encoded".to_owned(),
+            "no-label".to_owned(),
+        ])
+        .is_err(),
+        "a choice without a label is refused"
+    );
+}
+
+#[test]
+fn a_choice_before_the_pick_flag_is_the_pickers_and_reads_its_value() {
+    let args: Vec<String> = ["--choice-encoded", "--help", "--pick"]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    let (picker, rune) = pick::split(&args);
+    assert_eq!(
+        picker,
+        ["--choice-encoded", "--help", "--pick"],
+        "the value spelled like Rune's flag stays with the picker"
+    );
+    assert!(
+        rune.is_empty(),
+        "Rune is never handed a choice's value as its help"
+    );
 }
 
 #[test]
@@ -288,12 +361,14 @@ fn an_inline_picker_value_leaves_the_word_after_it_to_rune() {
     if rune::tooling::Args::flags().is_empty() {
         return;
     }
-    let args: Vec<String> = ["--pick", "--in=/tmp", "--snap", "out.png"]
+    let start = std::env::temp_dir().display().to_string();
+    let inline = format!("--in={start}");
+    let args: Vec<String> = ["--pick", inline.as_str(), "--snap", "out.png"]
         .iter()
         .map(|arg| (*arg).to_owned())
         .collect();
     let (picker, rune) = pick::split(&args);
-    assert_eq!(picker, ["--pick", "--in=/tmp"]);
+    assert_eq!(picker, ["--pick", inline.as_str()]);
     assert_eq!(
         rune,
         ["--snap", "out.png"],
@@ -303,14 +378,15 @@ fn an_inline_picker_value_leaves_the_word_after_it_to_rune() {
 
 #[test]
 fn a_picker_option_before_the_pick_flag_is_still_the_pickers() {
-    let args: Vec<String> = ["--in", "/tmp", "--pick", "--print0"]
+    let start = std::env::temp_dir().display().to_string();
+    let args: Vec<String> = ["--in", start.as_str(), "--pick", "--print0"]
         .iter()
         .map(|arg| (*arg).to_owned())
         .collect();
     let (picker, rune) = pick::split(&args);
     assert_eq!(
         picker,
-        ["--in", "/tmp", "--pick", "--print0"],
+        ["--in", start.as_str(), "--pick", "--print0"],
         "the folder is named before the dialog and still opens it there"
     );
     assert!(rune.is_empty(), "nothing here is Rune's");
@@ -341,10 +417,27 @@ fn the_portal_arguments_are_the_picker_arguments() {
         title: " Export Report ".to_owned(),
         parent_window: "x11:0x3a00007".to_owned(),
         names: Vec::new(),
+        choices: vec![spec::Choice {
+            id: "encoding".to_owned(),
+            label: "Encoding".to_owned(),
+            values: vec![
+                ("utf8".to_owned(), "Unicode (UTF-8)".to_owned()),
+                ("latin1".to_owned(), "Western".to_owned()),
+            ],
+            selected: "latin1".to_owned(),
+        }],
     };
     let args = spec::child_args(&request);
     let parsed = pick::parse(&args).unwrap().unwrap();
     assert_eq!(parsed.mode, Mode::Save);
+    assert_eq!(parsed.choices[0].id, "encoding");
+    assert_eq!(parsed.choices[0].label, "Encoding");
+    assert_eq!(
+        parsed.choices[0].values[1],
+        ("latin1".to_owned(), "Western".to_owned()),
+        "a combo's value labels reach the dialog"
+    );
+    assert_eq!(parsed.choices[0].selected, "latin1");
     assert_eq!(parsed.name, "report");
     assert_eq!(parsed.filters[0].label, "Images: PNG");
     assert_eq!(parsed.filters[0].globs, ["a,b*.png", "*.jpg"]);
@@ -374,6 +467,7 @@ fn a_non_modal_request_tells_the_picker_so() {
         title: String::new(),
         parent_window: "x11:0x3a00007".to_owned(),
         names: Vec::new(),
+        choices: Vec::new(),
     };
     let args = spec::child_args(&request);
     assert!(

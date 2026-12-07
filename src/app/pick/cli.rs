@@ -1,7 +1,7 @@
 //! The `--pick` command line: the flags it reads, the filter spec, and the two helpers the
 //! answer reads from a name, its glob and the extension a save adds.
 
-use super::{Filter, Mode, Request};
+use super::{Choice, Filter, Mode, Request};
 use std::path::PathBuf;
 
 /// Parses the command line. `Ok(None)` means no picker was asked for.
@@ -23,6 +23,7 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
         start: None,
         title: None,
         parent_window: None,
+        choices: Vec::new(),
     };
     let mut index = 0;
     while index < args.len() {
@@ -64,6 +65,10 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             "--filter-encoded" => {
                 let spec = value(flag.as_str(), inline, args, &mut index)?;
                 request.filters.push(parse_filter_encoded(&spec));
+            }
+            "--choice-encoded" => {
+                let spec = value(flag.as_str(), inline, args, &mut index)?;
+                request.choices.push(parse_choice_encoded(&spec)?);
             }
             // The portal's filter answer: start on this filter, and write the filter the user
             // settles on to this file. Neither is an end-user option.
@@ -157,6 +162,37 @@ fn parse_filter_encoded(spec: &str) -> Filter {
             .filter(|glob| !glob.is_empty())
             .collect(),
     }
+}
+
+/// An encoded choice: `ID:LABEL:SELECTED`, then one `VALUE-ID:VALUE-LABEL` pair per combo value.
+/// Every field is `%XX`-encoded, so a label's colon or a value's comma stays part of its field;
+/// no pairs at all is the protocol's boolean check button.
+fn parse_choice_encoded(spec: &str) -> Result<Choice, String> {
+    let mut fields = spec.split(',');
+    let head = fields.next().unwrap_or_default();
+    let mut parts = head.split(':');
+    let id = decode_text(parts.next().unwrap_or_default());
+    let label = parts
+        .next()
+        .map(decode_text)
+        .ok_or_else(|| format!("--choice-encoded needs an id, a label and a start: {spec}"))?;
+    let selected = parts.next().map(decode_text).unwrap_or_default();
+    if id.is_empty() {
+        return Err(format!("--choice-encoded names no choice id: {spec}"));
+    }
+    let mut values = Vec::new();
+    for pair in fields {
+        let (value_id, value_label) = pair
+            .split_once(':')
+            .ok_or_else(|| format!("--choice-encoded needs a value id and label: {pair}"))?;
+        values.push((decode_text(value_id), decode_text(value_label)));
+    }
+    Ok(Choice {
+        label: if label.is_empty() { id.clone() } else { label },
+        id,
+        values,
+        selected,
+    })
 }
 
 /// A named flag's value, or nothing when it is blank: spaces are no title and no handle.

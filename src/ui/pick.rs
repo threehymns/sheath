@@ -4,7 +4,7 @@
 use crate::app::App;
 use crate::app::pick::Mode;
 use rune::{Cursor, El, HasPopup, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput, scrim};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextInput, scrim};
 
 use super::divider;
 
@@ -108,9 +108,15 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     if pick.menu {
         menu_layer(s, k, layers);
     }
+    if pick.choice_menu.is_some() {
+        choice_menu_layer(s, k, layers);
+    }
     let mut bar = col().key("pick-bar").w_full();
     if let Some(path) = s.pick_replacing() {
         bar = bar.child(confirm_line(k, path));
+    }
+    if !pick.choices.is_empty() {
+        bar = bar.child(choices_line(s, k));
     }
     bar.child(divider(k)).child(
         row()
@@ -122,6 +128,51 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             .child(left)
             .child(right),
     )
+}
+
+/// The controls a request's choices ask for: a switch for the protocol's boolean case, and a
+/// button naming a combo's current value that opens the list of the others.
+fn choices_line(s: &App, k: &Kit) -> El {
+    let Some(pick) = &s.pick else {
+        return row();
+    };
+    let mut line = row()
+        .key("pick-choices")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(16.0)
+        .center_y();
+    for (index, choice) in pick.choices.iter().enumerate() {
+        if choice.choice.values.is_empty() {
+            line = line.child(
+                Switch::new(choice.at == 1)
+                    .label(&choice.choice.label)
+                    .on_toggle(move |s: &mut App| s.toggle_pick_choice(index))
+                    .build(k)
+                    .key(format!("pick-choice-{index}")),
+            );
+        } else {
+            let current = choice
+                .choice
+                .values
+                .get(choice.at)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_default();
+            let label = format!("{}: {current}", choice.choice.label);
+            line = line.child(
+                Button::new(label.clone())
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |s: &mut App| s.toggle_pick_choice_menu(index))
+                    .build(k)
+                    .key(format!("pick-choice-{index}"))
+                    .has_popup(HasPopup::Dialog)
+                    .label(label),
+            );
+        }
+    }
+    line
 }
 
 /// The one question a Save asks before it answers: the file the path already names.
@@ -212,6 +263,108 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     layers.push(
         col()
             .key("pick-menu-slot")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .justify_center()
+            .child(panel),
+    );
+}
+
+/// The values of the open combo, over a scrim: the same sheet the filter dropdown uses, since
+/// the picker has only the one list of choices to show.
+fn choice_menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
+    let Some(pick) = &s.pick else {
+        return;
+    };
+    let Some(index) = pick.choice_menu else {
+        return;
+    };
+    let Some(choice) = pick.choices.get(index) else {
+        return;
+    };
+    let mut list = col()
+        .key("pick-choice-menu-list")
+        .w_full()
+        .gap(1.0)
+        .px(6.0)
+        .py(6.0);
+    for (at, (_, label)) in choice.choice.values.iter().enumerate() {
+        let active = at == choice.at;
+        let focused = at == pick.choice_at;
+        let mut name = label.clone();
+        if active {
+            name.push_str(", selected");
+        }
+        let mut line = row()
+            .key(format!("pick-choice-{index}-{at}"))
+            .role("button")
+            .label(name)
+            .w_full()
+            .h(36.0)
+            .px(10.0)
+            .gap(10.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut App| s.choose_pick_choice_value(index, at))
+            .child(
+                text(label.clone())
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .truncate(),
+            );
+        if focused {
+            line = line.fill(k.c.hover).border(1.0, k.c.text_muted);
+        } else if active {
+            line = line.fill(k.c.hover);
+        }
+        list = list.child(line);
+    }
+    let list = scroll::area(
+        s,
+        "pick-choice-scroll",
+        col()
+            .w_full()
+            .max_h(320.0)
+            .scroll_edge_fade(10.0)
+            .scroll_margin(36.0),
+        list,
+    );
+    let panel = col()
+        .key("pick-choice-menu")
+        .role("dialog")
+        .label(choice.choice.label.clone())
+        .w(420.0)
+        .radius(10.0)
+        .fill(if k.dark { k.c.bg_base } else { k.c.layer_02 })
+        .border(1.0, k.c.border_muted)
+        .clip_rounded(10.0)
+        .modal(true, |s: &mut App| s.close_pick_choice_menu())
+        .child(
+            row().px(12.0).py(8.0).child(
+                text(choice.choice.label.clone())
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_muted),
+            ),
+        )
+        .child(
+            el().key("pick-choice-menu-rule")
+                .h(1.0)
+                .w_full()
+                .fill(k.c.border_muted),
+        )
+        .child(list);
+    layers.push(
+        scrim("pick-choice-scrim", |s: &mut App| {
+            s.close_pick_choice_menu()
+        })
+        .fill(k.alpha(k.c.black, 0.28)),
+    );
+    layers.push(
+        col()
+            .key("pick-choice-menu-slot")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()

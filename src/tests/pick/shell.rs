@@ -1,6 +1,6 @@
 //! The picker window's chrome: the field's size, the filter sheet, and the pane a picker hides.
 
-use super::support::{documents, markdown, request};
+use super::support::{documents, encoding, markdown, reencode, request};
 use crate::app::pick::{Mode, Pick, Request};
 use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods};
@@ -46,6 +46,139 @@ fn the_save_field_fills_the_footer_beside_the_buttons() {
         field[2],
         cancel[0]
     );
+}
+
+#[test]
+fn a_boolean_choice_draws_a_switch_that_flips_with_a_click() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        choices: vec![reencode()],
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    assert!(
+        rt.presented("pick-choice-0").is_some(),
+        "the request's check button is on screen"
+    );
+    click(&mut rt, "pick-choice-0");
+    assert_eq!(
+        rt.state.pick.as_ref().map(|pick| pick.choices[0].value()),
+        Some("false".to_owned()),
+        "a click turns the protocol's check button off"
+    );
+}
+
+#[test]
+fn a_combo_choice_picks_one_of_its_values_from_a_sheet() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut choice = encoding();
+    choice.selected = String::new();
+    app.pick = Some(Pick::new(&Request {
+        choices: vec![choice],
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "pick-choice-0");
+    assert_eq!(
+        rt.state.pick.as_ref().and_then(|pick| pick.choice_menu),
+        Some(0),
+        "the combo's button opens the sheet of its values"
+    );
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick.as_ref().map(|pick| pick.choice_at),
+        Some(1),
+        "Down walks the sheet"
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    let pick = rt.state.pick.as_ref().expect("still a picker");
+    assert!(pick.choice_menu.is_none(), "Return closes the sheet");
+    assert_eq!(
+        pick.choices[0].value(),
+        "latin1",
+        "and the choice answers the value Return was on"
+    );
+}
+
+#[test]
+fn two_choice_controls_share_the_line_the_request_asks_for() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        choices: vec![encoding(), reencode()],
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let (combo, _) = rt
+        .presented("pick-choice-0")
+        .expect("the combo is on screen");
+    let (check, _) = rt
+        .presented("pick-choice-1")
+        .expect("the check button is on screen");
+    assert!(
+        combo[0] + combo[2] <= check[0],
+        "the controls sit side by side without overlapping: {} + {} > {}",
+        combo[0],
+        combo[2],
+        check[0]
+    );
+    assert_eq!(
+        rt.state.pick.as_ref().map(|pick| pick.choices.len()),
+        Some(2),
+        "and the request's choices are still the ones the picker holds"
+    );
+}
+
+#[test]
+fn escape_and_the_scrim_close_a_combo_sheet_without_cancelling_the_dialog() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut choice = encoding();
+    choice.selected = String::new();
+    app.pick = Some(Pick::new(&Request {
+        choices: vec![choice],
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "pick-choice-0");
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    rt.frame(0.1);
+    let pick = rt.state.pick.as_ref().expect("the dialog stays open");
+    assert!(pick.choice_menu.is_none(), "Escape closes the sheet");
+    assert!(pick.ask.is_none(), "and does not cancel the dialog");
+    assert_eq!(
+        pick.choices[0].value(),
+        "utf8",
+        "and the choice keeps the value it started on"
+    );
+
+    click(&mut rt, "pick-choice-0");
+    click(&mut rt, "pick-choice-scrim");
+    let pick = rt.state.pick.as_ref().expect("the dialog stays open");
+    assert!(pick.choice_menu.is_none(), "the scrim closes the sheet");
+    assert!(pick.ask.is_none(), "and does not cancel the dialog");
 }
 
 #[test]

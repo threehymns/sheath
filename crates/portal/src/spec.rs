@@ -41,6 +41,21 @@ pub struct Filter {
     pub globs: Vec<String>,
 }
 
+/// One of the portal's `choices`: a labelled combo box the dialog shows as a control of its own.
+/// A choice with no values is the protocol's boolean special case, a check button whose answer
+/// is `true` or `false`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// The id the answer names this choice by.
+    pub id: String,
+    /// The label the control shows.
+    pub label: String,
+    /// The values a combo offers, each a value id and the label the dialog shows for it.
+    pub values: Vec<(String, String)>,
+    /// The value the frontend wants selected first; empty lets the dialog decide.
+    pub selected: String,
+}
+
 /// The parts of a request that the picker needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -64,6 +79,8 @@ pub struct Options {
     pub current_folder: Option<PathBuf>,
     /// `files`: the names a `SaveFiles` request asks for, in the order it answers them.
     pub files: Vec<PathBuf>,
+    /// `choices`: the combo boxes and check buttons the frontend wants in the dialog.
+    pub choices: Vec<Choice>,
 }
 
 /// The picker invocation for a request.
@@ -88,6 +105,8 @@ pub struct Request {
     pub parent_window: String,
     /// The names a `SaveFiles` request saves, one per answer; empty for the other methods.
     pub names: Vec<PathBuf>,
+    /// The combo boxes and check buttons the dialog shows; empty for a request that named none.
+    pub choices: Vec<Choice>,
 }
 
 /// The response a finished picker leaves for the portal, and the paths it chose.
@@ -182,7 +201,38 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
         } else {
             Vec::new()
         },
+        choices: options.choices.clone(),
     }
+}
+
+/// The picks a finished picker reported over the private report file: the filter index it
+/// settled on, and the value it left each choice holding.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    /// The index in the request's filters the dialog closed on.
+    pub filter: Option<usize>,
+    /// The choices' answers, as the ids and values the results carry.
+    pub choices: Vec<(String, String)>,
+}
+
+/// Reads the report a picker wrote: one `filter` line carrying the index it settled on, then a
+/// `choice` line per choice carrying its id and value as `%XX`-encoded fields. A report that is
+/// just an index, as a picker that only answered filters writes, is that index.
+pub fn report(text: &str) -> Report {
+    let mut report = Report::default();
+    for line in text.lines() {
+        if let Some(index) = line.strip_prefix("filter ") {
+            report.filter = index.trim().parse().ok();
+        } else if let Some(rest) = line.strip_prefix("choice ") {
+            let Some((id, value)) = rest.split_once('\t') else {
+                continue;
+            };
+            report.choices.push((decode_field(id), decode_field(value)));
+        } else if let Ok(index) = line.trim().parse() {
+            report.filter = Some(index);
+        }
+    }
+    report
 }
 
 /// A filter row list as the picker's dropdown shows it. Rows of MIME types are widened to the
@@ -337,6 +387,22 @@ pub fn child_args(request: &Request) -> Vec<String> {
             encode_field(&filter.label),
             globs.join(",")
         ));
+    }
+    // A choice is one argument: its id, label and current value, then each combo value as a
+    // pair. Every field is encoded, so a label's own colon or a value's comma does not divide
+    // it into another choice.
+    for choice in &request.choices {
+        let mut spec = format!(
+            "{}:{}:{}",
+            encode_field(&choice.id),
+            encode_field(&choice.label),
+            encode_field(&choice.selected)
+        );
+        for (id, label) in &choice.values {
+            spec.push(',');
+            spec.push_str(&format!("{}:{}", encode_field(id), encode_field(label)));
+        }
+        args.push(format!("--choice-encoded={spec}"));
     }
     if let Some(index) = request.current_filter {
         args.push(format!("--filter-current={index}"));
@@ -495,6 +561,36 @@ pub fn encode_field(text: &str) -> String {
         }
     }
     encoded
+}
+
+/// A report field back from its `%XX` encoding: what the picker wrote for a choice id or value.
+fn decode_field(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
+        {
+            decoded.push(high * 16 + low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Bytes as `%XX` text, for a path that is not UTF-8 and so has no other argument form.
@@ -917,6 +1013,79 @@ mod tests {
         .unwrap();
         assert_eq!(saved[0], dir.path().join("a (2).txt"));
         assert_eq!(saved[1], dir.path().join("a (3).txt"));
+    }
+
+    #[test]
+    fn choices_travel_as_one_encoded_argument_each() {
+        let options = Options {
+            choices: vec![
+                Choice {
+                    id: "encoding".to_owned(),
+                    label: "Encoding".to_owned(),
+                    values: vec![
+                        ("utf8".to_owned(), "Unicode (UTF-8)".to_owned()),
+                        ("latin1".to_owned(), "Western".to_owned()),
+                    ],
+                    selected: "latin1".to_owned(),
+                },
+                Choice {
+                    id: "reencode".to_owned(),
+                    label: "Reencode".to_owned(),
+                    values: Vec::new(),
+                    selected: "false".to_owned(),
+                },
+                Choice {
+                    id: "a:b".to_owned(),
+                    label: "A, B".to_owned(),
+                    values: Vec::new(),
+                    selected: String::new(),
+                },
+            ],
+            ..open()
+        };
+        let asked = request(Method::OpenFile, &options, "", "");
+        assert_eq!(asked.choices.len(), 3, "every choice reaches the picker");
+        let args = child_args(&asked);
+        assert!(
+            args.contains(
+                &"--choice-encoded=encoding:Encoding:latin1,utf8:Unicode (UTF-8),latin1:Western"
+                    .to_owned()
+            )
+        );
+        assert!(
+            args.contains(&"--choice-encoded=reencode:Reencode:false".to_owned()),
+            "a boolean choice carries no values"
+        );
+        assert!(
+            args.contains(&"--choice-encoded=a%3Ab:A%2C B:".to_owned()),
+            "an id's colon and a label's comma stay inside their fields"
+        );
+        assert!(
+            request(Method::OpenFile, &Options::default(), "", "")
+                .choices
+                .is_empty(),
+            "a request without choices reaches the picker with none"
+        );
+    }
+
+    #[test]
+    fn a_report_carries_the_filter_and_every_choice_it_was_left_holding() {
+        let parsed = report("filter 2\nchoice encoding\tutf8\nchoice a%20b\tx%09y\n");
+        assert_eq!(parsed.filter, Some(2));
+        assert_eq!(
+            parsed.choices,
+            [
+                ("encoding".to_owned(), "utf8".to_owned()),
+                ("a b".to_owned(), "x\ty".to_owned()),
+            ],
+            "an encoded field comes back as its own text"
+        );
+        assert_eq!(
+            report("1").filter,
+            Some(1),
+            "a picker that only answered a filter writes just the index"
+        );
+        assert!(report("garbage").choices.is_empty());
     }
 
     #[test]

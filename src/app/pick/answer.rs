@@ -101,18 +101,47 @@ impl App {
         if print_paths(paths, print0).is_err() {
             STATUS.store(FAILED, Ordering::Relaxed);
         } else {
-            // The filter is only part of a choice, and only the portal asks for it: a missing
-            // report leaves the filter out of the answer, never the paths that were printed.
+            // The filter and the choices are only part of a choice, and only the portal asks
+            // for them: a missing report leaves them out of the answer, never the paths that
+            // were printed.
             if status == CHOSE
                 && let Some(pick) = self.pick.as_ref()
                 && let Some(path) = &pick.filter_out
             {
-                let _ = std::fs::write(path, pick.filter.to_string());
+                let _ = std::fs::write(path, report(pick));
             }
             STATUS.store(status, Ordering::Relaxed);
         }
         tx.close_window();
     }
+}
+
+/// The private report the portal reads back: the filter the dialog settled on, then one line
+/// per choice with its id and the value it was left holding.
+fn report(pick: &super::Pick) -> String {
+    let mut report = format!("filter {}\n", pick.filter);
+    for choice in &pick.choices {
+        report.push_str(&format!(
+            "choice {}\t{}\n",
+            report_field(&choice.choice.id),
+            report_field(&choice.value())
+        ));
+    }
+    report
+}
+
+/// A choice id or value as one report field: alphanumerics and the characters a path may keep
+/// as themselves, with everything else `%XX`-encoded, so no id or value splits the line.
+fn report_field(text: &str) -> String {
+    let mut field = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            field.push(byte as char);
+        } else {
+            field.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    field
 }
 
 /// Writes the chosen paths, one per line, or NUL-separated for a consumer that takes `--print0`.

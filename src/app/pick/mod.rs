@@ -6,9 +6,9 @@
 //!
 //! ```text
 //! sheath --pick [--pick=MODE] [--multiple] [--non-modal] [--print0] [--name NAME]
-//!              [--filter LABEL:GLOB,GLOB] [--filter-current N] [--filter-out PATH]
-//!              [--accept-label LABEL] [--in DIR] [--title TITLE]
-//!              [--parent-window HANDLE]
+//!              [--filter LABEL:GLOB,GLOB] [--choice-encoded ID:LABEL:VALUE,...]
+//!              [--filter-current N] [--filter-out PATH] [--accept-label LABEL]
+//!              [--in DIR] [--title TITLE] [--parent-window HANDLE]
 //! ```
 //!
 //! `MODE` is `open` (the default), `save` or `folder`. A picker option is the picker's wherever
@@ -211,6 +211,7 @@ fn picker_value(name: &str) -> bool {
             | "--in-encoded"
             | "--filter"
             | "--filter-encoded"
+            | "--choice-encoded"
             | "--filter-current"
             | "--filter-out"
             | "--accept-label"
@@ -321,6 +322,18 @@ pub struct Filter {
     pub globs: Vec<String>,
 }
 
+/// One control the portal's frontend asked the dialog for: a check button when `values` is
+/// empty, a combo box otherwise. The answer names it by `id` and carries a value id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+    /// A combo's values as (id, label) pairs; empty for the protocol's boolean special case.
+    pub values: Vec<(String, String)>,
+    /// The value the frontend wants selected first; empty lets the dialog choose one.
+    pub selected: String,
+}
+
 /// What the command line asked for.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -344,6 +357,8 @@ pub struct Request {
     pub title: Option<String>,
     /// The window that asked, so the dialog can belong to it.
     pub parent_window: Option<String>,
+    /// The combo boxes and check buttons the dialog draws; empty when the caller named none.
+    pub choices: Vec<Choice>,
 }
 
 /// What the picker's closing decision is, taken in a handler and carried out in `poll` where a
@@ -361,8 +376,9 @@ pub struct Pick {
     print0: bool,
     pub filters: Vec<Filter>,
     pub filter: usize,
-    /// The file the chosen filter's index is written to, when the portal asked for it.
-    filter_out: Option<PathBuf>,
+    /// The private report the portal asked for: the chosen filter's index and the values the
+    /// choices were left holding are written there.
+    pub(crate) filter_out: Option<PathBuf>,
     /// The caller's own label for the accept button.
     pub accept_label: Option<String>,
     /// Whether the filter sheet is open over the rows.
@@ -382,8 +398,54 @@ pub struct Pick {
     title: Option<String>,
     /// The window that asked, when the request named one.
     parent_window: Option<String>,
+    /// The request's choices, with the value each control shows now.
+    pub choices: Vec<PickChoice>,
+    /// The combo whose menu is open over the rows, when one is.
+    pub choice_menu: Option<usize>,
+    /// The menu's highlighted row: an index into the open combo's values.
+    pub choice_at: usize,
     // Whether the window title has been set to the mode's; `AppSpec` only carries a fixed one.
     titled: bool,
+}
+
+/// A request's choice, with the value its control currently shows. A check button keeps
+/// `at = 0` for off and `1` for on; a combo keeps the index of the value it shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickChoice {
+    pub choice: Choice,
+    pub at: usize,
+}
+
+impl PickChoice {
+    fn new(choice: &Choice) -> PickChoice {
+        let at = if choice.values.is_empty() {
+            // The protocol's boolean case: only `true` starts a check button on.
+            if choice.selected == "true" { 1 } else { 0 }
+        } else {
+            choice
+                .values
+                .iter()
+                .position(|(id, _)| *id == choice.selected)
+                .unwrap_or(0)
+        };
+        PickChoice {
+            choice: choice.clone(),
+            at,
+        }
+    }
+
+    /// The value the answer carries for this choice.
+    pub fn value(&self) -> String {
+        if self.choice.values.is_empty() {
+            (if self.at == 1 { "true" } else { "false" }).to_owned()
+        } else {
+            self.choice
+                .values
+                .get(self.at)
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default()
+        }
+    }
 }
 
 impl Pick {
@@ -416,6 +478,9 @@ impl Pick {
             ask: None,
             title: request.title.clone(),
             parent_window: request.parent_window.clone(),
+            choices: request.choices.iter().map(PickChoice::new).collect(),
+            choice_menu: None,
+            choice_at: 0,
             titled: false,
         }
     }
@@ -670,7 +735,11 @@ impl App {
         if self.pick.is_none() {
             return false;
         }
-        // The filter sheet takes the first keys: Escape closes it before it cancels the dialog.
+        // A sheet takes the first keys: Escape closes the one on screen before it cancels the
+        // dialog. Only one of the two sheets is ever open.
+        if self.pick_choice_key(event, tx) {
+            return true;
+        }
         if self.pick_menu_key(event, tx) {
             return true;
         }
@@ -731,6 +800,86 @@ impl App {
         true
     }
 
+    /// The combo sheet's keys: Up and Down walk its values, Return picks the row it is on and
+    /// Escape closes it. Every other key is kept while it is open, as the filter sheet does.
+    pub fn pick_choice_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(pick) = &mut self.pick else {
+            return false;
+        };
+        let Some(index) = pick.choice_menu else {
+            return false;
+        };
+        if event.mods.cmd || event.mods.ctrl || event.mods.alt {
+            return false;
+        }
+        let last = pick
+            .choices
+            .get(index)
+            .map(|choice| choice.choice.values.len())
+            .unwrap_or(0)
+            .saturating_sub(1);
+        match event.key {
+            Key::Escape => pick.choice_menu = None,
+            Key::Up => pick.choice_at = pick.choice_at.saturating_sub(1),
+            Key::Down | Key::Tab => pick.choice_at = (pick.choice_at + 1).min(last),
+            Key::Home => pick.choice_at = 0,
+            Key::End => pick.choice_at = last,
+            Key::Enter => {
+                if let Some(choice) = pick.choices.get_mut(index) {
+                    choice.at = pick.choice_at;
+                }
+                pick.choice_menu = None;
+            }
+            _ => return true,
+        }
+        // The menu's rows live in a scroll area, so a highlight past the edge is scrolled in.
+        let row = format!("pick-choice-{index}-{}", pick.choice_at);
+        tx.scroll_into_view_in("pick-choice-scroll", row);
+        true
+    }
+
+    /// Flips a check button; a combo is chosen from its sheet instead.
+    pub fn toggle_pick_choice(&mut self, index: usize) {
+        if let Some(choice) = self
+            .pick
+            .as_mut()
+            .and_then(|pick| pick.choices.get_mut(index))
+            && choice.choice.values.is_empty()
+        {
+            choice.at = 1 - choice.at.min(1);
+        }
+    }
+
+    /// Opens the sheet that lists a combo's values, or closes it when it is already open.
+    pub fn toggle_pick_choice_menu(&mut self, index: usize) {
+        if let Some(pick) = &mut self.pick {
+            // The two sheets are never open together: the footer has one row for each.
+            pick.menu = false;
+            pick.choice_menu = if pick.choice_menu == Some(index) {
+                None
+            } else {
+                Some(index)
+            };
+            pick.choice_at = pick.choices.get(index).map(|choice| choice.at).unwrap_or(0);
+        }
+    }
+
+    pub fn close_pick_choice_menu(&mut self) {
+        if let Some(pick) = &mut self.pick {
+            pick.choice_menu = None;
+        }
+    }
+
+    /// Picks one of a combo's values for the answer.
+    pub fn choose_pick_choice_value(&mut self, index: usize, at: usize) {
+        if let Some(pick) = &mut self.pick {
+            if let Some(choice) = pick.choices.get_mut(index) {
+                choice.at = at;
+            }
+            pick.choice_menu = None;
+        }
+    }
+
     /// Asks the picker to accept, for a button press or Enter: the field's answer is the choice.
     pub fn ask_accept(&mut self) {
         if let Some(pick) = &mut self.pick {
@@ -784,6 +933,8 @@ impl App {
 
     pub fn toggle_pick_menu(&mut self) {
         if let Some(pick) = &mut self.pick {
+            // A combo's sheet gives way to the filter sheet, as the filter sheet does to it.
+            pick.choice_menu = None;
             pick.menu = !pick.menu;
             pick.menu_at = pick.filter.min(pick.filters.len());
         }

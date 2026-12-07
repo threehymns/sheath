@@ -1,8 +1,9 @@
 //! What each mode answers, before the footer shows it.
 
-use super::support::{documents, markdown, request};
+use super::support::{documents, encoding, markdown, reencode, request};
 use crate::app::pick::{Mode, Pick, Request};
 use crate::tests::helpers::*;
+use rune::Tx;
 
 #[test]
 fn an_open_answer_is_the_rows_it_would_print_and_nothing_else() {
@@ -37,6 +38,104 @@ fn a_row_the_filter_rejects_is_selected_but_not_answered() {
     assert!(
         app.pick_answer().is_empty(),
         "but the answer leaves it out, so the button stays off"
+    );
+}
+
+#[test]
+fn a_choice_starts_where_the_request_says_and_answers_with_its_value() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        choices: vec![encoding(), reencode()],
+        ..request(Mode::Open, false)
+    }));
+
+    let pick = app.pick.as_ref().expect("a picker");
+    assert_eq!(
+        pick.choices[0].value(),
+        "latin1",
+        "the request's own start is the value the combo shows"
+    );
+    assert_eq!(
+        pick.choices[1].value(),
+        "true",
+        "a check button starts from the request's true"
+    );
+
+    app.toggle_pick_choice(1);
+    assert_eq!(
+        app.pick.as_ref().unwrap().choices[1].value(),
+        "false",
+        "and flips to the protocol's false"
+    );
+
+    app.select_id("f:notes.md");
+    let report = dir.path().join("report");
+    app.pick.as_mut().unwrap().filter_out = Some(report.clone());
+    app.ask_accept();
+    let mut tx = Tx::default();
+    app.land_pick(&mut tx);
+    assert_eq!(
+        std::fs::read_to_string(report).unwrap(),
+        "filter 0\nchoice encoding\tlatin1\nchoice reencode\tfalse\n",
+        "the private report names every choice and the value it was left holding"
+    );
+}
+
+#[test]
+fn a_report_round_trips_the_choices_the_picker_was_given() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut odd = encoding();
+    odd.id = "enc:oding %1".to_owned();
+    odd.values = vec![("latin\t1".to_owned(), "Western".to_owned())];
+    odd.selected = "latin\t1".to_owned();
+    let mut check = reencode();
+    check.id = "re encode\nnow".to_owned();
+    app.pick = Some(Pick::new(&Request {
+        choices: vec![odd, check],
+        ..request(Mode::Open, false)
+    }));
+
+    app.select_id("f:notes.md");
+    let report = dir.path().join("report");
+    app.pick.as_mut().unwrap().filter_out = Some(report.clone());
+    app.ask_accept();
+    let mut tx = Tx::default();
+    app.land_pick(&mut tx);
+
+    let written = std::fs::read_to_string(&report).unwrap();
+    assert_eq!(
+        written.lines().count(),
+        3,
+        "one line for the filter and one per choice, none split by an id: {written:?}"
+    );
+    let parsed = portal_backend::spec::report(&written);
+    assert_eq!(parsed.filter, Some(0), "the filter index it settled on");
+    assert_eq!(
+        parsed.choices,
+        [
+            ("enc:oding %1".to_owned(), "latin\t1".to_owned()),
+            ("re encode\nnow".to_owned(), "true".to_owned()),
+        ],
+        "the portal reads back exactly the ids and values the picker held"
+    );
+}
+
+#[test]
+fn a_choice_with_no_known_start_takes_the_first_value() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut unknown = encoding();
+    unknown.selected = "neither".to_owned();
+    app.pick = Some(Pick::new(&Request {
+        choices: vec![unknown],
+        ..request(Mode::Open, false)
+    }));
+    assert_eq!(
+        app.pick.as_ref().unwrap().choices[0].value(),
+        "utf8",
+        "an initial value the request did not offer falls back to the first"
     );
 }
 
