@@ -70,6 +70,8 @@ impl App {
             pick.name = TextEdit::new(String::new());
             pick.name.focused = focused;
             pick.mirror = String::new();
+            pick.typed = false;
+            pick.name_bytes = None;
             pick.confirm = None;
         }
     }

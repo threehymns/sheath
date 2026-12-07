@@ -231,25 +231,51 @@ fn a_folder_request_that_accepts_several_answers_every_folder_chosen() {
 }
 
 #[test]
-fn a_folder_whose_name_has_spaces_is_answered_from_the_row_itself() {
+fn a_folder_whose_name_starts_with_a_space_is_answered_from_the_row_itself() {
     let dir = fixture();
-    std::fs::create_dir(dir.path().join(" spaced ")).unwrap();
+    std::fs::create_dir(dir.path().join(" spaced")).unwrap();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&request(Mode::Folder, false)));
     app.reload();
     app.settle_scan();
 
-    app.select_id("f: spaced ");
+    app.select_id("f: spaced");
     app.sync_pick_name();
     assert_eq!(
         app.pick_name().text,
-        " spaced ",
-        "the name keeps its spaces"
+        " spaced",
+        "the name keeps its leading space"
     );
     assert_eq!(
         app.pick_answer(),
-        [dir.path().join(" spaced ")],
+        [dir.path().join(" spaced")],
         "the row's own path, spaces and all"
+    );
+}
+
+// Windows trims a trailing space from a folder name as it creates it, so the same test there
+// would see a different name than the one it selected.
+#[cfg(not(windows))]
+#[test]
+fn a_folder_whose_name_ends_with_a_space_is_answered_from_the_row_itself() {
+    let dir = fixture();
+    std::fs::create_dir(dir.path().join("spaced ")).unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+    app.reload();
+    app.settle_scan();
+
+    app.select_id("f:spaced ");
+    app.sync_pick_name();
+    assert_eq!(
+        app.pick_name().text,
+        "spaced ",
+        "the name keeps its trailing space"
+    );
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join("spaced ")],
+        "the row's own path, trailing space and all"
     );
 }
 
@@ -403,4 +429,68 @@ fn a_folder_answer_takes_the_folder_the_field_names() {
         [dir.path().to_path_buf()],
         "a file is no folder, so the one on screen is the answer"
     );
+}
+
+#[test]
+fn a_save_answers_the_row_it_mirrors_wherever_its_folder_is() {
+    let dir = fixture();
+    let elsewhere = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+
+    app.select_id("f:notes.md");
+    app.sync_pick_name();
+    // The rows are still the fixture's while the dialog stands somewhere else: the row names
+    // its own path, not a name in the folder on screen.
+    app.cwd = elsewhere.path().to_path_buf();
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join("notes.md")],
+        "the selected file's own path, wherever it is"
+    );
+}
+
+#[test]
+fn a_typed_name_that_spells_the_mirror_is_the_typed_path() {
+    let dir = fixture();
+    let elsewhere = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+
+    app.select_id("f:notes.md");
+    app.sync_pick_name();
+    app.cwd = elsewhere.path().to_path_buf();
+
+    // Typing the selected row's name again is typing: the field is the user's even though the
+    // text spells the mirror, so Accept answers the name in the folder on screen.
+    app.pick_name().text = "notes.md".to_owned();
+    app.pick_name().mark_edited();
+    assert_eq!(app.pick_answer(), [elsewhere.path().join("notes.md")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_keeps_the_bytes_of_a_name_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = fixture();
+    let mut app = app(&dir);
+    let name = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+    app.pick = Some(Pick::new(&Request {
+        mode: Mode::Save,
+        name: name.to_string_lossy().into_owned(),
+        name_bytes: Some(name.clone()),
+        ..request(Mode::Save, false)
+    }));
+
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().join(&name)],
+        "the field's lossy text is not the path Accept answers"
+    );
+
+    // A name typed over it is text, and answers as text: the bytes only stand for the name the
+    // request gave.
+    app.pick_name().text = "report.txt".to_owned();
+    assert_eq!(app.pick_answer(), [dir.path().join("report.txt")]);
 }

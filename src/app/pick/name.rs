@@ -1,0 +1,299 @@
+//! What the footer's field holds and what Accept would answer: the names the rows mirror, the
+//! path a typed name resolves to, and the exact paths the current answer is made of.
+
+use super::Mode;
+use super::cli::expand;
+use super::save_name;
+use crate::app::{App, Entry};
+use rune::TextEdit;
+use std::path::{Path, PathBuf};
+
+impl App {
+    /// Whether a row passes the picker's filter. Folders always do, so a picker can be navigated.
+    pub fn pick_matches(&self, entry: &Entry) -> bool {
+        let Some(pick) = &self.pick else {
+            return true;
+        };
+        if entry.is_dir {
+            return true;
+        }
+        let Some(filter) = pick.filter() else {
+            return true;
+        };
+        filter.globs.is_empty()
+            || filter
+                .globs
+                .iter()
+                .any(|glob| super::glob_matches(glob, &entry.name))
+    }
+
+    /// The files a choice would return: selected, visible, and passing the filter.
+    fn pick_selection(&self) -> Vec<PathBuf> {
+        if !self.pick.as_ref().is_some_and(|pick| pick.multiple) {
+            return self
+                .selected_entry()
+                .filter(|entry| !entry.is_dir && self.pick_matches(entry))
+                .map(|entry| entry.path.clone())
+                .into_iter()
+                .collect();
+        }
+        // The rows are already in display order, so walking them once says which ones are
+        // chosen without looking every chosen id up in the whole listing again.
+        self.listing
+            .selected_rows()
+            .filter(|entry| !entry.is_dir && self.pick_matches(entry))
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    /// The folders chosen in a `folder` request that accepts several: the selected rows that are
+    /// folders, in the list's order.
+    fn pick_folders(&self) -> Vec<PathBuf> {
+        self.listing
+            .selected_rows()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    /// The names the footer mirrors: every name the choice would return, in the list's order
+    /// and joined with commas, or the one row a click chose. Only `open` answers a set, so only
+    /// there does the field ever hold a list.
+    fn pick_mirror_name(&self) -> String {
+        let Some(pick) = &self.pick else {
+            return String::new();
+        };
+        // `open` lists the files it would answer with, and so does a `folder` request that
+        // answers several folders; every other mode names the one row it chose.
+        if pick.mode == Mode::Open || (pick.mode == Mode::Folder && pick.multiple) {
+            let paths = if pick.mode == Mode::Folder {
+                self.pick_folders()
+            } else {
+                self.pick_selection()
+            };
+            let names: Vec<String> = paths
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect();
+            if !names.is_empty() {
+                return names.join(", ");
+            }
+        }
+        let ids = self.selected_ids();
+        let [id] = ids.as_slice() else {
+            return String::new();
+        };
+        let Some(entry) = self.listing.find(id) else {
+            return String::new();
+        };
+        let fits = match pick.mode {
+            Mode::Open => true,
+            Mode::Save => !entry.is_dir,
+            Mode::Folder => entry.is_dir,
+        };
+        if fits {
+            entry.name.clone()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Shows the names of the rows chosen in the footer's field, the way the desktop dialogs do,
+    /// and stops the moment the field is the user's: from the first keystroke it is theirs, and
+    /// a name that happens to spell the mirror again is still the path they typed.
+    pub(crate) fn sync_pick_name(&mut self) -> bool {
+        let name = self.pick_mirror_name();
+        let Some(pick) = &mut self.pick else {
+            return false;
+        };
+        // Text the footer wrote is pristine and still spells the mirror; anything else is the
+        // user's, including a deletion that leaves the field empty and a retype of the same name.
+        let theirs = pick.name.text != pick.mirror
+            || (!pick.name.text.is_empty() && !pick.name.is_pristine());
+        if pick.typed || theirs {
+            pick.typed = true;
+            return false;
+        }
+        pick.mirror = name;
+        if pick.name.text == pick.mirror {
+            return false;
+        }
+        // A new edit keeps the keyboard only if the old one had it: replacing the text must not
+        // take focus back from the list a click just gave it.
+        let focused = pick.name.focused;
+        pick.name = TextEdit::new(pick.mirror.clone());
+        pick.name.focused = focused;
+        pick.name.set_selection(0, pick.name.text.len());
+        true
+    }
+
+    /// The path the footer's field names, resolved against the folder on screen. `~` expands as
+    /// it does elsewhere in the app, and a bare name is looked for here first.
+    pub(super) fn pick_typed(&self) -> Option<PathBuf> {
+        let pick = self.pick.as_ref()?;
+        // Only spaces name nothing here; any other text is the path itself, spaces and all,
+        // because a folder's name may begin or end with one.
+        if pick.name.text.trim().is_empty() {
+            return None;
+        }
+        let path = expand(&pick.name.text);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.cwd.join(path)
+        };
+        crate::vfs::exists(&path).then_some(path)
+    }
+
+    /// Whether a path the field names passes the filter. The dropdown's globs apply to a name
+    /// typed as much as to a row clicked, so a faint file cannot be smuggled in by spelling it.
+    fn pick_typed_matches(&self, path: &Path) -> bool {
+        let Some(pick) = &self.pick else {
+            return true;
+        };
+        let Some(filter) = pick.filter() else {
+            return true;
+        };
+        if filter.globs.is_empty() {
+            return true;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        filter
+            .globs
+            .iter()
+            .any(|glob| super::glob_matches(glob, &name))
+    }
+
+    /// The paths an accept would print right now. The footer's count and its disabled state read
+    /// this, so the button can neither promise a choice nor accept one the answer does not hold.
+    pub fn pick_answer(&self) -> Vec<PathBuf> {
+        let Some(pick) = &self.pick else {
+            return Vec::new();
+        };
+        let blank = pick.name.text.trim().is_empty();
+        let named = self.pick_typed();
+        match pick.mode {
+            // The rows chosen while the field is still theirs, a folder the field names itself,
+            // or the folder on screen when neither says anything.
+            Mode::Folder => {
+                if !pick.typed_now() {
+                    let folders = if pick.multiple {
+                        self.pick_folders()
+                    } else {
+                        // The row's own path, not the text: a name with spaces around it, or
+                        // bytes that are not UTF-8, does not survive a trip through the field.
+                        self.selected_entry()
+                            .filter(|entry| entry.is_dir)
+                            .map(|entry| vec![entry.path.clone()])
+                            .unwrap_or_default()
+                    };
+                    if !folders.is_empty() {
+                        return folders;
+                    }
+                }
+                named
+                    .filter(|path| crate::vfs::is_dir(path))
+                    .map(|path| vec![path])
+                    .unwrap_or_else(|| vec![self.cwd.clone()])
+            }
+            Mode::Save => {
+                // The name the request carried, still in the field: it names the file by its
+                // own bytes, which a UTF-8 field could only show as a replacement.
+                if pick.typed_now()
+                    && pick.name.text == pick.mirror
+                    && let Some(name) = &pick.name_bytes
+                {
+                    let path = if name.is_absolute() {
+                        name.clone()
+                    } else {
+                        self.cwd.join(name)
+                    };
+                    let folder = path.parent().is_some_and(crate::vfs::is_dir);
+                    return if folder && !crate::vfs::is_dir(&path) {
+                        vec![path]
+                    } else {
+                        Vec::new()
+                    };
+                }
+                // The field still naming the row a click chose is that row's own path, wherever
+                // its folder lies: a name found by a search is no name in the folder on screen.
+                if !pick.typed_now()
+                    && !pick.mirror.is_empty()
+                    && let Some(entry) = self.selected_entry()
+                    && !entry.is_dir
+                    && entry.name == pick.mirror
+                {
+                    return vec![entry.path.clone()];
+                }
+                // A folder the field names is entered, not saved over: an extension a filter
+                // would add must not turn `alpha` into `alpha.pdf` before the folder is seen.
+                let path = expand(&pick.name.text);
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    self.cwd.join(path)
+                };
+                if !blank && crate::vfs::is_dir(&path) {
+                    return Vec::new();
+                }
+                let name = save_name(&pick.name.text, pick.filter());
+                if name.is_empty() {
+                    return Vec::new();
+                }
+                let path = expand(&name);
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    self.cwd.join(path)
+                };
+                // A Save names a file in a folder that is already there. A path below a folder
+                // that is not there is one the program that asked could never create.
+                let folder = path.parent().is_some_and(crate::vfs::is_dir);
+                if folder && !crate::vfs::is_dir(&path) {
+                    vec![path]
+                } else {
+                    Vec::new()
+                }
+            }
+            // A name or path typed in the field is the choice, as a row clicked in the list is.
+            // The mirror's own text is no typing: there the selection is still the answer.
+            Mode::Open if pick.typed_now() => named
+                .filter(|path| crate::vfs::is_file(path))
+                .filter(|path| self.pick_typed_matches(path))
+                .map(|path| vec![path])
+                .unwrap_or_default(),
+            Mode::Open => self.pick_selection(),
+        }
+    }
+
+    /// A row click hands the footer's field back to the selection: the selection is the answer
+    /// again, and a path typed before the click is spent.
+    pub(crate) fn pick_adopt_selection(&mut self) {
+        let name = self.pick_mirror_name();
+        let Some(pick) = self.pick.as_ref() else {
+            return;
+        };
+        // A `save` click on a folder, or a `folder` click on a file, has no name this mode could
+        // put in the field, so the field keeps the text it held. `open` takes any row's name,
+        // folder or not: Enter on it steps into the folder.
+        if pick.mode != Mode::Open && name.is_empty() {
+            return;
+        }
+        if let Some(pick) = &mut self.pick {
+            pick.typed = false;
+            pick.name_bytes = None;
+            pick.accept = None;
+            pick.mirror = name;
+            // The field is the rows' again, so it holds their name even when it held the name
+            // of a row before: the click is an answer, not a suggestion to keep.
+            let focused = pick.name.focused;
+            pick.name = TextEdit::new(pick.mirror.clone());
+            pick.name.focused = focused;
+            pick.name.set_selection(0, pick.name.text.len());
+        }
+    }
+}

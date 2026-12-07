@@ -16,6 +16,7 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
         modal: true,
         print0: false,
         name: String::new(),
+        name_bytes: None,
         filters: Vec::new(),
         filter_current: None,
         filter_out: None,
@@ -46,6 +47,13 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             "--non-modal" => request.modal = false,
             "--print0" => request.print0 = true,
             "--name" => request.name = value(flag.as_str(), inline, args, &mut index)?,
+            // The portal's form of a name that is not UTF-8: the bytes come back here, and the
+            // field shows their lossy reading.
+            "--name-encoded" => {
+                let name = decode_path(&value(flag.as_str(), inline, args, &mut index)?);
+                request.name = name.to_string_lossy().into_owned();
+                request.name_bytes = Some(name);
+            }
             // `--in`, not `--start`: Rune reads `--start SECONDS` for its own frame dumps, and
             // would try to read the folder as a number before this parser ever sees it.
             "--in" => {
@@ -144,10 +152,11 @@ fn parse_filter(spec: &str) -> Filter {
 }
 
 /// An encoded filter. Each field decodes on its own, so a literal colon or comma inside a label
-/// or a glob does not divide the fields as the separators do.
+/// or a glob does not divide the fields as the separators do. A space the encoder sent is part
+/// of its field: it is the plain `--filter` syntax that trims.
 fn parse_filter_encoded(spec: &str) -> Filter {
     let (label, globs) = match spec.split_once(':') {
-        Some((label, globs)) => (decode_text(label).trim().to_owned(), globs),
+        Some((label, globs)) => (decode_text(label), globs),
         None => (String::new(), spec),
     };
     Filter {
@@ -158,7 +167,7 @@ fn parse_filter_encoded(spec: &str) -> Filter {
         },
         globs: globs
             .split(',')
-            .map(|glob| decode_text(glob).trim().to_owned())
+            .map(decode_text)
             .filter(|glob| !glob.is_empty())
             .collect(),
     }

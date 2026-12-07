@@ -419,3 +419,29 @@ fn down_still_walks_the_rows_from_the_focused_field() {
         "Down still walks the list while the field has the keyboard"
     );
 }
+
+#[test]
+fn a_typed_name_that_spells_the_mirror_stays_the_users() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.select_id("f:notes.md");
+    rt.frame(0.0);
+    assert_eq!(rt.state.pick_name().text, "notes.md");
+
+    // Retyping the same name is still an edit: the rows must not take the field back when the
+    // selection changes next.
+    rt.state.pick_name().text = "notes.md".to_owned();
+    rt.state.pick_name().mark_edited();
+    rt.frame(0.0);
+    rt.state.select_id("f:file2.txt");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "notes.md",
+        "the field stays the user's, even though its text spells the mirror"
+    );
+}

@@ -406,6 +406,7 @@ fn the_portal_arguments_are_the_picker_arguments() {
         multiple: false,
         modal: true,
         name: "report".to_owned(),
+        name_bytes: None,
         filters: vec![spec::Filter {
             label: "Images: PNG".to_owned(),
             globs: vec!["a,b*.png".to_owned(), "*.jpg".to_owned()],
@@ -459,6 +460,7 @@ fn a_non_modal_request_tells_the_picker_so() {
         multiple: false,
         modal: false,
         name: String::new(),
+        name_bytes: None,
         filters: Vec::new(),
         current_filter: None,
         filter_out: None,
@@ -561,5 +563,66 @@ fn a_save_name_takes_the_filter_extension_only_when_it_has_none() {
         pick::save_name("report", Some(&class)),
         "report",
         "a glob with character classes names no one extension"
+    );
+}
+
+#[test]
+fn an_encoded_filter_keeps_the_spaces_its_fields_carry() {
+    let request = pick::parse(&[
+        "--pick".to_owned(),
+        "--filter-encoded".to_owned(),
+        "Files%20:*%20.txt".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        request.filters[0].label, "Files ",
+        "an encoded field is its decoded text, spaces and all"
+    );
+    assert_eq!(request.filters[0].globs, ["* .txt"]);
+}
+
+#[test]
+fn the_plain_filter_syntax_still_trims_its_fields() {
+    let request = pick::parse(&[
+        "--pick".to_owned(),
+        "--filter".to_owned(),
+        " Files : *.txt, *.md ".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(request.filters[0].label, "Files");
+    assert_eq!(request.filters[0].globs, ["*.txt", "*.md"]);
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn a_name_that_is_not_utf8_round_trips_through_the_portal_arguments() {
+    use portal_backend::spec;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let name = OsString::from_vec(b"caf\xe9.txt".to_vec());
+    let request = spec::Request {
+        mode: spec::Mode::Save,
+        multiple: false,
+        modal: true,
+        name: name.to_string_lossy().into_owned(),
+        name_bytes: Some(PathBuf::from(&name)),
+        filters: Vec::new(),
+        current_filter: None,
+        filter_out: None,
+        accept_label: None,
+        start: Some(std::env::temp_dir()),
+        title: String::new(),
+        parent_window: String::new(),
+        names: Vec::new(),
+        choices: Vec::new(),
+    };
+    let parsed = pick::parse(&spec::child_args(&request)).unwrap().unwrap();
+    assert_eq!(
+        parsed.name_bytes,
+        Some(PathBuf::from(name)),
+        "the picker gets the name's bytes back, not their replacement characters"
     );
 }
