@@ -249,6 +249,18 @@ impl Backend {
                     );
                     return (spec::FAILED, HashMap::new());
                 }
+                // The answer names one id and one value per control the frontend offered, in
+                // that order: a report naming some other control is no answer for this one.
+                Some(report)
+                    if report
+                        .choices
+                        .iter()
+                        .zip(&request.choices)
+                        .any(|((id, _), asked)| *id != asked.id) =>
+                {
+                    eprintln!("sheath: the picker reported choices the request did not name");
+                    return (spec::FAILED, HashMap::new());
+                }
                 Some(_) => {}
             }
         }

@@ -28,6 +28,21 @@ fn choices_value(rows: &[(&str, &str, &[(&str, &str)], &str)]) -> OwnedValue {
     OwnedValue::try_from(Value::Array(Array::from(rows))).unwrap()
 }
 
+/// A picker script that writes `report` to the private report file and prints `path`. `%b`
+/// reads the report's `\n` and `\t` escapes as written, so no line splits; a report holding a
+/// single quote would need a script of its own.
+fn reporting_script(report: &str, path: &str) -> String {
+    format!(
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+           case \"$arg\" in\n\
+             --filter-out=*) printf '%b' '{report}' > \"${{arg#--filter-out=}}\" ;;\n\
+           esac\n\
+         done\n\
+         printf '%s\\0' '{path}'\n"
+    )
+}
+
 #[test]
 fn the_portal_contract_round_trips_over_a_session_bus() {
     let Some(bus) = TestBus::start() else {
@@ -99,13 +114,7 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         let picker = script(
             dir.path(),
             "filter.sh",
-            "#!/bin/sh\n\
-             for arg in \"$@\"; do\n\
-               case \"$arg\" in\n\
-                 --filter-out=*) printf '1' > \"${arg#--filter-out=}\" ;;\n\
-               esac\n\
-             done\n\
-             printf '/tmp/chosen.png\\0'\n",
+            &reporting_script("1", "/tmp/chosen.png"),
         );
         let connection = connect(&bus);
         serve(&connection, &picker);
@@ -140,13 +149,7 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         let picker = script(
             dir.path(),
             "lone-filter.sh",
-            "#!/bin/sh\n\
-             for arg in \"$@\"; do\n\
-               case \"$arg\" in\n\
-                 --filter-out=*) printf '0' > \"${arg#--filter-out=}\" ;;\n\
-               esac\n\
-             done\n\
-             printf '/tmp/chosen.txt\\0'\n",
+            &reporting_script("0", "/tmp/chosen.txt"),
         );
         let connection = connect(&bus);
         serve(&connection, &picker);
@@ -176,13 +179,10 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         let picker = script(
             dir.path(),
             "choices.sh",
-            "#!/bin/sh\n\
-             for arg in \"$@\"; do\n\
-               case \"$arg\" in\n\
-                 --filter-out=*) printf 'filter 2\\nchoice encoding\\tutf8\\nchoice reencode\\ttrue\\n' > \"${arg#--filter-out=}\" ;;\n\
-               esac\n\
-             done\n\
-             printf '/tmp/chosen.txt\\0'\n",
+            &reporting_script(
+                "filter 2\\nchoice encoding\\tutf8\\nchoice reencode\\ttrue\\n",
+                "/tmp/chosen.txt",
+            ),
         );
         let connection = connect(&bus);
         serve(&connection, &picker);
@@ -251,13 +251,7 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         let picker = script(
             dir.path(),
             "choices-partial.sh",
-            "#!/bin/sh\n\
-             for arg in \"$@\"; do\n\
-               case \"$arg\" in\n\
-                 --filter-out=*) printf 'filter 0\\nchoice encoding\\tutf8\\n' > \"${arg#--filter-out=}\" ;;\n\
-               esac\n\
-             done\n\
-             printf '/tmp/chosen.txt\\0'\n",
+            &reporting_script("filter 0\\nchoice encoding\\tutf8\\n", "/tmp/chosen.txt"),
         );
         let connection = connect(&bus);
         serve(&connection, &picker);
@@ -278,6 +272,76 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
             call(&connection, &handle("choices_partial"), "OpenFile", options);
         assert_eq!(response, spec::FAILED);
         assert!(results.is_empty());
+    }
+
+    // A report that names a control the request did not ask about is no answer either.
+    {
+        let picker = script(
+            dir.path(),
+            "choices-wrong-id.sh",
+            &reporting_script("choice other\tutf8\n", "/tmp/chosen.txt"),
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "choices".to_owned(),
+            choices_value(&[(
+                "encoding",
+                "Encoding",
+                &[("utf8", "Unicode (UTF-8)")],
+                "utf8",
+            )]),
+        );
+        let (response, results) = call(
+            &connection,
+            &handle("choices_wrong_id"),
+            "OpenFile",
+            options,
+        );
+        assert_eq!(response, spec::FAILED);
+        assert!(results.is_empty());
+    }
+
+    // SaveFiles answers its choices the same way, beside the joined names.
+    {
+        let folder = tempfile::tempdir().unwrap();
+        let picker = script(
+            dir.path(),
+            "choices-savefiles.sh",
+            &reporting_script(
+                "choice encoding\tutf8\n",
+                &folder.path().display().to_string(),
+            ),
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "files".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(vec![b"a.txt\0".to_vec()]))).unwrap(),
+        );
+        options.insert(
+            "choices".to_owned(),
+            choices_value(&[(
+                "encoding",
+                "Encoding",
+                &[("utf8", "Unicode (UTF-8)")],
+                "utf8",
+            )]),
+        );
+        let (response, results) = call(
+            &connection,
+            &handle("choices_savefiles"),
+            "SaveFiles",
+            options,
+        );
+        assert_eq!(response, spec::CHOSE);
+        let uris: Vec<String> = Vec::<String>::try_from(results["uris"].clone()).unwrap();
+        assert_eq!(uris, [spec::file_uri(&folder.path().join("a.txt"))]);
+        let choices: Vec<(String, String)> =
+            Vec::<(String, String)>::try_from(results["choices"].clone()).unwrap();
+        assert_eq!(choices, [("encoding".to_owned(), "utf8".to_owned())]);
     }
 
     // A report file the picker removed is the same as one it never wrote.
