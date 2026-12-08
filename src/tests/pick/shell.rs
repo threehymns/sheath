@@ -561,3 +561,37 @@ fn the_filter_sheet_walks_and_picks_with_the_keyboard() {
     assert!(!pick.menu, "Return closes the sheet");
     assert_eq!(pick.filter, 1, "Return picks the row it is on");
 }
+
+#[test]
+fn the_rules_tab_is_read_only_while_a_picker_is_open() {
+    let dir = fixture();
+    std::fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"here\" {\n    match path=\"/a\"\n    layout grid\n}\n",
+    )
+    .unwrap();
+
+    let (mut app, _keybinds) = app_in_config_dir(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    app.settings = Some(crate::app::SettingsTab::Rules);
+    let mut rt = runtime(app);
+    rt.frame(0.05);
+
+    assert!(
+        rt.find("rules-read-only").is_some(),
+        "the tab says editing is unavailable while the picker is open"
+    );
+    assert!(
+        rt.find("add-folder-rule").is_none() && rt.find("add-entry-rule").is_none(),
+        "no rule can be added"
+    );
+    assert!(
+        rt.find("delete-rule-0").is_none(),
+        "and no rule can be deleted"
+    );
+    click(&mut rt, "rule-here-0");
+    assert!(
+        rt.state.rule_edit.is_none(),
+        "a press on a row opens no form"
+    );
+}

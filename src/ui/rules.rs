@@ -19,11 +19,14 @@ const ROW_MARGIN: f32 = 4.0;
 // Padding inside a row, and half the gap a drag opens between rows.
 const ROW_PAD: f32 = 4.0;
 
+const READ_ONLY_PICKER: &str = "Editing rules is unavailable while the file picker is open.";
+const READ_ONLY_BROKEN: &str = "The rules stay read only until the file parses again.";
+
 pub(super) fn rules_settings(s: &App, k: &Kit) -> El {
     let mut page = col().key("settings-rules").w_full().gap(24.0);
     // A picker changes nothing in the config file, so its rules are shown but not edited.
     let picking = s.pick.is_some();
-    let read_only = picking || s.rule_error.is_some();
+    let read_only = s.rules_read_only();
     if let Some(error) = s
         .store
         .error(config::CONFIG)
@@ -37,17 +40,11 @@ pub(super) fn rules_settings(s: &App, k: &Kit) -> El {
             .child(error_text(k, error));
         if read_only {
             let why = if picking {
-                "Editing rules is unavailable while the file picker is open."
+                READ_ONLY_PICKER
             } else {
-                "The rules stay read only until the file parses again."
+                READ_ONLY_BROKEN
             };
-            banner = banner.child(
-                text(why)
-                    .font(k.ty.caption())
-                    .color(k.c.text_muted)
-                    .mx(SETTINGS_ROW_INSET)
-                    .wrap(),
-            );
+            banner = banner.child(read_only_note(k, why));
         }
         page = page.child(
             banner.child(
@@ -62,14 +59,7 @@ pub(super) fn rules_settings(s: &App, k: &Kit) -> El {
             ),
         );
     } else if picking {
-        page = page.child(
-            text("Editing rules is unavailable while the file picker is open.")
-                .key("rules-read-only")
-                .font(k.ty.caption())
-                .color(k.c.text_muted)
-                .mx(SETTINGS_ROW_INSET)
-                .wrap(),
-        );
+        page = page.child(read_only_note(k, READ_ONLY_PICKER));
     }
     if let Some(message) = &s.rule_query {
         page = page.child(
@@ -168,6 +158,15 @@ fn section_indices(s: &App, kind: Kind) -> Vec<usize> {
         .filter(|(_, rule)| rule.kind == kind)
         .map(|(index, _)| index)
         .collect()
+}
+
+fn read_only_note(k: &Kit, message: &str) -> El {
+    text(message)
+        .key("rules-read-only")
+        .font(k.ty.caption())
+        .color(k.c.text_muted)
+        .mx(SETTINGS_ROW_INSET)
+        .wrap()
 }
 
 fn empty_note(k: &Kit, message: &str) -> El {

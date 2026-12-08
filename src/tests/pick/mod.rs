@@ -11,7 +11,7 @@ mod portal;
 mod shell;
 mod state;
 mod suggest;
-pub(super) mod support;
+mod support;
 
 /// One process-wide status records the picker's last answer, so tests that read it take this
 /// lock from before they land their answer through the assertion.

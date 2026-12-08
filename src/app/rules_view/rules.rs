@@ -7,6 +7,12 @@ use std::path::Path;
 use super::{rule_insertion, rule_key, rule_positions};
 
 impl App {
+    /// The rules are read only while a picker runs, and while the file cannot be parsed: a
+    /// picker changes nothing in the config file, and a broken file has nothing to change.
+    pub fn rules_read_only(&self) -> bool {
+        self.pick.is_some() || self.rule_error.is_some()
+    }
+
     pub fn short_path(path: &Path) -> String {
         let text = path.to_string_lossy();
         let Some(home) = crate::app::home_dir() else {
@@ -66,7 +72,7 @@ impl App {
     pub(super) fn append_rule(&mut self, rule: &Rule) -> bool {
         // A picker changes nothing in the config file, the rules included: pinning a row or
         // adding a rule from its settings leaves the file as it was.
-        if self.pick.is_some() {
+        if self.rules_read_only() {
             return false;
         }
         let kind = rule.kind;
@@ -104,7 +110,7 @@ impl App {
     }
 
     pub fn ask_delete_rule(&mut self, index: usize) {
-        if self.rule_error.is_some() {
+        if self.rules_read_only() {
             return;
         }
         self.rule_delete_ask = Some(index);
@@ -116,7 +122,7 @@ impl App {
 
     pub fn delete_rule(&mut self, index: usize) {
         self.rule_delete_ask = None;
-        if self.pick.is_some() || self.rule_error.is_some() {
+        if self.rules_read_only() {
             return;
         }
         self.close_rule_edit();
@@ -129,7 +135,7 @@ impl App {
     }
 
     pub fn move_rule(&mut self, from: usize, to: usize) {
-        if self.pick.is_some() || from == to || self.rule_error.is_some() {
+        if self.rules_read_only() || from == to {
             return;
         }
         self.close_rule_edit();
@@ -174,9 +180,9 @@ impl App {
             self.rule_reveal = rule_key(&self.rules.rules, index).map(|key| (key, 1));
             self.rule_query = None;
             self.settings = Some(SettingsTab::Rules);
-            // The rules are read only while a picker runs, and the rule picker is no way
-            // around that: it still reveals the rule, but opens no form.
-            if self.pick.is_none() {
+            // Read-only rules are no way around: the picker still reveals the rule, but opens
+            // no form.
+            if !self.rules_read_only() {
                 self.open_rule_edit(index);
             }
         }
