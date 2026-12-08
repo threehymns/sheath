@@ -251,7 +251,7 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         let picker = script(
             dir.path(),
             "choices-partial.sh",
-            "filter 0\nchoice encoding\tutf8\n",
+            &reporting_script("filter 0\nchoice encoding\tutf8\n", "/tmp/chosen.txt"),
         );
         let connection = connect(&bus);
         serve(&connection, &picker);
