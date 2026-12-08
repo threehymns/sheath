@@ -310,6 +310,15 @@ pub(super) fn typed_path(cwd: &Path, text: &str) -> PathBuf {
     normalize(path)
 }
 
+/// Whether Win32 would read a name as a different one: only the verbatim form keeps a name
+/// that ends in a dot or a space.
+#[cfg(any(windows, test))]
+fn ends_in_dot_or_space(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes()
+        .last()
+        .is_some_and(|byte| *byte == b'.' || *byte == b' ')
+}
+
 /// A resolved path as the picker shows it. `canonicalize` answers a verbatim `\\?\…` path on
 /// Windows, while the dialog and its caller both want the ordinary spelling. A name that ends
 /// in a dot or a space keeps the verbatim form, because plain Win32 would read it as another
@@ -328,20 +337,22 @@ fn plain_path(path: PathBuf) -> PathBuf {
         let Some(Component::Prefix(prefix)) = components.next() else {
             return path;
         };
-        let ends_plain = |name: &std::ffi::OsStr| {
-            name.as_encoded_bytes()
-                .last()
-                .is_some_and(|byte| *byte == b'.' || *byte == b' ')
-        };
-        let unnamed = match prefix.kind() {
-            Prefix::VerbatimUNC(server, share) => ends_plain(server) || ends_plain(share),
+        let kind = prefix.kind();
+        let unnamed = match &kind {
+            Prefix::VerbatimUNC(server, share) => {
+                ends_in_dot_or_space(server) || ends_in_dot_or_space(share)
+            }
             _ => false,
         };
-        if unnamed || components.clone().any(|part| ends_plain(part.as_os_str())) {
+        if unnamed
+            || components
+                .clone()
+                .any(|part| ends_in_dot_or_space(part.as_os_str()))
+        {
             return path;
         }
         let mut plain = PathBuf::new();
-        match prefix.kind() {
+        match kind {
             Prefix::VerbatimDisk(disk) => plain.push(format!("{}:", disk as char)),
             Prefix::VerbatimUNC(server, share) => {
                 plain.push("\\\\");
@@ -392,7 +403,17 @@ fn normalize(path: PathBuf) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::typed_path;
+    use super::{ends_in_dot_or_space, typed_path};
+
+    #[test]
+    fn a_name_that_ends_in_a_dot_or_a_space_needs_the_verbatim_form() {
+        use std::ffi::OsStr;
+
+        assert!(ends_in_dot_or_space(OsStr::new("name.")));
+        assert!(ends_in_dot_or_space(OsStr::new("name ")));
+        assert!(!ends_in_dot_or_space(OsStr::new("name")));
+        assert!(!ends_in_dot_or_space(OsStr::new("")));
+    }
 
     #[cfg(unix)]
     #[test]
