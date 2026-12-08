@@ -290,6 +290,9 @@ fn escape_cancels_while_the_footer_field_has_the_keyboard() {
         mods: Mods::default(),
     });
     rt.frame(0.1);
+    // The status is process-wide, so the lock keeps another test's answer out of the read
+    // below.
+    let _status = super::status_lock();
     rt.key(KeyEvent {
         key: Key::Escape,
         mods: Mods::default(),

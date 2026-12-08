@@ -73,6 +73,7 @@ fn a_choice_starts_where_the_request_says_and_answers_with_its_value() {
     let report = dir.path().join("report");
     app.pick.as_mut().unwrap().filter_out = Some(report.clone());
     app.ask_accept();
+    let _status = super::status_lock();
     let mut tx = Tx::default();
     app.land_pick(&mut tx);
     assert_eq!(
@@ -101,6 +102,7 @@ fn a_report_round_trips_the_choices_the_picker_was_given() {
     let report = dir.path().join("report");
     app.pick.as_mut().unwrap().filter_out = Some(report.clone());
     app.ask_accept();
+    let _status = super::status_lock();
     let mut tx = Tx::default();
     app.land_pick(&mut tx);
 
@@ -605,6 +607,7 @@ fn a_report_that_cannot_be_written_fails_the_picker() {
     // the picker must not leave the success status behind for an answer whose choices are gone.
     app.pick.as_mut().unwrap().filter_out = Some(dir.path().join("gone").join("report"));
     app.ask_accept();
+    let _status = super::status_lock();
     let mut tx = Tx::default();
     app.land_pick(&mut tx);
     assert_eq!(

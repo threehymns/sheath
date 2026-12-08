@@ -3,7 +3,7 @@
 use crate::app::pick::{Choice, Filter, Mode, Request};
 
 /// A request with only the parts the footer's state reads.
-pub(super) fn request(mode: Mode, multiple: bool) -> Request {
+pub(crate) fn request(mode: Mode, multiple: bool) -> Request {
     Request {
         mode,
         multiple,
