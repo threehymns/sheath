@@ -43,12 +43,8 @@ impl Listing {
         self.order.len()
     }
 
-    /// Every row behind the view, hidden ones included; the rules count reads this.
-    pub(crate) fn rows_len(&self) -> usize {
-        self.rows.len()
-    }
-
-    // The folder's own row count: the parked rows while a search shows its matches.
+    /// The folder's own row count, hidden ones included: the parked rows while a search shows
+    /// its matches. The rules count reads this.
     pub(crate) fn folder_len(&self) -> usize {
         self.parked.as_ref().map_or(self.rows.len(), Vec::len)
     }

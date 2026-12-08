@@ -1,4 +1,5 @@
 use super::helpers::*;
+use crate::rules::quote;
 use std::fs;
 
 #[test]
@@ -301,4 +302,74 @@ fn a_command_with_no_matching_rule_says_so_in_the_tab() {
         "the tab says nothing matched"
     );
     assert_eq!(rt.state.settings, Some(crate::app::SettingsTab::Rules));
+}
+
+#[test]
+fn folder_rules_count_the_rows_a_search_parks() {
+    let dir = fixture();
+    let pattern = quote(&dir.path().display().to_string());
+    fs::write(
+        dir.path().join("config.kdl"),
+        format!(
+            "folder-rule \"busy\" {{\n    match path={pattern} min-items=5\n    layout grid\n}}\n"
+        ),
+    )
+    .unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    // The folder's five rows are parked behind one search match.
+    rt.state.search = rune::TextEdit::new("notes");
+    rt.state.apply_filter();
+    rt.state.settle_find();
+    rt.state.settle_scan();
+    rt.state.show_folder_rules();
+    rt.frame(0.05);
+
+    assert!(
+        rt.find("rules-no-match").is_none(),
+        "the count rule matched the folder's parked rows, not the one match"
+    );
+    assert!(
+        rt.state.rule_reveal.is_some(),
+        "and the tab jumps to the rule that matched"
+    );
+}
+
+#[test]
+fn the_rules_tab_is_read_only_while_a_picker_is_open() {
+    use super::pick::support::request;
+    use crate::app::pick::{Mode, Pick};
+
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"here\" {\n    match path=\"/a\"\n    layout grid\n}\n",
+    )
+    .unwrap();
+
+    let (mut app, _path) = app_in_config_dir(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    app.settings = Some(crate::app::SettingsTab::Rules);
+    let mut rt = runtime(app);
+    rt.frame(0.05);
+
+    assert!(
+        rt.find("rules-read-only").is_some(),
+        "the tab says editing is unavailable while the picker is open"
+    );
+    assert!(
+        rt.find("add-folder-rule").is_none() && rt.find("add-entry-rule").is_none(),
+        "no rule can be added"
+    );
+    assert!(
+        rt.find("delete-rule-0").is_none(),
+        "and no rule can be deleted"
+    );
+    click(&mut rt, "rule-here-0");
+    assert!(
+        rt.state.rule_edit.is_none(),
+        "a press on a row opens no form"
+    );
 }

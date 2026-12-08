@@ -174,7 +174,11 @@ impl App {
             self.rule_reveal = rule_key(&self.rules.rules, index).map(|key| (key, 1));
             self.rule_query = None;
             self.settings = Some(SettingsTab::Rules);
-            self.open_rule_edit(index);
+            // The rules are read only while a picker runs, and the rule picker is no way
+            // around that: it still reveals the rule, but opens no form.
+            if self.pick.is_none() {
+                self.open_rule_edit(index);
+            }
         }
     }
 
@@ -185,7 +189,9 @@ impl App {
     }
 
     pub fn show_folder_rules(&mut self) {
-        let count = self.listing.rows_len();
+        // A search parks the folder's rows while its matches are shown; a count rule still
+        // measures the folder, as it does for the layout the rows are painted with.
+        let count = self.listing.folder_len();
         let focus = self.rules.first_folder(&self.cwd, count);
         self.rule_reveal = focus
             .and_then(|index| rule_key(&self.rules.rules, index))

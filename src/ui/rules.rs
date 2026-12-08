@@ -21,7 +21,9 @@ const ROW_PAD: f32 = 4.0;
 
 pub(super) fn rules_settings(s: &App, k: &Kit) -> El {
     let mut page = col().key("settings-rules").w_full().gap(24.0);
-    let read_only = s.rule_error.is_some();
+    // A picker changes nothing in the config file, so its rules are shown but not edited.
+    let picking = s.pick.is_some();
+    let read_only = picking || s.rule_error.is_some();
     if let Some(error) = s
         .store
         .error(config::CONFIG)
@@ -34,8 +36,13 @@ pub(super) fn rules_settings(s: &App, k: &Kit) -> El {
             .gap(8.0)
             .child(error_text(k, error));
         if read_only {
+            let why = if picking {
+                "Editing rules is unavailable while the file picker is open."
+            } else {
+                "The rules stay read only until the file parses again."
+            };
             banner = banner.child(
-                text("The rules stay read only until the file parses again.")
+                text(why)
                     .font(k.ty.caption())
                     .color(k.c.text_muted)
                     .mx(SETTINGS_ROW_INSET)
@@ -53,6 +60,15 @@ pub(super) fn rules_settings(s: &App, k: &Kit) -> El {
                         .key("open-config-editor"),
                 ),
             ),
+        );
+    } else if picking {
+        page = page.child(
+            text("Editing rules is unavailable while the file picker is open.")
+                .key("rules-read-only")
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .mx(SETTINGS_ROW_INSET)
+                .wrap(),
         );
     }
     if let Some(message) = &s.rule_query {
@@ -209,7 +225,7 @@ fn rule_row(
                         .truncate(),
                 ),
         );
-    if s.rule_delete_ask == Some(index) {
+    if !read_only && s.rule_delete_ask == Some(index) {
         line = line
             .child(
                 text("Delete this rule?")
