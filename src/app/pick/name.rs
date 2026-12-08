@@ -311,7 +311,9 @@ pub(super) fn typed_path(cwd: &Path, text: &str) -> PathBuf {
 }
 
 /// A resolved path as the picker shows it. `canonicalize` answers a verbatim `\\?\…` path on
-/// Windows, while the dialog and its caller both want the ordinary spelling.
+/// Windows, while the dialog and its caller both want the ordinary spelling. A name that ends
+/// in a dot or a space keeps the verbatim form, because plain Win32 would read it as another
+/// name.
 #[cfg(not(target_arch = "wasm32"))]
 fn plain_path(path: PathBuf) -> PathBuf {
     #[cfg(not(windows))]
@@ -326,6 +328,18 @@ fn plain_path(path: PathBuf) -> PathBuf {
         let Some(Component::Prefix(prefix)) = components.next() else {
             return path;
         };
+        let ends_plain = |name: &std::ffi::OsStr| {
+            name.as_encoded_bytes()
+                .last()
+                .is_some_and(|byte| *byte == b'.' || *byte == b' ')
+        };
+        let unnamed = match prefix.kind() {
+            Prefix::VerbatimUNC(server, share) => ends_plain(server) || ends_plain(share),
+            _ => false,
+        };
+        if unnamed || components.clone().any(|part| ends_plain(part.as_os_str())) {
+            return path;
+        }
         let mut plain = PathBuf::new();
         match prefix.kind() {
             Prefix::VerbatimDisk(disk) => plain.push(format!("{}:", disk as char)),
