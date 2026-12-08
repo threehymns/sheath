@@ -319,6 +319,17 @@ fn ends_in_dot_or_space(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|byte| *byte == b'.' || *byte == b' ')
 }
 
+/// The plain spelling of a verbatim UNC root. Server and share go into one path, because a
+/// path that holds only the root separator would lose them to the root component that follows.
+#[cfg(any(windows, test))]
+fn unc_root(server: &std::ffi::OsStr, share: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut root = std::ffi::OsString::from("\\\\");
+    root.push(server);
+    root.push("\\");
+    root.push(share);
+    root
+}
+
 /// A resolved path as the picker shows it. `canonicalize` answers a verbatim `\\?\…` path on
 /// Windows, while the dialog and its caller both want the ordinary spelling. A name that ends
 /// in a dot or a space keeps the verbatim form, because plain Win32 would read it as another
@@ -354,11 +365,7 @@ fn plain_path(path: PathBuf) -> PathBuf {
         let mut plain = PathBuf::new();
         match kind {
             Prefix::VerbatimDisk(disk) => plain.push(format!("{}:", disk as char)),
-            Prefix::VerbatimUNC(server, share) => {
-                plain.push("\\\\");
-                plain.push(server);
-                plain.push(share);
-            }
+            Prefix::VerbatimUNC(server, share) => plain.push(unc_root(server, share)),
             _ => return path,
         }
         for component in components {
@@ -403,7 +410,7 @@ fn normalize(path: PathBuf) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{ends_in_dot_or_space, typed_path};
+    use super::{ends_in_dot_or_space, typed_path, unc_root};
 
     #[test]
     fn a_name_that_ends_in_a_dot_or_a_space_needs_the_verbatim_form() {
@@ -413,6 +420,16 @@ mod tests {
         assert!(ends_in_dot_or_space(OsStr::new("name ")));
         assert!(!ends_in_dot_or_space(OsStr::new("name")));
         assert!(!ends_in_dot_or_space(OsStr::new("")));
+    }
+
+    #[test]
+    fn a_verbatim_unc_root_loses_only_its_verbatim_prefix() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            unc_root(OsStr::new("server"), OsStr::new("share")),
+            OsStr::new("\\\\server\\share")
+        );
     }
 
     #[cfg(unix)]
