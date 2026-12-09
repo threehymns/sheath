@@ -5,6 +5,7 @@ use super::support::request;
 use crate::app::pick::{Mode, Pick};
 use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode};
+use std::fs;
 
 #[test]
 fn a_save_over_a_file_already_there_asks_before_it_answers() {
@@ -36,6 +37,61 @@ fn a_save_over_a_file_already_there_asks_before_it_answers() {
     assert!(
         rt.state.pick.is_some(),
         "the dialog stays up until the question is answered"
+    );
+    assert!(rt.presented("pick-confirm").is_some(), "the footer asks");
+}
+
+#[test]
+fn the_replace_question_takes_the_completion_panel_away() {
+    let dir = fixture();
+    // The typed name is a file that is there, and a longer name fits it, so the panel is up
+    // when the question is asked.
+    fs::write(dir.path().join("no"), "").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.key(KeyEvent {
+        key: Key::Text("no".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "the panel is up before the question"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    // The panel leaves on its own transition, so the frames after the question are spent
+    // letting it go.
+    for _ in 0..8 {
+        rt.frame(0.1);
+    }
+    assert!(
+        rt.state.pick_name().focused,
+        "the field still has the keyboard, so only the question can close the panel"
+    );
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_some()),
+        "the first Return asks about the file that is there"
+    );
+    assert!(
+        !rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.suggestions_open()),
+        "the panel gives way to the question"
+    );
+    assert!(
+        rt.presented("pick-suggest-content").is_none(),
+        "the question's line sits where the panel floats"
     );
     assert!(rt.presented("pick-confirm").is_some(), "the footer asks");
 }
