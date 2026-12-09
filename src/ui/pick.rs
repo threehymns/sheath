@@ -57,6 +57,14 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
         .placeholder(placeholder)
         .on_edit(|s: &mut App| s.pick_name())
         .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
+        // A paste is typing too: the text it lands asks for the names that fit, as a key does.
+        // The hook declines the paste, so the editor still inserts the text.
+        .on_input_paste(
+            |s: &mut App, _: &rune::ClipboardContent, _: &mut rune::Tx| {
+                s.begin_pick_suggestions();
+                false
+            },
+        )
         // The focused field sees Escape before the app does, and a picker has no layer under it
         // to close: the completion panel, the replace question and then the dialog take it.
         .on_key(|s: &mut App, event: &rune::KeyEvent, tx: &mut rune::Tx| {
@@ -110,6 +118,15 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
         .label(placeholder)
         .has_popup(HasPopup::Listbox)
         .auto_complete(AutoComplete::List)
+        // The field names the list it completes into, and the row the arrows are on, so a
+        // screen reader follows the highlight while the keyboard stays in the field. The
+        // popover's content holds the keys of the listbox it builds.
+        .controls("pick-suggest-content")
+        .active_descendant(
+            pick.suggestion_highlight()
+                .map(|at| format!("pick-suggest-{at}"))
+                .unwrap_or_default(),
+        )
         .w_full();
     let anchor = Popover::new("pick-suggest")
         .trigger(el().key("pick-name-slot").grow(1.0).child(field))
