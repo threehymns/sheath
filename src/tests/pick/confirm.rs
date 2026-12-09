@@ -2,9 +2,71 @@
 //! that answer or dismiss it.
 
 use super::support::request;
+use crate::app::App;
 use crate::app::pick::{Mode, Pick};
 use crate::tests::helpers::*;
-use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode};
+use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
+use std::fs;
+
+fn type_text(rt: &mut Runtime<App>, text: &str) {
+    rt.key(KeyEvent {
+        key: Key::Text(text.into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+}
+
+#[test]
+fn a_plain_return_asks_the_replace_question_and_takes_the_panel_with_it() {
+    let dir = fixture();
+    // A file named `note` is the answer, and `notes.md` is a completion of it.
+    fs::write(dir.path().join("note"), "x").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "note");
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.suggestions_open()),
+        "the panel is up over the footer"
+    );
+    assert!(rt.presented("pick-suggest-content").is_some());
+
+    // No row is chosen, so Return reaches the dialog, which asks about the file that is there.
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    // The accept lands in the poll, so the frame that draws the question follows it.
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.as_deref() == Some(dir.path().join("note").as_path())),
+        "the dialog asked before it answers"
+    );
+    assert!(
+        !rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.suggestions_open()),
+        "the question takes the line the panel floated over, so the panel is gone"
+    );
+    // The panel fades out rather than vanishing, so let its exit finish before looking for it.
+    rt.frame(0.3);
+    rt.frame(0.3);
+    assert!(
+        rt.presented("pick-suggest-content").is_none(),
+        "and nothing is drawn over the question"
+    );
+    assert!(rt.presented("pick-confirm").is_some(), "the footer asks");
+}
 
 #[test]
 fn a_save_over_a_file_already_there_asks_before_it_answers() {
