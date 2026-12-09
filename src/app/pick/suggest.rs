@@ -132,8 +132,9 @@ fn suggestions(
         return Vec::new();
     };
     let base_folded = base.to_lowercase();
-    let mut exact: Vec<Suggestion> = Vec::new();
-    let mut folded: Vec<Suggestion> = Vec::new();
+    // Each name keeps whether its own case matched, so the sort can put the exact ones first
+    // among names of the same kind.
+    let mut found: Vec<(Suggestion, bool)> = Vec::new();
     for entry in entries.flatten() {
         // A name the field cannot spell is no name it can take: the lossy text would point at
         // a file the folder does not hold.
@@ -163,17 +164,15 @@ fn suggestions(
             name,
             dir: is_dir,
         };
-        if starts {
-            exact.push(suggestion);
-        } else {
-            folded.push(suggestion);
-        }
+        found.push((suggestion, starts));
     }
-    sort(&mut exact);
-    sort(&mut folded);
-    exact.extend(folded);
-    exact.truncate(LIMIT);
-    exact
+    sort(&mut found);
+    let mut list: Vec<Suggestion> = found
+        .into_iter()
+        .map(|(suggestion, _)| suggestion)
+        .collect();
+    list.truncate(LIMIT);
+    list
 }
 
 /// A name the mode answers with. Folders always complete so a picker can be navigated, and a Save
@@ -229,8 +228,10 @@ fn completed_text(dir_text: &str, name: &str, is_dir: bool, sep: char) -> String
     text
 }
 
-/// Folders first, then by name without case; a tie keeps the read's own order. The sort keys are
+/// Folders first, then names that matched in their own case before ones that matched only when
+/// case was ignored, then by name without case; a tie keeps the read's own order. A folder comes
+/// before a file whatever the case, and the exact match leads within a kind. The sort keys are
 /// lowered once rather than once per comparison.
-fn sort(list: &mut [Suggestion]) {
-    list.sort_by_cached_key(|s| (!s.dir, s.name.to_lowercase()));
+fn sort(list: &mut [(Suggestion, bool)]) {
+    list.sort_by_cached_key(|(s, exact)| (!s.dir, !*exact, s.name.to_lowercase()));
 }
