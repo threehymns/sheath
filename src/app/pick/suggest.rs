@@ -154,9 +154,10 @@ fn suggestions(
         if !show_hidden && name.starts_with('.') && !base.starts_with('.') {
             continue;
         }
+        // Borrowed: the browser build's `FileType` is not `Copy`, and both checks need it.
         let kind = entry.file_type().ok();
-        let is_dir = kind.is_some_and(|kind| kind.is_dir())
-            || (kind.is_some_and(|kind| kind.is_symlink()) && vfs::is_dir(&entry.path()));
+        let is_dir = kind.as_ref().is_some_and(|kind| kind.is_dir())
+            || (kind.as_ref().is_some_and(|kind| kind.is_symlink()) && vfs::is_dir(&entry.path()));
         if !mode_takes(mode, filter, &name, is_dir) {
             continue;
         }
