@@ -402,6 +402,160 @@ fn choosing_a_name_gives_the_field_the_keyboard() {
 }
 
 #[test]
+fn a_plain_return_asks_the_save_question_while_the_panel_is_up() {
+    let dir = fixture();
+    // The typed name is a file that is there, and a longer name fits it: the panel is up and the
+    // keyboard is on no row of it.
+    fs::write(dir.path().join("no"), "").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "no");
+    assert_eq!(
+        suggestions(&rt),
+        ["notes.md"],
+        "the panel offers the name that starts with what was typed"
+    );
+    assert!(rt.presented("pick-suggest-content").is_some());
+
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "no",
+        "Return did not fill in a name the keyboard never chose"
+    );
+    assert_eq!(
+        rt.state.pick.as_ref().and_then(|pick| pick.confirm.clone()),
+        Some(dir.path().join("no")),
+        "the Save asked about the file that is already there"
+    );
+}
+
+#[test]
+fn a_plain_return_answers_an_open_while_the_panel_is_up() {
+    let dir = fixture();
+    // The typed name is a file that is there, and a folder fits it: the panel is up with no row
+    // chosen.
+    fs::write(dir.path().join("al"), "x").unwrap();
+    let report = dir.path().join("answer.txt");
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        filter_out: Some(report.clone()),
+        ..request(Mode::Open, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "al");
+    assert_eq!(
+        suggestions(&rt),
+        ["alpha/"],
+        "the panel offers the folder that starts with what was typed"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "al",
+        "the panel did not fill the name in"
+    );
+    assert!(
+        report.exists(),
+        "the Open answered with the file the field named"
+    );
+}
+
+#[test]
+fn a_folder_that_matched_ignoring_case_still_sorts_before_an_exact_file() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("Alpha")).unwrap();
+    fs::write(dir.path().join("alpha.txt"), "x").unwrap();
+    fs::write(dir.path().join("alpha1.txt"), "x").unwrap();
+    fs::write(dir.path().join("Alpha.txt"), "x").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "al");
+    assert_eq!(
+        suggestions(&rt),
+        ["alpha/", "Alpha/", "alpha.txt", "alpha1.txt", "Alpha.txt"],
+        "folders first, then the exact-case match, then the case-folded one"
+    );
+}
+
+#[test]
+fn the_field_names_the_listbox_and_the_row_the_arrows_are_on() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "fil");
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+
+    let tree = rt.accessibility_json();
+    let mut nodes = vec![&tree];
+    let mut field = None;
+    while let Some(node) = nodes.pop() {
+        if node["key"] == "pick-name" {
+            field = Some(node);
+        }
+        if let Some(children) = node["children"].as_array() {
+            nodes.extend(children.iter());
+        }
+    }
+    let field = field.expect("the field is in the accessibility tree");
+    assert_eq!(
+        field["controls"][0], "pick-suggest-content",
+        "the field names the listbox it completes into"
+    );
+    assert_eq!(
+        field["activeDescendant"], "pick-suggest-0",
+        "the field names the row the arrows are on"
+    );
+}
+
+#[test]
+fn a_paste_asks_for_the_names_that_fit() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.paste("fil");
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "fil",
+        "the paste landed in the field"
+    );
+    assert_eq!(
+        suggestions(&rt),
+        ["file10.txt", "file2.txt"],
+        "the pasted text asked for the names that fit"
+    );
+}
+
+#[test]
 fn a_row_click_stops_completing_the_name_it_put_there() {
     let dir = fixture();
     let mut app = app(&dir);
