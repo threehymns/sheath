@@ -5,8 +5,23 @@ use super::support::{documents, markdown, request};
 use crate::app::App;
 use crate::app::pick::{Mode, Pick, Request};
 use crate::tests::helpers::*;
+use rune::accesskit::{NodeId, Role, TreeUpdate};
 use rune::{Key, KeyEvent, Mods, Runtime};
 use std::fs;
+
+fn node<'a>(tree: &'a TreeUpdate, key: &str) -> &'a rune::accesskit::Node {
+    tree.nodes
+        .iter()
+        .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node))
+        .unwrap_or_else(|| panic!("no accessibility node keyed {key:?}"))
+}
+
+fn node_id(tree: &TreeUpdate, key: &str) -> NodeId {
+    tree.nodes
+        .iter()
+        .find_map(|(id, node)| (node.author_id() == Some(key)).then_some(*id))
+        .unwrap_or_else(|| panic!("no accessibility node keyed {key:?}"))
+}
 
 fn type_text(rt: &mut Runtime<App>, text: &str) {
     rt.key(KeyEvent {
@@ -200,6 +215,139 @@ fn a_folder_picker_completes_only_folders() {
         suggestions(&rt),
         ["./.secret/", "./alpha/"],
         "showing hidden rows puts the hidden folder in the list"
+    );
+}
+
+#[test]
+fn a_plain_return_answers_the_dialog_while_the_panel_shows() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "in").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "alpha/");
+    assert_eq!(
+        suggestions(&rt),
+        ["alpha/inner.txt"],
+        "the panel offers what the folder holds"
+    );
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.suggestions_open()),
+        "the panel is up"
+    );
+
+    // No row is chosen, so Return is the dialog's: it steps into the folder the field names
+    // instead of being spent by the panel.
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.cwd,
+        dir.path().join("alpha"),
+        "Return reached the dialog and entered the folder"
+    );
+}
+
+#[test]
+fn a_paste_asks_for_the_names_that_fit() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // The editor inserts a paste without a key of its own, so the field must ask here.
+    rt.paste("fil");
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "fil",
+        "the paste landed in the field"
+    );
+    assert_eq!(
+        suggestions(&rt),
+        ["file10.txt", "file2.txt"],
+        "a paste asks for the names that fit, as typing does"
+    );
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "and the panel shows them"
+    );
+}
+
+#[test]
+fn a_folder_that_matched_by_case_still_leads_an_exact_file() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("Delta")).unwrap();
+    fs::write(dir.path().join("Delta.txt"), "exact").unwrap();
+    fs::write(dir.path().join("delta.txt"), "folded").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "De");
+    assert_eq!(
+        suggestions(&rt),
+        ["Delta/", "Delta.txt", "delta.txt"],
+        "a folder leads a file whatever its case, and an exact match leads within a kind"
+    );
+}
+
+#[test]
+fn the_field_names_its_listbox_and_the_row_the_arrows_highlight() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "fil");
+    let tree = rt.accessibility_tree();
+    let listbox = node_id(&tree, "pick-suggest-content");
+    assert_eq!(node(&tree, "pick-suggest-content").role(), Role::ListBox);
+    assert_eq!(
+        node(&tree, "pick-name").controls(),
+        [listbox].as_slice(),
+        "the field names the listbox it completes into"
+    );
+    let field = tree
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| node.role() == Role::TextInput && node.label() == Some("Name or path"))
+        .expect("the field's editor is a text input");
+    assert_eq!(
+        field.active_descendant(),
+        None,
+        "no row is named while the arrows have not moved"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    let tree = rt.accessibility_tree();
+    let row = node_id(&tree, "pick-suggest-0");
+    let field = tree
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| node.role() == Role::TextInput && node.label() == Some("Name or path"))
+        .expect("the field's editor is a text input");
+    assert_eq!(
+        field.active_descendant(),
+        Some(row),
+        "the field names the row the arrows highlight"
     );
 }
 
