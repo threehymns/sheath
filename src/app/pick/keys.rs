@@ -172,7 +172,10 @@ impl App {
                     complete = true;
                 }
                 Key::Tab => complete = true,
-                Key::Enter => complete = pick.suggestion_moved,
+                // Return takes a name only once the keyboard is on one. With no row chosen
+                // the key is the dialog's, so the panel must not spend it on nothing.
+                Key::Enter if !pick.suggestion_moved => return false,
+                Key::Enter => complete = true,
                 _ => return false,
             }
             if moved {

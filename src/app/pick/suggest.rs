@@ -67,7 +67,9 @@ impl App {
         if !pick.name.focused {
             pick.suggesting = false;
         }
-        if !pick.suggesting || pick.menu || pick.choice_menu.is_some() {
+        // A sheet or the replace question takes the window over, so the panel goes away and
+        // stays away until the field is typed in again.
+        if !pick.suggesting || pick.menu || pick.choice_menu.is_some() || pick.confirm.is_some() {
             let stale = !pick.suggestions.is_empty() || pick.suggestion_at != 0;
             pick.stop_suggesting();
             return stale;
@@ -132,8 +134,8 @@ fn suggestions(
         return Vec::new();
     };
     let base_folded = base.to_lowercase();
-    let mut exact: Vec<Suggestion> = Vec::new();
-    let mut folded: Vec<Suggestion> = Vec::new();
+    // Whether each name matched the typed text exactly, kept beside it for the sort.
+    let mut list: Vec<(bool, Suggestion)> = Vec::new();
     for entry in entries.flatten() {
         // A name the field cannot spell is no name it can take: the lossy text would point at
         // a file the folder does not hold.
@@ -163,17 +165,12 @@ fn suggestions(
             name,
             dir: is_dir,
         };
-        if starts {
-            exact.push(suggestion);
-        } else {
-            folded.push(suggestion);
-        }
+        list.push((starts, suggestion));
     }
-    sort(&mut exact);
-    sort(&mut folded);
-    exact.extend(folded);
-    exact.truncate(LIMIT);
-    exact
+    sort(&mut list);
+    let mut list: Vec<Suggestion> = list.into_iter().map(|(_, s)| s).collect();
+    list.truncate(LIMIT);
+    list
 }
 
 /// A name the mode answers with. Folders always complete so a picker can be navigated, and a Save
@@ -229,8 +226,10 @@ fn completed_text(dir_text: &str, name: &str, is_dir: bool, sep: char) -> String
     text
 }
 
-/// Folders first, then by name without case; a tie keeps the read's own order. The sort keys are
-/// lowered once rather than once per comparison.
-fn sort(list: &mut [Suggestion]) {
-    list.sort_by_cached_key(|s| (!s.dir, s.name.to_lowercase()));
+/// Folders first, then an exact-case match before a name that only matched when case is ignored,
+/// then by name without case; a tie keeps the read's own order. A folder matched only by case is
+/// still a folder, so it comes before a file matched exactly. The sort keys are lowered once
+/// rather than once per comparison.
+fn sort(list: &mut [(bool, Suggestion)]) {
+    list.sort_by_cached_key(|(exact, s)| (!s.dir, !*exact, s.name.to_lowercase()));
 }

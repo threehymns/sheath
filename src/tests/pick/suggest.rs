@@ -5,6 +5,7 @@ use super::support::{documents, markdown, request};
 use crate::app::App;
 use crate::app::pick::{Mode, Pick, Request};
 use crate::tests::helpers::*;
+use rune::accesskit::{Node, NodeId, Role, TreeUpdate};
 use rune::{Key, KeyEvent, Mods, Runtime};
 use std::fs;
 
@@ -14,6 +15,33 @@ fn type_text(rt: &mut Runtime<App>, text: &str) {
         mods: Mods::default(),
     });
     rt.frame(0.1);
+}
+
+/// The accessibility node an element key wrote, the way a screen reader reads it.
+fn ak<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
+    tree.nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| node.author_id() == Some(key))
+        .unwrap_or_else(|| panic!("no accessibility node keyed {key:?}"))
+}
+
+/// The id the tree gave the element an accessibility key wrote.
+fn ak_id(tree: &TreeUpdate, key: &str) -> NodeId {
+    tree.nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some(key))
+        .map(|(id, _)| *id)
+        .unwrap_or_else(|| panic!("no accessibility node keyed {key:?}"))
+}
+
+/// The footer's field, the node that holds the keyboard while completion shows.
+fn field_input(tree: &TreeUpdate) -> &Node {
+    tree.nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| node.role() == Role::TextInput && node.label() == Some("Name or path"))
+        .expect("the footer's field is a text input")
 }
 
 fn suggestions(rt: &Runtime<App>) -> Vec<String> {
@@ -65,6 +93,189 @@ fn typing_a_prefix_offers_the_names_that_start_with_it() {
             .as_ref()
             .is_some_and(|pick| pick.suggestions_open()),
         "a file's name is the whole completion, so the panel closes"
+    );
+}
+
+#[test]
+fn a_plain_return_reaches_the_dialog_from_an_open_panel() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("alpha2")).unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // Typing a folder's name offers the folder that only begins with it, and the keyboard is
+    // on no row: Return is still the dialog's.
+    type_text(&mut rt, "alpha");
+    assert_eq!(suggestions(&rt), ["alpha2/"]);
+
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.cwd,
+        dir.path().join("alpha"),
+        "the panel did not swallow Return: the Open stepped into the folder the field names"
+    );
+}
+
+#[test]
+fn a_save_asks_the_replace_question_and_loses_the_panel_for_it() {
+    let dir = fixture();
+    fs::write(dir.path().join("report.md"), "old").unwrap();
+    fs::write(dir.path().join("report.md.bak"), "older").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "report.md");
+    assert_eq!(
+        suggestions(&rt),
+        ["report.md.bak"],
+        "the panel is up over the footer"
+    );
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "the panel floats while the name is being completed"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    // The panel closes with a short fade, so let the frames run the transition out.
+    for _ in 0..10 {
+        rt.frame(0.1);
+    }
+    assert!(
+        rt.state.pick.as_ref().is_some_and(
+            |pick| pick.confirm.as_deref() == Some(dir.path().join("report.md").as_path())
+        ),
+        "the panel did not swallow Return: the Save asked its replace question"
+    );
+    assert!(
+        !rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.suggestions_open()),
+        "the question took the panel away"
+    );
+    assert!(
+        rt.presented("pick-suggest-0").is_none(),
+        "no row of the panel is left where the question's line sits"
+    );
+    assert!(
+        rt.presented("pick-confirm").is_some(),
+        "the question's line sits where the panel floated"
+    );
+}
+
+#[test]
+fn a_folder_matched_by_case_still_sorts_before_a_file_matched_exactly() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("Beta")).unwrap();
+    fs::write(dir.path().join("betamax.txt"), "x").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "beta");
+    assert_eq!(
+        suggestions(&rt),
+        ["Beta/", "betamax.txt"],
+        "a folder leads the list even when only case matched it"
+    );
+}
+
+#[test]
+fn an_exact_case_file_match_sorts_before_one_matched_ignoring_case() {
+    let dir = fixture();
+    fs::write(dir.path().join("deltamax.txt"), "x").unwrap();
+    fs::write(dir.path().join("DeltaMay.txt"), "y").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "deltam");
+    assert_eq!(
+        suggestions(&rt),
+        ["deltamax.txt", "DeltaMay.txt"],
+        "names of one kind put the exact-case match first"
+    );
+}
+
+#[test]
+fn the_field_names_the_listbox_and_the_row_the_arrows_highlight() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "fil");
+    let tree = rt.accessibility_tree();
+    assert_eq!(
+        ak(&tree, "pick-suggest-content").role(),
+        Role::ListBox,
+        "the panel is the listbox the field completes into"
+    );
+    assert_eq!(
+        ak(&tree, "pick-name").controls(),
+        [ak_id(&tree, "pick-suggest-content")],
+        "the field names the listbox it completes into"
+    );
+    assert!(
+        field_input(&tree).active_descendant().is_none(),
+        "no row is highlighted until the arrows choose one"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    let tree = rt.accessibility_tree();
+    assert_eq!(
+        ak(&tree, "pick-suggest-0").role(),
+        Role::ListBoxOption,
+        "each row is an option of that list"
+    );
+    assert_eq!(
+        field_input(&tree).active_descendant(),
+        Some(ak_id(&tree, "pick-suggest-0")),
+        "the field names the row the arrows highlight"
+    );
+}
+
+#[test]
+fn a_paste_asks_for_completions_like_a_typed_key() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.paste("fil");
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "fil",
+        "the paste landed in the field"
+    );
+    assert_eq!(
+        suggestions(&rt),
+        ["file10.txt", "file2.txt"],
+        "the pasted text asked for the names that fit"
+    );
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "and the panel shows them"
     );
 }
 
