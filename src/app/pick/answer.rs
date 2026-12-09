@@ -35,10 +35,12 @@ impl App {
             return;
         }
         // A Save over a file that is already there asks once: the first Accept only names the
-        // file, and the next one answers with the path.
+        // file, and the next one answers with the path. The question takes the line the
+        // completion panel floated over, so the panel goes with it.
         if let Some(path) = self.save_confirmation(&paths) {
             if let Some(pick) = &mut self.pick {
                 pick.confirm = Some(path);
+                pick.stop_suggesting();
             }
             return;
         }
