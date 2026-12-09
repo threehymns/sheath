@@ -1,0 +1,312 @@
+use crate::app::listing::SelectMode;
+use crate::app::{Entry, Found, Listing};
+use crate::rules::Rules;
+use std::collections::BTreeSet;
+
+fn rows(names: &[&str]) -> Vec<Entry> {
+    names
+        .iter()
+        .map(|name| Entry::fixture(name, false))
+        .collect()
+}
+
+fn listing(names: &[&str]) -> Listing {
+    let mut listing = Listing::default();
+    listing.adopt(rows(names));
+    listing
+}
+
+fn names(listing: &Listing) -> Vec<&str> {
+    (0..listing.len())
+        .filter_map(|index| listing.row(index))
+        .map(|entry| entry.name.as_str())
+        .collect()
+}
+
+fn filter(listing: &mut Listing, query: &str, show_hidden: bool) {
+    listing.apply(query, None, &Rules::default(), show_hidden);
+}
+
+fn found(names: &[&str], truncated: bool) -> Found {
+    Found {
+        entries: rows(names),
+        truncated,
+    }
+}
+
+#[test]
+fn a_name_filter_keeps_matching_rows_and_the_folder_count() {
+    let mut listing = listing(&["alpha", "file2.txt", "file10.txt", "notes.md"]);
+
+    filter(&mut listing, "file", false);
+
+    assert_eq!(names(&listing), ["file2.txt", "file10.txt"]);
+    assert_eq!(
+        listing.total(),
+        4,
+        "the path bar counts the folder, not the filter"
+    );
+}
+
+#[test]
+fn hidden_rows_obey_the_setting_and_count_with_the_folder() {
+    let mut listing = listing(&[".secret", "notes.md"]);
+
+    filter(&mut listing, "", false);
+    assert_eq!(names(&listing), ["notes.md"]);
+    assert_eq!(listing.total(), 1);
+
+    filter(&mut listing, "", true);
+    assert_eq!(names(&listing), [".secret", "notes.md"]);
+    assert_eq!(listing.total(), 2);
+}
+
+#[test]
+fn selected_rows_follow_the_view_order() {
+    let mut listing = listing(&["charlie", "alpha", "bravo"]);
+    listing.select_only("f:alpha");
+    listing.toggle("f:bravo");
+
+    assert_eq!(listing.selected_ids(), ["f:alpha", "f:bravo"]);
+    assert_eq!(
+        listing
+            .selected_rows()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "bravo"]
+    );
+}
+
+#[test]
+fn pruning_drops_a_selection_a_filter_hides() {
+    let mut listing = listing(&["alpha", "notes.md"]);
+    listing.select_only("f:notes.md");
+
+    filter(&mut listing, "alpha", false);
+
+    assert_eq!(listing.selection_len(), 0);
+    assert_eq!(listing.focused(), None);
+    filter(&mut listing, "", false);
+    assert_eq!(names(&listing), ["alpha", "notes.md"]);
+    assert_eq!(
+        listing.focused(),
+        None,
+        "the row that was focused is still gone"
+    );
+}
+
+#[test]
+fn adopt_keeps_the_focus_and_selection_that_still_exist() {
+    let mut listing = listing(&["alpha", "bravo", "charlie"]);
+    listing.select_only("f:alpha");
+    listing.toggle("f:bravo");
+    assert_eq!(listing.focused(), Some("f:bravo"));
+
+    listing.adopt(rows(&["charlie", "bravo", "alpha"]));
+
+    assert_eq!(listing.selected_ids(), ["f:bravo", "f:alpha"]);
+    assert_eq!(listing.focused(), Some("f:bravo"));
+
+    listing.adopt(rows(&["charlie"]));
+
+    assert_eq!(listing.selection_len(), 0);
+    assert_eq!(listing.focused(), None);
+}
+
+#[test]
+fn a_box_sweep_keeps_the_anchor_it_started_with() {
+    let mut listing = listing(&["alpha", "bravo", "charlie", "delta"]);
+    listing.select_only("f:bravo");
+
+    let swept: BTreeSet<String> = ["f:charlie", "f:delta"]
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect();
+    listing.set_selection(swept);
+
+    assert_eq!(listing.focused(), Some("f:charlie"));
+    assert_eq!(
+        listing.anchor_index(),
+        Some(1),
+        "the sweep changes what is selected, not where a shift range starts"
+    );
+
+    listing.set_selection(BTreeSet::new());
+    assert_eq!(listing.focused(), None);
+    assert_eq!(
+        listing.anchor_index(),
+        Some(1),
+        "an empty sweep keeps it too"
+    );
+}
+
+#[test]
+fn a_large_selection_prunes_to_the_rows_a_filter_shows() {
+    let names: Vec<String> = (0..12).map(|index| format!("file{index:02}.txt")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut listing = listing(&names);
+    listing.select_all();
+
+    filter(&mut listing, "file03", false);
+
+    assert_eq!(
+        listing.selected_ids(),
+        ["f:file03.txt"],
+        "the set-based prune keeps only the row the filter shows"
+    );
+}
+
+#[test]
+fn extending_selects_the_range_from_the_anchor() {
+    let mut listing = listing(&["alpha", "bravo", "charlie", "delta"]);
+    listing.select_only("f:bravo");
+
+    listing.click(2, SelectMode::Extend);
+
+    assert_eq!(listing.selected_ids(), ["f:bravo", "f:charlie"]);
+    assert_eq!(listing.focused(), Some("f:charlie"));
+}
+
+#[test]
+fn removing_the_focused_row_focuses_the_nearest_selected_row() {
+    let mut listing = listing(&["alpha", "bravo", "charlie"]);
+    listing.select_only("f:alpha");
+    listing.toggle("f:bravo");
+
+    listing.click(1, SelectMode::Toggle);
+
+    assert_eq!(listing.selected_ids(), ["f:alpha"]);
+    assert_eq!(listing.focused(), Some("f:alpha"));
+}
+
+#[test]
+fn option_select_everything_and_invert_keep_a_focus_in_the_set() {
+    let mut listing = listing(&["alpha", "bravo", "charlie"]);
+    listing.select_only("f:alpha");
+
+    listing.select_all();
+    assert_eq!(listing.selection_len(), 3);
+    assert_eq!(listing.focused(), Some("f:alpha"));
+
+    listing.select_only("f:alpha");
+    listing.invert();
+    assert_eq!(listing.selected_ids(), ["f:bravo", "f:charlie"]);
+    assert_eq!(listing.focused(), Some("f:bravo"));
+}
+
+#[test]
+fn sorting_reorders_and_the_following_filter_keeps_folders_first() {
+    let mut listing = Listing::default();
+    listing.adopt(vec![
+        Entry::fixture("file2.txt", false),
+        Entry::fixture("alpha", true),
+        Entry::fixture("file10.txt", false),
+    ]);
+
+    listing.sort(&("name".to_owned(), rune_kit::SortDir::Ascending), true);
+    filter(&mut listing, "", false);
+
+    assert_eq!(names(&listing), ["alpha", "file2.txt", "file10.txt"]);
+}
+
+#[test]
+fn a_search_parks_the_folder_rows_and_clearing_brings_them_back() {
+    let rules = Rules::default();
+    let mut listing = listing(&["alpha", "notes.md"]);
+
+    listing.apply("notes", Some(found(&["notes.md"], false)), &rules, false);
+    assert_eq!(names(&listing), ["notes.md"]);
+    assert_eq!(listing.total(), 2, "the path bar still counts the folder");
+    assert!(listing.is_searching());
+
+    listing.apply("", None, &rules, false);
+    assert_eq!(names(&listing), ["alpha", "notes.md"]);
+    assert_eq!(listing.total(), 2);
+    assert!(!listing.is_searching());
+    assert!(!listing.truncated());
+}
+
+#[test]
+fn a_second_search_keeps_the_folders_rows_parked() {
+    let rules = Rules::default();
+    let mut listing = listing(&["alpha", "notes.md"]);
+
+    listing.apply("alpha", Some(found(&["alpha"], false)), &rules, false);
+    listing.apply("notes", Some(found(&["notes.md"], false)), &rules, false);
+    assert_eq!(names(&listing), ["notes.md"]);
+
+    listing.apply("", None, &rules, false);
+    assert_eq!(
+        names(&listing),
+        ["alpha", "notes.md"],
+        "the first search's matches never replaced the folder's rows"
+    );
+}
+
+#[test]
+fn a_folder_read_while_searching_refreshes_the_parked_rows() {
+    let rules = Rules::default();
+    let mut listing = listing(&["alpha", "notes.md"]);
+    listing.apply("notes", Some(found(&["notes.md"], false)), &rules, false);
+
+    listing.adopt(rows(&["alpha", "notes.md", "later.txt"]));
+    assert_eq!(names(&listing), ["notes.md"], "the matches stay on screen");
+
+    listing.apply("", None, &rules, false);
+    assert_eq!(names(&listing), ["alpha", "notes.md", "later.txt"]);
+}
+
+#[test]
+fn a_selection_from_below_is_dropped_when_the_search_ends() {
+    let rules = Rules::default();
+    let mut listing = listing(&["alpha"]);
+    listing.apply(
+        "notes",
+        Some(found(&["sub/notes.md"], false)),
+        &rules,
+        false,
+    );
+    listing.select_only("f:sub/notes.md");
+
+    listing.apply("", None, &rules, false);
+
+    assert_eq!(listing.selection_len(), 0);
+    assert_eq!(listing.focused(), None);
+}
+
+#[test]
+fn a_truncated_search_reports_a_floor_until_the_query_clears() {
+    let rules = Rules::default();
+    let mut listing = listing(&["alpha"]);
+
+    listing.apply("a", Some(found(&["alpha"], true)), &rules, false);
+    assert!(listing.truncated());
+
+    listing.apply("", None, &rules, false);
+    assert!(!listing.truncated());
+}
+
+#[test]
+fn sorting_while_searching_sorts_the_rows_the_clear_will_show() {
+    let rules = Rules::default();
+    let mut listing = listing(&["file10.txt", "file2.txt"]);
+    listing.apply("2", Some(found(&["file2.txt"], false)), &rules, false);
+
+    listing.sort(&("name".to_owned(), rune_kit::SortDir::Ascending), false);
+    listing.apply("", None, &rules, false);
+
+    assert_eq!(names(&listing), ["file2.txt", "file10.txt"]);
+}
+
+#[test]
+fn the_version_changes_with_the_rows_not_the_selection() {
+    let mut listing = listing(&["alpha", "bravo"]);
+    let before = listing.version();
+    filter(&mut listing, "", false);
+    let after = listing.version();
+    assert!(after > before, "the filter rebuilt the shown rows");
+
+    listing.select_only("f:alpha");
+    listing.toggle("f:bravo");
+    assert_eq!(listing.version(), after, "selection alone redraws no rows");
+}

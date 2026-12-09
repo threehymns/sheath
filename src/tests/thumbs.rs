@@ -62,9 +62,8 @@ fn a_picture_lands_as_a_thumbnail_ready_to_draw() {
     let (_dir, mut app) = app_with_image();
     assert!(app.settle_thumbs(), "landing a thumbnail asks for a redraw");
     let entry = app
-        .entries
-        .iter()
-        .find(|entry| entry.name == "photo.png")
+        .listing
+        .find("f:photo.png")
         .expect("the picture is in the folder");
     assert!(entry.is_image, "the entry knows the file is a picture");
     let thumb = app
@@ -93,11 +92,7 @@ fn a_large_picture_decodes_at_thumbnail_size() {
     let mut app = app(&dir);
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.settle_thumbs();
-    let entry = app
-        .entries
-        .iter()
-        .find(|entry| entry.name == "photo.jpg")
-        .unwrap();
+    let entry = app.listing.find("f:photo.jpg").unwrap();
     let [width, height] = app
         .thumbnail(entry)
         .expect("the thumbnail landed")
@@ -117,11 +112,7 @@ fn a_picture_that_will_not_decode_keeps_no_thumbnail() {
     let mut app = app(&dir);
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.settle_thumbs();
-    let entry = app
-        .entries
-        .iter()
-        .find(|entry| entry.name == "broken.png")
-        .unwrap();
+    let entry = app.listing.find("f:broken.png").unwrap();
     assert!(
         entry.is_image,
         "the entry still knows it is meant to be a picture"
@@ -157,9 +148,8 @@ fn an_apk_uses_its_launcher_icon_as_a_thumbnail() {
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     assert!(app.settle_thumbs(), "the icon lands as a thumbnail");
     let entry = app
-        .entries
-        .iter()
-        .find(|entry| entry.name == "app.apk")
+        .listing
+        .find("f:app.apk")
         .expect("the package is in the folder");
     assert!(entry.is_apk, "the entry knows the file is an APK");
     assert!(!entry.is_image, "an APK is not a picture");
@@ -179,11 +169,7 @@ fn a_file_that_is_not_a_picture_asks_for_no_thumbnail() {
     let mut app = app(&dir);
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.settle_thumbs();
-    let entry = app
-        .entries
-        .iter()
-        .find(|entry| entry.name == "notes.md")
-        .unwrap();
+    let entry = app.listing.find("f:notes.md").unwrap();
     assert!(!entry.is_image, "the entry knows the file is not a picture");
     assert!(app.thumbnail(entry).is_none(), "and there is no thumbnail");
 }
@@ -199,11 +185,7 @@ fn only_the_window_pictures_are_asked_for() {
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.rows_view = [0.0, 0.0, 800.0, 300.0];
     app.settle_thumbs();
-    let entry = app
-        .entries
-        .iter()
-        .find(|entry| entry.name == "zzz.png")
-        .unwrap();
+    let entry = app.listing.find("f:zzz.png").unwrap();
     assert!(
         app.thumbnail(entry).is_none(),
         "a picture past the window has not been decoded"
@@ -211,9 +193,8 @@ fn only_the_window_pictures_are_asked_for() {
     app.rows_view = [0.0, 0.0, 800.0, 100_000.0];
     app.settle_thumbs();
     let entry = app
-        .entries
-        .iter()
-        .find(|entry| entry.name == "zzz.png")
+        .listing
+        .find("f:zzz.png")
         .map(|entry| (entry.path.clone(), entry.modified))
         .unwrap();
     assert!(
@@ -233,9 +214,8 @@ fn the_window_keeps_its_thumbnails_past_the_offscreen_cache_limit() {
     app.rows_view = [0.0, 0.0, 800.0, 100_000.0];
     app.settle_thumbs();
 
-    let missing: Vec<&str> = app
-        .entries
-        .iter()
+    let missing: Vec<&str> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
         .filter(|entry| entry.is_image && app.thumbnail_at(&entry.path, entry.modified).is_none())
         .map(|entry| entry.name.as_str())
         .collect();
@@ -247,9 +227,8 @@ fn the_window_keeps_its_thumbnails_past_the_offscreen_cache_limit() {
 
     // A second request pass does not trade any of them for newer decodes.
     app.settle_thumbs();
-    let missing: Vec<&str> = app
-        .entries
-        .iter()
+    let missing: Vec<&str> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
         .filter(|entry| entry.is_image && app.thumbnail_at(&entry.path, entry.modified).is_none())
         .map(|entry| entry.name.as_str())
         .collect();

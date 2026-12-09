@@ -89,6 +89,11 @@ impl App {
     }
 
     pub fn new_file(&mut self, _tx: &mut Tx) {
+        // A picker writes no files: making a folder is the one change its dialog allows, and
+        // this guard keeps a stale menu or a bound chord from reaching the rest.
+        if self.pick.is_some() {
+            return;
+        }
         if self.archive_read_only() {
             return;
         }
@@ -134,7 +139,7 @@ impl App {
         tx.copy(paths.join("\n"));
         self.error = None;
     }
-    pub fn new_folder(&mut self, _tx: &mut Tx) {
+    pub fn new_folder(&mut self, tx: &mut Tx) {
         if self.archive_read_only() {
             return;
         }
@@ -147,9 +152,11 @@ impl App {
         let path = self.cwd.join(&name);
         match fs::create_dir(&path) {
             Ok(()) => {
-                self.pending_select = Some((vec![format!("f:{name}")], true));
-                self.reload();
                 self.error = None;
+                if !self.pick_created_folder(path, &name, tx) {
+                    self.pending_select = Some((vec![format!("f:{name}")], true));
+                    self.reload();
+                }
             }
             Err(err) => self.error = Some(format!("Couldn’t create “{name}”: {err}")),
         }

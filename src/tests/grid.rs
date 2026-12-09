@@ -61,7 +61,7 @@ fn clicking_a_tile_selects_it() {
     rt.frame(0.1);
 
     click(&mut rt, "f:notes.md");
-    assert_eq!(rt.state.selected.as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:notes.md"));
     assert_eq!(rt.state.selection_len(), 1);
     assert_eq!(rt.state.cwd, dir.path(), "a single click doesn't open it");
 }
@@ -83,17 +83,17 @@ fn arrow_keys_walk_the_grid_by_tile_and_by_row() {
 
     click(&mut rt, "f:file00.txt");
     key(&mut rt, Key::Home, Mods::default());
-    assert_eq!(rt.state.selected.as_deref(), Some("f:file00.txt"));
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:file00.txt"));
 
     for _ in 0..2 {
         key(&mut rt, Key::Right, Mods::default());
     }
-    assert_eq!(rt.state.selected.as_deref(), Some("f:file02.txt"));
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:file02.txt"));
 
     key(&mut rt, Key::Down, Mods::default());
     let below = (2 + columns).min(23);
     assert_eq!(
-        rt.state.selected.as_deref(),
+        rt.state.listing.focused().as_deref(),
         Some(format!("f:file{below:02}.txt").as_str()),
         "Down moves a grid row, not a list row"
     );
@@ -215,7 +215,11 @@ fn a_click_in_the_gaps_between_tiles_clears_the_selection() {
         rt.frame(0.05);
         rt.pointer_up(gx, gy);
         rt.frame(0.1);
-        assert_eq!(rt.state.selected, None, "nothing is picked at {gx},{gy}");
+        assert_eq!(
+            rt.state.listing.focused(),
+            None,
+            "nothing is picked at {gx},{gy}"
+        );
         assert_eq!(
             rt.state.selection_len(),
             0,

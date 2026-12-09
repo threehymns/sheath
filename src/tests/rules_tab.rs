@@ -1,4 +1,5 @@
 use super::helpers::*;
+use crate::rules::quote;
 use std::fs;
 
 #[test]
@@ -187,7 +188,7 @@ fn the_entry_sections_add_rule_is_live_with_nothing_selected() {
     let (app, _path) = app_in_config_dir(&dir);
     let mut rt = runtime(app);
     rt.frame(0.0);
-    rt.state.selected = None;
+    rt.state.clear_selection();
     click(&mut rt, "open-settings");
     click(&mut rt, "settings-tab-rules");
     click(&mut rt, "add-entry-rule");
@@ -301,4 +302,37 @@ fn a_command_with_no_matching_rule_says_so_in_the_tab() {
         "the tab says nothing matched"
     );
     assert_eq!(rt.state.settings, Some(crate::app::SettingsTab::Rules));
+}
+
+#[test]
+fn folder_rules_count_the_rows_a_search_parks() {
+    let dir = fixture();
+    let pattern = quote(&dir.path().display().to_string());
+    fs::write(
+        dir.path().join("config.kdl"),
+        format!(
+            "folder-rule \"busy\" {{\n    match path={pattern} min-items=5\n    layout grid\n}}\n"
+        ),
+    )
+    .unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    // The folder's five rows are parked behind one search match.
+    rt.state.search = rune::TextEdit::new("notes");
+    rt.state.apply_filter();
+    rt.state.settle_find();
+    rt.state.settle_scan();
+    rt.state.show_folder_rules();
+    rt.frame(0.05);
+
+    assert!(
+        rt.find("rules-no-match").is_none(),
+        "the count rule matched the folder's parked rows, not the one match"
+    );
+    assert!(
+        rt.state.rule_reveal.is_some(),
+        "and the tab jumps to the rule that matched"
+    );
 }

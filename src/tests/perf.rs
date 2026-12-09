@@ -158,8 +158,8 @@ fn perf_forced_commit() {
 fn perf_filter_parts() {
     let (_dir, rt) = list_runtime(20_000);
     let app = &rt.state;
-    let (entries, visible) = (&app.entries, &app.visible);
-    let rows = entries.len();
+    let rows = app.listing.folder_len();
+    let shown = app.listing.len();
     let time = |label: &str, mut each: Box<dyn FnMut()>| {
         each();
         let at = Instant::now();
@@ -175,8 +175,8 @@ fn perf_filter_parts() {
         "rules check per row",
         Box::new(|| {
             black_box(
-                entries
-                    .iter()
+                (0..shown)
+                    .filter_map(|i| app.listing.row(i))
                     .filter(|entry| app.entry_hidden(entry))
                     .count(),
             );
@@ -185,22 +185,21 @@ fn perf_filter_parts() {
     time(
         "visible list",
         Box::new(|| {
-            black_box((0..entries.len()).collect::<Vec<usize>>());
+            black_box((0..shown).collect::<Vec<usize>>());
         }),
     );
     time(
         "one id against visible",
         Box::new(|| {
-            black_box(visible.iter().any(|&i| entries[i].id == "f:missing"));
+            black_box((0..shown).any(|i| app.listing.row_id(i) == Some("f:missing")));
         }),
     );
     time(
         "set of every visible id",
         Box::new(|| {
             black_box(
-                visible
-                    .iter()
-                    .map(|&i| entries[i].id.as_str())
+                (0..shown)
+                    .filter_map(|i| app.listing.row_id(i))
                     .collect::<HashSet<&str>>(),
             );
         }),
@@ -209,9 +208,9 @@ fn perf_filter_parts() {
         "name lowercase (the old way)",
         Box::new(|| {
             black_box(
-                visible
-                    .iter()
-                    .filter(|&&i| entries[i].name.to_lowercase().starts_with('m'))
+                (0..shown)
+                    .filter_map(|i| app.listing.row(i))
+                    .filter(|entry| entry.name.to_lowercase().starts_with('m'))
                     .count(),
             );
         }),
@@ -220,10 +219,10 @@ fn perf_filter_parts() {
         "name folded (what runs)",
         Box::new(|| {
             black_box(
-                visible
-                    .iter()
-                    .filter(|&&i| {
-                        entries[i]
+                (0..shown)
+                    .filter_map(|i| app.listing.row(i))
+                    .filter(|entry| {
+                        entry
                             .name
                             .as_bytes()
                             .first()

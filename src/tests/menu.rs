@@ -22,7 +22,7 @@ fn right_clicking_a_row_opens_the_menu_and_rename_opens_a_focused_sheet() {
     rt.frame(0.0);
 
     right_click(&mut rt, "f:notes.md");
-    assert_eq!(rt.state.selected.as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:notes.md"));
     assert!(rt.state.menu.is_some(), "the row menu opens at the press");
     assert!(rt.find("row-menu-item0").is_some());
     assert_eq!(
@@ -57,7 +57,7 @@ fn right_clicking_a_row_opens_the_menu_and_rename_opens_a_focused_sheet() {
     assert!(rt.state.sheet.is_none());
     assert!(!dir.path().join("notes.md").exists());
     assert!(dir.path().join("renamed.md").exists());
-    assert_eq!(rt.state.selected.as_deref(), Some("f:renamed.md"));
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:renamed.md"));
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn right_clicking_any_column_opens_the_menu_for_that_row() {
         rt.frame(0.1);
 
         assert!(rt.state.menu.is_some(), "the menu opens at x = {x}");
-        assert_eq!(rt.state.selected.as_deref(), Some("f:file10.txt"));
+        assert_eq!(rt.state.listing.focused().as_deref(), Some("f:file10.txt"));
     }
 }
 
@@ -255,7 +255,7 @@ fn right_clicking_past_the_last_row_opens_the_folders_own_menu() {
 
     assert!(rt.state.empty_menu.is_some(), "the folder's menu opens");
     assert!(
-        rt.state.selected.is_none(),
+        rt.state.listing.focused().is_none(),
         "the press left the selection alone"
     );
     assert!(
@@ -270,6 +270,62 @@ fn right_clicking_past_the_last_row_opens_the_folders_own_menu() {
     click(&mut rt, "empty-menu-item0");
     assert!(rt.state.empty_menu.is_none(), "picking an item closes it");
     assert!(dir.path().join("New Folder").is_dir());
+}
+
+#[test]
+fn a_pickers_row_menu_leaves_out_the_actions_that_change_things() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(crate::app::pick::Pick::new(
+        &crate::app::pick::parse(&["--pick".to_owned()])
+            .unwrap()
+            .unwrap(),
+    ));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    right_click(&mut rt, "f:notes.md");
+    assert!(rt.find("row-menu-item0").is_some(), "Open is still offered");
+    assert!(
+        rt.find("row-menu-item1").is_some(),
+        "Reveal in File Manager follows it"
+    );
+    assert!(
+        rt.find("row-menu-item2").is_some(),
+        "and Copy Path ends the menu, since a picker draws no terminal pane"
+    );
+    assert!(
+        rt.find("row-menu-item3").is_none(),
+        "nothing after it is offered: no shell, rename, move, trash, delete, cut, paste,\n         duplicate, alias or rule writes something"
+    );
+}
+
+#[test]
+fn a_pickers_folder_menu_offers_no_new_folder() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(crate::app::pick::Pick::new(
+        &crate::app::pick::parse(&["--pick".to_owned()])
+            .unwrap()
+            .unwrap(),
+    ));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let ([x, y, w, h], _) = rt.presented("files-table").expect("the list is on screen");
+    let (at_x, at_y) = (x + w * 0.5, y + h - 24.0);
+    rt.secondary_down(at_x, at_y);
+    rt.secondary_up(at_x, at_y);
+    rt.frame(0.1);
+    assert!(rt.state.empty_menu.is_some(), "the folder's menu opens");
+
+    // The first row is Select All in a dialog: making a folder is left out, not merely moved.
+    click(&mut rt, "empty-menu-item0");
+    assert!(!dir.path().join("New Folder").exists());
+    assert!(
+        rt.state.selection_len() > 0,
+        "the first row is Select All, as its position promises"
+    );
 }
 
 #[test]

@@ -1,4 +1,6 @@
 mod app;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cli;
 mod clock;
 mod config;
 mod drives;
@@ -7,6 +9,8 @@ mod icons;
 mod keybinds;
 mod notice;
 mod places;
+#[cfg(not(target_arch = "wasm32"))]
+mod portal;
 mod rules;
 mod session;
 mod settings;
@@ -28,7 +32,7 @@ use rune::AppSpec;
 pub fn launch() {
     rune::set_app_id("dev.sheath.Sheath");
     let (fonts, families) = rune_tty::fonts::spec();
-    rune::App::new(AppSpec {
+    let app = rune::App::new(AppSpec {
         min_size: Some((1000.0, 600.0)),
         fonts,
         families,
@@ -47,7 +51,76 @@ pub fn launch() {
         ..AppSpec::new("Sheath", (1180.0, 760.0), app::App::new, ui::view)
     })
     .on_visibility(app::on_visibility)
-    .run();
+    .on_close(app::on_close);
+    // Rune reads its developer flags from the process command line. The picker's own arguments
+    // are kept apart from them and read here, so a dialog titled `--help` is a title rather than
+    // the tooling parser's help, and a title is never mistaken for one of Rune's flags.
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app.args(app::pick::rune_args().iter().cloned());
+    // Every normal quit ends in Rune's fast exit, before `main` can read the picker's status, so
+    // the status has to leave through the exit itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    rune::fast_exit(exit_with_pick_status);
+    // A picker for another app's dialog belongs to the window that asked: the portal passes
+    // that window's X11 XID or Wayland xdg-foreign handle, and Rune maps the picker as its
+    // transient child before the first frame.
+    #[cfg(target_os = "linux")]
+    let app = match app::pick::request() {
+        Some(request) => match request
+            .parent_window
+            .as_deref()
+            .and_then(rune::TransientParent::parse_foreign)
+        {
+            Some(parent) => app
+                .configured_options(
+                    rune::WindowOptions::default()
+                        .transient_for(parent)
+                        // A frontend can ask for a dialog that keeps its place beside the window
+                        // that asked without taking that window's input.
+                        .modal(request.modal),
+                )
+                .on_window(|window| {
+                    // A compositor without the xdg-foreign importer, or a parent that has gone,
+                    // leaves the picker merely centred. Say so: otherwise the fallback is silent
+                    // and a bug report cannot tell it from a picker that never tried.
+                    if let Some(outcome) = window.transient_outcome()
+                        && !outcome.is_applied()
+                    {
+                        eprintln!(
+                            "sheath: couldn’t parent the picker to the window that asked: {outcome:?}"
+                        );
+                    }
+                }),
+            None => app,
+        },
+        None => app,
+    };
+    // A picker that cannot start must report that; Rune's own exit for a missing display is 1,
+    // which a picker reserves for cancellation. Every other window keeps the ordinary launch.
+    #[cfg(not(target_arch = "wasm32"))]
+    if app::pick::requested() {
+        if let Err(error) = app.try_run() {
+            eprintln!("sheath: {error}");
+            app::pick::fail();
+        }
+        return;
+    }
+    app.run();
+}
+
+/// Ends the process with the picker's status: every normal quit ends in Rune's fast exit, before
+/// `main` can read it.
+#[cfg(not(target_arch = "wasm32"))]
+fn exit_with_pick_status() {
+    if let Some(status) = pick_status() {
+        std::process::exit(status);
+    }
+}
+
+/// The status the picker window chose, so `main` can exit with it after the window closes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pick_status() -> Option<i32> {
+    app::pick::exit_status()
 }
 
 /// Loads the KDL files OPFS kept from the last visit, before the web build opens its window.

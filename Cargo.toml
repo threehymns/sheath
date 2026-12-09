@@ -15,6 +15,7 @@ members = [
     "crates/actions-ui",
     "crates/avar",
     "crates/chrome",
+    "crates/portal",
     "crates/rune-tty",
     "crates/scroll",
 ]
@@ -111,6 +112,9 @@ avif-decode = { version = "3", default-features = false }
 # fff is the file finder behind the recursive search: it indexes the folder on screen and ranks
 # the matches, so the app does not carry its own tree walk. Its index is native-only (LMDB,
 # libgit2, threads), so the web demo keeps the plain walk.
+# The xdg-desktop-portal FileChooser backend behind `sheath --portal`. Linux only, and only the
+# desktop build has a session bus to serve it on.
+portal-backend = { package = "portal", path = "crates/portal", version = "0.1.0" }
 fff-search = "0.11.1-nightly.f64bab2"
 # Reading the clipboard for a paste into the terminal.
 arboard = "3"

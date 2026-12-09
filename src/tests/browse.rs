@@ -136,7 +136,7 @@ fn selecting_a_text_file_fills_the_preview() {
     let dir = fixture();
     let mut app = app(&dir);
     app.select_id("f:notes.md");
-    assert_eq!(app.selected.as_deref(), Some("f:notes.md"));
+    assert_eq!(app.selected().as_deref(), Some("f:notes.md"));
     assert!(
         matches!(app.preview, Some(Preview::Reading)),
         "the file is read on a worker, not on the frame that selected it"
@@ -202,6 +202,35 @@ fn a_reload_keeps_the_preview_it_already_showed() {
     assert!(
         matches!(app.preview, Some(Preview::Text(_))),
         "a reload does not replace a finished preview with a placeholder"
+    );
+}
+
+#[test]
+fn a_reload_answers_for_the_row_focused_when_it_lands() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:notes.md");
+    app.settle_read();
+
+    // The read is asked for while `notes.md` is focused, and the window moves to another file
+    // before it lands.
+    app.reload();
+    app.select_id("f:file2.txt");
+    app.settle_read();
+    fs::write(
+        dir.path().join("file2.txt"),
+        "changed while the read was out",
+    )
+    .unwrap();
+    app.settle_scan();
+    app.settle_read();
+
+    let Some(Preview::Text(body)) = &app.preview else {
+        panic!("the focused file has its text on screen")
+    };
+    assert!(
+        body.contains("changed while the read was out"),
+        "the row the window is on when the read lands is the one read again: {body:?}"
     );
 }
 
@@ -340,14 +369,14 @@ fn typing_a_name_jumps_to_the_row() {
         mods: Mods::default(),
     });
     rt.frame(0.1);
-    assert_eq!(rt.state.selected.as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:notes.md"));
 
     rt.key(KeyEvent {
         key: Key::Text("o".into()),
         mods: Mods::default(),
     });
     rt.frame(0.1);
-    assert_eq!(rt.state.selected.as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:notes.md"));
 
     rt.state.clear_typeahead();
     for expected in ["f:file2.txt", "f:file10.txt"] {
@@ -356,7 +385,7 @@ fn typing_a_name_jumps_to_the_row() {
             mods: Mods::default(),
         });
         rt.frame(0.1);
-        assert_eq!(rt.state.selected.as_deref(), Some(expected));
+        assert_eq!(rt.state.listing.focused().as_deref(), Some(expected));
     }
 }
 
@@ -367,7 +396,7 @@ fn typing_a_name_still_jumps_to_the_row_after_a_click() {
     rt.frame(0.0);
 
     click(&mut rt, "f:alpha");
-    assert_eq!(rt.state.selected.as_deref(), Some("f:alpha"));
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:alpha"));
     rt.state.clear_typeahead();
 
     rt.key(KeyEvent {
@@ -376,7 +405,7 @@ fn typing_a_name_still_jumps_to_the_row_after_a_click() {
     });
     rt.frame(0.1);
     assert_eq!(
-        rt.state.selected.as_deref(),
+        rt.state.listing.focused().as_deref(),
         Some("f:notes.md"),
         "the clicked list still takes letters as names to jump to"
     );
@@ -414,7 +443,7 @@ fn the_search_shortcut_works_after_a_click() {
         rt.state.search.text.is_empty(),
         "Escape clears the field it focused"
     );
-    assert_eq!(rt.state.visible.len(), 4, "the folder's rows are back");
+    assert_eq!(rt.state.listing.len(), 4, "the folder's rows are back");
 }
 
 #[test]
@@ -452,7 +481,7 @@ fn clicking_a_row_takes_the_keyboard_from_the_search_field() {
         rt.state.search.text, "",
         "the letter no longer reaches the field"
     );
-    assert_eq!(rt.state.selected.as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:notes.md"));
 }
 
 #[test]
@@ -461,7 +490,10 @@ fn sorting_by_kind_groups_the_same_kinds_together() {
     let mut app = app(&dir);
 
     app.sort_by("kind");
-    let kinds: Vec<&str> = app.visible.iter().map(|&i| app.entries[i].kind()).collect();
+    let kinds: Vec<&str> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .map(|entry| entry.kind())
+        .collect();
     assert_eq!(
         kinds,
         vec![
@@ -474,7 +506,10 @@ fn sorting_by_kind_groups_the_same_kinds_together() {
     );
 
     app.sort_by("kind");
-    let kinds: Vec<&str> = app.visible.iter().map(|&i| app.entries[i].kind()).collect();
+    let kinds: Vec<&str> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .map(|entry| entry.kind())
+        .collect();
     assert_eq!(
         kinds.first(),
         Some(&"Folder"),
@@ -522,15 +557,9 @@ fn a_search_reaches_the_folders_below_the_one_on_screen() {
     app.search.text = "notes".into();
     app.apply_filter();
     app.settle_find();
-    let rows: Vec<(&str, Option<&str>)> = app
-        .visible
-        .iter()
-        .map(|&i| {
-            (
-                app.entries[i].name.as_str(),
-                app.entries[i].relative.as_deref(),
-            )
-        })
+    let rows: Vec<(&str, Option<&str>)> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .map(|entry| (entry.name.as_str(), entry.relative.as_deref()))
         .collect();
     assert_eq!(rows.len(), 2, "both matches are listed: {rows:?}");
     assert!(
@@ -663,10 +692,8 @@ fn a_name_in_two_subfolders_keeps_the_rows_apart() {
     app.apply_filter();
     app.settle_find();
     assert_eq!(names(&app).len(), 2, "both matches are listed");
-    let ids: Vec<&str> = app
-        .visible
-        .iter()
-        .map(|&i| app.entries[i].id.as_str())
+    let ids: Vec<&str> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row_id(i))
         .collect();
     assert_ne!(
         ids[0], ids[1],
@@ -674,9 +701,9 @@ fn a_name_in_two_subfolders_keeps_the_rows_apart() {
     );
 
     // The second match must resolve to itself, not to the first row of that name.
-    let second = app.visible[1];
-    let id = app.entries[second].id.clone();
-    let path = app.entries[second].path.clone();
+    let second = app.listing.row(1).expect("both matches are listed");
+    let id = second.id.clone();
+    let path = second.path.clone();
     app.select_id(&id);
     let selected = app.selected_entry().expect("the match is chosen");
     assert_eq!(
@@ -720,7 +747,7 @@ fn a_read_that_lands_after_a_click_keeps_the_clicked_row() {
     app.select_id("f:notes.md");
     app.settle_scan();
     assert_eq!(
-        app.selected.as_deref(),
+        app.selected().as_deref(),
         Some("f:notes.md"),
         "the read does not take the focus back to the row it started on"
     );

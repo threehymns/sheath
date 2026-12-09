@@ -29,6 +29,14 @@ pub(super) fn browser_style(k: &Kit) -> TableStyle {
 ///
 /// Only entrances are cut. A row that leaves on a folder change carries its own
 /// [`Transition::none`], so the old list does not fade out under the new one.
+pub(super) fn mount(cut: bool) -> Transition {
+    if cut {
+        Transition::none()
+    } else {
+        Transition::opacity()
+    }
+}
+
 pub(super) fn folder_entrance(cut: bool, root: El) -> El {
     if cut {
         root.instant_entrances()
@@ -46,7 +54,7 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
         .min_h(0.0)
         .focusable(true)
         .no_focus_ring()
-        .on_key(|s: &mut App, event, tx| crate::app::list_key(s, event, tx))
+        .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
         .on_press(|s: &mut App| s.term.set_focus(false))
         .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
         .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press));
@@ -59,7 +67,7 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
             .key("file-table")
             .role("grid")
             .label("Files")
-            .row_count(s.visible.len() + 1)
+            .row_count(s.listing.len() + 1)
             .column_count(visible_columns(s))
             .w_full()
             .h_full()
@@ -266,9 +274,9 @@ fn file_rows(s: &App, k: &'static Kit, style: TableStyle) -> El {
             ..GrowthSpec::default()
         })
         .virtual_rows(
-            s.visible.len(),
+            s.listing.len(),
             ROW_HEIGHT,
-            |s: &App, i| Cow::Borrowed(s.entries[s.visible[i]].id.as_str()),
+            |s: &App, i| Cow::Borrowed(s.listing.row_id(i).unwrap_or_default()),
             move |s: &App, i| file_row(s, i, k, style, now),
         )
         .virtual_rows_version(s.keys_version())
@@ -282,10 +290,9 @@ fn visible_columns(s: &App) -> usize {
 }
 
 fn file_row(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime<Local>) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(entry) = s.listing.row(i) else {
         return row().key(format!("row-{i}"));
     };
-    let entry = &s.entries[index];
     let version = row_version(s, entry, i, &style, now);
     memo(entry.id.clone(), version, || {
         file_row_body(s, i, k, style, now)
@@ -312,6 +319,9 @@ struct RowVersion<'a> {
     index: usize,
     selected: bool,
     cut: bool,
+    // Whether the picker's filter accepts the row; a row it rejects is drawn faint and is not
+    // part of the answer.
+    picked: bool,
     name: &'a str,
     is_dir: bool,
     is_symlink: bool,
@@ -352,6 +362,7 @@ fn row_version<'a>(
         index: i,
         selected: s.is_selected(&entry.id),
         cut: s.is_cut(&entry.path),
+        picked: s.pick_matches(entry),
         name: &entry.name,
         is_dir: entry.is_dir,
         is_symlink: entry.is_symlink,
@@ -371,10 +382,9 @@ fn file_row_body(
     style: TableStyle,
     now: DateTime<Local>,
 ) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(entry) = s.listing.row(i) else {
         return row().key(format!("row-{i}"));
     };
-    let entry = &s.entries[index];
     let mut line = row()
         .key(entry.id.clone())
         .role("row")
@@ -386,6 +396,9 @@ fn file_row_body(
         .hover_motion(Spring::NONE, Spring::NONE);
     if s.is_cut(&entry.path) {
         line = line.opacity(0.45);
+    }
+    if !s.pick_matches(entry) {
+        line = line.opacity(0.35);
     }
     line = if s.drop_row() == Some(i) {
         line.fill(k.alpha(k.c.text_accent, 0.3))
@@ -416,10 +429,9 @@ fn file_row_body(
 }
 
 fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(entry) = s.listing.row(i) else {
         return row();
     };
-    let entry = &s.entries[index];
     let glyph = if entry.is_dir {
         &glyphs::FOLDER
     } else {
@@ -513,11 +525,11 @@ fn leading(
 }
 
 fn kind_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(entry) = s.listing.row(i) else {
         return row();
     };
     row()
-        .key(format!("cell-kind-{}", s.entries[index].id))
+        .key(format!("cell-kind-{}", entry.id))
         .role("gridcell")
         .row_index(i + 2)
         .column_index(column)
@@ -526,7 +538,7 @@ fn kind_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) ->
         .px(style.cell_pad)
         .center_y()
         .child(
-            text(s.entries[index].kind().to_owned())
+            text(entry.kind().to_owned())
                 .font(style.font)
                 .color(style.muted)
                 .truncate()
@@ -535,10 +547,9 @@ fn kind_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) ->
 }
 
 fn size_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(entry) = s.listing.row(i) else {
         return row();
     };
-    let entry = &s.entries[index];
     let (body, font) = if entry.is_dir {
         ("—".to_owned(), style.font)
     } else {
@@ -565,11 +576,11 @@ fn modified_cell(
     now: DateTime<Local>,
     column: usize,
 ) -> El {
-    let Some(&index) = s.visible.get(i) else {
+    let Some(entry) = s.listing.row(i) else {
         return row();
     };
     row()
-        .key(format!("cell-modified-{}", s.entries[index].id))
+        .key(format!("cell-modified-{}", entry.id))
         .role("gridcell")
         .row_index(i + 2)
         .column_index(column)
@@ -578,7 +589,7 @@ fn modified_cell(
         .px(style.cell_pad)
         .center_y()
         .child(
-            text(format::table_time(s.entries[index].modified, now))
+            text(format::table_time(entry.modified, now))
                 .font(style.font)
                 .color(style.muted)
                 .truncate()
@@ -588,6 +599,7 @@ fn modified_cell(
 
 pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
     let searching = !s.search.text.trim().is_empty();
+    let picker = s.pick.is_some();
     let (glyph, title, subtitle) = if s.error.is_some() {
         (
             &glyphs::FOLDER,
@@ -610,7 +622,12 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
         (
             &glyphs::FOLDER_OPEN,
             "This folder is empty",
-            "Use New Folder to put something here.",
+            // A dialog has no New Folder button to point at.
+            if picker {
+                "It holds no files or folders."
+            } else {
+                "Use New Folder to put something here."
+            },
         )
     };
     let mut state = col()
@@ -628,8 +645,8 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
                 .color(k.c.text_faint)
                 .align(Align::Center),
         );
-    // An empty folder's one obvious next step is the button for it.
-    if s.error.is_none() && !searching && !s.in_archive() {
+    // An empty folder's one obvious next step is the button for it, which a dialog has not.
+    if !picker && s.error.is_none() && !searching && !s.in_archive() {
         state = state.child(
             Button::new("New Folder")
                 .variant(ButtonVariant::Outline)

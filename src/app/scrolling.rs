@@ -114,6 +114,9 @@ impl App {
             .map(|entry| entry.id)
             .collect();
         let mut redraw = self.land_scan();
+        redraw |= self.land_pick(tx);
+        redraw |= self.sync_pick_name();
+        redraw |= self.sync_pick_suggestions();
         redraw |= self.land_find();
         redraw |= self.land_preview();
         redraw |= self.land_read();
@@ -156,7 +159,7 @@ impl App {
         if watch.installed {
             self.reconcile_owed = true;
         }
-        let reconcile = self.reconcile_owed && !self.in_archive() && self.parked.is_none();
+        let reconcile = self.reconcile_owed && !self.in_archive() && !self.listing.is_searching();
         if reconcile {
             self.reconcile_owed = false;
         }

@@ -7,6 +7,12 @@ use std::path::Path;
 use super::{rule_insertion, rule_key, rule_positions};
 
 impl App {
+    /// The rules are read only while a picker runs, and while the file cannot be parsed: a
+    /// picker changes nothing in the config file, and a broken file has nothing to change.
+    pub fn rules_read_only(&self) -> bool {
+        self.pick.is_some() || self.rule_error.is_some()
+    }
+
     pub fn short_path(path: &Path) -> String {
         let text = path.to_string_lossy();
         let Some(home) = crate::app::home_dir() else {
@@ -41,10 +47,10 @@ impl App {
     }
 
     pub fn pin_entry(&mut self, hidden: bool) {
-        let Some(id) = self.selected.clone() else {
+        let Some(id) = self.listing.focused().map(str::to_owned) else {
             return;
         };
-        let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
+        let Some(entry) = self.listing.find(&id) else {
             return;
         };
         let rule = Rule {
@@ -64,6 +70,11 @@ impl App {
     }
 
     pub(super) fn append_rule(&mut self, rule: &Rule) -> bool {
+        // A picker changes nothing in the config file, the rules included: pinning a row or
+        // adding a rule from its settings leaves the file as it was.
+        if self.rules_read_only() {
+            return false;
+        }
         let kind = rule.kind;
         let index = self
             .rules
@@ -99,7 +110,7 @@ impl App {
     }
 
     pub fn ask_delete_rule(&mut self, index: usize) {
-        if self.rule_error.is_some() {
+        if self.rules_read_only() {
             return;
         }
         self.rule_delete_ask = Some(index);
@@ -111,7 +122,7 @@ impl App {
 
     pub fn delete_rule(&mut self, index: usize) {
         self.rule_delete_ask = None;
-        if self.rule_error.is_some() {
+        if self.rules_read_only() {
             return;
         }
         self.close_rule_edit();
@@ -124,7 +135,7 @@ impl App {
     }
 
     pub fn move_rule(&mut self, from: usize, to: usize) {
-        if from == to || self.rule_error.is_some() {
+        if self.rules_read_only() || from == to {
             return;
         }
         self.close_rule_edit();
@@ -169,7 +180,11 @@ impl App {
             self.rule_reveal = rule_key(&self.rules.rules, index).map(|key| (key, 1));
             self.rule_query = None;
             self.settings = Some(SettingsTab::Rules);
-            self.open_rule_edit(index);
+            // Read-only rules are no way around: the picker still reveals the rule, but opens
+            // no form.
+            if !self.rules_read_only() {
+                self.open_rule_edit(index);
+            }
         }
     }
 
@@ -180,7 +195,9 @@ impl App {
     }
 
     pub fn show_folder_rules(&mut self) {
-        let count = self.entries.len();
+        // A search parks the folder's rows while its matches are shown; a count rule still
+        // measures the folder, as it does for the layout the rows are painted with.
+        let count = self.listing.folder_len();
         let focus = self.rules.first_folder(&self.cwd, count);
         self.rule_reveal = focus
             .and_then(|index| rule_key(&self.rules.rules, index))
@@ -192,8 +209,8 @@ impl App {
     }
 
     pub fn show_entry_rules(&mut self) {
-        let focus = self.selected.as_ref().and_then(|id| {
-            let entry = self.entries.iter().find(|entry| &entry.id == id)?;
+        let focus = self.listing.focused().and_then(|id| {
+            let entry = self.listing.find(id)?;
             let path = entry.path.to_string_lossy();
             self.rules.first_entry(&EntryRef {
                 path: &path,

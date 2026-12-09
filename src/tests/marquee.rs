@@ -117,7 +117,7 @@ fn a_box_held_at_the_edge_stays_on_the_rows_it_started_on() {
         "the box's corner stays on the row it started on: {box_top} vs {row_top} at {scrolled} points scrolled"
     );
     assert!(
-        rt.state.selection.contains("f:file04.txt"),
+        rt.state.is_selected("f:file04.txt"),
         "the row the box started on is still swept"
     );
 
@@ -153,11 +153,11 @@ fn a_box_that_scrolls_a_screen_keeps_the_rows_that_left_it() {
         scroll_offset(&rt)
     );
     assert!(
-        rt.state.selection.contains("f:file04.txt"),
+        rt.state.is_selected("f:file04.txt"),
         "the box still holds the row it started on, off screen"
     );
     assert!(
-        !rt.state.selection.contains("f:file03.txt"),
+        !rt.state.is_selected("f:file03.txt"),
         "the row above where the box started is not swept"
     );
     assert!(

@@ -107,12 +107,12 @@ fn the_settings_modal_takes_presses_from_the_browser() {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(0.1);
-    assert!(rt.state.selected.is_none(), "no row was clicked");
+    assert!(rt.state.listing.focused().is_none(), "no row was clicked");
 
     rt.pointer_down(8.0, 8.0);
     rt.pointer_up(8.0, 8.0);
     rt.frame(0.1);
-    assert!(rt.state.selected.is_none(), "no row was clicked");
+    assert!(rt.state.listing.focused().is_none(), "no row was clicked");
     assert!(
         rt.state.settings.is_none(),
         "the scrim dismissed the settings"
@@ -545,8 +545,8 @@ fn the_zebra_stripes_setting_is_on_by_default_and_toggles_stripes() {
     let mut rt = runtime(app);
     rt.frame(0.0);
 
-    let first_row_id = rt.state.entries[rt.state.visible[0]].id.clone();
-    let second_row_id = rt.state.entries[rt.state.visible[1]].id.clone();
+    let first_row_id = rt.state.listing.row(0).unwrap().id.clone();
+    let second_row_id = rt.state.listing.row(1).unwrap().id.clone();
     let row_fill = |rt: &rune::Runtime<App>, id: &str| {
         rt.elements()
             .into_iter()

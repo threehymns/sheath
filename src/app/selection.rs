@@ -1,11 +1,11 @@
 use crate::app::App;
 use rune::time::Instant;
 use rune::{Mods, PointerPress, Tx};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::entry::is_image;
+use super::listing::SelectMode;
 use super::paths::open_external;
 use super::preview::Finished;
 use super::scan::starts_with_folded;
@@ -14,23 +14,14 @@ use super::*;
 
 impl App {
     pub fn select_id(&mut self, id: &str) {
-        self.selection.clear();
-        self.selection.insert(id.to_owned());
-        self.anchor = Some(id.to_owned());
-        self.focus_id(id);
+        self.listing.select_only(id);
+        self.previewed = None;
+        self.sync_focus();
     }
 
     pub fn clear_selection(&mut self) {
-        self.selection.clear();
-        self.anchor = None;
-        self.clear_focus();
-    }
-
-    /// Forgets the focused row and calls off the walk, read and picture job it started, leaving
-    /// the selection and the anchor alone: a filter that hides one row does not end a selection
-    /// of rows it still shows.
-    pub(super) fn clear_focus(&mut self) {
-        self.selected = None;
+        self.listing.clear_selection();
+        self.previewed = None;
         self.preview = None;
         self.preview_image = None;
         self.preview_error = None;
@@ -96,22 +87,38 @@ impl App {
         // A refresh focuses the row it already had. Keep the finished answer on screen while the
         // new read runs, so a reload does not flash "Reading…" over a preview that has not
         // changed; a selection that moves to another row still starts on its placeholder.
-        let kept = (self.selected.as_deref() == Some(id))
+        let kept = (self.listing.focused() == Some(id))
             .then(|| self.preview.take())
             .flatten()
             .filter(|preview| !preview.pending());
-        self.selected = Some(id.to_owned());
+        self.listing.focus(id);
+        self.previewed = None;
+        self.sync_focus_keeping(kept);
+    }
+
+    /// Bring the preview and folder size in line with the Listing's focused row. A mutation that
+    /// left the same row focused costs nothing.
+    pub(crate) fn sync_focus(&mut self) {
+        self.sync_focus_keeping(None);
+    }
+
+    fn sync_focus_keeping(&mut self, kept: Option<Preview>) {
+        let focus = self.listing.focused().map(str::to_owned);
+        if kept.is_none() && focus == self.previewed {
+            return;
+        }
+        self.previewed = focus.clone();
         self.sizer.cancel();
-        self.folder_size = None;
+        // A read for the row before this refresh must not land over the preview this one keeps.
         self.reads.cancel();
-        let found = self
-            .entries
-            .iter()
-            .find(|e| e.id == id)
+        self.folder_size = None;
+        let found = focus
+            .as_deref()
+            .and_then(|id| self.listing.find(id))
             .map(|e| (e.path.clone(), e.modified, e.is_dir));
-        let fresh = match &found {
-            Some((path, _, is_dir)) => self.row_preview(id, path, *is_dir),
-            None => None,
+        let fresh = match (&found, focus.as_deref()) {
+            (Some((path, _, is_dir)), Some(id)) => self.row_preview(id, path, *is_dir),
+            _ => None,
         };
         self.preview = match kept {
             Some(kept) if fresh.as_ref().is_some_and(Preview::pending) => Some(kept),
@@ -172,7 +179,7 @@ impl App {
         let Some(read) = self.reads.take() else {
             return false;
         };
-        if self.selected.as_deref() != Some(read.id.as_str()) {
+        if self.listing.focused() != Some(read.id.as_str()) {
             return false;
         }
         self.preview = read.preview;
@@ -224,59 +231,44 @@ impl App {
     }
 
     pub fn selected_entry(&self) -> Option<&Entry> {
-        let id = self.selected.as_deref()?;
-        self.entries.iter().find(|e| e.id == id)
+        let id = self.listing.focused()?;
+        self.listing.find(id)
     }
 
     pub fn entry_name(&self, id: &str) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.name.as_str())
+        self.listing.find(id).map(|entry| entry.name.as_str())
     }
 
     pub fn is_selected(&self, id: &str) -> bool {
-        self.selection.contains(id)
+        self.listing.is_selected(id)
     }
 
     pub fn selected_ids(&self) -> Vec<String> {
-        self.visible
-            .iter()
-            .map(|&i| self.entries[i].id.clone())
-            .filter(|id| self.selection.contains(id))
-            .collect()
+        self.listing.selected_ids()
     }
 
     pub fn selection_len(&self) -> usize {
-        self.selection.len()
+        self.listing.selection_len()
     }
 
     pub fn selection_folders(&self) -> usize {
-        self.selected_ids()
-            .iter()
-            .filter_map(|id| self.entries.iter().find(|entry| &entry.id == id))
+        self.listing
+            .selected_rows()
             .filter(|entry| entry.is_dir)
             .count()
     }
 
     pub fn selection_size(&self) -> u64 {
-        self.selected_ids()
-            .iter()
-            .filter_map(|id| self.entries.iter().find(|entry| &entry.id == id))
+        self.listing
+            .selected_rows()
             .filter(|entry| !entry.is_dir)
             .map(|entry| entry.size)
             .sum()
     }
 
     pub fn collapse_selection(&mut self) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        self.selection.clear();
-        if self.is_visible(&id) {
-            self.selection.insert(id.clone());
-        }
-        self.anchor = Some(id);
+        self.listing.collapse();
+        self.sync_focus();
     }
 
     pub fn clear_typeahead(&mut self) {
@@ -309,13 +301,17 @@ impl App {
         } else {
             0
         };
-        let matches: Vec<usize> = (0..self.visible.len())
-            .filter(|&i| starts_with_folded(&self.entries[self.visible[i]].name, &query))
+        let matches: Vec<usize> = (0..self.listing.len())
+            .filter(|&i| {
+                self.listing
+                    .row(i)
+                    .is_some_and(|entry| starts_with_folded(&entry.name, &query))
+            })
             .collect();
         let Some(&index) = matches.get(skip % matches.len().max(1)) else {
             return false;
         };
-        let Some(id) = self.row_id(index) else {
+        let Some(id) = self.listing.row_id(index).map(str::to_owned) else {
             return false;
         };
         self.select_id(&id);
@@ -326,20 +322,8 @@ impl App {
     }
 
     pub fn select_all(&mut self) {
-        self.selection = self
-            .visible
-            .iter()
-            .map(|&i| self.entries[i].id.clone())
-            .collect();
-        if let Some(id) = self
-            .selected
-            .clone()
-            .filter(|id| self.selection.contains(id))
-        {
-            self.anchor = Some(id);
-        } else {
-            self.anchor = self.selection.iter().next().cloned();
-        }
+        self.listing.select_all();
+        self.sync_focus();
     }
 
     pub fn deselect_all(&mut self) {
@@ -347,100 +331,48 @@ impl App {
     }
 
     pub fn invert_selection(&mut self) {
-        let visible: Vec<String> = self
-            .visible
-            .iter()
-            .map(|&i| self.entries[i].id.clone())
-            .collect();
-        self.selection = visible
-            .into_iter()
-            .filter(|id| !self.selection.contains(id))
-            .collect();
-        let keep = self
-            .selected
-            .clone()
-            .filter(|id| self.selection.contains(id));
-        match keep.or_else(|| self.selection.iter().next().cloned()) {
-            Some(id) => {
-                self.anchor = Some(id.clone());
-                self.focus_id(&id);
-            }
-            None => self.clear_selection(),
-        }
+        self.listing.invert();
+        self.sync_focus();
     }
 
     pub fn selected_index(&self) -> Option<usize> {
-        let id = self.selected.as_deref()?;
-        self.visible.iter().position(|&i| self.entries[i].id == id)
+        self.listing.selected_index()
     }
 
     pub(super) fn row_id(&self, index: usize) -> Option<String> {
-        self.visible.get(index).map(|&i| self.entries[i].id.clone())
-    }
-
-    pub(super) fn anchor_index(&self) -> Option<usize> {
-        let id = self.anchor.as_deref()?;
-        self.visible.iter().position(|&i| self.entries[i].id == id)
-    }
-
-    fn range_to(&self, index: usize) -> BTreeSet<String> {
-        let from = self.anchor_index().unwrap_or(index);
-        let (a, b) = (from.min(index), from.max(index));
-        (a..=b)
-            .filter_map(|i| self.visible.get(i).map(|&i| self.entries[i].id.clone()))
-            .collect()
+        self.listing.row_id(index).map(str::to_owned)
     }
 
     pub fn click_row(&mut self, index: usize, mods: Mods, tx: &mut Tx) {
-        let Some(id) = self.row_id(index) else {
-            if !mods.shift && !(mods.cmd || mods.ctrl) {
-                self.clear_selection();
-            }
-            return;
-        };
-        let toggle = mods.cmd || mods.ctrl;
-        if mods.shift {
-            let range = self.range_to(index);
-            if toggle {
-                self.selection.extend(range);
-            } else {
-                self.selection = range;
-            }
-        } else if toggle {
-            if !self.selection.remove(&id) {
-                self.selection.insert(id.clone());
-            }
-            self.anchor = Some(id.clone());
-        } else {
-            self.selection.clear();
-            self.selection.insert(id.clone());
-            self.anchor = Some(id.clone());
-        }
-        self.focus_id(&id);
-        if !self.selection.contains(&id)
-            && let Some(next) = self.nearest_selected(index)
-        {
-            self.focus_id(&next);
-        }
+        self.select_at(index, mods);
+        self.pick_adopt_selection();
         if let Some(key) = self.scroll_key(index) {
             tx.scroll_into_view_in("files-table", key);
         }
     }
 
-    fn nearest_selected(&self, index: usize) -> Option<String> {
-        self.visible
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| self.selection.contains(&self.entries[**i].id))
-            .min_by_key(|(at, _)| at.abs_diff(index))
-            .map(|(_, i)| self.entries[*i].id.clone())
+    fn select_at(&mut self, index: usize, mods: Mods) {
+        let toggle = mods.cmd || mods.ctrl;
+        let mode = if mods.shift {
+            if toggle {
+                SelectMode::ExtendToggle
+            } else {
+                SelectMode::Extend
+            }
+        } else if toggle {
+            SelectMode::Toggle
+        } else {
+            SelectMode::Replace
+        };
+        self.listing.click(index, mode);
+        self.sync_focus();
     }
 
     pub fn move_selection(&mut self, delta: isize, mods: Mods, tx: &mut Tx) {
-        if self.visible.is_empty() {
+        if self.listing.is_empty() {
             return;
         }
-        let last = self.visible.len() - 1;
+        let last = self.listing.len() - 1;
         let index = match self.selected_index() {
             Some(i) => (i as isize + delta).clamp(0, last as isize) as usize,
             None if delta > 0 => 0,
@@ -450,46 +382,45 @@ impl App {
     }
 
     pub fn select_edge(&mut self, last: bool, mods: Mods, tx: &mut Tx) {
-        if self.visible.is_empty() {
+        if self.listing.is_empty() {
             return;
         }
-        self.select_visible(if last { self.visible.len() - 1 } else { 0 }, mods, tx);
+        self.select_visible(if last { self.listing.len() - 1 } else { 0 }, mods, tx);
     }
 
     fn select_visible(&mut self, index: usize, mods: Mods, tx: &mut Tx) {
-        let Some(id) = self.row_id(index) else {
-            return;
-        };
-        if mods.shift {
-            let range = self.range_to(index);
-            if mods.cmd || mods.ctrl {
-                self.selection.extend(range);
-            } else {
-                self.selection = range;
-            }
-        } else {
-            self.selection.clear();
-            self.selection.insert(id.clone());
-            self.anchor = Some(id.clone());
-        }
-        self.focus_id(&id);
+        self.select_at(index, mods);
         if let Some(key) = self.scroll_key(index) {
             tx.scroll_into_view_in("files-table", key);
         }
     }
 
     pub fn open_selected(&mut self) {
-        let Some(id) = self.selected.clone() else {
+        let Some(id) = self.listing.focused().map(str::to_owned) else {
             return;
         };
         self.open_id(&id);
     }
 
     pub fn open_id(&mut self, id: &str) {
-        let Some(entry) = self.entries.iter().find(|e| e.id == id) else {
+        let Some(entry) = self.listing.find(id) else {
             return;
         };
         let (path, is_dir) = (entry.path.clone(), entry.is_dir);
+        // A picker opens folders, because a file dialog cannot return one; a file is the answer
+        // — except in a folder picker, where a file is never the thing being chosen.
+        if self.pick.is_some() {
+            if is_dir {
+                self.navigate(path);
+            } else if !self
+                .pick
+                .as_ref()
+                .is_some_and(|pick| pick.mode == super::pick::Mode::Folder)
+            {
+                self.ask_accept();
+            }
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.open_archived_entry(&path, is_dir) {
             return;
@@ -501,8 +432,32 @@ impl App {
         }
     }
 
+    /// Opens the row a double click hit: in an Open picker that file is the answer itself, even
+    /// when the field still holds a path typed before the click. Enter keeps answering the
+    /// field, and the other picker modes keep their own answer.
+    pub fn activate_id(&mut self, id: &str) {
+        if self
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.mode == super::pick::Mode::Open)
+        {
+            let Some(entry) = self.listing.find(id) else {
+                return;
+            };
+            let (path, is_dir, matches) =
+                (entry.path.clone(), entry.is_dir, self.pick_matches(entry));
+            if is_dir {
+                self.navigate(path);
+            } else if matches {
+                self.ask_accept_path(&path);
+            }
+            return;
+        }
+        self.open_id(id);
+    }
+
     pub fn reveal_selected(&mut self) {
-        let Some(id) = self.selected.clone() else {
+        let Some(id) = self.listing.focused().map(str::to_owned) else {
             return;
         };
         let Some((path, _, _)) = self.entry_snapshot(&id) else {
@@ -514,17 +469,18 @@ impl App {
     }
 
     pub fn open_row_menu(&mut self, index: usize, at: PointerPress) {
-        let Some(id) = self.row_id(index) else {
+        let Some(id) = self.listing.row_id(index).map(str::to_owned) else {
             self.menu = None;
             self.menu_rules = false;
             return;
         };
-        if !(self.selection.len() > 1 && self.selection.contains(&id)) {
-            self.selection.clear();
-            self.selection.insert(id.clone());
+        if !(self.listing.selection_len() > 1 && self.listing.is_selected(&id)) {
+            self.listing.select_only(&id);
+        } else {
+            self.listing.focus(&id);
+            self.listing.set_anchor(&id);
         }
-        self.anchor = Some(id.clone());
-        self.focus_id(&id);
+        self.sync_focus();
         self.menu = Some(at);
         self.menu_rules = false;
     }
@@ -568,9 +524,8 @@ impl App {
     }
 
     pub(super) fn entry_snapshot(&self, id: &str) -> Option<(PathBuf, String, bool)> {
-        self.entries
-            .iter()
-            .find(|entry| entry.id == id)
+        self.listing
+            .find(id)
             .map(|entry| (entry.path.clone(), entry.name.clone(), entry.is_dir))
     }
 }

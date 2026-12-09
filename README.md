@@ -30,6 +30,72 @@ cargo run -p avar -- ~/src   # ... or in another one
 Arguments after `--` go to the app; Rune parses its own flags first. The framework is pinned
 to a `dev` commit in `Cargo.toml`, so the first build fetches Rune from git and takes a while.
 
+## File picker
+
+The browser doubles as a file picker. `--pick` opens one window, prints the choice and exits,
+which is all a script or a desktop portal needs:
+
+```sh
+sheath --pick --in ~/Downloads                          # one file
+sheath --pick=save --in ~/Downloads --name report.pdf  # a name for a save
+sheath --pick=folder --in ~/Pictures                    # the folder itself
+```
+
+Chosen paths go to stdout, one per line (`--print0` separates them with NULs, for names that
+contain a newline). The exit status is `0` for a choice, `1` for a cancel and `2` when the
+picker could not run. `--multiple` allows a set, and `--filter NAME:GLOB,GLOB` adds a filter
+row whose non-matching files are drawn faint and left out of the answer. A picker writes no
+state and changes nothing on disk beyond New Folder, which makes one folder in the folder on
+screen: Open and Folder select it, and Save steps into it so the name being saved lands there.
+The folder takes the first free name, New Folder, New Folder 2 and so on, as the browser's New
+Folder does. A Save only answers with a path; the program that asked creates the file.
+
+The footer carries a name-or-path field in every mode, as the desktop dialogs do. In `open` it
+takes a name in the folder on screen or a path anywhere: Enter enters a folder and answers a
+file, and a name the filter rejects stays unanswerable. In `save` it is the file to write, and
+in `folder` it names the folder to answer with, falling back to the one on screen. Clicking a
+row puts that row's name in the field, which typing then takes over from; a set of rows lists
+the names the choice would return, separated by commas. The field completes the name or path
+being typed: the folder's names, or the entries of any folder the path names, with folders
+first, only folders in a `folder` dialog, only the filter's files in an `open`, and every file
+in a `save`. Tab takes the name the keyboard is on, Up and Down choose another, and a folder's
+completion ends in a separator and shows what is inside it. The panel shows the first eight
+names that fit, a shortlist rather than the folder's whole list. A name that begins with a dot
+completes once its dot is typed, whether or not hidden files are shown; otherwise the folder's
+hidden names stay out until Show Hidden Files is on. Escape closes the completion panel
+before it reaches the replace question. The dialog answers the browser's view shortcuts — Select
+All, Show Hidden Files, Back, Forward, Refresh and New Folder — and none of the other commands
+that would change a file: no rename or trash reaches the rows it shows. A letter typed over the
+rows jumps to the name it starts, as the browser does. A Save over a file that is already there
+asks first, and Escape closes that question before the dialog.
+
+On Linux the picker can be the desktop's own file dialog. `sheath portal install` writes the
+user-local portal and D-Bus service files (both inert until asked for) and prints the line that
+opts in, under `$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf` (`~/.config` when that is
+unset):
+
+```ini
+[preferred]
+org.freedesktop.impl.portal.FileChooser=sheath
+```
+
+The key is the portal interface's own name, like the `Secret` and `Access` lines around it;
+`FileChooser=sheath` looks reasonable but is not a key xdg-desktop-portal knows, so the
+interface quietly falls back to the `default=` backends.
+
+User-local backend definitions are read by xdg-desktop-portal 1.20.1 and later, and only when
+`XDG_DESKTOP_PORTAL_DIR` is unset. Restart `xdg-desktop-portal` (or log out and back in) after
+installing: it reads both files at startup.
+
+```sh
+sheath portal uninstall   # removes both files again
+```
+
+While installed, applications that ask the portal for a file dialog get Sheath's picker:
+Firefox on Wayland, or Chrome and other Electron apps with `GTK_USE_PORTAL=1`. GTK and Qt apps
+that draw their own dialog are unaffected, as are macOS and Windows, which do not allow a
+third-party file picker.
+
 ## Web build
 
 Rune's web target draws the same views in a browser tab through one WebGPU canvas. A tab has no

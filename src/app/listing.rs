@@ -1,0 +1,413 @@
+//! The rows a location shows, in the order the window shows them.
+//!
+//! The Listing is the one owner of the shown set: the rows a read produced, the view order the
+//! painters index, the count the path bar reads, and the version Rune keys rows by. A recursive
+//! search parks the folder's rows here while its matches are shown.
+
+use super::Entry;
+use super::scan::{Found, contains_folded, sort_rows};
+use crate::rules::{EntryRef, Rules};
+use rune_kit::SortDir;
+use std::collections::{BTreeSet, HashSet};
+
+#[derive(Clone, Copy)]
+pub(crate) enum SelectMode {
+    Replace,
+    Toggle,
+    Extend,
+    ExtendToggle,
+}
+
+#[derive(Default)]
+pub(crate) struct Listing {
+    // Every row the read produced, in the order it arrived.
+    rows: Vec<Entry>,
+    // The rows the window shows, as indices into `rows`, in view order.
+    order: Vec<usize>,
+    // Entries no rule or setting hides, whatever the search shows; the path bar's count.
+    total: usize,
+    // The walk stopped before the folders ran out, so the match count is a floor.
+    truncated: bool,
+    // Bumped whenever the shown rows or their order change.
+    version: u64,
+    // The folder's own rows while a recursive search below it replaces the shown set.
+    parked: Option<Vec<Entry>>,
+    // The ids the window has chosen, the row the inspector shows, and the range's start.
+    selection: BTreeSet<String>,
+    focused: Option<String>,
+    anchor: Option<String>,
+}
+
+impl Listing {
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// The folder's own row count, hidden ones included: the parked rows while a search shows
+    /// its matches. The rules count reads this.
+    pub(crate) fn folder_len(&self) -> usize {
+        self.parked.as_ref().map_or(self.rows.len(), Vec::len)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    pub(crate) fn row(&self, index: usize) -> Option<&Entry> {
+        self.order.get(index).and_then(|&row| self.rows.get(row))
+    }
+
+    pub(crate) fn row_id(&self, index: usize) -> Option<&str> {
+        self.row(index).map(|entry| entry.id.as_str())
+    }
+
+    pub(crate) fn find(&self, id: &str) -> Option<&Entry> {
+        self.rows.iter().find(|entry| entry.id == id)
+    }
+
+    pub(crate) fn is_shown(&self, id: &str) -> bool {
+        self.order.iter().any(|&row| self.rows[row].id == id)
+    }
+
+    pub(crate) fn total(&self) -> usize {
+        self.total
+    }
+
+    pub(crate) fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub(crate) fn is_searching(&self) -> bool {
+        self.parked.is_some()
+    }
+
+    pub(crate) fn selection_len(&self) -> usize {
+        self.selection.len()
+    }
+
+    pub(crate) fn is_selected(&self, id: &str) -> bool {
+        self.selection.contains(id)
+    }
+
+    pub(crate) fn selected_ids(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter_map(|&row| {
+                let entry = &self.rows[row];
+                self.selection.contains(&entry.id).then(|| entry.id.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) fn selected_rows(&self) -> impl Iterator<Item = &Entry> + '_ {
+        self.order.iter().filter_map(move |&row| {
+            let entry = &self.rows[row];
+            self.selection.contains(&entry.id).then_some(entry)
+        })
+    }
+
+    pub(crate) fn focused(&self) -> Option<&str> {
+        self.focused.as_deref()
+    }
+
+    pub(crate) fn selected_index(&self) -> Option<usize> {
+        self.position(self.focused.as_deref()?)
+    }
+
+    pub(crate) fn anchor_index(&self) -> Option<usize> {
+        self.position(self.anchor.as_deref()?)
+    }
+
+    fn position(&self, id: &str) -> Option<usize> {
+        self.order.iter().position(|&row| self.rows[row].id == id)
+    }
+
+    // A read landing for the current location: every row is a candidate until `apply` filters it.
+    pub(crate) fn adopt(&mut self, rows: Vec<Entry>) {
+        if self.parked.is_some() {
+            // A read for the folder around a search refreshes the copy the query will restore,
+            // not the matches on screen.
+            self.parked = Some(rows);
+            return;
+        }
+        self.rows = rows;
+        self.order = (0..self.rows.len()).collect();
+        self.total = self.rows.len();
+        self.truncated = false;
+        self.prune();
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.rows.clear();
+        self.order.clear();
+        self.parked = None;
+        self.total = 0;
+        self.truncated = false;
+        self.selection.clear();
+        self.focused = None;
+        self.anchor = None;
+        self.version = self.version.wrapping_add(1);
+    }
+
+    // Rebuilds the shown set from the query. `Some(found)` is a recursive search; the folder's
+    // rows move to `parked` on its first query and come back when the query empties. `None` is a
+    // folder or archive listing, whose own names still take the query as a filter.
+    pub(crate) fn apply(
+        &mut self,
+        query: &str,
+        found: Option<Found>,
+        rules: &Rules,
+        show_hidden: bool,
+    ) {
+        if query.is_empty() {
+            if let Some(parked) = self.parked.take() {
+                self.rows = parked;
+            }
+            self.truncated = false;
+        } else if let Some(found) = found {
+            if self.parked.is_none() {
+                self.parked = Some(std::mem::take(&mut self.rows));
+            }
+            self.rows = found.entries;
+            self.truncated = found.truncated;
+        } else {
+            self.truncated = false;
+        }
+        let searching = self.parked.is_some();
+        let mut order = Vec::with_capacity(self.rows.len());
+        for (index, entry) in self.rows.iter().enumerate() {
+            if Self::hidden(entry, rules, show_hidden) {
+                continue;
+            }
+            if query.is_empty() || searching || contains_folded(&entry.name, query) {
+                order.push(index);
+            }
+        }
+        self.order = order;
+        self.total = if searching {
+            Self::count_unhidden_rows(self.parked.as_deref().unwrap_or(&[]), rules, show_hidden)
+        } else {
+            Self::count_unhidden_rows(&self.rows, rules, show_hidden)
+        };
+        self.prune();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn count_unhidden_rows(rows: &[Entry], rules: &Rules, show_hidden: bool) -> usize {
+        rows.iter()
+            .filter(|entry| !Self::hidden(entry, rules, show_hidden))
+            .count()
+    }
+
+    // A sort reorders every row; the caller's next `apply` rebuilds the shown order. The parked
+    // rows sort too, so clearing the query shows the order the window now asks for.
+    pub(crate) fn sort(&mut self, sort: &(String, SortDir), folders_first: bool) {
+        sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
+        if let Some(parked) = &mut self.parked {
+            sort_rows(parked, &sort.0, sort.1, folders_first);
+        }
+    }
+
+    pub(crate) fn toggle(&mut self, id: &str) {
+        if !self.selection.remove(id) {
+            self.selection.insert(id.to_owned());
+        }
+        self.anchor = Some(id.to_owned());
+        self.focused = Some(id.to_owned());
+    }
+
+    pub(crate) fn select_only(&mut self, id: &str) {
+        self.selection.clear();
+        self.selection.insert(id.to_owned());
+        self.anchor = Some(id.to_owned());
+        self.focused = Some(id.to_owned());
+    }
+
+    pub(crate) fn focus(&mut self, id: &str) {
+        self.focused = Some(id.to_owned());
+    }
+
+    pub(crate) fn set_anchor(&mut self, id: &str) {
+        self.anchor = Some(id.to_owned());
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.anchor = None;
+        self.focused = None;
+    }
+
+    pub(crate) fn collapse(&mut self) {
+        let Some(id) = self.focused.clone() else {
+            return;
+        };
+        self.selection.clear();
+        if self.is_shown(&id) {
+            self.selection.insert(id.clone());
+        }
+        self.anchor = Some(id);
+    }
+
+    pub(crate) fn select_all(&mut self) {
+        self.selection = (0..self.len())
+            .filter_map(|index| self.row_id(index).map(str::to_owned))
+            .collect();
+        self.anchor = match self
+            .focused
+            .clone()
+            .filter(|id| self.selection.contains(id))
+        {
+            Some(id) => Some(id),
+            None => self.selection.iter().next().cloned(),
+        };
+    }
+
+    pub(crate) fn invert(&mut self) {
+        let shown: Vec<String> = (0..self.len())
+            .filter_map(|index| self.row_id(index).map(str::to_owned))
+            .collect();
+        self.selection = shown
+            .into_iter()
+            .filter(|id| !self.selection.contains(id))
+            .collect();
+        let keep = self
+            .focused
+            .clone()
+            .filter(|id| self.selection.contains(id));
+        match keep.or_else(|| self.selection.iter().next().cloned()) {
+            Some(id) => {
+                self.anchor = Some(id.clone());
+                self.focused = Some(id);
+            }
+            None => self.clear_selection(),
+        }
+    }
+
+    pub(crate) fn replace_selection(&mut self, ids: BTreeSet<String>) {
+        let shown: BTreeSet<String> = (0..self.len())
+            .filter_map(|index| self.row_id(index).map(str::to_owned))
+            .collect();
+        self.selection = ids.into_iter().filter(|id| shown.contains(id)).collect();
+        if self.selection.is_empty() {
+            self.anchor = None;
+            self.focused = None;
+            return;
+        }
+        let first = self.selected_ids().first().cloned();
+        self.anchor = first.clone();
+        self.focused = first;
+    }
+
+    // A box sweep gathers its ids from the shown rows and keeps the focus it had when that row
+    // is still swept. The anchor is where a shift range starts, not part of the sweep.
+    pub(crate) fn set_selection(&mut self, ids: BTreeSet<String>) {
+        self.selection = ids;
+        if self.selection.is_empty() {
+            self.focused = None;
+            return;
+        }
+        if self
+            .focused
+            .as_deref()
+            .is_none_or(|id| !self.selection.contains(id))
+        {
+            self.focused = self.selected_ids().first().cloned();
+        }
+    }
+
+    pub(crate) fn click(&mut self, index: usize, mode: SelectMode) {
+        let Some(id) = self.row_id(index).map(str::to_owned) else {
+            if matches!(mode, SelectMode::Replace) {
+                self.clear_selection();
+            }
+            return;
+        };
+        match mode {
+            SelectMode::Replace => {
+                self.selection.clear();
+                self.selection.insert(id.clone());
+                self.anchor = Some(id.clone());
+            }
+            SelectMode::Toggle => self.toggle(&id),
+            SelectMode::Extend => {
+                // A first Shift-click is where the range starts, not a one-row range that the
+                // next Shift-click cannot extend.
+                self.anchor.get_or_insert_with(|| id.clone());
+                self.selection = self.range_to(index);
+            }
+            SelectMode::ExtendToggle => {
+                self.anchor.get_or_insert_with(|| id.clone());
+                let range = self.range_to(index);
+                self.selection.extend(range);
+            }
+        }
+        self.focused = Some(id.clone());
+        if !self.selection.contains(&id)
+            && let Some(next) = self.nearest_selected(index)
+        {
+            self.focused = Some(next);
+        }
+    }
+
+    fn range_to(&self, index: usize) -> BTreeSet<String> {
+        let from = self.anchor_index().unwrap_or(index);
+        let (a, b) = (from.min(index), from.max(index));
+        (a..=b)
+            .filter_map(|i| self.row_id(i).map(str::to_owned))
+            .collect()
+    }
+
+    fn nearest_selected(&self, index: usize) -> Option<String> {
+        self.order
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| self.selection.contains(&self.rows[**row].id))
+            .min_by_key(|(at, _)| at.abs_diff(index))
+            .map(|(_, row)| self.rows[*row].id.clone())
+    }
+
+    fn prune(&mut self) {
+        if self.selection.is_empty() && self.anchor.is_none() && self.focused.is_none() {
+            return;
+        }
+        // Borrow the two row fields directly: a method call here would borrow all of `self` and
+        // fight the selection's mutable borrow.
+        let rows = &self.rows;
+        let order = &self.order;
+        // A big selection gets a set once; scanning the view for every selected id would make
+        // a select-all prune quadratic.
+        let shown: Option<HashSet<&str>> = (self.selection.len() > 8)
+            .then(|| order.iter().map(|&row| rows[row].id.as_str()).collect());
+        let is_shown = |id: &str| match &shown {
+            Some(shown) => shown.contains(id),
+            None => order.iter().any(|&row| rows[row].id == id),
+        };
+        self.selection.retain(|id| is_shown(id));
+        if self.anchor.as_deref().is_some_and(|id| !is_shown(id)) {
+            self.anchor = None;
+        }
+        if self.focused.as_deref().is_some_and(|id| !is_shown(id)) {
+            self.focused = None;
+        }
+    }
+
+    pub(crate) fn hidden(entry: &Entry, rules: &Rules, show_hidden: bool) -> bool {
+        // A folder with no entry rules hides nothing by rule, and turning every row's path into a
+        // string to look for one costs more than the rest of the filter does.
+        if rules.has_entries() {
+            let path = entry.path.to_string_lossy();
+            if let Some(hidden) = rules.hidden(&EntryRef {
+                path: &path,
+                name: &entry.name,
+                is_dir: entry.is_dir,
+            }) {
+                return hidden;
+            }
+        }
+        !show_hidden && entry.hidden()
+    }
+}

@@ -104,10 +104,13 @@ impl App {
     ) -> Result<(), ShortcutError> {
         self.keybinds.set(action, shortcut)?;
         // The chord is set in memory; a failed write surfaces through `keybinds_error`, so the
-        // editor does not show a chord the next launch will not have.
-        let _ = self.store.edit(crate::config::KEYBINDS, |doc| {
-            actions_kdl::keybinds::set(doc, &self.keybinds, action)
-        });
+        // editor does not show a chord the next launch will not have. A picker changes nothing
+        // on disk, the keybinds file included: the chord moves for the dialog alone.
+        if self.pick.is_none() {
+            let _ = self.store.edit(crate::config::KEYBINDS, |doc| {
+                actions_kdl::keybinds::set(doc, &self.keybinds, action)
+            });
+        }
         Ok(())
     }
 
@@ -136,9 +139,12 @@ impl App {
 
     pub fn reset_binding(&mut self, action: Action) {
         self.keybinds.reset(action);
-        let _ = self.store.edit(crate::config::KEYBINDS, |doc| {
-            actions_kdl::keybinds::set(doc, &self.keybinds, action)
-        });
+        // A picker changes nothing on disk, the keybinds file included.
+        if self.pick.is_none() {
+            let _ = self.store.edit(crate::config::KEYBINDS, |doc| {
+                actions_kdl::keybinds::set(doc, &self.keybinds, action)
+            });
+        }
         self.recorders.insert(action, Recorder::default());
     }
 
@@ -178,12 +184,12 @@ impl App {
             | Action::Duplicate
             | Action::MakeAlias => self.selection_len() > 0,
             Action::Paste => self.clipboard.is_some(),
-            Action::SelectAll => !self.visible.is_empty(),
+            Action::SelectAll => !self.listing.is_empty(),
             Action::OpenTerminal => crate::vfs::is_dir(&self.cwd),
-            Action::Reveal => self.selected.is_some(),
+            Action::Reveal => self.listing.focused().is_some(),
             Action::DeselectAll | Action::InvertSelection => self.selection_len() > 0,
             Action::ShowEntry | Action::HideEntry | Action::ViewEntryRules => {
-                self.selected.is_some()
+                self.listing.focused().is_some()
             }
             _ => true,
         }

@@ -42,12 +42,30 @@ fn cwd() -> PathBuf {
     }
 }
 
-fn absolute(path: PathBuf) -> PathBuf {
+pub(crate) fn absolute(path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         path
     } else {
         cwd().join(&path)
     }
+}
+
+/// The closest folder at or above `path` that exists now. A folder a frontend remembered can be
+/// gone by the next dialog, so a picker opens the nearest folder that survives rather than a
+/// window stuck on a place that is no longer there.
+pub(crate) fn nearest_folder(path: &Path) -> Option<PathBuf> {
+    let mut candidate = if vfs::is_dir(path) {
+        Some(path)
+    } else {
+        path.parent()
+    };
+    while let Some(probe) = candidate {
+        if vfs::is_dir(probe) {
+            return Some(probe.to_path_buf());
+        }
+        candidate = probe.parent();
+    }
+    None
 }
 
 /// A browser tab's home is the demo folder the web build seeds.
@@ -144,5 +162,35 @@ pub(super) fn reveal_external(path: &Path) -> Result<(), String> {
     {
         let _ = path;
         Err("This platform has no file manager to reveal in.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nearest_folder;
+    use std::fs;
+
+    #[test]
+    fn a_folder_that_has_gone_opens_the_nearest_one_that_has_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("notes.md"), "x").unwrap();
+
+        assert_eq!(nearest_folder(&nested), Some(nested.clone()));
+        assert_eq!(
+            nearest_folder(&nested.join("notes.md")),
+            Some(nested.clone()),
+            "a file opens the folder that holds it"
+        );
+        assert_eq!(
+            nearest_folder(&nested.join("gone").join("deeper")),
+            Some(nested.clone()),
+            "a folder that has gone opens its nearest surviving parent"
+        );
+        assert_eq!(
+            nearest_folder(&dir.path().join("gone")),
+            Some(dir.path().to_path_buf())
+        );
     }
 }

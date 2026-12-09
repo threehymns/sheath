@@ -2,10 +2,10 @@ use crate::app::{App, Location};
 use crate::rules::SortKey;
 use crate::settings::Setting;
 use rune_kit::SortDir;
-use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::scan::{SEARCH_LIMIT, Scan, contains_folded, sort_rows};
+use super::listing::Listing;
+use super::scan::{SEARCH_LIMIT, Scan};
 
 use super::*;
 
@@ -100,14 +100,9 @@ impl App {
     pub fn reload(&mut self) {
         // A read means the folders below may have changed too, so the index starts over.
         self.finder.invalidate();
-        // A search shows matches from below while the folder's own rows are parked behind them.
-        // The search runs again over the new index, and the read below still refreshes the
-        // parked rows, so a rule's count and the list the cleared field shows are the folder as
-        // it is now.
-        if self.parked.is_some() {
-            self.apply_filter();
-        }
-        let keep = self.selected.clone();
+        // While a search shows, this read refreshes the folder's parked rows; the query runs
+        // again once the rebuilt index lands.
+        let keep = self.listing.focused().map(str::to_owned);
         let sort = self.sort.clone();
         let folders_first = self.config.folders_first;
         #[cfg(not(target_arch = "wasm32"))]
@@ -146,7 +141,7 @@ impl App {
         if self.finder.land().is_none() {
             return false;
         }
-        if self.parked.is_some() {
+        if self.listing.is_searching() {
             self.apply_filter();
         }
         true
@@ -154,7 +149,7 @@ impl App {
 
     /// Whether a search is showing and the folder is still being walked for it.
     pub fn is_indexing(&self) -> bool {
-        self.parked.is_some() && self.finder.is_building()
+        self.listing.is_searching() && self.finder.is_building()
     }
 
     fn apply_scan(&mut self, scan: Scan) -> bool {
@@ -166,11 +161,7 @@ impl App {
         // A search parks the folder's rows while its matches are on screen. A read that lands
         // during one replaces that parked list, so clearing the field shows the folder as it is
         // now rather than as it was when the search began.
-        if self.parked.is_some() {
-            self.parked = Some(scan.entries);
-        } else {
-            self.entries = scan.entries;
-        }
+        self.listing.adopt(scan.entries);
         self.error = scan.error;
         self.apply_rules();
         if scan.sort != self.sort || scan.folders_first != self.config.folders_first {
@@ -179,36 +170,28 @@ impl App {
         self.apply_filter();
         match self.pending_select.take() {
             Some((ids, reveal)) => self.select_after_read(ids, reveal),
-            // A click while the read ran has chosen another row: focusing the captured one again
-            // would take the selection and the preview back with it. `scan.keep` is the row that
-            // was focused when the read was asked for, so the two differing is the change.
-            None => match scan.keep {
-                Some(id) if self.selected.as_deref() == Some(id.as_str()) => {
-                    if self.is_visible(&id) {
-                        self.focus_id(&id);
-                    } else {
-                        self.clear_selection();
-                    }
-                }
-                _ => {}
+            // A refresh answers for the row focused when the new rows land, which a click during
+            // the read can have changed. `focus_id` keeps the finished preview on screen while
+            // the read for it runs again, so reloading the same row does not flash a placeholder
+            // and a row whose contents changed is read again.
+            None if scan.keep.is_some() => match self.listing.focused().map(str::to_owned) {
+                Some(id) if self.is_visible(&id) => self.focus_id(&id),
+                Some(_) => self.clear_selection(),
+                None => {}
             },
+            None => {}
         }
         true
     }
 
     fn select_after_read(&mut self, ids: Vec<String>, reveal: bool) {
-        let visible: BTreeSet<String> = self
-            .visible
-            .iter()
-            .map(|&i| self.entries[i].id.clone())
-            .collect();
-        self.selection = ids.into_iter().filter(|id| visible.contains(id)).collect();
-        let Some(first) = self.selected_ids().first().cloned() else {
+        self.listing.replace_selection(ids.into_iter().collect());
+        let Some(first) = self.listing.focused().map(str::to_owned) else {
             self.clear_selection();
             return;
         };
-        self.anchor = Some(first.clone());
-        self.focus_id(&first);
+        self.previewed = None;
+        self.sync_focus();
         if reveal {
             self.pending_reveal = Some(first);
         }
@@ -240,12 +223,7 @@ impl App {
     // matches keep the order the search ranked them in, so the folder's parked rows are the ones
     // a header sort reorders: clearing the field then finds the order the header shows.
     pub fn sort_entries(&mut self) {
-        let (column, direction) = self.sort.clone();
-        let folders_first = self.config.folders_first;
-        match self.parked.as_mut() {
-            Some(parked) => sort_rows(parked, &column, direction, folders_first),
-            None => sort_rows(&mut self.entries, &column, direction, folders_first),
-        }
+        self.listing.sort(&self.sort, self.config.folders_first);
     }
 
     /// Opens the pane in the chosen folder, or in the folder on screen when the chosen row is a
@@ -260,116 +238,26 @@ impl App {
     }
 
     pub fn entry_hidden(&self, entry: &Entry) -> bool {
-        // A folder with no entry rules hides nothing by rule, and turning every row's path into a
-        // string to look for one costs more than the rest of the filter does.
-        if self.rules.has_entries() {
-            let path = entry.path.to_string_lossy();
-            if let Some(hidden) = self.rules.hidden(&crate::rules::EntryRef {
-                path: &path,
-                name: &entry.name,
-                is_dir: entry.is_dir,
-            }) {
-                return hidden;
-            }
-        }
-        !self.show_hidden && entry.hidden()
-    }
-
-    /// Shows the matches from the folder on screen and the folders below it, and puts the
-    /// folder's own rows back when the field is empty.
-    fn apply_scope(&mut self, query: &str) {
-        if query.is_empty() {
-            if let Some(parked) = self.parked.take() {
-                self.entries = parked;
-            }
-            self.search_truncated = false;
-            return;
-        }
-        // An archive's rows are already in memory, so its search only filters the folder on
-        // screen: there is no package index to walk.
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.archive.is_some() {
-            self.search_truncated = false;
-            return;
-        }
-        let found = self.finder.find(&self.cwd, query, SEARCH_LIMIT);
-        if self.parked.is_none() {
-            self.parked = Some(std::mem::take(&mut self.entries));
-        }
-        self.search_truncated = found.truncated;
-        self.entries = found.entries;
+        Listing::hidden(entry, &self.rules, self.show_hidden)
     }
 
     pub fn apply_filter(&mut self) {
         self.stop_scrolling();
         let query = self.search.text.trim().to_lowercase();
-        self.apply_scope(&query);
-        // The search has already chosen the matches, so only the folder's own rows need the
-        // name check; the path bar keeps counting the folder, not what was found below it.
-        let searching = self.parked.is_some();
-        let mut visible = Vec::with_capacity(self.entries.len());
-        let mut unhidden = 0;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if self.entry_hidden(entry) {
-                continue;
-            }
-            unhidden += 1;
-            if query.is_empty() || searching || contains_folded(&entry.name, &query) {
-                visible.push(index);
-            }
-        }
-        self.visible = visible;
-        // A search below the folder shows its matches, not the folder's rows, so the count comes
-        // from the listing that was parked rather than from what is on screen.
-        self.unhidden = if searching {
-            self.parked
-                .iter()
-                .flatten()
-                .filter(|entry| !self.entry_hidden(entry))
-                .count()
+        // An archive's rows are already in memory, so its search only filters the folder on
+        // screen; a folder below takes the recursive walk.
+        let found = if query.is_empty() || self.in_archive() {
+            None
         } else {
-            unhidden
+            Some(self.finder.find(&self.cwd, &query, SEARCH_LIMIT))
         };
-        self.keys_version = self.keys_version.wrapping_add(1);
-        self.prune_to_visible();
-    }
-
-    /// Drops the rows a filter no longer shows from the selection, the anchor and the preview.
-    /// `visible` keeps the entries' own order, so one id is found in it by a scan; only a
-    /// selection too large for that pays for a set of every visible id, which is what a folder of
-    /// 20,000 rows would otherwise build on every keystroke.
-    fn prune_to_visible(&mut self) {
-        if self.selection.is_empty() && self.anchor.is_none() && self.selected.is_none() {
-            return;
-        }
-        let kept: Option<HashSet<&str>> = (self.selection.len() > 8).then(|| {
-            self.visible
-                .iter()
-                .map(|&i| self.entries[i].id.as_str())
-                .collect()
-        });
-        let entries = &self.entries;
-        let visible = &self.visible;
-        let shown = |id: &str| match &kept {
-            Some(set) => set.contains(id),
-            None => visible.iter().any(|&i| entries[i].id == id),
-        };
-        self.selection.retain(|id| shown(id));
-        if self.anchor.as_deref().is_some_and(|id| !shown(id)) {
-            self.anchor = None;
-        }
-        // A filter that hides the focused row ends the work that row started. Its walk, read and
-        // picture job still hold a row nobody can see otherwise, so the focus is dropped through
-        // `clear_focus`, which is where that work is called off. The selection and the anchor are
-        // left to the `retain` and the anchor check above: the rows still shown keep theirs.
-        let focus_hidden = self.selected.as_deref().is_some_and(|id| !shown(id));
-        if focus_hidden {
-            self.clear_focus();
-        }
+        self.listing
+            .apply(&query, found, &self.rules, self.show_hidden);
+        self.sync_focus();
     }
 
     pub(super) fn is_visible(&self, id: &str) -> bool {
-        self.visible.iter().any(|&i| self.entries[i].id == id)
+        self.listing.is_shown(id)
     }
 
     pub fn toggle_hidden(&mut self) {
@@ -459,9 +347,13 @@ impl App {
 
     pub fn reset_setting(&mut self, setting: Setting) {
         self.config.reset(setting);
-        let _ = self.store.edit(crate::config::CONFIG, |doc| {
-            crate::settings::Settings::clear(doc, setting)
-        });
+        // A picker changes nothing in the config file, a reset included: the setting goes back
+        // to its default for the dialog alone, as a toggle there moves without being written.
+        if self.pick.is_none() {
+            let _ = self.store.edit(crate::config::CONFIG, |doc| {
+                crate::settings::Settings::clear(doc, setting)
+            });
+        }
         self.apply_rules();
         self.sort_entries();
         self.apply_filter();
@@ -526,9 +418,9 @@ impl App {
         if self.is_indexing() {
             return "Searching…".into();
         }
-        let shown = self.visible.len();
+        let shown = self.listing.len();
         // The walk stopped before the folders ran out, so the count is a floor, not a total.
-        if self.search_truncated {
+        if self.listing.truncated() {
             return format!("{shown}+ matches");
         }
         let chosen = self.selection_len();
@@ -541,7 +433,7 @@ impl App {
             };
             return format!("{chosen} of {shown} selected{suffix}");
         }
-        let total = self.unhidden;
+        let total = self.listing.total();
         let noun = if shown == 1 { "item" } else { "items" };
         if self.search.text.trim().is_empty() {
             format!("{shown} {noun}")

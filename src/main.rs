@@ -1,6 +1,16 @@
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
+    // `portal install`, `portal uninstall` and `--portal` never open a window; they answer and
+    // are done.
+    if let Some(status) = sheath::cli::run() {
+        std::process::exit(status);
+    }
     sheath::launch();
+    // A picker window that closed carries the choice's status out of the process; every other
+    // window leaves no status behind.
+    if let Some(status) = sheath::pick_status() {
+        std::process::exit(status);
+    }
 }
 
 /// The browser's entry point: read the saved KDL files, then run the window. `wasm-bindgen`
