@@ -172,7 +172,11 @@ impl App {
                     complete = true;
                 }
                 Key::Tab => complete = true,
-                Key::Enter => complete = pick.suggestion_moved,
+                // Return is the dialog's until the keyboard takes a row: a Save asks its
+                // replace question and an Open answers, rather than the panel swallowing the
+                // key for a name it is not on.
+                Key::Enter if !pick.suggestion_moved => return false,
+                Key::Enter => complete = true,
                 _ => return false,
             }
             if moved {
