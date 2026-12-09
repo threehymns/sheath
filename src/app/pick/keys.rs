@@ -115,7 +115,8 @@ impl App {
 
     /// The completion panel's keys: Up and Down choose a name, Tab completes the highlighted one,
     /// and Return does the same once the keyboard has moved to a name rather than starting on
-    /// the first. A plain Return is still the dialog's, so a finished path answers at once.
+    /// the first. A plain Return is still the dialog's, so a finished path answers at once: with
+    /// no row chosen, the key falls through to the dialog rather than being kept here.
     pub fn pick_suggestion_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         let (at, complete) = {
             let Some(pick) = &mut self.pick else {
@@ -172,7 +173,10 @@ impl App {
                     complete = true;
                 }
                 Key::Tab => complete = true,
-                Key::Enter => complete = pick.suggestion_moved,
+                // Return is the dialog's while no row is chosen: a Save then asks its replace
+                // question and an Open answers, as they do with the panel closed.
+                Key::Enter if !pick.suggestion_moved => return false,
+                Key::Enter => complete = true,
                 _ => return false,
             }
             if moved {
