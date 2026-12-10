@@ -44,7 +44,7 @@ pub use grid::{
 pub use input::{list_key, on_key, viewport_key};
 pub use location::Location;
 pub use marquee::Marquee;
-pub use paths::{home_dir, root_dir};
+pub use paths::{home_dir, is_home_path, root_dir};
 pub use places::{PlaceMenu, PlaceRename, place_rename_edit};
 pub use rules_view::{RULE_ROW_HEIGHT, RuleDrag, RuleEdit, RuleMenu, RuleProp, rule_key};
 pub use scrolling::{FILES, poll};
@@ -223,6 +223,9 @@ pub struct App {
     // The frames that took far too long, so the next freeze leaves a line in the log.
     stalls: Stalls,
     pending_select: Option<(Vec<String>, bool)>,
+    /// The search query `apply_filter` last ran with, so a cleared or replaced query can
+    /// retire a selection that search parked instead of letting it land afterwards.
+    search_applied: String,
     pending_reveal: Option<String>,
 }
 
@@ -416,6 +419,7 @@ impl App {
             reconcile_owed: false,
             stalls: Stalls::default(),
             pending_select: None,
+            search_applied: String::new(),
             pending_reveal: None,
         }
     }

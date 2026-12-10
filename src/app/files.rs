@@ -681,10 +681,9 @@ impl App {
         if let Ok(rel) = dir.strip_prefix(cwd)
             && !rel.as_os_str().is_empty()
         {
-            let folder = rel.to_string_lossy().replace(['/', '\\'], ":");
-            return format!("f:{folder}:{name}");
+            return super::entry::row_id(Some(&rel.to_string_lossy()), name);
         }
-        format!("f:{name}")
+        super::entry::row_id(None, name)
     }
 
     /// Points new names beside the chosen rows at the rows themselves.

@@ -175,6 +175,7 @@ impl App {
         self.file_drag = None;
         self.clear_typeahead();
         self.search.clear();
+        self.search_applied.clear();
         self.clear_selection();
         self.listing.reset();
         self.name_at.clear();
