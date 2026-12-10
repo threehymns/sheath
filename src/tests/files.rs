@@ -151,6 +151,119 @@ fn cut_and_paste_moves_the_file_into_the_folder_on_screen() {
 }
 
 #[test]
+fn pasting_a_cut_whose_file_is_gone_says_so_and_keeps_the_cut() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    app.select_id("f:file2.txt");
+    app.run_action(Action::Cut, &mut tx);
+    let source = dir.path().join("file2.txt");
+    assert!(app.is_cut(&source), "cut rows are dimmed");
+
+    fs::remove_file(&source).unwrap();
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("no longer exists")),
+        "every source gone is reported: {:?}",
+        rt.state.error
+    );
+    assert!(
+        rt.state.clipboard.as_ref().is_some_and(|held| held.cut),
+        "a paste that landed nothing does not spend the cut"
+    );
+    assert!(rt.state.is_cut(&source));
+    assert!(!dir.path().join("alpha").join("file2.txt").exists());
+}
+
+#[test]
+fn a_spent_cut_pastes_as_a_copy_not_a_second_move() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.state.select_id("f:notes.md");
+    action_key(&mut rt, Action::Cut, rune::Key::Command('x'));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+    assert!(dir.path().join("alpha").join("notes.md").exists());
+    assert!(!dir.path().join("notes.md").exists());
+    assert!(rt.state.clipboard.is_none(), "a cut is pasted once");
+
+    // A new file takes the cut's old name: the spent system offer, rewritten as a
+    // copy, copies it instead of moving it away.
+    fs::write(dir.path().join("notes.md"), "recreated").unwrap();
+    rt.state.navigate(dir.path().to_path_buf());
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("notes.md")).unwrap(),
+        "recreated",
+        "the second paste copied; it did not move the file again"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("notes copy.md")).unwrap(),
+        "recreated"
+    );
+    assert!(dir.path().join("alpha").join("notes.md").exists());
+}
+
+#[test]
+fn escape_collapsing_a_selection_drops_the_cut_but_escape_with_nothing_to_dismiss_keeps_it() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    app.select_id("f:file2.txt");
+    app.listing.toggle("f:file10.txt");
+    app.sync_focus();
+    app.run_action(Action::Cut, &mut tx);
+    let source = dir.path().join("file2.txt");
+    assert!(app.is_cut(&source));
+
+    // Escape with a selection to collapse is handled, and drops the cut hold.
+    let handled = crate::app::on_key(
+        &mut app,
+        &rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        },
+        &mut tx,
+    );
+    assert!(handled);
+    assert_eq!(app.selection_len(), 1, "Escape narrows the selection");
+    assert!(
+        !app.is_cut(&source),
+        "the cut rows stop ghosting once Escape dismisses the selection"
+    );
+
+    // A cut made again on a single row, then Escape with nothing to dismiss:
+    // not handled, and the cut is kept.
+    app.select_id("f:file2.txt");
+    app.run_action(Action::Cut, &mut tx);
+    assert!(app.is_cut(&source));
+    let handled = crate::app::on_key(
+        &mut app,
+        &rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        },
+        &mut tx,
+    );
+    assert!(!handled);
+    assert!(app.is_cut(&source), "an unhandled Escape keeps the cut");
+}
+
+#[test]
 fn duplicate_copies_a_folder_and_everything_in_it() {
     let dir = fixture();
     let mut app = app(&dir);
@@ -455,6 +568,34 @@ fn new_file_picks_a_free_name_and_selects_it() {
     app.settle_scan();
     assert!(dir.path().join("New File 2.txt").is_file());
     assert_eq!(app.listing.focused().as_deref(), Some("f:New File 2.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn new_file_numbers_past_a_dangling_link_holding_its_name() {
+    let dir = fixture();
+    std::os::unix::fs::symlink("nowhere", dir.path().join("New File.txt")).unwrap();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+
+    app.new_file(&mut tx);
+    app.settle_scan();
+
+    assert!(dir.path().join("New File 2.txt").is_file());
+    assert_eq!(app.listing.focused().as_deref(), Some("f:New File 2.txt"));
+    let held = dir.path().join("New File.txt");
+    assert!(
+        held.symlink_metadata().unwrap().file_type().is_symlink(),
+        "the dangling link keeps its name"
+    );
+    assert_eq!(
+        std::fs::read_link(&held).unwrap(),
+        std::path::PathBuf::from("nowhere")
+    );
+    assert!(
+        !dir.path().join("nowhere").exists(),
+        "the new file was not written through the link"
+    );
 }
 
 #[test]

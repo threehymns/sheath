@@ -120,11 +120,17 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, Key::Escape) {
         if s.selection_len() > 1 {
             s.collapse_selection();
+            if s.clipboard.as_ref().is_some_and(|held| held.cut) {
+                s.clipboard = None;
+            }
             return true;
         }
         if !s.search.text.is_empty() {
             s.search.clear();
             s.apply_filter();
+            if s.clipboard.as_ref().is_some_and(|held| held.cut) {
+                s.clipboard = None;
+            }
             return true;
         }
     }
@@ -175,6 +181,9 @@ pub fn list_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, Key::Escape) {
         if s.selection_len() > 1 {
             s.collapse_selection();
+            if s.clipboard.as_ref().is_some_and(|held| held.cut) {
+                s.clipboard = None;
+            }
             return true;
         }
         return false;
