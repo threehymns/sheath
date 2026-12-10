@@ -63,6 +63,13 @@ impl App {
                 if pick.confirm.take().is_some() {
                     return true;
                 }
+                // The search field takes Escape before the dialog does: clearing it puts the
+                // folder's rows back, and the next Escape cancels, as the browser answers.
+                if self.search.focused && !self.search.text.is_empty() {
+                    self.search.clear();
+                    self.apply_filter();
+                    return true;
+                }
                 pick.ask = Some(Ask::Cancel);
                 pick.accept = None;
                 true
@@ -163,6 +170,14 @@ impl App {
                 }
                 Key::PageDown => {
                     pick.suggestion_at = (pick.suggestion_at + 5).min(last);
+                    moved = true;
+                }
+                Key::Home => {
+                    pick.suggestion_at = 0;
+                    moved = true;
+                }
+                Key::End => {
+                    pick.suggestion_at = last;
                     moved = true;
                 }
                 // A backwards Tab completes the name before the one on screen, so the keyboard

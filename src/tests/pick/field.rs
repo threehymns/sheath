@@ -1,7 +1,7 @@
 //! The footer's field: the selection it mirrors, the text it keeps, and the keys it takes.
 
 use super::support::{markdown, request};
-use crate::app::pick::{Mode, Pick, Request};
+use crate::app::pick::{Ask, Mode, Pick, Request};
 use crate::keybinds::Action;
 use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods};
@@ -470,6 +470,43 @@ fn return_in_the_search_field_does_not_answer_the_dialog() {
             .as_ref()
             .is_some_and(|pick| pick.confirm.is_none()),
         "nor did it ask to replace the name the field still holds"
+    );
+}
+
+#[test]
+fn escape_while_searching_clears_the_search_before_cancelling() {
+    // Called on the picker's keys directly: through the runtime the search widget's own
+    // handler takes Escape first, so this is the layering `pick_key` itself must keep.
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    app.search.focused = true;
+    app.search.text = "notes".to_owned();
+    app.apply_filter();
+    app.settle_find();
+    assert_eq!(names(&app), ["notes.md"], "the search holds the list");
+
+    let escape = KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    };
+    let mut tx = rune::Tx::default();
+    assert!(
+        app.pick_key(&escape, &mut tx),
+        "Escape is spent on the search it focused"
+    );
+    assert!(app.search.text.is_empty(), "and the search is cleared");
+    assert_eq!(app.listing.len(), 4, "the folder's rows are back");
+    assert!(
+        app.pick.as_ref().is_some_and(|pick| pick.ask.is_none()),
+        "the dialog was not asked to cancel"
+    );
+
+    assert!(app.pick_key(&escape, &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.ask),
+        Some(Some(Ask::Cancel)),
+        "the next Escape, the search spent, cancels the dialog"
     );
 }
 

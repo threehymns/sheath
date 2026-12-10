@@ -343,6 +343,53 @@ fn an_absolute_path_completes_from_its_own_folder() {
 }
 
 #[test]
+fn home_and_end_take_the_first_and_last_completion() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "fil");
+    assert_eq!(suggestions(&rt).len(), 2, "two names fit the typed prefix");
+
+    rt.key(KeyEvent {
+        key: Key::End,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state
+            .pick
+            .as_ref()
+            .map(|pick| pick.suggestion_highlight()),
+        Some(Some(1)),
+        "End is on the last name, not at the end of the typed text"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Home,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state
+            .pick
+            .as_ref()
+            .map(|pick| pick.suggestion_highlight()),
+        Some(Some(0)),
+        "Home is on the first name"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(rt.state.pick_name().text, "file10.txt");
+}
+
+#[test]
 fn escape_closes_the_panel_before_the_dialog() {
     let dir = fixture();
     let mut app = app(&dir);
