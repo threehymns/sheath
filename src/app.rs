@@ -189,6 +189,12 @@ pub struct App {
     pub crumbs_at: BTreeMap<PathBuf, [f32; 4]>,
     // Where the terminal pane was laid out, while it is open.
     pub terminal_at: Option<[f32; 4]>,
+    // Where an external file drag (from another app) currently rests: the row, place, drive
+    // or crumb it would land in, cleared when the drag moves off.
+    pub ext_drop_row: Option<usize>,
+    pub ext_drop_place: Option<String>,
+    pub ext_drop_drive: Option<String>,
+    pub ext_drop_crumb: Option<PathBuf>,
     pub sections_at: BTreeMap<Section, [f32; 4]>,
     pub name_at: BTreeMap<String, f32>,
     pub kind_width: f32,
@@ -377,6 +383,10 @@ impl App {
             drives_at: BTreeMap::new(),
             crumbs_at: BTreeMap::new(),
             terminal_at: None,
+            ext_drop_row: None,
+            ext_drop_place: None,
+            ext_drop_drive: None,
+            ext_drop_crumb: None,
             sections_at: BTreeMap::new(),
             name_at: BTreeMap::new(),
             kind_width: 150.0,

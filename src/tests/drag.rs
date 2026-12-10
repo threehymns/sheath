@@ -1,6 +1,7 @@
 use super::helpers::*;
 use rune::{Mods, PhysicalInput};
 use std::fs;
+use std::path::PathBuf;
 
 #[test]
 fn dragging_a_row_onto_a_folder_moves_it() {
@@ -706,6 +707,123 @@ fn an_empty_folder_answers_a_right_click_with_the_folder_menu() {
     assert!(
         rt.state.empty_menu.is_some(),
         "the folder's own menu opens over an empty folder, as it does over rows"
+    );
+}
+
+/// A file in a second folder, as another app's drag would carry it. The TempDir rides along
+/// so the file outlives the drop.
+fn outside_file() -> (tempfile::TempDir, PathBuf) {
+    let outside = tempfile::tempdir().unwrap();
+    let path = outside.path().join("incoming.txt");
+    fs::write(&path, "from outside").unwrap();
+    (outside, path)
+}
+
+#[test]
+fn files_dropped_from_another_app_land_in_the_folder_row_they_fall_on() {
+    let dir = fixture();
+    let (_outside, incoming) = outside_file();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let at = rt.find("f:alpha").expect("the folder row is on screen");
+
+    rt.drag_files_with(
+        vec![incoming.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+    );
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.ext_drop_row,
+        (0..rt.state.listing.len()).find(|&i| rt
+            .state
+            .listing
+            .row(i)
+            .is_some_and(|e| e.name == "alpha")),
+        "the folder row highlights under an outside drag"
+    );
+
+    rt.drop_files_with(
+        vec![incoming.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Copy),
+    );
+    rt.frame(0.1);
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("incoming.txt")).unwrap(),
+        "from outside"
+    );
+    assert!(
+        incoming.exists(),
+        "a copy drop leaves the original in the other app"
+    );
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn files_dropped_from_another_app_into_empty_space_land_in_the_folder_on_screen() {
+    let dir = fixture();
+    let (_outside, incoming) = outside_file();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    rt.drop_files(vec![incoming.clone()], Some(at));
+    rt.frame(0.1);
+
+    assert!(dir.path().join("incoming.txt").exists());
+    assert!(incoming.exists(), "the default operation copies");
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn a_move_drop_from_another_app_takes_the_original_with_it() {
+    let dir = fixture();
+    let (_outside, incoming) = outside_file();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    rt.drop_files_with(
+        vec![incoming.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Move),
+    );
+    rt.frame(0.1);
+
+    assert!(dir.path().join("incoming.txt").exists());
+    assert!(!incoming.exists(), "a move drop removes the original");
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn a_drop_whose_name_is_taken_numbers_the_arrival_instead_of_overwriting() {
+    let dir = fixture();
+    fs::write(dir.path().join("incoming.txt"), "already here").unwrap();
+    let (_outside, incoming) = outside_file();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    rt.drop_files(vec![incoming], Some(at));
+    rt.frame(0.1);
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("incoming.txt")).unwrap(),
+        "already here"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("incoming copy.txt")).unwrap(),
+        "from outside"
     );
 }
 

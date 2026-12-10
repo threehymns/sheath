@@ -57,7 +57,12 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
         .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
         .on_press(|s: &mut App| s.term.set_focus(false))
         .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
-        .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press));
+        .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
+        // Files dropped from another app into the empty space land in the folder on screen;
+        // a folder row is the innermost target and takes its own drops first.
+        .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
+        .accepts_drag(|s: &App, _| s.ext_drag_ok())
+        .drop_feedback(|s: &App, info| s.ext_drop_feedback(info, &s.cwd.display().to_string()));
     // The header is the grid's first row, so its column headers name the cells below them. The
     // scrolling body is a row group inside the same grid; the scroll content in between is
     // presentation, leaving the body rows as the group's own.
@@ -358,7 +363,7 @@ fn row_version<'a>(
             s.date_width.to_bits(),
         ),
         stripe: s.config.zebra_stripes && i % 2 == 1,
-        drop: s.drop_row() == Some(i),
+        drop: s.drop_row() == Some(i) || s.ext_drop_row == Some(i),
         index: i,
         selected: s.is_selected(&entry.id),
         cut: s.is_cut(&entry.path),
@@ -400,7 +405,7 @@ fn file_row_body(
     if !s.pick_matches(entry) {
         line = line.opacity(0.35);
     }
-    line = if s.drop_row() == Some(i) {
+    line = if s.drop_row() == Some(i) || s.ext_drop_row == Some(i) {
         line.fill(k.alpha(k.c.text_accent, 0.3))
             .outline(1.0, -1.0, k.c.border_focus)
     } else if s.is_selected(&entry.id) {
@@ -424,6 +429,17 @@ fn file_row_body(
     if s.config.show_modified {
         column += 1;
         line = line.child(modified_cell(s, i, style, s.date_width, now, column));
+    }
+    // A folder row takes files dropped from another app into itself; a file row takes none,
+    // and the drop falls through to the folder on screen around it.
+    if entry.is_dir {
+        let dest = entry.path.clone();
+        let dest_name = entry.name.clone();
+        line = line
+            .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
+            .accepts_drag(|s: &App, _| s.ext_drag_ok())
+            .drop_feedback(move |s: &App, info| s.ext_drop_feedback(info, &dest_name))
+            .on_drop_hover(move |s: &mut App, over, _| s.ext_row_hover(i, over));
     }
     line
 }
@@ -654,6 +670,9 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
                 tx.live_only();
             }
         })
+        .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
+        .accepts_drag(|s: &App, _| s.ext_drag_ok())
+        .drop_feedback(|s: &App, info| s.ext_drop_feedback(info, &s.cwd.display().to_string()))
         .child(icon(glyph, 40.0).color(k.c.icon_faint))
         .child(text(title).font(k.ty.ui_medium).color(k.c.text_muted))
         .child(

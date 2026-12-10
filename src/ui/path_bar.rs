@@ -41,9 +41,10 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
             crate::app::Location::Folder(path) => Some(path.clone()),
             crate::app::Location::Archive { .. } => None,
         };
-        let targeted = folder
-            .as_ref()
-            .is_some_and(|path| s.drop_crumb() == Some(path.as_path()));
+        let targeted = folder.as_ref().is_some_and(|path| {
+            s.drop_crumb() == Some(path.as_path())
+                || s.ext_drop_crumb.as_deref() == Some(path.as_path())
+        });
         if index == last {
             let mut crumb = text(label)
                 .font(k.ty.ui_medium)
@@ -54,6 +55,18 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
                 .truncate();
             if targeted {
                 crumb = crumb.fill(k.alpha(k.c.text_accent, 0.3));
+            }
+            if let Some(path) = &folder {
+                let dest = path.clone();
+                let hover_path = path.clone();
+                crumb = crumb
+                    .on_drop_files(move |s: &mut App, files, tx| {
+                        s.external_drop_into(files, &dest, tx)
+                    })
+                    .accepts_drag(|s: &App, _| s.ext_drag_ok())
+                    .on_drop_hover(move |s: &mut App, over, _| {
+                        s.ext_crumb_hover(&hover_path, over)
+                    });
             }
             if let Some(path) = folder {
                 crumb = crumb.on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
@@ -79,6 +92,18 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
                 .on_press(move |s: &mut App| s.go_location(target.clone()));
             if targeted {
                 crumb = crumb.fill(k.alpha(k.c.text_accent, 0.3));
+            }
+            if let Some(path) = &folder {
+                let dest = path.clone();
+                let hover_path = path.clone();
+                crumb = crumb
+                    .on_drop_files(move |s: &mut App, files, tx| {
+                        s.external_drop_into(files, &dest, tx)
+                    })
+                    .accepts_drag(|s: &App, _| s.ext_drag_ok())
+                    .on_drop_hover(move |s: &mut App, over, _| {
+                        s.ext_crumb_hover(&hover_path, over)
+                    });
             }
             if let Some(path) = folder {
                 crumb = crumb.on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {

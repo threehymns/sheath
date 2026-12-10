@@ -85,10 +85,12 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive) -> El {
     } else {
         row.icon(&crate::icons::DRIVE)
     };
-    let highlight = s.drop_drive() == Some(drive.id.as_str());
+    let highlight = s.drop_drive() == Some(drive.id.as_str())
+        || s.ext_drop_drive.as_deref() == Some(drive.id.as_str());
     let mountpoint = drive.mountpoint.clone();
     let layout_id = drive.id.clone();
-    row.selected(selected || highlight)
+    let mut built = row
+        .selected(selected || highlight)
         .on_select(move |s: &mut App, _| s.open_drive(&open))
         .build(k)
         .key(format!("drive-{id}"))
@@ -97,7 +99,19 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive) -> El {
             if !s.set_drive_at(layout_id.clone(), rect, mountpoint.clone()) {
                 tx.live_only();
             }
-        })
+        });
+    // A mounted drive takes files dropped from another app onto its row.
+    if let Some(dest) = &drive.mountpoint {
+        let dest = dest.clone();
+        let dest_name = drive.name.clone();
+        let hover_id = drive.id.clone();
+        built = built
+            .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
+            .accepts_drag(|s: &App, _| s.ext_drag_ok())
+            .drop_feedback(move |s: &App, info| s.ext_drop_feedback(info, &dest_name))
+            .on_drop_hover(move |s: &mut App, over, _| s.ext_drive_hover(&hover_id, over));
+    }
+    built
 }
 
 fn busy_indicator(k: &'static Kit, id: &str, action: DriveAction, name: &str) -> El {
@@ -140,7 +154,8 @@ fn place_row(
     let target = place.folder();
     let id = place.id.clone();
     let menu_id = place.id.clone();
-    let highlight = s.drop_place() == Some(place.id.as_str());
+    let highlight = s.drop_place() == Some(place.id.as_str())
+        || s.ext_drop_place.as_deref() == Some(place.id.as_str());
     let opens = place.folder();
     let (drag, access) = match section {
         Section::Favourites => (
@@ -168,6 +183,9 @@ fn place_row(
                 s.move_place(section, from, to);
             }),
     };
+    let dest = target.clone();
+    let dest_name = place.name.clone();
+    let hover_id = place.id.clone();
     row.build(k)
         .key(format!("place-{id}"))
         .on_secondary_press(move |s: &mut App, press, _: &mut Tx| {
@@ -179,6 +197,12 @@ fn place_row(
                 tx.live_only();
             }
         })
+        // Files dropped from another app land in the place's folder; the row's edges still
+        // insert a place for a drag that starts inside this window.
+        .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
+        .accepts_drag(|s: &App, _| s.ext_drag_ok())
+        .drop_feedback(move |s: &App, info| s.ext_drop_feedback(info, &dest_name))
+        .on_drop_hover(move |s: &mut App, over, _| s.ext_place_hover(&hover_id, over))
 }
 
 fn favourites_drag(s: &mut App) -> &mut Reorder {

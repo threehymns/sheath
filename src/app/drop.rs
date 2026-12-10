@@ -1,6 +1,6 @@
 use super::{App, FILES, FileDrag, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer};
 use crate::places::Section;
-use rune::Icon;
+use rune::{DragOperation, DropDescription, DropFeedback, DropInfo, Icon, Tx};
 use rune_kit::glyphs;
 use std::path::{Path, PathBuf};
 
@@ -457,5 +457,138 @@ impl App {
                 false
             }
         }
+    }
+
+    // MARK: External drops, files arriving from another app's drag.
+
+    /// Whether an external file drag may land here at all: a picker changes nothing, an
+    /// archive is read-only, and an open sheet is a question being answered — nothing drops
+    /// behind it.
+    pub fn ext_drag_ok(&self) -> bool {
+        self.pick.is_none() && !self.in_archive() && self.sheet.is_none()
+    }
+
+    /// The operation this target offers an external drag: the source's own choice (its
+    /// modifiers, resolved by the platform) where it offers a move, a copy otherwise, with
+    /// the destination named the way the platform names it under the drag image.
+    pub fn ext_drop_feedback(&self, info: &DropInfo<'_>, destination_name: &str) -> DropFeedback {
+        if !self.ext_drag_ok() {
+            return DropFeedback::none();
+        }
+        match info.default_operation() {
+            Some(DragOperation::Move) => DropFeedback::from(DragOperation::Move)
+                .description(DropDescription::move_to(destination_name)),
+            Some(_) => DropFeedback::from(DragOperation::Copy)
+                .description(DropDescription::copy_to(destination_name)),
+            None => DropFeedback::none(),
+        }
+    }
+
+    pub fn ext_row_hover(&mut self, index: usize, over: bool) {
+        match over {
+            true => self.ext_drop_row = Some(index),
+            false if self.ext_drop_row == Some(index) => self.ext_drop_row = None,
+            false => {}
+        }
+    }
+
+    pub fn ext_place_hover(&mut self, id: &str, over: bool) {
+        match over {
+            true => self.ext_drop_place = Some(id.to_owned()),
+            false if self.ext_drop_place.as_deref() == Some(id) => self.ext_drop_place = None,
+            false => {}
+        }
+    }
+
+    pub fn ext_drive_hover(&mut self, id: &str, over: bool) {
+        match over {
+            true => self.ext_drop_drive = Some(id.to_owned()),
+            false if self.ext_drop_drive.as_deref() == Some(id) => self.ext_drop_drive = None,
+            false => {}
+        }
+    }
+
+    pub fn ext_crumb_hover(&mut self, path: &Path, over: bool) {
+        match over {
+            true => self.ext_drop_crumb = Some(path.to_path_buf()),
+            false if self.ext_drop_crumb.as_deref() == Some(path) => {
+                self.ext_drop_crumb = None;
+            }
+            false => {}
+        }
+    }
+
+    /// Files dropped from another app into the folder on screen.
+    pub fn drop_files_into_cwd(&mut self, files: &[PathBuf], tx: &Tx) {
+        let cwd = self.cwd.clone();
+        self.external_drop_into(files, &cwd, tx);
+    }
+
+    /// Files dropped from another app into `destination`, moving or copying as the drag's
+    /// operation says. A name already taken there numbers the arrival, as a paste does:
+    /// nothing is overwritten and the user is not asked mid-drag.
+    pub fn external_drop_into(&mut self, sources: &[PathBuf], destination: &Path, tx: &Tx) {
+        if !self.ext_drag_ok() {
+            return;
+        }
+        let op = match tx.drop_operation() {
+            Some(DragOperation::Move) => Transfer::Move,
+            _ => Transfer::Copy,
+        };
+        self.transfer_paths(sources, destination, op);
+    }
+
+    fn transfer_paths(&mut self, sources: &[PathBuf], destination: &Path, op: Transfer) -> bool {
+        if !crate::vfs::is_dir(destination) {
+            self.error = Some(format!("“{}” isn’t a folder.", destination.display()));
+            return false;
+        }
+        for source in sources {
+            if crate::vfs::lexists(source) && super::files::into_itself(source, destination) {
+                self.error =
+                    Some("A folder can’t land inside itself or one of its folders.".into());
+                return false;
+            }
+        }
+        let mut made: Vec<String> = Vec::new();
+        let mut error = None;
+        for source in sources {
+            if !crate::vfs::lexists(source) {
+                continue;
+            }
+            if op == Transfer::Move
+                && source
+                    .parent()
+                    .is_some_and(|dir| super::files::same_folder(dir, destination))
+            {
+                continue;
+            }
+            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let target_name =
+                super::files::paste_name(destination, &name, crate::vfs::is_dir(source));
+            let target = destination.join(&target_name);
+            let result = match op {
+                Transfer::Move => super::files::rename_or_copy(source, &target),
+                Transfer::Copy => super::files::copy_entry(source, &target),
+            };
+            match result {
+                Ok(()) => made.push(target_name),
+                Err(err) => {
+                    error = Some(format!("Couldn’t land “{name}”: {err}"));
+                    break;
+                }
+            }
+        }
+        self.error = error;
+        if !made.is_empty() {
+            if super::files::same_folder(destination, &self.cwd) {
+                self.pending_select =
+                    Some((made.iter().map(|name| format!("f:{name}")).collect(), false));
+            }
+            self.reload();
+        }
+        self.error.is_none()
     }
 }

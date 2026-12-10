@@ -41,6 +41,10 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
         .pt(GRIP_HEIGHT - 1.0)
         .cursor(Cursor::ResizeRow)
         .hover(k.alpha(k.c.text_accent, 0.25))
+        // The grip overlays the list's bottom edge, so it takes that edge's drops itself:
+        // files dropped here land in the folder on screen, as they do anywhere below the rows.
+        .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
+        .accepts_drag(|s: &App, _| s.ext_drag_ok())
         .on_drag(
             move |s: &mut App, drag: &mut Drag, _: &mut Tx| match drag.phase {
                 Phase::Down => {
@@ -103,6 +107,13 @@ pub(super) fn pane(s: &App, k: &'static Kit) -> El {
                 tx.live_only();
             }
         })
+        // Files dragged in from another app type their paths here, as text dropped here
+        // types itself: the pane is a prompt, not a folder.
+        .on_drop_files(|s: &mut App, files, _| {
+            let paths: Vec<std::path::PathBuf> = files.to_vec();
+            s.insert_paths_into_terminal(&paths);
+        })
+        .on_drop_text(|s: &mut App, text, _| s.term.paste(text))
         .child(header(s, k))
         .child(screen(s, k).grow(1.0).min_h(0.0))
 }

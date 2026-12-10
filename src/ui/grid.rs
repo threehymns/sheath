@@ -35,6 +35,13 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
                 .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
                 .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
                 .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
+                // Files dropped from another app land in the folder on screen; a folder
+                // tile is the innermost target and takes its own drops first.
+                .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
+                .accepts_drag(|s: &App, _| s.ext_drag_ok())
+                .drop_feedback(|s: &App, info| {
+                    s.ext_drop_feedback(info, &s.cwd.display().to_string())
+                })
                 .transition(mount(cut)),
             col()
                 .key("file-grid-rows")
@@ -157,7 +164,7 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
         thumb: s.config.show_thumbnails && s.has_thumbnail(entry),
         icons: s.config.system_icons,
         selected: s.is_selected(&entry.id),
-        drop: s.drop_row() == Some(index),
+        drop: s.drop_row() == Some(index) || s.ext_drop_row == Some(index),
         cut: s.is_cut(&entry.path),
         // A picker draws the rows its filter rejects faint: they are not part of an answer.
         picked: s.pick_matches(entry),
@@ -240,14 +247,25 @@ fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
     if !s.pick_matches(entry) {
         tile = tile.opacity(0.35);
     }
-    if s.drop_row() == Some(index) {
+    tile = if s.drop_row() == Some(index) || s.ext_drop_row == Some(index) {
         tile.fill(k.alpha(k.c.text_accent, 0.3))
             .outline(1.0, -1.0, k.c.border_focus)
     } else if s.is_selected(&entry.id) {
         tile.fill(k.alpha(k.c.text_accent, 0.16))
     } else {
         tile.hover(k.c.hover)
+    };
+    // A folder tile takes files dropped from another app into itself.
+    if entry.is_dir {
+        let dest = entry.path.clone();
+        let dest_name = entry.name.clone();
+        tile = tile
+            .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
+            .accepts_drag(|s: &App, _| s.ext_drag_ok())
+            .drop_feedback(move |s: &App, info| s.ext_drop_feedback(info, &dest_name))
+            .on_drop_hover(move |s: &mut App, over, _| s.ext_row_hover(index, over));
     }
+    tile
 }
 
 /// The tile's picture: the thumbnail when one has decoded, the file icon otherwise,
