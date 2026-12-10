@@ -3,7 +3,8 @@ use super::{
 };
 use crate::places::Section;
 use rune::{
-    DragItem, DragOperation, DragOutcome, DropDescription, DropFeedback, DropInfo, Icon, Tx,
+    DragItem, DragOperation, DragOutcome, DropDescription, DropDescriptionKind, DropFeedback,
+    DropInfo, Icon, Tx,
 };
 use rune_kit::glyphs;
 use std::path::{Path, PathBuf};
@@ -99,7 +100,10 @@ fn move_preflight(sources: &[PathBuf], destination: &Path) -> bool {
                 .parent()
                 .is_some_and(|dir| super::files::same_folder(dir, destination))
             && !super::files::into_itself(source, destination)
-            && source_readable(source)
+            // A same-volume rename never reads the file, so an unreadable one still
+            // moves; readability only gates the cross-volume copy that must open it.
+            && (crate::vfs::same_volume_from_link(source, destination)
+                || source_readable(source))
     })
 }
 
@@ -345,11 +349,14 @@ impl App {
         if let Some(path) = &drag.place {
             return Some(path.clone());
         }
+        // The cached aimed path still counts only while it names a folder: a refresh
+        // that replaced the row with a file at the same path must not receive the drop.
         if let Some(path) = &drag.row_path {
-            return Some(path.clone());
+            return crate::vfs::is_dir(path).then(|| path.clone());
         }
         let index = drag.row?;
-        self.listing.row(index).map(|entry| entry.path.clone())
+        let entry = self.listing.row(index)?;
+        entry.is_dir.then(|| entry.path.clone())
     }
 
     pub fn drop_row(&self) -> Option<usize> {
@@ -409,7 +416,9 @@ impl App {
     /// separated by spaces with a trailing one, as a drop on a terminal has always done: the
     /// command they belong to is the user's to finish.
     pub fn insert_paths_into_terminal(&mut self, paths: &[PathBuf]) {
-        if paths.is_empty() {
+        // Revalidated at the release: a pane whose shell has gone since the aim cannot
+        // take paths, stale target or not.
+        if paths.is_empty() || !self.term.accepts_input() {
             return;
         }
         let mut text = paths
@@ -775,8 +784,12 @@ impl App {
                 point.y < PLACE_EDGE_BAND || point.y > point.h - PLACE_EDGE_BAND
             });
         if edge && info.allowed().contains(DragOperation::Copy) {
-            return DropFeedback::from(DragOperation::Copy)
-                .description(DropDescription::copy_to(destination_name));
+            // The operation stays Copy (non-moving, so the source keeps its files), but
+            // the words say what the drop does here: bookmark, not copy.
+            return DropFeedback::from(DragOperation::Copy).description(
+                DropDescription::new(DropDescriptionKind::Copy, "Add to %1")
+                    .insert(destination_name),
+            );
         }
         self.ext_drop_feedback(info, destination, destination_name, false)
     }

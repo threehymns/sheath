@@ -363,11 +363,24 @@ impl App {
                         drag.op = self.resolve_transfer(&drag, &destination, drag.drive.is_some());
                     }
                 }
+                // A terminal target whose pane closed or shell exited under the resting
+                // pointer is no longer a target.
+                if drag.terminal
+                    && !(self.term.accepts_input()
+                        && self.terminal_at.is_some_and(|rect| {
+                            drag.pointer.0 >= rect[0]
+                                && drag.pointer.0 <= rect[0] + rect[2]
+                                && drag.pointer.1 >= rect[1]
+                                && drag.pointer.1 <= rect[1] + rect[3]
+                        }))
+                {
+                    drag.terminal = false;
+                }
                 if let Some(path) = &drag.row_path
                     && !(0..self.listing.len()).any(|index| {
                         self.listing
                             .row(index)
-                            .is_some_and(|entry| &entry.path == path)
+                            .is_some_and(|entry| entry.is_dir && &entry.path == path)
                     })
                 {
                     drag.row = None;
