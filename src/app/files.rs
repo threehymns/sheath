@@ -117,6 +117,63 @@ fn gnome_cut(data: Option<&[u8]>) -> Option<bool> {
     }
 }
 
+/// The files a GNOME clipboard payload names: its URI lines are this offer's own file
+/// list, read beside the cut marker in the same payload so the two can never come from
+/// different clipboard offers.
+fn gnome_files(data: &[u8]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for (index, line) in data.split(|&b| b == b'\n').enumerate() {
+        if index == 0 {
+            continue;
+        }
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(rest) = line.strip_prefix(b"file://") else {
+            continue;
+        };
+        let raw = if rest.starts_with(b"/") {
+            rest
+        } else {
+            match rest.iter().position(|&b| b == b'/') {
+                Some(at) => &rest[at..],
+                None => continue,
+            }
+        };
+        files.push(path_from_bytes(percent_decode(raw)));
+    }
+    files
+}
+
+fn percent_decode(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && at + 3 <= bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[at + 1..at + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(OsString::from_vec(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// One `file://` URI per path, percent-encoded, CRLF-terminated: the `text/uri-list` shape
 /// every file manager reads.
 fn uri_list(paths: &[PathBuf]) -> String {
@@ -128,50 +185,99 @@ fn uri_list(paths: &[PathBuf]) -> String {
     out
 }
 
-fn file_uri(path: &Path) -> String {
-    // Backslashes are separators on Windows and ordinary filename characters elsewhere:
-    // only there are they turned into `/`, here they percent-encode as data below.
-    let text = if cfg!(windows) {
-        path.display().to_string().replace('\\', "/")
-    } else {
-        path.display().to_string()
-    };
-    let mut encoded = String::with_capacity(text.len());
-    for ch in text.chars() {
-        let keep = ch.is_ascii_alphanumeric()
+/// A `file://` URI built from raw path bytes, percent-encoding everything the text form
+/// keeps only as characters — byte for byte, so invalid UTF-8 survives intact.
+#[cfg(unix)]
+fn file_uri_bytes(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let keep = b.is_ascii_alphanumeric()
             || matches!(
-                ch,
-                ':' | '/'
-                    | '-'
-                    | '.'
-                    | '_'
-                    | '~'
-                    | '!'
-                    | '$'
-                    | '&'
-                    | '\''
-                    | '('
-                    | ')'
-                    | '*'
-                    | '+'
-                    | ','
-                    | ';'
-                    | '='
-                    | '@'
+                b,
+                b':' | b'/'
+                    | b'-'
+                    | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b'@'
             );
         if keep {
-            encoded.push(ch);
+            encoded.push(b as char);
         } else {
-            for byte in ch.to_string().bytes() {
-                encoded.push_str(&format!("%{byte:02X}"));
-            }
+            encoded.push_str(&format!("%{b:02X}"));
         }
     }
-    match text.strip_prefix("//") {
+    if bytes.starts_with(b"//") {
         // A UNC path: the server becomes the URI's authority.
-        Some(_) => format!("file://{}", encoded.trim_start_matches('/')),
-        None if text.starts_with('/') => format!("file://{encoded}"),
-        None => format!("file:///{encoded}"),
+        format!("file://{}", encoded.trim_start_matches('/'))
+    } else if bytes.first() == Some(&b'/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+fn file_uri(path: &Path) -> String {
+    // On Unix the URI is built from the path's own bytes: a name that is not valid UTF-8
+    // percent-encodes byte for byte instead of collapsing to U+FFFD, which would name a
+    // different file. Backslashes are data there and encode as `%5C`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        return file_uri_bytes(path.as_os_str().as_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        // Backslashes are separators on Windows: only there are they turned into `/`.
+        let text = path.display().to_string().replace('\\', "/");
+        let mut encoded = String::with_capacity(text.len());
+        for ch in text.chars() {
+            let keep = ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    ':' | '/'
+                        | '-'
+                        | '.'
+                        | '_'
+                        | '~'
+                        | '!'
+                        | '$'
+                        | '&'
+                        | '\''
+                        | '('
+                        | ')'
+                        | '*'
+                        | '+'
+                        | ','
+                        | ';'
+                        | '='
+                        | '@'
+                );
+            if keep {
+                encoded.push(ch);
+            } else {
+                for byte in ch.to_string().bytes() {
+                    encoded.push_str(&format!("%{byte:02X}"));
+                }
+            }
+        }
+        match text.strip_prefix("//") {
+            // A UNC path: the server becomes the URI's authority.
+            Some(_) => format!("file://{}", encoded.trim_start_matches('/')),
+            None if text.starts_with('/') => format!("file://{encoded}"),
+            None => format!("file:///{encoded}"),
+        }
     }
 }
 
@@ -211,10 +317,11 @@ pub(super) fn shell_quote(path: &str) -> String {
     if plain {
         return path.to_owned();
     }
-    // A leading `~/` must stay outside the quotes or the tilde stops expanding: quote the
-    // remainder and let the two halves join into one shell word.
+    // A leading `~/` must stay outside the quotes or the tilde stops expanding — and the
+    // slash with it: `~'/rest'` is a literal relative path to Bash, while `~/'rest'`
+    // expands under $HOME and joins into one shell word.
     if let Some(rest) = path.strip_prefix("~/") {
-        return format!("~{}", shell_quote(&format!("/{rest}")));
+        return format!("~/{}", shell_quote(rest));
     }
     let mut quoted = String::with_capacity(path.len() + 2);
     quoted.push('\'');
@@ -597,7 +704,20 @@ impl App {
         tx.read_clipboard_format(
             GNOME_COPY_MIME,
             move |s: &mut App, data, tx| match gnome_cut(data.as_deref()) {
-                Some(cut) => s.paste_system_files(cut, destination, origin_cwd, internal, tx),
+                // Marker and file list come from this one payload: a clipboard change
+                // between two reads can never pair one offer's cut with another's files.
+                Some(cut) => {
+                    let files = gnome_files(data.as_deref().unwrap_or(&[]));
+                    if files.is_empty() {
+                        if let Some(held) = internal {
+                            s.paste_paths(&held.paths, held.cut, destination, origin_cwd);
+                        }
+                    } else {
+                        s.paste_paths(&files, cut, destination, origin_cwd);
+                    }
+                }
+                // A KDE-only offer's marker carries no paths, so its files still come
+                // from the clipboard read that follows.
                 None => tx.read_clipboard_format(KDE_CUT_MIME, move |s: &mut App, data, tx| {
                     let cut = data.as_deref() == Some(b"1".as_slice());
                     s.paste_system_files(cut, destination, origin_cwd, internal, tx);
@@ -843,6 +963,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_gnome_payload_names_its_own_files() {
+        assert_eq!(
+            gnome_files(b"cut\r\nfile:///tmp/a%20b.txt\r\nfile:///tmp/plain.txt\r\n"),
+            vec![
+                PathBuf::from("/tmp/a b.txt"),
+                PathBuf::from("/tmp/plain.txt")
+            ]
+        );
+        assert_eq!(gnome_files(b"copy\r\n"), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_invalid_utf8_byte_survives_a_file_uri() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/\xff.txt".to_vec()));
+        assert_eq!(file_uri(&path), "file:///tmp/%FF.txt");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_backslash_in_a_unix_name_is_data_in_a_file_uri() {
@@ -899,7 +1040,7 @@ mod tests {
         assert_eq!(shell_quote("/home/you/notes.md"), "/home/you/notes.md");
         assert_eq!(shell_quote("~/notes.md"), "~/notes.md");
         // A tilde quoted in stays literal: it stays outside the quotes, the rest inside.
-        assert_eq!(shell_quote("~/my notes.md"), "~'/my notes.md'");
+        assert_eq!(shell_quote("~/my notes.md"), "~/'my notes.md'");
         assert_eq!(
             shell_quote("/home/you/my notes.md"),
             "'/home/you/my notes.md'"
