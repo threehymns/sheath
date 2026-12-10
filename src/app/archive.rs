@@ -68,6 +68,9 @@ struct Item {
     inner: String,
     name: String,
     is_dir: bool,
+    // A link or special file: reading it yields no payload of its own (a link's target
+    // text, or nothing), so extraction refuses it instead of writing an empty file.
+    unsupported: bool,
     size: u64,
     modified: Option<SystemTime>,
     // The name the archive itself uses, which a read looks the entry up by. A synthesized
@@ -245,10 +248,15 @@ impl Archive {
                 (!rel.is_empty()).then(|| (sub, rel.to_owned()))
             })
             .collect();
-        for (_, rel) in &subs {
+        for (sub, rel) in &subs {
             if archive_path_unsafe(rel) {
                 return Err(format!(
                     "“{rel}” names a place outside the extraction folder."
+                ));
+            }
+            if sub.unsupported {
+                return Err(format!(
+                    "“{rel}” is a link or special file inside the archive, which Sheath can’t extract yet."
                 ));
             }
         }
@@ -317,12 +325,17 @@ impl Archive {
 
     /// One entry's bytes, decompressing just that entry.
     pub(super) fn read(&self, inner: &str) -> Result<Vec<u8>, String> {
-        let source = self
+        let item = self
             .items
             .iter()
             .find(|item| item.inner == inner && !item.is_dir)
-            .map(|item| item.source.as_str())
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
+        if item.unsupported {
+            return Err(format!(
+                "“{inner}” is a link or special file inside the archive, which Sheath can’t extract yet."
+            ));
+        }
+        let source = item.source.as_str();
         match kind(&self.file) {
             Some(Format::Zip) => read_zip(&self.file, source),
             Some(Format::Tar(gz)) => read_tar(&self.file, gz, source),
@@ -483,6 +496,7 @@ fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
             &name,
             &name,
             entry.is_dir(),
+            entry.is_symlink(),
             entry.size(),
             modified,
         );
@@ -504,13 +518,25 @@ fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
         };
         let name = path.to_string_lossy().into_owned();
         let header = entry.header();
-        let is_dir = header.entry_type().is_dir();
+        let entry_type = header.entry_type();
+        let is_dir = entry_type.is_dir();
+        // Only regular files and folders extract as themselves; links and special
+        // entries carry no payload to write.
+        let unsupported = !(entry_type.is_file() || is_dir);
         let size = header.size().unwrap_or(0);
         let modified = header
             .mtime()
             .ok()
             .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
-        add(&mut items, &name, &name, is_dir, size, modified);
+        add(
+            &mut items,
+            &name,
+            &name,
+            is_dir,
+            unsupported,
+            size,
+            modified,
+        );
     }
     Ok(items.into_values().collect())
 }
@@ -522,6 +548,7 @@ fn add(
     name: &str,
     source: &str,
     is_dir: bool,
+    unsupported: bool,
     size: u64,
     modified: Option<SystemTime>,
 ) {
@@ -541,6 +568,7 @@ fn add(
             inner: path.clone(),
             name: part.to_owned(),
             is_dir: true,
+            unsupported: false,
             size: 0,
             modified,
             source: String::new(),
@@ -550,6 +578,7 @@ fn add(
         inner,
         name: leaf,
         is_dir,
+        unsupported,
         size: if is_dir { 0 } else { size },
         modified,
         source: if is_dir {
@@ -690,10 +719,17 @@ fn write_tar_matches(
         if done.contains(&name) {
             continue;
         }
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        // The declared size is untrusted: cap the preallocation (a crafted header can
+        // claim exabytes) and let the read grow only as bytes actually arrive.
+        let mut bytes = Vec::with_capacity(entry.size().min(8 * 1024 * 1024) as usize);
         entry
             .read_to_end(&mut bytes)
             .map_err(|err| err.to_string())?;
+        // A truncated member reads short without an error: refuse it whole rather
+        // than writing the partial bytes as the whole file.
+        if bytes.len() as u64 != entry.size() {
+            return Err(format!("“{name}” is truncated in the archive."));
+        }
         write_extracted(target, &bytes)?;
         done.insert(name);
     }
@@ -707,7 +743,8 @@ fn read_zip(file: &Path, name: &str) -> Result<Vec<u8>, String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
     let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
-    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    // As in the tar readers: the declared size is untrusted, so cap the preallocation.
+    let mut bytes = Vec::with_capacity(entry.size().min(8 * 1024 * 1024) as usize);
     entry
         .read_to_end(&mut bytes)
         .map_err(|err| err.to_string())?;
@@ -725,13 +762,19 @@ fn read_tar(file: &Path, gz: bool, name: &str) -> Result<Vec<u8>, String> {
         let Ok(path) = entry.path() else {
             continue;
         };
-        if normalize(&path.to_string_lossy()) != normalize(name) {
+        let display = normalize(&path.to_string_lossy());
+        if display != normalize(name) {
             continue;
         }
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        // The declared size is untrusted: cap the preallocation (a crafted header can
+        // claim exabytes) and let the read grow only as bytes actually arrive.
+        let mut bytes = Vec::with_capacity(entry.size().min(8 * 1024 * 1024) as usize);
         entry
             .read_to_end(&mut bytes)
             .map_err(|err| err.to_string())?;
+        if bytes.len() as u64 != entry.size() {
+            return Err(format!("“{display}” is truncated in the archive."));
+        }
         return Ok(bytes);
     }
     Err(format!("“{name}” is no longer in the archive."))
