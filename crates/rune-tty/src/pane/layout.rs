@@ -36,6 +36,7 @@ impl Terminal {
     /// Hides the pane and ends its shell, so opening it again starts a fresh session in the
     /// folder on screen.
     pub fn close(&mut self) {
+        self.session = self.session.wrapping_add(1);
         // The engine leaves before the collapse, so losing focus does not write a report into a
         // PTY that is about to be hung up.
         #[cfg(not(target_arch = "wasm32"))]

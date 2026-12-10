@@ -65,11 +65,15 @@ impl Window {
                 }
             }
             Action::Paste => {
-                // Read on Rune's clipboard worker, as the file manager's terminal does.
-                tx.read_clipboard(|s: &mut Self, content, _| {
+                // Read on Rune's clipboard worker, as the file manager's terminal does. The
+                // read lands in a later frame, so it is bound to the tab and pane it was asked
+                // for: paste goes only there, and nowhere if that pane has since closed.
+                let target = self.tabs.focused_identity();
+                tx.read_clipboard(move |s: &mut Self, content, _| {
                     let text = content.text();
                     if !text.is_empty()
-                        && let Some(term) = s.tabs.focused_mut()
+                        && let Some((tab, block)) = target
+                        && let Some(term) = s.tabs.block_mut(tab, block)
                     {
                         term.paste(text);
                     }
