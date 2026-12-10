@@ -170,8 +170,11 @@ impl App {
         // now rather than as it was when the search began.
         self.listing.adopt(scan.entries);
         self.error = scan.error;
-        if let Some((folder, error)) = self.deferred_error.take()
-            && folder == self.cwd
+        if self
+            .deferred_error
+            .as_ref()
+            .is_some_and(|(folder, _)| folder == &self.cwd)
+            && let Some((_, error)) = self.deferred_error.take()
         {
             self.error = Some(error);
         }

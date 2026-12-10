@@ -445,7 +445,7 @@ impl App {
                     "A folder can’t move into itself or one of its folders.".into()
                 });
             }
-            let folded = name.to_lowercase();
+            let folded = super::files::folded_name(name);
             if fs::lexists(&destination.join(name)) {
                 return Err(format!(
                     "An item named “{name}” already exists in “{}”.",

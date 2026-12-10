@@ -915,6 +915,7 @@ fn a_moved_outcome_after_a_self_drop_that_left_the_files_does_not_delete_them() 
     let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
 
     rt.state.own_drag_out = true;
+    rt.state.own_drag_pressed = Some("f:file2.txt".to_owned());
     rt.drop_files_with(
         vec![source.clone()],
         Some(at),
@@ -1005,7 +1006,11 @@ fn an_own_drag_dropped_on_a_places_edge_adds_the_place_and_keeps_the_file() {
         Mods::default(),
         rune::DragOperations::COPY | rune::DragOperations::MOVE,
     );
-    rt.frame(0.1);
+    // A few frames for the hover to establish the target before the drop lands, as a real
+    // drag's travel does.
+    for _ in 0..5 {
+        rt.frame(0.05);
+    }
     rt.drop_files_with(
         vec![source.clone()],
         Some(edge),

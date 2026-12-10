@@ -232,6 +232,14 @@ impl App {
         // The highlight follows the folder aimed at, even if a reload has since reordered
         // the rows under the same index.
         if let Some(path) = &drag.row_path {
+            if let Some(index) = drag.row
+                && self
+                    .listing
+                    .row(index)
+                    .is_some_and(|entry| &entry.path == path)
+            {
+                return drag.row;
+            }
             return (0..self.listing.len())
                 .find(|&i| self.listing.row(i).is_some_and(|entry| &entry.path == path));
         }
@@ -462,7 +470,7 @@ impl App {
                 });
                 return false;
             }
-            let folded = name.to_lowercase();
+            let folded = super::files::folded_name(name);
             if crate::vfs::lexists(&destination.join(name)) {
                 self.error = Some(format!(
                     "An item named “{name}” already exists in “{}”.",
@@ -796,9 +804,20 @@ impl App {
                 }
             }
         }
-        self.deferred_error = error
-            .as_ref()
-            .map(|message| (self.cwd.clone(), message.clone()));
+        match &error {
+            Some(message) => {
+                self.deferred_error = Some((self.cwd.clone(), message.clone()));
+            }
+            None => {
+                if self
+                    .deferred_error
+                    .as_ref()
+                    .is_some_and(|(folder, _)| folder == &self.cwd)
+                {
+                    self.deferred_error = None;
+                }
+            }
+        }
         self.error = error;
         if !made.is_empty() {
             if super::files::same_folder(destination, &self.cwd)

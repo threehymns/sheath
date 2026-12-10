@@ -34,6 +34,40 @@ fn free_name(dir: &Path, name: &str, is_dir: bool) -> String {
     free_name_with(dir, name, "copy", is_dir)
 }
 
+/// A name folded for collision planning: lowercased, ß expanded, and combining marks
+/// stripped, so normalization twins (`café` composed and decomposed) plan as one name on a
+/// volume that would treat them as the same file. An approximation of filesystem folding,
+/// not Unicode's full case folding.
+pub(super) fn folded_name(name: &str) -> String {
+    let mut folded = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '\u{0300}'..='\u{036f}' => {}
+            '\u{00df}' => folded.push_str("ss"),
+            other => {
+                for lower in other.to_lowercase() {
+                    folded.push(match lower {
+                        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
+                        'è' | 'é' | 'ê' | 'ë' | 'ē' => 'e',
+                        'ì' | 'í' | 'î' | 'ï' | 'ī' => 'i',
+                        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ō' => 'o',
+                        'ù' | 'ú' | 'û' | 'ü' | 'ū' => 'u',
+                        'ý' | 'ÿ' => 'y',
+                        'ñ' => 'n',
+                        'ç' | 'ć' | 'č' => 'c',
+                        'š' | 'ş' => 's',
+                        'ž' | 'ź' | 'ż' => 'z',
+                        'đ' => 'd',
+                        'ł' => 'l',
+                        _ => lower,
+                    });
+                }
+            }
+        }
+    }
+    folded
+}
+
 /// The name a paste takes in `dir`: the source's own when that name is free there, a numbered
 /// copy only when something already holds it. Pasting into the folder the item came from holds
 /// its own name, so it numbers like a duplicate; pasting anywhere else keeps the name.
@@ -680,6 +714,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folded_names_meet_case_and_normalization_twins() {
+        assert_eq!(folded_name("Notes.TXT"), folded_name("notes.txt"));
+        // Composed and decomposed é plan as one name.
+        assert_eq!(folded_name("caf\u{e9}.txt"), folded_name("cafe\u{301}.txt"));
+        assert_eq!(folded_name("stra\u{df}e.txt"), "strasse.txt");
+        assert_ne!(folded_name("notes.md"), folded_name("notes.txt"));
+    }
 
     #[test]
     fn a_cut_marker_is_read_from_the_gnome_payload() {
