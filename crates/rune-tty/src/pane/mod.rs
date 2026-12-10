@@ -358,7 +358,11 @@ impl Terminal {
         #[cfg(not(has_engine))]
         {
             let _ = event;
-            false
+            // The stub still owns the keyboard while it is open and focused (the caller
+            // checks the pane's own exit chords before offering the key): declining here
+            // would let the key fall through to whatever sits behind the pane, Backspace
+            // included, and act there instead.
+            self.open && self.focus
         }
     }
 

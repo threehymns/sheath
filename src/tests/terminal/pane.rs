@@ -73,6 +73,30 @@ fn the_search_field_opens_focused_and_closes_clean() {
     assert!(!pane.searching());
 }
 
+/// A build without the terminal has no shell to send keys to, but the open stub still owns
+/// the keyboard its caller offered it: the keys it declines would land on the file list
+/// behind the pane, Backspace included.
+#[cfg(not(feature = "terminal"))]
+#[test]
+fn a_stub_pane_consumes_the_keys_it_is_offered() {
+    use rune::{Key, KeyEvent, Mods};
+
+    let backspace = KeyEvent {
+        key: Key::Backspace,
+        mods: Mods::default(),
+    };
+    let mut pane = Terminal::new();
+    assert!(!pane.key(&backspace), "a closed pane declines every key");
+    pane.open(PathBuf::from("/tmp"));
+    assert!(pane.is_open() && pane.focus, "opening focuses the stub");
+    assert!(
+        pane.key(&backspace),
+        "the focused stub takes Backspace rather than letting it reach the file list"
+    );
+    pane.focus = false;
+    assert!(!pane.key(&backspace), "an unfocused stub declines");
+}
+
 #[test]
 fn the_pane_toggles_and_keeps_its_height_in_range() {
     let mut pane = Terminal::new();
