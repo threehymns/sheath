@@ -171,6 +171,10 @@ impl App {
                     | Action::AddPlace
                     | Action::Extract
                     | Action::OpenTerminal
+                    | Action::OpenSettings
+                    | Action::ViewFolderRules
+                    | Action::ViewEntryRules
+                    | Action::PickRule
             )
         {
             return false;
@@ -199,7 +203,7 @@ impl App {
         match action {
             Action::Back => self.can_back(),
             Action::Forward => self.can_forward(),
-            Action::EnclosingFolder => self.can_up(),
+            Action::EnclosingFolder => self.in_archive() || self.can_up(),
             Action::Rename => self.selection_len() > 0,
             Action::CopyPath | Action::CopyName => self.selection_len() > 0,
             Action::Move
@@ -217,10 +221,13 @@ impl App {
             Action::SelectAll => !self.listing.is_empty(),
             Action::OpenTerminal => !self.in_archive() && crate::vfs::is_dir(&self.cwd),
             Action::Reveal => self.listing.focused().is_some(),
-            Action::DeselectAll | Action::InvertSelection => self.selection_len() > 0,
-            Action::ShowEntry | Action::HideEntry | Action::ViewEntryRules => {
-                self.listing.focused().is_some()
+            Action::DeselectAll => self.selection_len() > 0,
+            Action::InvertSelection => !self.listing.is_empty(),
+            Action::SaveLayoutRule => !self.rules_read_only(),
+            Action::ShowEntry | Action::HideEntry => {
+                self.listing.focused().is_some() && !self.rules_read_only()
             }
+            Action::ViewEntryRules => self.listing.focused().is_some(),
             _ => true,
         }
     }

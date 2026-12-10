@@ -23,7 +23,7 @@ actions::declare_actions! {
         EnclosingFolder = "enclosing-folder", "Enclosing Folder", chord("ctrl+up", "super+up"),
         Refresh = "refresh", "Refresh", chord("ctrl+r", "super+r"),
         NewFolder = "new-folder", "New Folder", chord("shift+ctrl+n", "shift+super+n"),
-        ToggleHidden = "toggle-hidden", "Show Hidden Files", chord("shift+ctrl+period", "shift+super+period"),
+        ToggleHidden = "toggle-hidden", "Show or Hide Hidden Files", chord("shift+ctrl+period", "shift+super+period"),
         Rename = "rename", "Rename…", chord("f2", "f2"),
         Move = "move", "Move to Folder…", chord("shift+ctrl+m", "shift+super+m"),
         Trash = "trash", "Move to Trash", chord("ctrl+backspace", "super+backspace"),
@@ -44,7 +44,7 @@ actions::declare_actions! {
         ShowEntry = "show-entry", "Always Show This Entry", unbound,
         HideEntry = "hide-entry", "Always Hide This Entry", unbound,
         PickRule = "pick-rule", "Show All Rules", unbound,
-        OpenTerminal = "open-terminal", "Open Terminal Here", chord("ctrl+shift+t", "super+shift+t"),
+        OpenTerminal = "open-terminal", "Show or Hide the Terminal", chord("ctrl+shift+t", "super+shift+t"),
         Reveal = "reveal", "Reveal in File Manager", unbound,
         CopyName = "copy-name", "Copy Name", unbound,
         AddPlace = "add-place", "Add This Folder to the Sidebar", unbound,
@@ -52,7 +52,7 @@ actions::declare_actions! {
         Extract = "extract", "Extract…", unbound,
         ToggleLayout = "toggle-layout", "List or Grid Layout", unbound,
         ToggleInspector = "toggle-inspector", "Show or Hide the Inspector", unbound,
-        ToggleFoldersFirst = "toggle-folders-first", "Keep Folders First", unbound,
+        ToggleFoldersFirst = "toggle-folders-first", "Show or Hide Folders First", unbound,
     }
 
     impl {

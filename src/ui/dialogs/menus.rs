@@ -151,7 +151,6 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 MenuItem::new("Paste")
                     .icon(&icons::CLIPBOARD)
                     .disabled(archived)
-                    .shortcut(s.keybinds.menu_label(Action::Paste))
                     .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
                         s.close_empty_menu();
                         s.paste_here(tx);
@@ -198,7 +197,6 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .item(
                 MenuItem::new("Open Terminal Here")
                     .icon(&icons::TERMINAL)
-                    .shortcut(s.keybinds.menu_label(Action::OpenTerminal))
                     .disabled(s.in_archive() || !crate::vfs::is_dir(&s.cwd))
                     .on_select(|s: &mut App| {
                         s.close_empty_menu();
@@ -208,6 +206,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .item(
                 MenuItem::new("Add This Folder to the Sidebar")
                     .icon(&icons::FOLDER_PLUS)
+                    .shortcut(s.keybinds.menu_label(Action::AddPlace))
                     .on_select(|s: &mut App| {
                         s.close_empty_menu();
                         s.add_current_place();
@@ -261,21 +260,17 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
         .label("File actions")
         .min_width(240.0)
         .item(
-            MenuItem::new(if many {
-                format!("Open {count} Items")
-            } else {
-                "Open".to_owned()
-            })
-            .icon(&glyphs::FILE)
-            .disabled(many)
-            .on_select(|s: &mut App| {
-                s.close_menu();
-                s.open_selected();
-            }),
+            MenuItem::new("Open")
+                .icon(&glyphs::FILE)
+                .on_select(|s: &mut App| {
+                    s.close_menu();
+                    s.open_selected();
+                }),
         )
         .item(
             MenuItem::new("Reveal in File Manager")
                 .icon(&glyphs::FOLDER_OPEN)
+                .shortcut(s.keybinds.menu_label(Action::Reveal))
                 .disabled(count == 0 || archived)
                 .on_select(|s: &mut App| {
                     s.close_menu();
@@ -399,6 +394,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                 MenuItem::new("Make Alias")
                     .icon(&icons::LINK)
                     .disabled(archived)
+                    .shortcut(s.keybinds.menu_label(Action::MakeAlias))
                     .on_select(|s: &mut App| {
                         s.close_menu();
                         s.make_aliases();
@@ -449,6 +445,8 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                         MenuEntry::item(
                             MenuItem::new("Save This Layout as a Rule")
                                 .icon(&theme::icons::EDIT)
+                                .disabled(s.rules_read_only())
+                                .shortcut(s.keybinds.menu_label(Action::SaveLayoutRule))
                                 .on_select(|s: &mut App| {
                                     s.close_menu();
                                     s.save_layout_rule();
@@ -457,6 +455,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                         MenuEntry::item(
                             MenuItem::new("Show All Rules")
                                 .icon(&glyphs::KEYBOARD)
+                                .shortcut(s.keybinds.menu_label(Action::PickRule))
                                 .on_select(|s: &mut App| {
                                     s.close_menu();
                                     s.open_rule_picker();
@@ -469,7 +468,12 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                                 "Always Hide This Entry"
                             })
                             .icon(k.glyph.eye)
-                            .disabled(many)
+                            .disabled(s.rules_read_only())
+                            .shortcut(s.keybinds.menu_label(if hidden {
+                                Action::ShowEntry
+                            } else {
+                                Action::HideEntry
+                            }))
                             .on_select(move |s: &mut App| {
                                 s.close_menu();
                                 s.pin_entry(!hidden);
@@ -492,7 +496,6 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
             .item(
                 MenuItem::new("New Folder")
                     .icon(&icons::FOLDER_PLUS)
-                    .shortcut(s.keybinds.menu_label(Action::NewFolder))
                     .on_select_tx(move |s: &mut App, tx: &mut rune::Tx| {
                         s.close_menu();
                         s.new_folder_in(dir.clone(), tx);
@@ -501,6 +504,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
             .item(
                 MenuItem::new("Add This Folder to the Sidebar")
                     .icon(&icons::FOLDER_PLUS)
+                    .shortcut(s.keybinds.menu_label(Action::AddPlace))
                     .on_select(move |s: &mut App| {
                         s.close_menu();
                         let at = s.places.places(crate::places::Section::Favourites).len();

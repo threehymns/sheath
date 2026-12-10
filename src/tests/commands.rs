@@ -171,7 +171,10 @@ fn the_command_bar_leaves_commands_that_need_a_selection_alone() {
     rt.frame(0.1);
 
     assert!(rt.state.sheet.is_none(), "nothing is selected to trash");
-    assert!(rt.state.palette.is_none());
+    assert!(
+        rt.state.palette.is_some(),
+        "Enter on a disabled row leaves the bar open, as a click on it does"
+    );
 }
 
 #[test]

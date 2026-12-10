@@ -6,6 +6,14 @@ impl App {
     /// time; after that the shell keeps its session, so collapsing and opening again is the same
     /// session.
     pub fn toggle_terminal(&mut self) {
+        // `perform` reaches this from its chord without asking `action_enabled`, so the toggle
+        // carries the same guard the palette applies: no shell inside an archive, and none
+        // where the folder on screen is not a directory to start one in. The explicit opens
+        // (`open_terminal_here`, `open_terminal_in_selection`) are not toggles and keep their
+        // own menu predicates.
+        if self.in_archive() || !crate::vfs::is_dir(&self.cwd) {
+            return;
+        }
         self.term.toggle(self.cwd.clone());
     }
 

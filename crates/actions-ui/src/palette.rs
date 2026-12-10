@@ -80,11 +80,16 @@ pub trait PaletteHost<A: Action>: Sized {
     fn palette_submit(&mut self, tx: &mut Tx) {
         let actions = self.palette_actions();
         let selected = self.palette().selected;
-        let action = actions.get(selected).copied();
-        self.palette_close();
-        if let Some(action) = action {
-            self.palette_run(action, tx);
+        let Some(action) = actions.get(selected).copied() else {
+            return;
+        };
+        // A disabled row does nothing on a click, so it does nothing on Return either: the
+        // bar stays open for another pick instead of closing on a command that will not run.
+        if !self.palette_enabled(action) {
+            return;
         }
+        self.palette_close();
+        self.palette_run(action, tx);
     }
 
     /// Escape and the palette chord close it; Up, Down and Return drive it. Anything else is
