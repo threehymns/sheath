@@ -15,7 +15,27 @@ pub(super) struct WatchPoll {
     /// A watcher that just opened. The folder was listed before it existed, so one more read
     /// covers a change made in between that no event will report.
     pub(super) installed: bool,
+    /// The watched folder itself was removed or moved away, or its watcher ended while it was
+    /// still wanted: the frame must check whether the folder is still there.
+    pub(super) gone: bool,
+    /// Why this folder could not be watched, when the platform declined to open a watcher.
+    pub(super) error: Option<String>,
 }
+
+/// What the watcher's events told the frame, once that it reached it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+enum Change {
+    /// The folder's listing or one of its files changed.
+    Changed,
+    /// The watched folder itself was removed or moved away.
+    Gone,
+}
+
+/// A worker's answer once its watcher is open: the watched folder and its changes, or why
+/// the watcher could not be opened.
+#[cfg(not(target_arch = "wasm32"))]
+type Opened = Result<(PathBuf, Receiver<Change>), String>;
 
 #[derive(Default)]
 pub(super) struct Watch {
@@ -28,10 +48,14 @@ pub(super) struct Watch {
     #[cfg(not(target_arch = "wasm32"))]
     want: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
-    changes: Option<Receiver<()>>,
-    // The worker's answer once its watcher is open: the folder it watches, and its changes.
+    changes: Option<Receiver<Change>>,
+    // The worker's answer once its watcher is open: the folder it watches and its changes, or
+    // why the watcher could not be opened.
     #[cfg(not(target_arch = "wasm32"))]
-    opened: Option<Receiver<(PathBuf, Receiver<()>)>>,
+    opened: Option<Receiver<Opened>>,
+    // Why no worker could be started at all, held for the next poll to report once.
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_error: Option<String>,
     // Dropping this tells the worker to drop its watcher and stop.
     #[cfg(not(target_arch = "wasm32"))]
     stopped: Option<Sender<()>>,
@@ -80,12 +104,28 @@ impl Watch {
                         let Ok(event) = event else {
                             return;
                         };
-                        if changed(&event, &seen) && changes_tx.send(()).is_ok() {
+                        let change = if gone_event(&event, &seen) {
+                            Some(Change::Gone)
+                        } else if changed(&event, &seen) {
+                            Some(Change::Changed)
+                        } else {
+                            None
+                        };
+                        if let Some(change) = change
+                            && changes_tx.send(change).is_ok()
+                        {
                             notify_wake();
                         }
                     });
-                let Ok(mut watcher) = built else {
-                    return;
+                let mut watcher = match built {
+                    Ok(watcher) => watcher,
+                    Err(error) => {
+                        let _ = opened_tx.send(Err(format!(
+                            "Couldn’t watch “{}” to notice changes there: {error}",
+                            watched.display()
+                        )));
+                        return;
+                    }
                 };
                 // Opening the folder is the slow part on a resting drive or a share, and the
                 // window may have moved on while the watcher was built, so do not read a folder
@@ -93,17 +133,16 @@ impl Watch {
                 if matches!(stopped.try_recv(), Err(TryRecvError::Disconnected)) {
                     return;
                 }
-                if watcher
-                    .watch(&watched, notify::RecursiveMode::NonRecursive)
-                    .is_err()
-                {
+                if let Err(error) = watcher.watch(&watched, notify::RecursiveMode::NonRecursive) {
+                    let _ = opened_tx.send(Err(format!(
+                        "Couldn’t watch “{}” to notice changes there: {error}",
+                        watched.display()
+                    )));
                     return;
                 }
                 // Hand the changes over, then hold the watcher in this thread until the window
                 // asks it to stop: the platform types are not all safe to move between threads.
-                // A folder the platform declines leaves the sender to drop, which is how the
-                // frame hears that this one cannot be watched.
-                if opened_tx.send((watched, changes)).is_err() {
+                if opened_tx.send(Ok((watched, changes))).is_err() {
                     return;
                 }
                 // The watcher is open, but no folder event has asked for a frame: wake one so
@@ -111,8 +150,12 @@ impl Watch {
                 wake();
                 let _ = stopped.recv();
             });
-        if spawned.is_err() {
+        if let Err(error) = spawned {
             self.want = None;
+            self.pending_error = Some(format!(
+                "Couldn’t watch “{}” to notice changes there: {error}",
+                path.display()
+            ));
             return;
         }
         self.opened = Some(opened);
@@ -125,6 +168,7 @@ impl Watch {
         self.want = None;
         self.opened = None;
         self.stopped = None;
+        self.pending_error = None;
     }
 
     /// Lands the watcher a worker opened, or gives up on a folder the platform will not watch.
@@ -134,33 +178,51 @@ impl Watch {
     /// existed, so a change in between was never seen. The caller turns that into `reload`,
     /// which reads on a worker rather than holding up the frame; an archive or a search defers
     /// the request instead of dropping it.
-    fn install(&mut self) -> bool {
+    /// Whether a watcher landed, and why opening one failed when it did. The failure clears
+    /// `want`, so the next visit to the folder asks again rather than giving up on it for the
+    /// rest of the session, but nothing here asks again on its own: the caller reports the
+    /// failure once and leaves the folder unwatched until it is entered again.
+    fn install(&mut self) -> (bool, Option<String>) {
         let Some(opened) = self.opened.take() else {
-            return false;
+            return (false, None);
         };
         match opened.try_recv() {
-            Ok((path, changes)) => {
+            Ok(Ok((path, changes))) => {
                 if self.want.as_deref() != Some(path.as_path()) {
                     // The window left this folder while the watcher was opening: dropping the
                     // stop channel tells the worker to close it.
                     self.stop();
-                    return false;
+                    return (false, None);
                 }
                 self.want = None;
                 self.path = Some(path);
                 self.changes = Some(changes);
-                true
+                (true, None)
+            }
+            Ok(Err(error)) => {
+                // The platform would not watch the folder. Report it once, through the
+                // caller, instead of leaving the folder silently unwatched.
+                let error = self.want.is_some().then_some(error);
+                self.want = None;
+                self.stopped = None;
+                (false, error)
             }
             Err(TryRecvError::Empty) => {
                 self.opened = Some(opened);
-                false
+                (false, None)
             }
-            // The platform would not watch the folder. The next visit asks again rather than
-            // giving up on it for the rest of the session.
+            // The worker ended without answering: a watch that could not open reports above,
+            // so this is a worker that stopped another way. Still wanted, it is a failure to
+            // report rather than a folder to give up on in silence.
             Err(TryRecvError::Disconnected) => {
-                self.want = None;
+                let error = self.want.take().map(|path| {
+                    format!(
+                        "Couldn’t watch “{}” to notice changes there.",
+                        path.display()
+                    )
+                });
                 self.stopped = None;
-                false
+                (false, error)
             }
         }
     }
@@ -177,8 +239,13 @@ impl Watch {
     #[cfg(test)]
     pub(super) fn settle(&mut self) {
         while self.opened.is_some() {
-            if self.poll().installed {
+            let result = self.poll();
+            if result.installed {
                 self.pending_install = true;
+            }
+            // A failure found here is the frame's to report, not this helper's to swallow.
+            if self.pending_error.is_none() {
+                self.pending_error = result.error;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -189,24 +256,29 @@ impl Watch {
         let settled = std::mem::take(&mut self.pending_install);
         #[cfg(not(test))]
         let settled = false;
+        let (installed, error) = self.install();
         let mut poll = WatchPoll {
-            installed: settled | self.install(),
+            installed: settled | installed,
+            error: error.or_else(|| self.pending_error.take()),
             ..WatchPoll::default()
         };
-        let mut gone = false;
         if let Some(changes) = &self.changes {
             loop {
                 match changes.try_recv() {
-                    Ok(()) => poll.changed = true,
+                    Ok(Change::Changed) => poll.changed = true,
+                    Ok(Change::Gone) => poll.gone = true,
                     Err(TryRecvError::Empty) => break,
+                    // The watcher ended while this folder was still the one being watched:
+                    // report it like the folder itself going away, and let the caller check
+                    // whether the folder is really gone before it moves the window.
                     Err(TryRecvError::Disconnected) => {
-                        gone = true;
+                        poll.gone = true;
                         break;
                     }
                 }
             }
         }
-        if gone {
+        if poll.gone {
             self.stop();
         }
         poll
@@ -241,6 +313,20 @@ impl Watch {
 pub(crate) fn changed(event: &notify::Event, dir: &Path) -> bool {
     !matches!(event.kind, notify::EventKind::Access(_))
         && event.paths.iter().any(|path| path.parent() == Some(dir))
+}
+
+/// Whether an event removes or moves the watched folder itself, rather than something in it.
+/// Both are reported on the folder's own path, which [`changed`] filters out: its parent is
+/// the folder above, not the watched one. A rename onto the folder's path also lands here;
+/// the caller checks whether the folder is still there before it acts, so that is retried
+/// rather than left.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn gone_event(event: &notify::Event, dir: &Path) -> bool {
+    matches!(
+        event.kind,
+        notify::EventKind::Remove(_)
+            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+    ) && event.paths.iter().any(|path| path == dir)
 }
 
 #[cfg(test)]

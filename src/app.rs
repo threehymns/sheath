@@ -28,8 +28,10 @@ mod terminal;
 mod thumbs;
 mod watch;
 
+#[cfg(test)]
+pub(crate) use scrolling::gone_target;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use watch::changed;
+pub(crate) use watch::{changed, gone_event};
 
 pub use actions_ui::Palette;
 pub use commands::SettingsTab;
@@ -686,6 +688,19 @@ impl App {
     /// dismissed.
     fn report_drives(&mut self, error: Option<String>) {
         self.report("drives", "Couldn’t list drives".to_owned(), error, true);
+    }
+
+    /// Says why this folder's changes can't be watched, once: a folder left silently
+    /// unwatched would keep showing a stale listing with nothing to say so. The notice waits
+    /// for a watcher that opens instead of fading, and a repeated failure is not raised
+    /// twice, so a dismissed toast stays dismissed.
+    fn report_watch(&mut self, error: Option<String>) {
+        self.report(
+            "watch",
+            "Couldn’t watch this folder".to_owned(),
+            error,
+            true,
+        );
     }
 
     /// Surfaces a problem under `title` and clears it once the state is written again. A

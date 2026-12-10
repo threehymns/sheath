@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rune::{ScrollPos, Tx};
@@ -18,6 +19,15 @@ pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
         s.frame_built();
     }
     redraw
+}
+
+/// The nearest folder above `cwd` that still exists, for a folder that has gone: the window
+/// opens its parent rather than showing a place that is no longer there.
+pub(crate) fn gone_target(cwd: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    cwd.ancestors()
+        .skip(1)
+        .find(|ancestor| exists(ancestor))
+        .map(Path::to_path_buf)
 }
 
 impl scroll::Host for App {
@@ -99,6 +109,26 @@ impl App {
         self.areas.stop_bouncing();
     }
 
+    /// Answers a `gone` watch poll: the watched folder was removed or moved, or its watcher
+    /// ended. A folder still there — a watcher that ended for another reason, or one recreated
+    /// at the same path — is watched and read again instead, once, for this one signal: the
+    /// poll already stopped the old watcher, so retargeting starts its replacement and a
+    /// failure to open that one is reported, not retried here. A folder that is no longer
+    /// there opens its nearest surviving ancestor, or home when none survives, exactly as
+    /// `leave_drive` sends a window off a drive that has gone.
+    fn leave_gone_folder(&mut self) -> bool {
+        if crate::vfs::lexists(&self.cwd) {
+            let cwd = self.cwd.clone();
+            self.watch.retarget(&cwd);
+            self.reload();
+            return true;
+        }
+        let target = gone_target(&self.cwd, crate::vfs::is_dir)
+            .unwrap_or_else(|| home_dir().unwrap_or_else(root_dir));
+        self.navigate(target);
+        true
+    }
+
     pub fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
         #[cfg(test)]
         self.settle_scan();
@@ -152,20 +182,37 @@ impl App {
             redraw = true;
         }
         let watch = self.watch.poll();
-        // A watcher that opens asks for one read: the folder was listed before it existed, so a
-        // change in between was never seen. An archive's listing is re-read on this thread and a
-        // search's rows are parked, so the request waits for the first frame that is neither
-        // rather than being dropped. A change to the folder still refreshes it in both cases.
-        if watch.installed {
-            self.reconcile_owed = true;
-        }
-        let reconcile = self.reconcile_owed && !self.in_archive() && !self.listing.is_searching();
-        if reconcile {
-            self.reconcile_owed = false;
-        }
-        if watch.changed || reconcile {
-            self.reload();
+        // A folder the platform would not watch is reported once and left unwatched: entering
+        // a folder again asks afresh through the same retarget a navigation already makes.
+        // A watcher that does open takes the notice away, as a working drive probe does.
+        if let Some(error) = watch.error {
+            self.report_watch(Some(error));
             redraw = true;
+        } else if watch.installed {
+            self.report_watch(None);
+        }
+        if watch.gone {
+            // The folder itself went, or its watcher ended: leave it if it is really no
+            // longer there, and watch and read it again if it still is.
+            redraw |= self.leave_gone_folder();
+        } else {
+            // A watcher that opens asks for one read: the folder was listed before it existed,
+            // so a change in between was never seen. An archive's listing is re-read on this
+            // thread and a search's rows are parked, so the request waits for the first frame
+            // that is neither rather than being dropped. A change to the folder still
+            // refreshes it in both cases.
+            if watch.installed {
+                self.reconcile_owed = true;
+            }
+            let reconcile =
+                self.reconcile_owed && !self.in_archive() && !self.listing.is_searching();
+            if reconcile {
+                self.reconcile_owed = false;
+            }
+            if watch.changed || reconcile {
+                self.reload();
+                redraw = true;
+            }
         }
         // A folder listing, a file read, or the folder picker finished in the browser.
         if crate::vfs::take_dirty() {
