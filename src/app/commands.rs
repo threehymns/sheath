@@ -149,6 +149,30 @@ impl App {
     }
 
     pub fn action_enabled(&self, action: Action) -> bool {
+        // A picker changes nothing on disk beyond its New Folder: the commands that would
+        // rename, move, trash, paste or duplicate stay out however they are reached — a
+        // palette invocation bypasses the picker's own key routing.
+        if self.pick.is_some()
+            && matches!(
+                action,
+                Action::Rename
+                    | Action::Move
+                    | Action::Trash
+                    | Action::Delete
+                    | Action::Cut
+                    | Action::Paste
+                    | Action::Duplicate
+                    | Action::MakeAlias
+                    | Action::NewFile
+                    | Action::SaveLayoutRule
+                    | Action::ShowEntry
+                    | Action::HideEntry
+                    | Action::AddPlace
+                    | Action::Extract
+            )
+        {
+            return false;
+        }
         // An archive is read-only: its rows name entries inside a file, not paths a write can
         // follow, so the commands that would change something are not offered.
         if self.in_archive()

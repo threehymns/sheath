@@ -28,6 +28,42 @@ fn a_picker_makes_a_folder_but_no_file() {
 }
 
 #[test]
+fn a_picker_disables_the_commands_that_would_change_files() {
+    use crate::keybinds::Action;
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    app.select_id("f:file2.txt");
+
+    for action in [
+        Action::Rename,
+        Action::Move,
+        Action::Trash,
+        Action::Delete,
+        Action::Cut,
+        Action::Paste,
+        Action::Duplicate,
+        Action::MakeAlias,
+        Action::NewFile,
+    ] {
+        assert!(
+            !app.action_enabled(action),
+            "{action:?} would change a file from inside a dialog"
+        );
+    }
+    // Running one anyway is a no-op: the palette reaches perform without the picker's keys.
+    app.run_action(Action::Duplicate, &mut Tx::default());
+    assert!(
+        !dir.path().join("file2 copy.txt").exists(),
+        "no file was duplicated by the dialog"
+    );
+    assert!(
+        app.action_enabled(Action::NewFolder),
+        "New Folder remains the dialog's one write"
+    );
+}
+
+#[test]
 fn a_picker_adds_no_place_to_the_sidebar() {
     let dir = fixture();
     let mut app = app(&dir);

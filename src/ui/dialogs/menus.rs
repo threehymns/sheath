@@ -150,7 +150,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                     .shortcut(s.keybinds.menu_label(Action::Paste))
                     .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
                         s.close_empty_menu();
-                        s.paste(tx);
+                        s.paste_here(tx);
                     }),
             )
             .separator();

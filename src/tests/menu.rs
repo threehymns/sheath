@@ -375,6 +375,40 @@ fn the_grid_toolbar_opens_the_column_menu() {
 }
 
 #[test]
+fn the_folders_menus_paste_lands_in_the_folder_on_screen_not_the_selection() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.run_action(crate::keybinds::Action::Copy, &mut rune::Tx::default());
+    // A folder is the one selection when the empty space is right-clicked: the ordinary
+    // paste would land inside it, this menu's paste answers for the folder on screen.
+    app.select_id("f:alpha");
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let ([x, y, w, h], _) = rt.presented("files-table").expect("the list is on screen");
+    rt.secondary_down(x + w * 0.5, y + h - 24.0);
+    rt.secondary_up(x + w * 0.5, y + h - 24.0);
+    rt.frame(0.1);
+    assert!(rt.state.empty_menu.is_some());
+
+    click_menu_label(&mut rt, "Paste");
+    for _ in 0..10 {
+        rt.frame(0.05);
+    }
+    rt.state.settle_scan();
+
+    assert!(
+        dir.path().join("file2 copy.txt").exists(),
+        "the paste landed in the folder on screen"
+    );
+    assert!(
+        !dir.path().join("alpha").join("file2.txt").exists(),
+        "and not inside the selected folder"
+    );
+}
+
+#[test]
 fn a_pickers_row_menu_leaves_out_the_actions_that_change_things() {
     let dir = fixture();
     let mut app = app(&dir);

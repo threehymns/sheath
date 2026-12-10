@@ -443,10 +443,20 @@ impl App {
     /// clipboard holds no files does the app's own clipboard answer. The destination is the
     /// one the press chose, captured before the reads go out.
     pub fn paste(&mut self, tx: &mut Tx) {
+        self.paste_to(None, tx);
+    }
+
+    /// Pastes into the folder on screen whatever is selected: the empty-space menu's Paste
+    /// answers for this folder, and a folder row selected elsewhere must not silently take it.
+    pub fn paste_here(&mut self, tx: &mut Tx) {
+        self.paste_to(Some(self.cwd.clone()), tx);
+    }
+
+    fn paste_to(&mut self, here: Option<PathBuf>, tx: &mut Tx) {
         if self.archive_read_only() {
             return;
         }
-        let destination = self.paste_destination();
+        let destination = here.unwrap_or_else(|| self.paste_destination());
         tx.read_clipboard_format(
             GNOME_COPY_MIME,
             move |s: &mut App, data, tx| match gnome_cut(data.as_deref()) {
