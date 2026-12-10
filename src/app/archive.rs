@@ -18,7 +18,7 @@ use super::entry::{is_image, preview_bytes};
 use super::{App, Entry, Location, PREVIEW_LIMIT, Preview};
 use crate::vfs as fs;
 use rune::Image;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -232,18 +232,7 @@ impl Archive {
         }
         if !item.is_dir {
             let bytes = self.read(inner)?;
-            let existed = fs::lexists(to);
-            return match fs::write(to, bytes) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    // A destination this write created goes away with its failure; one
-                    // that was already there is left to its owner.
-                    if !existed {
-                        let _ = fs::remove_file(to);
-                    }
-                    Err(format!("Couldn’t write “{}”: {err}", to.display()))
-                }
-            };
+            return write_extracted(to, &bytes);
         }
         // The folder's members first, every relative path checked before anything is
         // written: one unsafe or conflicting member refuses the folder whole.
@@ -266,10 +255,29 @@ impl Archive {
         // From here the folder is written: a failure partway (a member that is somehow
         // both file and folder, a full disk) removes the destination tree this call
         // created, so no partial extraction is left behind to mistake for the whole.
-        let existed = fs::lexists(to);
+        // The destination is claimed exclusively first: a name another process took
+        // after `paste_name` chose it is a collision, never a tree to adopt and roll back.
+        if fs::lexists(to) {
+            let name = to
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| to.display().to_string());
+            return Err(format!("An item named “{name}” already exists there."));
+        }
+        let mut owned = false;
         let result = (|| {
-            fs::create_dir_all(to)
-                .map_err(|err| format!("Couldn’t create “{}”: {err}", to.display()))?;
+            fs::create_dir(to).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    let name = to
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| to.display().to_string());
+                    format!("An item named “{name}” already exists there.")
+                } else {
+                    format!("Couldn’t create “{}”: {err}", to.display())
+                }
+            })?;
+            owned = true;
             for (sub, rel) in &subs {
                 if sub.is_dir {
                     let target = to.join(rel);
@@ -301,7 +309,7 @@ impl Archive {
                 }
             }
         })();
-        if result.is_err() && !existed {
+        if result.is_err() && owned {
             let _ = fs::remove_dir_all(to);
         }
         result
@@ -596,18 +604,65 @@ fn archive_path_unsafe(path: &str) -> bool {
 /// two members whose names only differ in case land on one file on a case-insensitive
 /// volume, and the second must not silently overwrite the first.
 fn write_extracted(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    if fs::lexists(target) {
+    let conflict = || {
         let name = target
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| target.display().to_string());
-        return Err(format!("An item named “{name}” already exists there."));
+        format!("An item named “{name}” already exists there.")
+    };
+    if fs::lexists(target) {
+        return Err(conflict());
     }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
     }
-    fs::write(target, bytes).map_err(|err| format!("Couldn’t write “{}”: {err}", target.display()))
+    // Claimed exclusively: a destination another process created after the check above
+    // is a collision to report, never a file to replace.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::Write as _;
+        match create_new_file(target) {
+            Ok(mut file) => match file.write_all(bytes) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    drop(file);
+                    let _ = fs::remove_file(target);
+                    Err(format!("Couldn’t write “{}”: {err}", target.display()))
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(conflict()),
+            Err(err) => Err(format!("Couldn’t write “{}”: {err}", target.display())),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        fs::write(target, bytes)
+            .map_err(|err| format!("Couldn’t write “{}”: {err}", target.display()))
+    }
+}
+
+/// Creates `target` exclusively (never truncating an existing file) at the umask's usual
+/// mode: extraction writes no member modes of its own today.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_new_file(target: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .open(target)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+    }
 }
 
 /// Streams a tar once, writing each member named in `targets` (by normalized name) as it
@@ -620,7 +675,7 @@ fn write_tar_matches(
     let reader = open_reader(file, gz)?;
     let mut archive = tar::Archive::new(reader);
     let entries = archive.entries().map_err(|err| err.to_string())?;
-    let mut done: Vec<String> = Vec::new();
+    let mut done: BTreeSet<String> = BTreeSet::new();
     for entry in entries {
         let Ok(mut entry) = entry else {
             continue;
@@ -640,9 +695,9 @@ fn write_tar_matches(
             .read_to_end(&mut bytes)
             .map_err(|err| err.to_string())?;
         write_extracted(target, &bytes)?;
-        done.push(name);
+        done.insert(name);
     }
-    if let Some(missing) = targets.keys().find(|name| !done.contains(name)) {
+    if let Some(missing) = targets.keys().find(|name| !done.contains(*name)) {
         return Err(format!("“{missing}” is no longer in the archive."));
     }
     Ok(())
