@@ -444,6 +444,242 @@ fn pasting_a_folder_into_itself_is_refused() {
 }
 
 #[test]
+fn a_cut_paste_whose_batch_collides_moves_nothing_and_keeps_the_cut() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::write(dir.path().join("free.txt"), "free").unwrap();
+    fs::write(dir.path().join("clash.txt"), "the source").unwrap();
+    fs::write(dir.path().join("alpha").join("clash.txt"), "already here").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![dir.path().join("free.txt"), dir.path().join("clash.txt")],
+        cut: true,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state.error.as_deref().is_some_and(|error| {
+            error.contains("clash.txt") && error.contains("already exists")
+        }),
+        "the collision is named: {:?}",
+        rt.state.error
+    );
+    assert!(
+        !dir.path().join("alpha").join("free.txt").exists(),
+        "the item ahead of the collision did not move either"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("free.txt")).unwrap(),
+        "free"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("clash.txt")).unwrap(),
+        "the source"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("clash.txt")).unwrap(),
+        "already here",
+        "the file holding the name is left alone"
+    );
+    assert!(
+        rt.state.clipboard.as_ref().is_some_and(|held| held.cut),
+        "a refused cut paste keeps its hold"
+    );
+}
+
+#[test]
+fn a_cut_paste_of_two_sources_with_one_name_moves_nothing() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    fs::write(dir.path().join("dup.txt"), "the root one").unwrap();
+    fs::write(dir.path().join("alpha").join("dup.txt"), "alpha's").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![
+            dir.path().join("dup.txt"),
+            dir.path().join("alpha").join("dup.txt"),
+        ],
+        cut: true,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("beta"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("dup.txt") && error.contains("both land")),
+        "the doubled name is named: {:?}",
+        rt.state.error
+    );
+    assert!(!dir.path().join("beta").join("dup.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("dup.txt")).unwrap(),
+        "the root one"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("dup.txt")).unwrap(),
+        "alpha's"
+    );
+    assert!(
+        rt.state.clipboard.as_ref().is_some_and(|held| held.cut),
+        "a refused cut paste keeps its hold"
+    );
+}
+
+#[test]
+fn a_copy_batch_numbers_a_name_claimed_earlier_in_the_batch() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    fs::write(dir.path().join("shared.txt"), "from the root").unwrap();
+    fs::write(dir.path().join("alpha").join("shared.txt"), "from alpha").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![
+            dir.path().join("shared.txt"),
+            dir.path().join("alpha").join("shared.txt"),
+        ],
+        cut: false,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("beta"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state.error.is_none(),
+        "numbering a batch collision is no error: {:?}",
+        rt.state.error
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("shared.txt")).unwrap(),
+        "from the root",
+        "the first source keeps the name"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("shared copy.txt")).unwrap(),
+        "from alpha",
+        "the second is numbered against the first's claim, not left to clash on disk"
+    );
+    assert!(dir.path().join("shared.txt").exists());
+    assert!(dir.path().join("alpha").join("shared.txt").exists());
+}
+
+#[test]
+fn a_copy_batch_with_a_folder_for_its_own_destination_copies_nothing() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::write(dir.path().join("free.txt"), "free").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![dir.path().join("free.txt"), dir.path().join("alpha")],
+        cut: false,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("into itself")),
+        "the refusal is reported: {:?}",
+        rt.state.error
+    );
+    assert!(
+        !dir.path().join("alpha").join("free.txt").exists(),
+        "the item ahead of the folder was not copied either"
+    );
+    assert!(dir.path().join("free.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_duplicate_preserves_mode_and_modified_time() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let dir = fixture();
+    let mut app = app(&dir);
+    let file_time = UNIX_EPOCH + Duration::from_secs(1_234_567);
+    let dir_time = UNIX_EPOCH + Duration::from_secs(2_345_678);
+    let stamp = |path: &Path, time: SystemTime, mode: u32| {
+        fs::File::open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(time))
+            .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    let source_file = dir.path().join("old.txt");
+    fs::write(&source_file, "old").unwrap();
+    stamp(&source_file, file_time, 0o640);
+    let source_dir = dir.path().join("olddir");
+    fs::create_dir(&source_dir).unwrap();
+    let child = source_dir.join("child.txt");
+    fs::write(&child, "child").unwrap();
+    stamp(&child, file_time, 0o600);
+    // Stamped after the child lands in it: filling a folder resets its time, so this is the
+    // time a copy that stamps late must keep.
+    stamp(&source_dir, dir_time, 0o751);
+
+    app.reload();
+    app.settle_scan();
+    app.select_id("f:old.txt");
+    app.listing.toggle("f:olddir");
+    app.sync_focus();
+    app.run_action(Action::Duplicate, &mut Tx::default());
+    app.settle_scan();
+
+    let copied_file = fs::metadata(dir.path().join("old copy.txt")).unwrap();
+    assert_eq!(
+        copied_file.mode() & 0o777,
+        0o640,
+        "the file copy keeps the source mode"
+    );
+    assert_eq!(
+        copied_file.modified().unwrap(),
+        file_time,
+        "the file copy keeps the source modified time"
+    );
+
+    let copied_dir = dir.path().join("olddir copy");
+    let dir_meta = fs::metadata(&copied_dir).unwrap();
+    assert_eq!(
+        dir_meta.mode() & 0o777,
+        0o751,
+        "the folder copy keeps the source mode"
+    );
+    assert_eq!(
+        dir_meta.modified().unwrap(),
+        dir_time,
+        "the folder copy keeps the source modified time, stamped after its children landed"
+    );
+    assert_eq!(
+        fs::read_to_string(copied_dir.join("child.txt")).unwrap(),
+        "child"
+    );
+    assert_eq!(
+        fs::metadata(copied_dir.join("child.txt"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        file_time,
+        "a child keeps its source modified time too"
+    );
+}
+
+#[test]
 fn duplicating_a_search_hit_copies_it_beside_the_hit_not_in_the_search_root() {
     let dir = fixture();
     fs::write(dir.path().join("alpha").join("dup.txt"), "deep").unwrap();

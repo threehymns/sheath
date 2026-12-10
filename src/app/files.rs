@@ -1,8 +1,10 @@
 use crate::app::App;
 use crate::vfs as fs;
 use rune::{ClipboardOffer, Tx};
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Clone, Debug)]
 pub struct Clipboard {
@@ -11,6 +13,19 @@ pub struct Clipboard {
 }
 
 fn free_name_with(dir: &Path, name: &str, suffix: &str, is_dir: bool) -> String {
+    free_name_claimed_with(dir, name, suffix, is_dir, &HashSet::new())
+}
+
+/// As `free_name_with`, with the names a batch has already claimed in `dir` counted as taken
+/// alongside what is on disk, so a planned batch numbers against its own earlier arrivals —
+/// which are not on disk yet while the batch is only being planned.
+fn free_name_claimed_with(
+    dir: &Path,
+    name: &str,
+    suffix: &str,
+    is_dir: bool,
+    claimed: &HashSet<String>,
+) -> String {
     // A folder's dots are part of its name, not an extension: `photos.2024` duplicates to
     // `photos.2024 copy`, where a file splits at its last dot and keeps the extension last.
     let (stem, extension) = if is_dir {
@@ -23,7 +38,7 @@ fn free_name_with(dir: &Path, name: &str, suffix: &str, is_dir: bool) -> String 
     };
     let mut candidate = format!("{stem} {suffix}{extension}");
     let mut n = 2;
-    while fs::lexists(&dir.join(&candidate)) {
+    while fs::lexists(&dir.join(&candidate)) || claimed.contains(&candidate) {
         candidate = format!("{stem} {suffix} {n}{extension}");
         n += 1;
     }
@@ -72,8 +87,15 @@ pub(super) fn folded_name(name: &str) -> String {
 /// copy only when something already holds it. Pasting into the folder the item came from holds
 /// its own name, so it numbers like a duplicate; pasting anywhere else keeps the name.
 pub(super) fn paste_name(dir: &Path, name: &str, is_dir: bool) -> String {
-    if fs::lexists(&dir.join(name)) {
-        free_name(dir, name, is_dir)
+    paste_name_claimed(dir, name, is_dir, &HashSet::new())
+}
+
+/// As `paste_name`, with the names an in-flight batch has already claimed in `dir` counted as
+/// taken, so two sources arriving under one name number apart while the batch is still only
+/// being planned and neither arrival is on disk to be found.
+fn paste_name_claimed(dir: &Path, name: &str, is_dir: bool, claimed: &HashSet<String>) -> String {
+    if fs::lexists(&dir.join(name)) || claimed.contains(name) {
+        free_name_claimed_with(dir, name, "copy", is_dir, claimed)
     } else {
         name.to_owned()
     }
@@ -270,10 +292,17 @@ pub(super) fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub(super) fn remove_entry(path: &Path) {
+    let _ = remove_entry_checked(path);
+}
+
+/// Removes `path` and reports a failure instead of swallowing it, for the callers that must
+/// know the removal landed — a cross-volume move whose copy succeeded is only a move once
+/// the original is actually gone.
+pub(super) fn remove_entry_checked(path: &Path) -> io::Result<()> {
     if fs::is_symlink(path) || !fs::is_dir(path) {
-        let _ = fs::remove_file(path);
+        fs::remove_file(path)
     } else {
-        let _ = fs::remove_dir_all(path);
+        fs::remove_dir_all(path)
     }
 }
 
@@ -297,8 +326,16 @@ pub(super) fn rename_or_copy(from: &Path, to: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(err) if cross_device(&err) => {
             copy_entry(from, to)?;
-            remove_entry(from);
-            Ok(())
+            remove_entry_checked(from).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "copied to “{}” but couldn’t remove the original “{}”: {err}",
+                        to.display(),
+                        from.display()
+                    ),
+                )
+            })
         }
         Err(err) => Err(err),
     }
@@ -319,19 +356,75 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
         return make_link_at(&target, to, target_is_dir);
     }
     if fs::is_dir(from) {
+        let meta = fs::metadata(from)?;
         // The entries are listed before the destination is made, so a destination that somehow
         // sits inside the source is never its own listing.
         let entries: Vec<PathBuf> = fs::read_dir(from)?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<io::Result<Vec<_>>>()?;
-        fs::create_dir(to)?;
+        create_copy_dir(to, &meta)?;
         for entry in &entries {
             let name = entry.file_name().expect("a listed entry has a name");
             copy_entry(entry, &to.join(name))?;
         }
-        Ok(())
+        // The source's mode and time land last: filling the folder stamps its time anew, and
+        // a source mode without owner write must not keep its own children out.
+        preserve_entry_metadata(to, &meta)
     } else {
-        fs::copy(from, to).map(|_| ())
+        let meta = fs::metadata(from)?;
+        fs::copy(from, to)?;
+        preserve_entry_metadata(to, &meta)
+    }
+}
+
+/// Makes the folder a copy lands in at the source folder's mode, so the copy wears the
+/// source's permissions from the start.
+#[cfg(unix)]
+fn create_copy_dir(to: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    // Owner write and search are added whatever the source allows, so its children can be
+    // copied in; `preserve_entry_metadata` restores the exact mode once they have landed.
+    let mode = (meta.mode() & 0o777) | 0o300;
+    std::fs::DirBuilder::new().mode(mode).create(to)
+}
+
+#[cfg(not(unix))]
+fn create_copy_dir(to: &Path, _meta: &fs::Metadata) -> io::Result<()> {
+    fs::create_dir(to)
+}
+
+/// Puts the source's modified time and (on unix) its mode onto the copy at `to`. The time is
+/// set before the mode, while a read-only source mode may still let the copy be opened.
+#[cfg(unix)]
+fn preserve_entry_metadata(to: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if let Ok(modified) = meta.modified() {
+        set_modified_time(to, modified)?;
+    }
+    fs::set_permissions(to, fs::Permissions::from_mode(meta.mode() & 0o777))
+}
+
+#[cfg(not(unix))]
+fn preserve_entry_metadata(to: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(modified) = meta.modified() {
+        set_modified_time(to, modified)?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (to, meta);
+    Ok(())
+}
+
+/// Stamps `modified` as a file's or folder's mtime. A write-open is asked for first and a
+/// read-open falls back to it — folders never open for writing, and a read-only copy (the
+/// mode `fs::copy` carries over) opens only for reading, which still stamps a time the
+/// owner sets.
+#[cfg(not(target_arch = "wasm32"))]
+fn set_modified_time(to: &Path, modified: SystemTime) -> io::Result<()> {
+    let times = fs::FileTimes::new().set_modified(modified);
+    match fs::OpenOptions::new().write(true).open(to) {
+        Ok(file) => file.set_times(times),
+        Err(_) => fs::File::open(to)?.set_times(times),
     }
 }
 
@@ -560,7 +653,15 @@ impl App {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        // The whole batch is planned before anything moves: every (source, target name) pair
+        // is settled — gone and already-here sources stepped over, a folder headed into
+        // itself refused, a cut's collisions named — so a batch that cannot land whole
+        // lands nothing, rather than stopping halfway with the earlier items already moved.
+        let mut plan: Vec<(PathBuf, String)> = Vec::new();
         if clipboard.cut {
+            let mut claimed: HashSet<String> = HashSet::new();
+            let mut existing: Vec<String> = Vec::new();
+            let mut duplicates: Vec<String> = Vec::new();
             for path in &clipboard.paths {
                 if !fs::lexists(path) {
                     missing.push(label(path));
@@ -580,36 +681,50 @@ impl App {
                 if into_itself(path, &destination) {
                     error =
                         Some("A folder can’t move into itself or one of its folders.".to_owned());
-                    break;
+                    continue;
                 }
-                let target = destination.join(&name);
-                if fs::lexists(&target) {
-                    error = Some(format!(
-                        "An item named “{name}” already exists in “{}”.",
+                if fs::lexists(&destination.join(&name)) {
+                    if !existing.contains(&name) {
+                        existing.push(name.clone());
+                    }
+                } else if claimed.contains(&folded_name(&name)) && !duplicates.contains(&name) {
+                    duplicates.push(name.clone());
+                }
+                claimed.insert(folded_name(&name));
+                plan.push((path.clone(), name));
+            }
+            if error.is_none() && (!existing.is_empty() || !duplicates.is_empty()) {
+                let mut parts = Vec::new();
+                if existing.len() == 1 {
+                    parts.push(format!(
+                        "An item named {} already exists in “{}”.",
+                        quoted(&existing),
                         destination.display()
                     ));
-                    break;
+                } else if !existing.is_empty() {
+                    parts.push(format!(
+                        "Items named {} already exist in “{}”.",
+                        quoted(&existing),
+                        destination.display()
+                    ));
                 }
-                if let Err(err) = rename_or_copy(path, &target) {
-                    error = Some(format!("Couldn’t move “{name}”: {err}"));
-                    break;
+                if duplicates.len() == 1 {
+                    parts.push(format!(
+                        "Two items named {} can’t both land in “{}”.",
+                        quoted(&duplicates),
+                        destination.display()
+                    ));
+                } else if !duplicates.is_empty() {
+                    parts.push(format!(
+                        "Items named {} can’t all land in “{}”.",
+                        quoted(&duplicates),
+                        destination.display()
+                    ));
                 }
-                made.push((destination.clone(), name));
-            }
-            if error.is_none() && !made.is_empty() {
-                // A cut is pasted once: the app's own hold of it, when this paste was its,
-                // and the system offer with it — rewritten as a copy of the same paths, so
-                // a second paste reads a copy, never the spent cut again.
-                if self
-                    .clipboard
-                    .as_ref()
-                    .is_some_and(|held| held.cut && held.paths == clipboard.paths)
-                {
-                    self.clipboard = None;
-                }
-                tx.copy_formats(clipboard_offer(&clipboard.paths, false));
+                error = Some(parts.join(" "));
             }
         } else {
+            let mut claimed: HashSet<String> = HashSet::new();
             for path in &clipboard.paths {
                 if !fs::lexists(path) {
                     missing.push(label(path));
@@ -624,15 +739,46 @@ impl App {
                         Some("A folder can’t copy into itself or one of its folders.".to_owned());
                     break;
                 }
-                let new_name = paste_name(&destination, &name, fs::is_dir(path));
-                match copy_entry(path, &destination.join(&new_name)) {
-                    Ok(()) => made.push((destination.clone(), new_name)),
+                // Numbered against the names this batch has already claimed, not only the
+                // disk: planned arrivals are not there yet to be found.
+                let new_name = paste_name_claimed(&destination, &name, fs::is_dir(path), &claimed);
+                claimed.insert(new_name.clone());
+                plan.push((path.clone(), new_name));
+            }
+        }
+        if error.is_none() {
+            for (path, name) in &plan {
+                let target = destination.join(name);
+                let moved = if clipboard.cut {
+                    rename_or_copy(path, &target)
+                } else {
+                    copy_entry(path, &target)
+                };
+                match moved {
+                    Ok(()) => made.push((destination.clone(), name.clone())),
                     Err(err) => {
-                        error = Some(format!("Couldn’t copy “{name}”: {err}"));
+                        error = Some(format!(
+                            "Couldn’t {} “{}”: {err}",
+                            if clipboard.cut { "move" } else { "copy" },
+                            label(path)
+                        ));
                         break;
                     }
                 }
             }
+        }
+        if clipboard.cut && error.is_none() && !made.is_empty() {
+            // A cut is pasted once: the app's own hold of it, when this paste was its,
+            // and the system offer with it — rewritten as a copy of the same paths, so
+            // a second paste reads a copy, never the spent cut again.
+            if self
+                .clipboard
+                .as_ref()
+                .is_some_and(|held| held.cut && held.paths == clipboard.paths)
+            {
+                self.clipboard = None;
+            }
+            tx.copy_formats(clipboard_offer(&clipboard.paths, false));
         }
         if error.is_none() && made.is_empty() && (!missing.is_empty() || !already_here.is_empty()) {
             let mut parts = Vec::new();
