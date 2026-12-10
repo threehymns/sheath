@@ -110,10 +110,19 @@ pub fn is_home_path(path: &Path) -> bool {
     if path == home.as_path() {
         return true;
     }
-    match (resolved_leaf(path), vfs::canonicalize(&home)) {
-        (Some(candidate), Ok(home)) => candidate == home,
-        _ => false,
+    let (Some(candidate), Ok(home)) = (resolved_leaf(path), vfs::canonicalize(&home)) else {
+        return false;
+    };
+    if candidate == home {
+        return true;
     }
+    // A differently cased spelling of the same folder (a place stored as `/Users/alice`
+    // for `/Users/Alice`) is home on a case-insensitive volume, whose lookup resolves the
+    // leaf's real casing — but only when the leaf itself is no link: an alias keeps its
+    // own name and stays renameable, case differences in the parent already resolved by
+    // `resolved_leaf`, and on a case-sensitive volume the lookup simply fails.
+    !vfs::is_symlink(&candidate)
+        && matches!(vfs::canonicalize(&candidate), Ok(resolved) if resolved == home)
 }
 
 /// A browser tab's tree hangs from `/`.
