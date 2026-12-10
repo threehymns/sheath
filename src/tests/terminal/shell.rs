@@ -142,6 +142,18 @@ fn the_shell_is_told_it_is_on_ghostty_s_terminfo() {
 #[test]
 fn opening_the_pane_for_another_folder_takes_the_shell_there() {
     use crate::tests::helpers::*;
+    // The follow only happens at a marked prompt, so this needs a shell the pane can
+    // integrate (which sets the prompt marks); without one there is nothing to check.
+    // The user's own SHELL decides, read-only: tests run in parallel, so no env is set.
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let name = std::path::Path::new(&shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !matches!(name, "bash" | "zsh" | "fish" | "elvish") {
+        eprintln!("skipping: SHELL={shell:?} has no prompt integration");
+        return;
+    }
     let dir = fixture();
     let here = dir.path().join("alpha");
     let mut app = app(&dir);

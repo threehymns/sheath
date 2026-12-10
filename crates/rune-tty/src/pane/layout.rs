@@ -147,8 +147,8 @@ impl Terminal {
         if pwd == dir {
             return;
         }
-        let command = navigation_command(engine.shell_kind(), &dir.display().to_string());
-        engine.write(command.as_bytes());
+        let command = navigation_bytes(engine.shell_kind(), dir);
+        engine.write(&command);
         self.scroll_to_bottom();
     }
 
@@ -211,8 +211,85 @@ fn navigation_command(kind: ShellKind, path: &str) -> String {
             format!("Set-Location -LiteralPath {}\n", shell_quote_windows(path))
         }
         ShellKind::Cmd => format!("cd /d {}\n", shell_quote_cmd(path)),
+        ShellKind::Elvish => format!("cd {}\n", shell_quote_elvish(path)),
         ShellKind::Posix => format!("cd -- {}\n", shell_quote(path)),
     }
+}
+
+/// The navigation command as bytes: on Unix a POSIX or Elvish shell keeps the directory's
+/// raw path bytes (a non-UTF-8 name must not be mangled by a lossy display conversion),
+/// while other shells take the string form above, as Windows paths always could.
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_bytes(kind: ShellKind, dir: &std::path::Path) -> Vec<u8> {
+    #[cfg(unix)]
+    if matches!(kind, ShellKind::Posix | ShellKind::Elvish) {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out: Vec<u8> = if kind == ShellKind::Elvish {
+            b"cd ".to_vec()
+        } else {
+            b"cd -- ".to_vec()
+        };
+        out.extend(shell_quote_bytes(
+            dir.as_os_str().as_bytes(),
+            kind == ShellKind::Elvish,
+        ));
+        out.push(b'\n');
+        return out;
+    }
+    navigation_command(kind, &dir.display().to_string()).into_bytes()
+}
+
+/// A path quoted at the byte level for a POSIX shell, or for Elvish when `elvish`: plain
+/// bytes stay plain, anything else is single-quoted — POSIX-escaped (`'\''`) or
+/// backslash-escaped, which is Elvish's single-quote escape.
+#[cfg(not(target_arch = "wasm32"))]
+fn shell_quote_bytes(path: &[u8], elvish: bool) -> Vec<u8> {
+    let plain = !path.is_empty()
+        && path.iter().all(|&b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-' | b'~'
+                )
+        });
+    if plain {
+        return path.to_vec();
+    }
+    let mut out = vec![b'\''];
+    for &b in path {
+        if elvish && b == b'\\' {
+            out.push(b'\\');
+        }
+        if b == b'\'' {
+            if elvish {
+                out.extend(b"\\'");
+            } else {
+                out.extend(b"'\\''");
+            }
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+/// A path quoted for Elvish: plain paths stay plain, anything else is single-quoted with
+/// backslash and quote escaped, Elvish's single-quote escapes.
+#[cfg(not(target_arch = "wasm32"))]
+fn shell_quote_elvish(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-' | b'~'
+                )
+        });
+    if plain {
+        return path.to_owned();
+    }
+    format!("'{}'", path.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 /// A path quoted for PowerShell (a pane's Windows shell, and PowerShell wherever it runs):
@@ -304,6 +381,33 @@ mod tests {
         assert_eq!(
             navigation_command(ShellKind::Cmd, r"D:\plain"),
             "cd /d D:\\plain\n"
+        );
+        // Elvish takes no `--`, and quotes with backslash escapes.
+        assert_eq!(
+            navigation_command(ShellKind::Elvish, "/home/me/my folder"),
+            "cd '/home/me/my folder'\n"
+        );
+        assert_eq!(
+            navigation_command(ShellKind::Elvish, "it's"),
+            "cd 'it\\'s'\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn navigation_bytes_keep_non_utf8_unix_names() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::PathBuf;
+        let dir = PathBuf::from(OsString::from_vec(b"/tmp/a\xffb".to_vec()));
+        assert_eq!(
+            navigation_bytes(ShellKind::Posix, &dir),
+            b"cd -- '/tmp/a\xffb'\n".to_vec()
+        );
+        let dir = PathBuf::from(OsString::from_vec(b"/tmp/a\xff b".to_vec()));
+        assert_eq!(
+            navigation_bytes(ShellKind::Elvish, &dir),
+            b"cd '/tmp/a\xff b'\n".to_vec()
         );
     }
 

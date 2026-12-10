@@ -32,6 +32,8 @@ pub enum ShellKind {
     PowerShell,
     /// The Windows command processor: `cd /d <path>`, which also switches drives.
     Cmd,
+    /// Elvish: `cd <path>` — its `cd` takes no `--`, and its quoting is its own.
+    Elvish,
 }
 
 /// The kind of the shell a program path names, by its file stem.
@@ -43,6 +45,7 @@ fn shell_kind(shell: &OsStr) -> ShellKind {
     match stem.as_str() {
         "cmd" => ShellKind::Cmd,
         "pwsh" | "powershell" => ShellKind::PowerShell,
+        "elvish" => ShellKind::Elvish,
         _ => ShellKind::Posix,
     }
 }
