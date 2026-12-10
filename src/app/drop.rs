@@ -1,12 +1,10 @@
-use super::{App, FILES, FileDrag, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer};
+use super::{App, FILES, FileDrag, PLACE_EDGE_BAND, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer};
 use crate::places::Section;
 use rune::{
     DragItem, DragOperation, DragOutcome, DropDescription, DropFeedback, DropInfo, Icon, Tx,
 };
 use rune_kit::glyphs;
 use std::path::{Path, PathBuf};
-
-const PLACE_INSIDE_BAND: f32 = 6.0;
 
 #[derive(Clone)]
 pub struct PlaceAt {
@@ -56,6 +54,63 @@ fn crumb_name(path: &Path) -> String {
 
 fn inside(rect: [f32; 4], x: f32, y: f32) -> bool {
     x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
+}
+
+/// Whether every carried item can land in `destination`, checked before a Move is offered
+/// for it: the folder stands and is writable, every source is there, readable, and not
+/// headed into itself or already home. Deep folder contents are the transfer's to meet.
+fn move_preflight(sources: &[PathBuf], destination: &Path) -> bool {
+    if !crate::vfs::is_dir(destination)
+        || crate::vfs::metadata(destination).is_ok_and(|meta| meta.permissions().readonly())
+    {
+        return false;
+    }
+    sources.iter().all(|source| {
+        crate::vfs::lexists(source)
+            && !source
+                .parent()
+                .is_some_and(|dir| super::files::same_folder(dir, destination))
+            && !super::files::into_itself(source, destination)
+            && source_readable(source)
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn source_readable(source: &Path) -> bool {
+    match crate::vfs::symlink_metadata(source) {
+        // Only a regular file is opened: a folder, link, or anything else must not block
+        // (a fifo) or fail the check for the transfer's own sake.
+        Ok(meta) if meta.file_type().is_file() => std::fs::File::open(source).is_ok(),
+        _ => true,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn source_readable(_source: &Path) -> bool {
+    true
+}
+
+/// The identity of the entry at `path` itself (a link's own, not its target's), for
+/// telling a moved original from a replacement that took its path afterwards.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    crate::vfs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    crate::vfs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.volume_serial_number(), meta.file_index()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 impl App {
@@ -117,7 +172,7 @@ impl App {
             return;
         }
         if let Some((id, at)) = self.place_at(x, y) {
-            let edge = PLACE_INSIDE_BAND;
+            let edge = PLACE_EDGE_BAND;
             if (edge..=at.rect[3] - edge).contains(&(y - at.rect[1])) {
                 if at.path != self.cwd {
                     drag.place = Some(at.path.clone());
@@ -159,8 +214,10 @@ impl App {
             return;
         }
         // The terminal pane takes no files: a drop there types their paths at the prompt.
+        // An open pane with no shell behind it yet refuses the drop outright — it must
+        // not fall through to the folder rows laid out behind the pane.
         if self.term.is_open() && self.terminal_at.is_some_and(|rect| inside(rect, x, y)) {
-            drag.terminal = true;
+            drag.terminal = self.term.accepts_input();
             return;
         }
         if !inside(self.rows_view, x, y) {
@@ -216,7 +273,9 @@ impl App {
             .and_then(|id| self.entry_snapshot(&id))
             .map(|(path, _, _)| path);
         match source {
-            Some(source) if !crate::vfs::same_volume(&source, destination) => Transfer::Copy,
+            Some(source) if !crate::vfs::same_volume_from_link(&source, destination) => {
+                Transfer::Copy
+            }
             _ => Transfer::Move,
         }
     }
@@ -318,7 +377,13 @@ impl App {
     }
 
     fn drive_at(&self, x: f32, y: f32) -> Option<(&String, &DriveAt)> {
-        self.drives_at.iter().find(|(_, at)| inside(at.rect, x, y))
+        // A rect recorded for a drive since removed must not mask the live row sharing
+        // it: only an entry the drives still report at that mountpoint is a target.
+        self.drives_at.iter().find(|(id, at)| {
+            inside(at.rect, x, y)
+                && at.path.is_some()
+                && self.drives.find(id).and_then(|drive| drive.path()) == at.path.as_deref()
+        })
     }
 
     /// Records where a drive row was laid out, and says whether what the drop indicator reads
@@ -492,10 +557,40 @@ impl App {
             }
             planned.push(folded);
         }
+        let mut made: Vec<PathBuf> = Vec::new();
         for (path, name, _) in &items {
-            if let Err(err) = super::files::copy_entry(path, &destination.join(name)) {
-                self.error = Some(format!("Couldn’t copy “{name}”: {err}"));
-                return false;
+            let target = destination.join(name);
+            match super::files::copy_entry(path, &target) {
+                Ok(()) => made.push(target),
+                Err(err) => {
+                    // All-or-nothing: remove only the copies this batch made, and name
+                    // any that could not be removed instead of leaving the batch's
+                    // half-landing ambiguous.
+                    let stuck: Vec<String> = made
+                        .iter()
+                        .filter(|target| super::files::remove_entry(target).is_err())
+                        .map(|target| {
+                            target
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| target.display().to_string())
+                        })
+                        .collect();
+                    let message = if stuck.is_empty() {
+                        format!("Couldn’t copy “{name}”: {err}")
+                    } else {
+                        format!(
+                            "Couldn’t copy “{name}”: {err}. These copies could not be removed: {}.",
+                            stuck.join(", ")
+                        )
+                    };
+                    self.deferred_error = Some((self.cwd.clone(), message.clone()));
+                    self.error = Some(message);
+                    if !stuck.is_empty() {
+                        self.reload();
+                    }
+                    return false;
+                }
             }
         }
         self.error = None;
@@ -547,16 +642,6 @@ impl App {
         if !self.ext_drag_ok() {
             return DropFeedback::none();
         }
-        // Every carried item already sits in this folder: there is nothing to land, and
-        // offering a move would negotiate a transfer that then no-ops.
-        if !info.paths().is_empty()
-            && info.paths().iter().all(|p| {
-                p.parent()
-                    .is_some_and(|dir| super::files::same_folder(dir, destination))
-            })
-        {
-            return DropFeedback::none();
-        }
         let operation = if self.own_session() {
             #[cfg(target_os = "macos")]
             let (copy_key, move_key) = (info.mods().alt, info.mods().cmd);
@@ -571,7 +656,7 @@ impl App {
             } else if info
                 .paths()
                 .iter()
-                .any(|p| crate::vfs::same_volume(p, destination))
+                .any(|p| crate::vfs::same_volume_from_link(p, destination))
             {
                 Some(DragOperation::Move)
             } else {
@@ -580,6 +665,31 @@ impl App {
         } else {
             info.default_operation()
         };
+        // Every carried item already sits in this folder: a move there is a no-op, so it
+        // is refused — but a copy there still lands, as a numbered duplicate.
+        if operation == Some(DragOperation::Move)
+            && !info.paths().is_empty()
+            && info.paths().iter().all(|p| {
+                p.parent()
+                    .is_some_and(|dir| super::files::same_folder(dir, destination))
+            })
+        {
+            return DropFeedback::none();
+        }
+        // A move is only offered when every item can land: the operation is settled with
+        // the source before the drop runs, so a transfer that fails partway cannot take
+        // its Move acknowledgement back, and a source that deletes on that acknowledgement
+        // would take the unlanded originals with it. What cannot be promised as a move is
+        // offered as a copy instead, which keeps every source standing.
+        let operation = if operation == Some(DragOperation::Move)
+            && !move_preflight(info.paths(), destination)
+        {
+            info.allowed()
+                .contains(DragOperation::Copy)
+                .then_some(DragOperation::Copy)
+        } else {
+            operation
+        };
         match operation {
             Some(DragOperation::Move) => DropFeedback::from(DragOperation::Move)
                 .description(DropDescription::move_to(destination_name)),
@@ -587,6 +697,27 @@ impl App {
                 .description(DropDescription::copy_to(destination_name)),
             None => DropFeedback::none(),
         }
+    }
+
+    /// The feedback a sidebar place row offers: at its edge an own drag inserts a place
+    /// (the row's drop handler reads the same edge), so a non-moving operation stands
+    /// there and a file already in the place's folder can still be bookmarked. In the
+    /// row's center the ordinary rules hold, same-folder move no-op refusal included.
+    pub fn ext_place_feedback(
+        &self,
+        info: &DropInfo<'_>,
+        destination: &Path,
+        destination_name: &str,
+    ) -> DropFeedback {
+        let edge = self.own_session()
+            && info.point().is_some_and(|point| {
+                point.y < PLACE_EDGE_BAND || point.y > point.h - PLACE_EDGE_BAND
+            });
+        if edge && info.allowed().contains(DragOperation::Copy) {
+            return DropFeedback::from(DragOperation::Copy)
+                .description(DropDescription::copy_to(destination_name));
+        }
+        self.ext_drop_feedback(info, destination, destination_name, false)
     }
 
     pub fn ext_row_hover(&mut self, id: &str, over: bool) {
@@ -697,9 +828,28 @@ impl App {
         take_left_global();
     }
 
+    /// Starts an own drag-out: the exported set is fixed now, with each path's file
+    /// identity, so the moved cleanup at the end removes exactly what was handed out —
+    /// never a selection this window grows while the receiver still holds the drag.
+    pub fn begin_external_drag(&mut self, pressed: &str) {
+        self.own_drag_out = true;
+        self.own_drag_pressed = Some(pressed.to_owned());
+        self.clear_own_drop_left();
+        self.own_drag_exported = self.drag_out_paths(pressed).map(|paths| {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let identity = file_identity(&path);
+                    (path, identity)
+                })
+                .collect()
+        });
+    }
+
     pub fn finish_external_drag(&mut self, pressed: &str, outcome: DragOutcome) {
         self.own_drag_out = false;
         let expected = self.own_drag_pressed.take();
+        let exported = self.own_drag_exported.take();
         let mut left = std::mem::take(&mut self.own_drop_left);
         left.extend(take_left_global());
         // An end answering a drag this window no longer owns (navigated away, a newer press
@@ -710,12 +860,23 @@ impl App {
         if outcome != DragOutcome::Moved {
             return;
         }
-        let Some(paths) = self.drag_out_paths(pressed) else {
-            return;
+        // Only the recorded export is cleaned up. A session begun without recording (a
+        // test driving the fields directly) falls back to the pressed row's paths.
+        let items = match exported {
+            Some(items) => items,
+            None => match self.drag_out_paths(pressed) {
+                Some(paths) => paths.into_iter().map(|path| (path, None)).collect(),
+                None => return,
+            },
         };
         let mut removed = false;
-        for path in &paths {
+        for (path, identity) in &items {
             if left.contains(path) {
+                continue;
+            }
+            // A path that now names a different entry — a replacement created after the
+            // receiver moved (or read) the original — is not ours to remove.
+            if identity.is_some() && file_identity(path) != *identity {
                 continue;
             }
             if crate::vfs::lexists(path) {
@@ -790,12 +951,21 @@ impl App {
                 self.record_drop_left(std::slice::from_ref(source));
                 continue;
             }
-            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            // The basename stays an `OsStr` for the collision check and the landing, so a
+            // name that is not valid UTF-8 keeps its exact bytes when nothing collides;
+            // the lossy form is only for messages and the made row's id.
+            let Some(name_os) = source.file_name() else {
                 continue;
             };
-            let target_name =
-                super::files::paste_name(destination, &name, crate::vfs::is_dir(source));
-            let target = destination.join(&target_name);
+            let name = name_os.to_string_lossy().into_owned();
+            let (target_name, target) = if !crate::vfs::lexists(&destination.join(name_os)) {
+                (name.clone(), destination.join(name_os))
+            } else {
+                let numbered =
+                    super::files::paste_name(destination, &name, crate::vfs::is_dir(source));
+                let target = destination.join(&numbered);
+                (numbered, target)
+            };
             let result = match op {
                 Transfer::Move => super::files::rename_or_copy(source, &target),
                 Transfer::Copy => super::files::copy_entry(source, &target),

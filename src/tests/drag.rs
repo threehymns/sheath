@@ -659,6 +659,8 @@ fn dropping_a_row_on_an_ancestor_crumb_moves_it_up() {
 fn dropping_a_row_on_the_terminal_types_its_path_and_moves_nothing() {
     let dir = fixture();
     let mut app = app(&dir);
+    // A shell can only start behind the pane once the window's waker is armed.
+    crate::app::setup(&mut app, std::sync::Arc::new(|| {}) as rune::Waker);
     app.term.open(dir.path().to_path_buf());
     let mut rt = runtime(app);
     rt.frame(0.0);

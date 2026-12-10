@@ -131,6 +131,7 @@ impl App {
         // move semantics.
         self.own_drag_out = false;
         self.own_drag_pressed = None;
+        self.own_drag_exported = None;
         self.clear_own_drop_left();
         // Alt sweeps a box over a row; a scrolling list has no empty space to start one.
         if mods.alt && self.index_at_window(at).is_some() {

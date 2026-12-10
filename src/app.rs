@@ -81,8 +81,15 @@ use watch::Watch;
 pub const ROW_HEIGHT: f32 = 30.0;
 
 pub const PLACE_ROW_GAP: f32 = 2.0;
+/// Points inside a sidebar place row's top or bottom edge where a drag inserts a place
+/// instead of landing in the row's folder — the one band both the drop feedback and the
+/// drop itself read.
+pub const PLACE_EDGE_BAND: f32 = 6.0;
 
 pub const PLACE_ROW_HEIGHT: f32 = rune_kit::shell::ROW_HEIGHT;
+
+/// The paths one own drag-out exported, each with the file identity it had at the start.
+pub(super) type DragExport = Vec<(PathBuf, Option<(u64, u64)>)>;
 
 pub struct App {
     pub cwd: PathBuf,
@@ -210,6 +217,11 @@ pub struct App {
     // current own drag-out: the source-side Moved cleanup must leave these standing, or a
     // no-op drop onto their own folder would delete them after the fact.
     pub own_drop_left: Vec<PathBuf>,
+    // The paths an own drag-out actually exported when it started, each with the file
+    // identity it had then: the Moved cleanup removes only those, and only while they
+    // still name the same entry — never a selection the window grew afterwards, and
+    // never a replacement that took a moved path's place.
+    pub own_drag_exported: Option<DragExport>,
     pub sections_at: BTreeMap<Section, [f32; 4]>,
     pub name_at: BTreeMap<String, f32>,
     pub kind_width: f32,
@@ -409,6 +421,7 @@ impl App {
             own_drag_out: false,
             own_drag_pressed: None,
             own_drop_left: Vec::new(),
+            own_drag_exported: None,
             sections_at: BTreeMap::new(),
             name_at: BTreeMap::new(),
             kind_width: 150.0,
