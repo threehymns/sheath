@@ -35,6 +35,7 @@ mod rules_tab;
 mod scroll;
 mod selection;
 mod settings;
+mod settings_material;
 mod settings_search;
 mod settings_search_jumps;
 mod settings_search_ui;
