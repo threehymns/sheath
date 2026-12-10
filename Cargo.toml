@@ -24,7 +24,10 @@ resolver = "3"
 [workspace.dependencies]
 # The terminal, shared by the app's pane and the standalone `avar` window. `path` is what the
 # workspace builds; `version` is what a published crate needs, so the two are always in step.
-rune-tty = { path = "crates/rune-tty", version = "0.1.0" }
+# Defaults are off here, on the shared declaration, rather than on each member inheriting it:
+# a member only ever names features (`avar` names `ghostty`), never overrides an inherited
+# `default-features`, which older Cargo releases reject for edition-2024 workspaces.
+rune-tty = { path = "crates/rune-tty", version = "0.1.0", default-features = false }
 # The app's shared UI and keymap crates. Each one has a README stating its scope; `tests/scope.rs`
 # in each fails when it grows past that scope.
 actions = { path = "crates/actions", version = "0.1.0" }
@@ -90,10 +93,11 @@ terminal = ["rune-tty/ghostty", "dep:ghostty-vt"]
 text-renderer = ["rune-tty/text-renderer"]
 
 [dependencies]
-# The terminal pane, which is also the standalone `avar` window's only dependency. Sheath
-# takes it without its `ghostty` default (see `terminal` above); `avar` names the feature
-# itself, because a terminal window with no terminal would be a window showing a notice.
-rune-tty = { workspace = true, default-features = false }
+# The terminal pane, which is also the standalone `avar` window's only dependency. The
+# workspace declaration takes it without its `ghostty` default (see `terminal` above);
+# `avar` names the feature itself, because a terminal window with no terminal would be a
+# window showing a notice.
+rune-tty.workspace = true
 # The shared keymap, its KDL codec, the palette and keybind editor, and dialog chrome.
 actions.workspace = true
 actions-kdl.workspace = true
