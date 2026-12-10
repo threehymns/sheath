@@ -36,6 +36,75 @@ fn tar_gz_with(dir: &TempDir, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
 }
 
 #[test]
+fn extracting_a_file_and_a_folder_writes_them_beside_the_archive() {
+    let dir = fixture();
+    let archive = zip_with(
+        &dir,
+        "bundle.zip",
+        &[
+            ("readme.txt", b"hello\n"),
+            ("src/main.rs", b"fn main() {}\n"),
+            ("src/deep/notes.md", b"# deep\n"),
+        ],
+    );
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+
+    app.select_id("f:readme.txt");
+    app.listing.toggle("f:src");
+    app.sync_focus();
+    app.begin_extract();
+    app.sheet
+        .as_mut()
+        .unwrap()
+        .edit
+        .replace_text(out.display().to_string());
+    app.submit_sheet(&mut rune::Tx::default());
+
+    assert!(app.sheet.is_none(), "the sheet closes");
+    assert_eq!(
+        fs::read_to_string(out.join("readme.txt")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("src").join("main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("src").join("deep").join("notes.md")).unwrap(),
+        "# deep\n",
+        "a folder extracts with everything below it"
+    );
+    assert!(app.in_archive(), "the archive is untouched and still open");
+}
+
+#[test]
+fn extracting_onto_a_taken_name_numbers_the_arrival() {
+    let dir = fixture();
+    let archive = zip_with(&dir, "bundle.zip", &[("readme.txt", b"hello\n")]);
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    fs::write(dir.path().join("readme.txt"), "already here").unwrap();
+
+    app.select_id("f:readme.txt");
+    app.begin_extract();
+    // The sheet opens on the folder beside the archive, where the name is taken.
+    app.submit_sheet(&mut rune::Tx::default());
+
+    assert!(app.sheet.is_none(), "the sheet closes");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("readme.txt")).unwrap(),
+        "already here"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("readme copy.txt")).unwrap(),
+        "hello\n"
+    );
+}
+
+#[test]
 fn an_archives_row_menu_disables_what_would_change_it() {
     let dir = fixture();
     let archive = zip_with(&dir, "bundle.zip", &[("readme.txt", b"hello\n")]);

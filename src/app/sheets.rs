@@ -14,6 +14,7 @@ pub enum SheetKind {
     Trash,
     Delete,
     Navigate,
+    Extract,
 }
 
 pub struct Sheet {
@@ -109,6 +110,37 @@ impl App {
             edit,
             error: None,
         });
+    }
+
+    /// Opens the extract sheet for the chosen archive entries: where they land on disk is
+    /// the one question the read-only archive cannot answer itself. The folder beside the
+    /// archive is the offered start.
+    pub fn begin_extract(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.in_archive() {
+                return;
+            }
+            let targets = self.selected_ids();
+            let Some(name) = self.sheet_name(&targets) else {
+                return;
+            };
+            let start = self
+                .archive
+                .as_ref()
+                .and_then(|archive| archive.file.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| self.cwd.clone());
+            let mut edit = TextEdit::new(start.display().to_string());
+            edit.set_selection(0, edit.text.len());
+            edit.focused = true;
+            self.sheet = Some(Sheet {
+                kind: SheetKind::Extract,
+                targets,
+                name,
+                edit,
+                error: None,
+            });
+        }
     }
 
     pub fn begin_move(&mut self) {
@@ -222,6 +254,7 @@ impl App {
             SheetKind::Trash => self.trash_entries(&sheet),
             SheetKind::Delete => self.delete_entries(&sheet),
             SheetKind::Navigate => self.go_to(&sheet),
+            SheetKind::Extract => self.extract_entries(&sheet),
         };
         if let Err(message) = result {
             let refocus = sheet.kind != SheetKind::Trash;
@@ -470,6 +503,58 @@ impl App {
         self.reload();
         self.error = None;
         Ok(())
+    }
+
+    /// Writes the chosen archive entries out to the destination folder, keeping each entry's
+    /// name (numbered only where the name is taken, as a paste numbers). The archive itself
+    /// is untouched — extraction is the one write an archive allows, because it writes
+    /// beside it, not in it.
+    fn extract_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = sheet;
+            Err("Archives open only in the desktop build.".into())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.sheet_entries(sheet)?;
+            let destination = destination_path(&sheet.edit.text, &self.cwd)?;
+            if !fs::is_dir(&destination) {
+                return Err(format!("“{}” isn’t a folder.", destination.display()));
+            }
+            let mut plan: Vec<(String, String, bool)> = Vec::new();
+            for id in &sheet.targets {
+                let Some((path, name, is_dir)) = self.entry_snapshot(id) else {
+                    continue;
+                };
+                let Some(inner) = self.archive_inner(&path) else {
+                    continue;
+                };
+                plan.push((inner, name, is_dir));
+            }
+            if plan.is_empty() {
+                return Err("Those items are no longer in this archive.".into());
+            }
+            let archive = self
+                .archive
+                .as_ref()
+                .ok_or_else(|| "That archive is no longer open.".to_owned())?;
+            let mut made: Vec<String> = Vec::new();
+            for (inner, name, is_dir) in &plan {
+                let new_name = super::files::paste_name(&destination, name, *is_dir);
+                archive.write_entry(inner, &destination.join(&new_name))?;
+                made.push(new_name);
+            }
+            self.pending_select = Some((
+                made.iter()
+                    .map(|name| self.id_for_made(&destination, name))
+                    .collect(),
+                false,
+            ));
+            self.reload();
+            self.error = None;
+            Ok(())
+        }
     }
 
     fn go_to(&mut self, sheet: &Sheet) -> Result<(), String> {

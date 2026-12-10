@@ -187,6 +187,7 @@ impl App {
             // without asking it, and asking is the paste's own first step. With neither
             // clipboard holding files it simply does nothing.
             Action::Paste => true,
+            Action::Extract => self.in_archive() && self.selection_len() > 0,
             Action::SelectAll => !self.listing.is_empty(),
             Action::OpenTerminal => crate::vfs::is_dir(&self.cwd),
             Action::Reveal => self.listing.focused().is_some(),
@@ -227,6 +228,7 @@ impl App {
             Action::CopyName => self.copy_names(tx),
             Action::AddPlace => self.add_current_place(),
             Action::MakeAlias => self.make_aliases(),
+            Action::Extract => self.begin_extract(),
             Action::ToggleLayout => self.toggle_layout(),
             Action::ToggleInspector => self.toggle_setting(Setting::Inspector),
             Action::ToggleFoldersFirst => self.toggle_setting(Setting::FoldersFirst),

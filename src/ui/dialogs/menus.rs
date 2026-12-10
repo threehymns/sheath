@@ -400,6 +400,20 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                         s.make_aliases();
                     }),
             );
+        // Inside an archive the one write on offer is out of it: Extract stands where the
+        // disabled mutations are, so the menu still answers "how do I change this?" — by
+        // taking a copy out.
+        if archived && count > 0 {
+            menu = menu.item(
+                MenuItem::new("Extract…")
+                    .icon(&glyphs::FOLDER_OPEN)
+                    .shortcut(s.keybinds.menu_label(Action::Extract))
+                    .on_select(|s: &mut App| {
+                        s.close_menu();
+                        s.begin_extract();
+                    }),
+            );
+        }
     }
     menu = menu
         .item(

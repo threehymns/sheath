@@ -11,7 +11,8 @@
 //!
 //! An archive is read-only. Its rows carry a path that runs through the archive file, which no
 //! write follows, so the commands that would change something stop with a sentence instead, and
-//! the archive's folders are never drop targets.
+//! the archive's folders are never drop targets. Extracting an entry writes beside the archive,
+//! never in it, and is the one write the read-only rule allows.
 
 use super::entry::{is_image, preview_bytes};
 use super::{App, Entry, Location, PREVIEW_LIMIT, Preview};
@@ -172,6 +173,47 @@ impl Archive {
             }
         }
         (bytes, items)
+    }
+
+    /// Writes the entry at `inner` out to `to`: the file itself, or for a folder the folder
+    /// and everything below it, relative paths kept. Entry names were normalized when the
+    /// archive was read (no `..` parts), so nothing written escapes `to`.
+    pub(super) fn write_entry(&self, inner: &str, to: &Path) -> Result<(), String> {
+        let item = self
+            .items
+            .iter()
+            .find(|item| item.inner == inner)
+            .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
+        if !item.is_dir {
+            let bytes = self.read(inner)?;
+            return fs::write(to, bytes)
+                .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()));
+        }
+        fs::create_dir_all(to)
+            .map_err(|err| format!("Couldn’t create “{}”: {err}", to.display()))?;
+        let prefix = format!("{inner}/");
+        for sub in &self.items {
+            let Some(rel) = sub.inner.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rel.is_empty() {
+                continue;
+            }
+            let target = to.join(rel);
+            if sub.is_dir {
+                fs::create_dir_all(&target)
+                    .map_err(|err| format!("Couldn’t create “{}”: {err}", target.display()))?;
+            } else {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
+                }
+                let bytes = self.read(&sub.inner)?;
+                fs::write(&target, bytes)
+                    .map_err(|err| format!("Couldn’t write “{}”: {err}", target.display()))?;
+            }
+        }
+        Ok(())
     }
 
     /// One entry's bytes, decompressing just that entry.
