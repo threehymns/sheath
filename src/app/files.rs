@@ -10,22 +10,61 @@ pub struct Clipboard {
     pub cut: bool,
 }
 
-fn free_name_with(dir: &Path, name: &str, suffix: &str) -> String {
-    let (stem, extension) = match name.rfind('.') {
-        Some(0) | None => (name, ""),
-        Some(at) => name.split_at(at),
+fn free_name_with(dir: &Path, name: &str, suffix: &str, is_dir: bool) -> String {
+    // A folder's dots are part of its name, not an extension: `photos.2024` duplicates to
+    // `photos.2024 copy`, where a file splits at its last dot and keeps the extension last.
+    let (stem, extension) = if is_dir {
+        (name, "")
+    } else {
+        match name.rfind('.') {
+            Some(0) | None => (name, ""),
+            Some(at) => name.split_at(at),
+        }
     };
     let mut candidate = format!("{stem} {suffix}{extension}");
     let mut n = 2;
-    while fs::exists(&dir.join(&candidate)) {
+    while fs::lexists(&dir.join(&candidate)) {
         candidate = format!("{stem} {suffix} {n}{extension}");
         n += 1;
     }
     candidate
 }
 
-fn free_name(dir: &Path, name: &str) -> String {
-    free_name_with(dir, name, "copy")
+fn free_name(dir: &Path, name: &str, is_dir: bool) -> String {
+    free_name_with(dir, name, "copy", is_dir)
+}
+
+/// The name a paste takes in `dir`: the source's own when that name is free there, a numbered
+/// copy only when something already holds it. Pasting into the folder the item came from holds
+/// its own name, so it numbers like a duplicate; pasting anywhere else keeps the name.
+fn paste_name(dir: &Path, name: &str, is_dir: bool) -> String {
+    if fs::lexists(&dir.join(name)) {
+        free_name(dir, name, is_dir)
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Whether two paths name the same folder, spelled however they came: canonical when the disk
+/// answers, lexical otherwise.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Whether copying or moving the real folder at `source` into `destination` would put it inside
+/// itself. A link is a leaf whoever copies it, so only a folder that is not a link can swallow
+/// its own destination.
+fn into_itself(source: &Path, destination: &Path) -> bool {
+    if fs::is_symlink(source) || !fs::is_dir(source) {
+        return false;
+    }
+    match (fs::canonicalize(source), fs::canonicalize(destination)) {
+        (Ok(source), Ok(destination)) => destination.starts_with(&source),
+        _ => destination.starts_with(source),
+    }
 }
 
 /// A path as it would be typed in a shell: under the home folder it starts at `~`.
@@ -41,34 +80,76 @@ fn copy_path(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// A link at `to` storing `target` exactly as given. `target_is_dir` is the one thing a
+/// Windows link needs that the stored target may not say (a relative target reads against the
+/// folder the link sits in, which the caller resolves).
 #[cfg(unix)]
-fn make_link(from: &Path, to: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(from, to)
+fn make_link_at(target: &Path, to: &Path, _target_is_dir: bool) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, to)
 }
 
 #[cfg(windows)]
-fn make_link(from: &Path, to: &Path) -> io::Result<()> {
-    if fs::is_dir(from) {
-        std::os::windows::fs::symlink_dir(from, to)
+fn make_link_at(target: &Path, to: &Path, target_is_dir: bool) -> io::Result<()> {
+    if target_is_dir {
+        std::os::windows::fs::symlink_dir(target, to)
     } else {
-        std::os::windows::fs::symlink_file(from, to)
+        std::os::windows::fs::symlink_file(target, to)
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn make_link(_from: &Path, _to: &Path) -> io::Result<()> {
+fn make_link_at(_target: &Path, _to: &Path, _target_is_dir: bool) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "this platform has no links",
     ))
 }
 
+fn make_link(from: &Path, to: &Path) -> io::Result<()> {
+    make_link_at(from, to, fs::is_dir(from))
+}
+
 fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
+    let copied = copy_entry_inner(from, to);
+    if copied.is_err() {
+        // A copy that stops halfway leaves nothing behind to mistake for the whole thing.
+        remove_entry(to);
+    }
+    copied
+}
+
+fn remove_entry(path: &Path) {
+    if fs::is_symlink(path) || !fs::is_dir(path) {
+        let _ = fs::remove_file(path);
+    } else {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::is_symlink(from) {
+        // A link copies as a link, target stored verbatim: dereferencing would turn a link to
+        // a folder into a tree of its target (and a link to an ancestor into a descent that
+        // only stops at the path-length limit), and a dangling link would fail the copy.
+        let target = fs::read_link(from)?;
+        let target_is_dir = if target.is_absolute() {
+            fs::is_dir(&target)
+        } else {
+            from.parent()
+                .is_some_and(|dir| fs::is_dir(&dir.join(&target)))
+        };
+        return make_link_at(&target, to, target_is_dir);
+    }
     if fs::is_dir(from) {
+        // The entries are listed before the destination is made, so a destination that somehow
+        // sits inside the source is never its own listing.
+        let entries: Vec<PathBuf> = fs::read_dir(from)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<Vec<_>>>()?;
         fs::create_dir(to)?;
-        for entry in fs::read_dir(from)? {
-            let entry = entry?;
-            copy_entry(&entry.path(), &to.join(entry.file_name()))?;
+        for entry in &entries {
+            let name = entry.file_name().expect("a listed entry has a name");
+            copy_entry(entry, &to.join(name))?;
         }
         Ok(())
     } else {
@@ -208,14 +289,25 @@ impl App {
         let mut error = None;
         if clipboard.cut {
             for path in &clipboard.paths {
-                if path.parent() == Some(destination.as_path()) {
+                if !fs::lexists(path) {
+                    continue;
+                }
+                if path
+                    .parent()
+                    .is_some_and(|dir| same_folder(dir, &destination))
+                {
                     continue;
                 }
                 let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                     continue;
                 };
+                if into_itself(path, &destination) {
+                    error =
+                        Some("A folder can’t move into itself or one of its folders.".to_owned());
+                    break;
+                }
                 let target = destination.join(&name);
-                if fs::exists(&target) {
+                if fs::lexists(&target) {
                     error = Some(format!(
                         "An item named “{name}” already exists in “{}”.",
                         destination.display()
@@ -233,10 +325,18 @@ impl App {
             }
         } else {
             for path in &clipboard.paths {
+                if !fs::lexists(path) {
+                    continue;
+                }
                 let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                     continue;
                 };
-                let new_name = free_name(&destination, &name);
+                if into_itself(path, &destination) {
+                    error =
+                        Some("A folder can’t copy into itself or one of its folders.".to_owned());
+                    break;
+                }
+                let new_name = paste_name(&destination, &name, fs::is_dir(path));
                 match copy_entry(path, &destination.join(&new_name)) {
                     Ok(()) => made.push(new_name),
                     Err(err) => {
@@ -257,10 +357,10 @@ impl App {
         let mut made = Vec::new();
         let mut error = None;
         for id in self.selected_ids() {
-            let Some((path, name, _)) = self.entry_snapshot(&id) else {
+            let Some((path, name, is_dir)) = self.entry_snapshot(&id) else {
                 continue;
             };
-            let new_name = free_name_with(&self.cwd, &name, "alias");
+            let new_name = free_name_with(&self.cwd, &name, "alias", is_dir);
             if let Err(err) = make_link(&path, &self.cwd.join(&new_name)) {
                 error = Some(format!("Couldn’t alias “{name}”: {err}"));
                 break;
@@ -277,10 +377,10 @@ impl App {
         let mut made = Vec::new();
         let mut error = None;
         for id in self.selected_ids() {
-            let Some((path, name, _)) = self.entry_snapshot(&id) else {
+            let Some((path, name, is_dir)) = self.entry_snapshot(&id) else {
                 continue;
             };
-            let new_name = free_name(&self.cwd, &name);
+            let new_name = free_name(&self.cwd, &name, is_dir);
             match copy_entry(&path, &self.cwd.join(&new_name)) {
                 Ok(()) => made.push(new_name),
                 Err(err) => {

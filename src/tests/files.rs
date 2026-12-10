@@ -213,10 +213,122 @@ fn paste_drops_into_the_folder_that_is_selected() {
     app.settle_scan();
 
     assert!(
-        dir.path().join("alpha").join("notes copy.md").exists(),
-        "the copy lands inside the chosen folder"
+        dir.path().join("alpha").join("notes.md").exists(),
+        "the copy lands inside the chosen folder under its own name, which is free there"
     );
     assert!(!dir.path().join("notes copy.md").exists());
+    assert!(!dir.path().join("alpha").join("notes copy.md").exists());
+}
+
+#[test]
+fn pasting_into_a_folder_where_the_name_is_taken_numbers_the_copy() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    fs::write(dir.path().join("alpha").join("notes.md"), "already here").unwrap();
+    app.select_id("f:notes.md");
+    app.run_action(Action::Copy, &mut tx);
+
+    app.select_id("f:alpha");
+    app.paste();
+    app.settle_scan();
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("notes.md")).unwrap(),
+        "already here",
+        "the file already there is left alone"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("notes copy.md")).unwrap(),
+        "# Notes\n\nHello preview.\n",
+        "the paste is numbered only because the name was taken"
+    );
+}
+
+#[test]
+fn pasting_a_folder_into_itself_is_refused() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
+
+    app.select_id("f:alpha");
+    app.run_action(Action::Copy, &mut tx);
+    // The copied folder is still the one selection, so the paste would land inside it.
+    app.paste();
+
+    assert!(
+        app.error.is_some(),
+        "the refusal is reported: {:?}",
+        app.error
+    );
+    assert!(
+        !dir.path().join("alpha").join("alpha").exists()
+            && !dir.path().join("alpha").join("alpha copy").exists(),
+        "nothing was copied into the folder"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("inner.txt")).unwrap(),
+        "inside"
+    );
+}
+
+#[test]
+fn duplicating_a_dotted_folder_keeps_the_dots_in_its_name() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    fs::create_dir(dir.path().join("photos.2024")).unwrap();
+    app.reload();
+    app.settle_scan();
+
+    app.select_id("f:photos.2024");
+    app.run_action(Action::Duplicate, &mut tx);
+
+    assert!(
+        dir.path().join("photos.2024 copy").is_dir(),
+        "a folder's dots are its name, not an extension"
+    );
+    assert!(!dir.path().join("photos copy.2024").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn copying_a_link_copies_the_link_not_its_target() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    // A link to a folder, a link to a file, and a dangling link — all three rows are copied
+    // below, and none may abort the batch or be followed.
+    std::os::unix::fs::symlink("alpha", dir.path().join("dirlink")).unwrap();
+    std::os::unix::fs::symlink("notes.md", dir.path().join("filelink")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dir.path().join("deadlink")).unwrap();
+    app.reload();
+    app.settle_scan();
+
+    app.select_id("f:dirlink");
+    app.listing.toggle("f:filelink");
+    app.listing.toggle("f:deadlink");
+    app.sync_focus();
+    app.run_action(Action::Duplicate, &mut tx);
+    app.settle_scan();
+
+    for name in ["dirlink copy", "filelink copy", "deadlink copy"] {
+        let copy = dir.path().join(name);
+        assert!(
+            copy.symlink_metadata().unwrap().file_type().is_symlink(),
+            "{name} is still a link"
+        );
+    }
+    assert_eq!(
+        std::fs::read_link(dir.path().join("dirlink copy")).unwrap(),
+        std::path::PathBuf::from("alpha"),
+        "the stored target is kept verbatim"
+    );
+    assert_eq!(
+        std::fs::read_link(dir.path().join("deadlink copy")).unwrap(),
+        std::path::PathBuf::from("nowhere")
+    );
 }
 
 #[test]

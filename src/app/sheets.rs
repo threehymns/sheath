@@ -442,10 +442,12 @@ impl App {
             });
         }
         for (path, name, is_dir) in &items {
-            let removed = if *is_dir {
-                fs::remove_dir_all(path)
-            } else {
+            // A link to a folder is removed as a link: following it would delete the target's
+            // contents instead of the row that was chosen.
+            let removed = if fs::is_symlink(path) || !*is_dir {
                 fs::remove_file(path)
+            } else {
+                fs::remove_dir_all(path)
             };
             removed.map_err(|err| format!("Couldn’t delete “{name}”: {err}"))?;
         }
