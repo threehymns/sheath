@@ -489,9 +489,10 @@ fn holding_the_copy_key_mid_drag_turns_a_move_into_a_copy() {
         "the badge says what the release would do"
     );
 
+    // The copy key is still held when the button comes up: the release resolves Copy.
     rt.pointer_up(x1, y1 + 1.0);
-    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
     rt.frame(0.1);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
 
     assert!(dir.path().join("alpha").join("file2.txt").exists());
     assert!(

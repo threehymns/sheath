@@ -190,7 +190,12 @@ impl App {
     /// elsewhere is checked as its platform's copy key) copies, the platform's move key moves —
     /// then a drive copies, then the volumes decide: the same volume moves, another copies,
     /// as Finder and Explorer have always read a drag.
-    fn resolve_transfer(&self, drag: &FileDrag, destination: &Path, is_drive: bool) -> Transfer {
+    pub(super) fn resolve_transfer(
+        &self,
+        drag: &FileDrag,
+        destination: &Path,
+        is_drive: bool,
+    ) -> Transfer {
         #[cfg(target_os = "macos")]
         let (copy_key, move_key) = (drag.mods.alt, drag.mods.cmd);
         #[cfg(not(target_os = "macos"))]
