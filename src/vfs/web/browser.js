@@ -285,5 +285,8 @@ export function readFolderFile(id, path, cb) {
         for (const part of parts) dir = await dir.getDirectoryHandle(part);
         const file = await (await dir.getFileHandle(name)).getFile();
         cb(await file.arrayBuffer());
-    })().catch((error) => console.warn("sheath: could not read", path, error));
+    })().catch((error) => {
+        console.warn("sheath: could not read", path, error);
+        cb(null);
+    });
 }

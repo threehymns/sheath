@@ -95,6 +95,7 @@ pub(super) fn request_file(path: PathBuf, id: u32, rel: String) {
         return;
     }
     browser::read(id, &rel, move |bytes| {
+        let failed = bytes.is_none();
         with(|tree| {
             tree.pending.remove(&path);
             if let Some(item) = tree.find_mut(&path)
@@ -105,6 +106,9 @@ pub(super) fn request_file(path: PathBuf, id: u32, rel: String) {
                 item.fetched = true;
             }
         });
+        if failed {
+            state::fail(format!("couldn’t read {}", path.display()));
+        }
         state::touched();
     });
 }

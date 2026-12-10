@@ -88,22 +88,25 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
     });
 }
 
-/// Asks GitHub for one file's bytes, once. A failed fetch leaves the file read with no content,
-/// so no frame asks for the same bytes twice.
+/// Asks GitHub for one file's bytes. A failed fetch leaves the file unfetched, at its real
+/// size, so the next read asks again rather than answering with an empty file.
 pub(super) fn request_file(path: PathBuf, repo: &'static str, branch: &'static str, rel: String) {
     if !with(|tree| tree.repo.fetching.insert(path.clone())) {
         return;
     }
     browser::file(repo, branch, &rel, move |bytes| {
+        let failed = bytes.is_none();
         with(|tree| {
             tree.repo.fetching.remove(&path);
-            if let Some(item) = tree.find_mut(&path) {
-                let bytes = bytes.unwrap_or_default();
+            if let (Some(item), Some(bytes)) = (tree.find_mut(&path), bytes) {
                 item.len = bytes.len() as u64;
                 item.content = bytes;
                 item.fetched = true;
             }
         });
+        if failed {
+            state::fail(format!("couldn’t read {}", path.display()));
+        }
         state::touched();
     });
 }
