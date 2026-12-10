@@ -635,17 +635,26 @@ impl App {
                 Err(err) => {
                     // All-or-nothing: remove only the copies this batch made, and name
                     // any that could not be removed instead of leaving the batch's
-                    // half-landing ambiguous.
-                    let stuck: Vec<String> = made
-                        .iter()
-                        .filter(|target| super::files::remove_entry(target).is_err())
-                        .map(|target| {
-                            target
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| target.display().to_string())
-                        })
-                        .collect();
+                    // half-landing ambiguous. The failed item's own partial copy, if
+                    // its cleanup failed, is stuck alongside the earlier ones.
+                    let mut stuck: Vec<String> = Vec::new();
+                    if err
+                        .to_string()
+                        .contains("could not remove the partial copy")
+                        && crate::vfs::lexists(&target)
+                    {
+                        stuck.push(name.clone());
+                    }
+                    stuck.extend(
+                        made.iter()
+                            .filter(|target| super::files::remove_entry(target).is_err())
+                            .map(|target| {
+                                target
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| target.display().to_string())
+                            }),
+                    );
                     let message = if stuck.is_empty() {
                         format!("Couldn’t copy “{name}”: {err}")
                     } else {
@@ -654,9 +663,11 @@ impl App {
                             stuck.join(", ")
                         )
                     };
-                    self.deferred_error = Some((self.cwd.clone(), message.clone()));
-                    self.error = Some(message);
+                    self.error = Some(message.clone());
+                    // The error is deferred only when a reload starts (so it survives
+                    // that read landing); with nothing left behind, it simply shows.
                     if !stuck.is_empty() {
+                        self.deferred_error = Some((self.cwd.clone(), message));
                         self.reload();
                     }
                     return false;
@@ -664,6 +675,15 @@ impl App {
             }
         }
         self.error = None;
+        // A successful copy settles this folder's last failure: clear its deferred
+        // error so the reload this starts cannot restore the stale one.
+        if self
+            .deferred_error
+            .as_ref()
+            .is_some_and(|(folder, _)| folder == &self.cwd)
+        {
+            self.deferred_error = None;
+        }
         self.reload();
         true
     }

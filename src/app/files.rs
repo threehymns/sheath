@@ -278,6 +278,20 @@ pub(super) fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
     copy_entry_inner(from, to)
 }
 
+/// The error a failed copy reports when removing its own partial destination also failed:
+/// the cleanup failure rides along in the message, so a caller rolling back a batch can
+/// tell a residual partial copy (this copy made it and could not remove it) from a
+/// destination that merely blocked the copy.
+fn copy_cleanup_error(to: &Path, err: io::Error) -> io::Error {
+    match remove_entry(to) {
+        Ok(()) => err,
+        Err(cleanup) => io::Error::new(
+            err.kind(),
+            format!("{err}; could not remove the partial copy: {cleanup}"),
+        ),
+    }
+}
+
 pub(super) fn remove_entry(path: &Path) -> io::Result<()> {
     if fs::is_symlink(path) || !fs::is_dir(path) {
         fs::remove_file(path)
@@ -350,14 +364,41 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
             }
             Ok(())
         })();
-        if copied.is_err() {
-            // Only the folder this invocation created is removed.
-            let _ = remove_entry(to);
+        // Only the folder this invocation created is removed, and a failed removal is
+        // reported with the copy's own error rather than discarded.
+        match copied {
+            Ok(()) => Ok(()),
+            Err(err) => Err(copy_cleanup_error(to, err)),
         }
-        copied
     } else {
+        // Only a regular file streams: a device or fifo would copy forever (or until
+        // the disk fills) instead of failing like the missing file next to it.
+        if !fs::metadata(from)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
         copy_file(from, to)
     }
+}
+
+/// Creates `to` exclusively at restrictive permissions, so no reader can see the source's
+/// contents at a looser mode between creation and the copy tightening them (the source's
+/// own permissions are still applied after the copy).
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+fn create_restricted(to: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+fn create_restricted(to: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new().write(true).create_new(true).open(to)
 }
 
 /// Copies one file to a destination claimed with `create_new`, so a name another process
@@ -365,17 +406,14 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(not(target_arch = "wasm32"))]
 fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
     let mut source = fs::File::open(from)?;
-    let mut dest = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)?;
+    let mut dest = create_restricted(to)?;
     let copied: io::Result<()> = io::copy(&mut source, &mut dest)
         .and_then(|_| dest.set_permissions(source.metadata()?.permissions()));
     drop(dest);
-    if copied.is_err() {
-        let _ = remove_entry(to);
+    match copied {
+        Ok(()) => Ok(()),
+        Err(err) => Err(copy_cleanup_error(to, err)),
     }
-    copied
 }
 
 /// The web build's tree has no `create_new`: the name is checked, then the copy runs, and
@@ -389,10 +427,10 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
         ));
     }
     let copied = fs::copy(from, to).map(|_| ());
-    if copied.is_err() {
-        let _ = remove_entry(to);
+    match copied {
+        Ok(()) => Ok(()),
+        Err(err) => Err(copy_cleanup_error(to, err)),
     }
-    copied
 }
 
 impl App {
