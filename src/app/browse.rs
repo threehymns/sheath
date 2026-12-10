@@ -128,6 +128,20 @@ impl App {
         self.scan.is_pending()
     }
 
+    /// Clears the error a successful action leaves behind, including a deferred one for
+    /// this folder: a refusal deferred against an outstanding refresh must not resurrect
+    /// on some later refresh after the user has moved on and succeeded at something else.
+    pub(super) fn clear_error(&mut self) {
+        self.error = None;
+        if self
+            .deferred_error
+            .as_ref()
+            .is_some_and(|(folder, _)| folder == &self.cwd)
+        {
+            self.deferred_error = None;
+        }
+    }
+
     pub(super) fn land_scan(&mut self) -> bool {
         let Some(scan) = self.scan.take() else {
             return false;

@@ -429,7 +429,7 @@ impl App {
         text.push(' ');
         self.term.set_focus(true);
         self.term.paste(&text);
-        self.error = None;
+        self.clear_error();
     }
 
     pub(super) fn insert_selection_into_terminal(&mut self) {
@@ -674,7 +674,7 @@ impl App {
                 }
             }
         }
-        self.error = None;
+        self.clear_error();
         // A successful copy settles this folder's last failure: clear its deferred
         // error so the reload this starts cannot restore the stale one.
         if self
@@ -698,7 +698,7 @@ impl App {
         }
         match self.move_targets(&targets, destination) {
             Ok(()) => {
-                self.error = None;
+                self.clear_error();
                 true
             }
             Err(message) => {

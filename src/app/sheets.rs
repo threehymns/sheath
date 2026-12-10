@@ -330,7 +330,7 @@ impl App {
             .map_err(|err| format!("Couldn’t rename “{old_name}”: {err}"))?;
         self.pending_select = Some((vec![self.id_for_made(&folder, &new_name)], true));
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -387,7 +387,7 @@ impl App {
             true,
         ));
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -465,7 +465,7 @@ impl App {
                 .map_err(|err| format!("Couldn’t move “{name}”: {err}"))?;
         }
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -497,7 +497,7 @@ impl App {
             removed?;
         }
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -529,7 +529,7 @@ impl App {
             removed.map_err(|err| format!("Couldn’t delete “{name}”: {err}"))?;
         }
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -583,7 +583,7 @@ impl App {
             // No selection is owed: the made items are outside the archive on screen, and
             // their bare names could re-select a same-named archive entry instead.
             self.reload();
-            self.error = None;
+            self.clear_error();
             Ok(())
         }
     }

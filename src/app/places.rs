@@ -190,7 +190,7 @@ impl App {
                 *path = new_path.join(rest);
             }
         }
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 

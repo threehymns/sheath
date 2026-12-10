@@ -617,7 +617,7 @@ impl App {
             Ok(()) => {
                 self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
                 self.reload();
-                self.error = None;
+                self.clear_error();
             }
             Err(err) => self.error = Some(format!("Couldn’t create “{name}”: {err}")),
         }
@@ -633,7 +633,7 @@ impl App {
             return;
         }
         tx.copy(names.join("\n"));
-        self.error = None;
+        self.clear_error();
     }
 
     pub fn copy_paths(&mut self, tx: &mut Tx) {
@@ -647,7 +647,7 @@ impl App {
             return;
         }
         tx.copy(paths.join("\n"));
-        self.error = None;
+        self.clear_error();
     }
     pub fn new_folder(&mut self, tx: &mut Tx) {
         let dir = self.cwd.clone();
@@ -672,7 +672,7 @@ impl App {
         let path = base.join(&name);
         match fs::create_dir(&path) {
             Ok(()) => {
-                self.error = None;
+                self.clear_error();
                 if in_cwd && self.pick_created_folder(path, &name, tx) {
                     return;
                 }
@@ -703,7 +703,7 @@ impl App {
         // terminal. The app's own clipboard keeps the cut-dimming and the fallback paste.
         tx.copy_formats(clipboard_offer(&paths, cut));
         self.clipboard = Some(Clipboard { paths, cut });
-        self.error = None;
+        self.clear_error();
     }
 
     pub fn is_cut(&self, path: &Path) -> bool {
@@ -760,11 +760,15 @@ impl App {
                         // was a foreign host's): the held internal cut must not answer
                         // in its place and move the wrong files.
                         if payload.windows(7).any(|window| window == b"file://") {
-                            // Deferred against the folder this paste started in, so a
-                            // refresh still in flight cannot overwrite the refusal with
-                            // its own (empty) error when it lands.
+                            // Deferred against the folder this paste started in only
+                            // while a refresh is actually outstanding, so that read
+                            // cannot overwrite the refusal with its own (empty) error
+                            // when it lands; with none in flight the refusal simply
+                            // shows, and a later successful action's clear expires it.
                             let message = "Those files are on another machine.".to_owned();
-                            s.deferred_error = Some((origin_cwd.clone(), message.clone()));
+                            if s.is_scanning() {
+                                s.deferred_error = Some((origin_cwd.clone(), message.clone()));
+                            }
                             s.error = Some(message);
                         } else if let Some(held) = internal {
                             s.paste_paths(&held.paths, held.cut, destination, origin_cwd);
