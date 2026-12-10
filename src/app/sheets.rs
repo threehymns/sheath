@@ -31,6 +31,24 @@ impl Sheet {
     }
 }
 
+/// The message for a batch that stopped at its first failure: how many already finished,
+/// then the failure itself. Nothing finished keeps the plain single-item message.
+pub(super) fn batch_failure(
+    done: usize,
+    total: usize,
+    moved_to_trash: bool,
+    failure: String,
+) -> String {
+    if done == 0 {
+        return failure;
+    }
+    if moved_to_trash {
+        format!("Moved {done} of {total} to Trash; 1 failed: {failure}")
+    } else {
+        format!("Deleted {done} of {total}; 1 failed: {failure}")
+    }
+}
+
 pub(super) fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("Enter a name.".into());
@@ -486,7 +504,8 @@ impl App {
                 "That item is no longer in this folder.".into()
             });
         }
-        for (path, name, _) in &items {
+        let total = items.len();
+        for (done, (path, name, _)) in items.iter().enumerate() {
             // A browser tab has no system Trash, so the web build removes the item instead.
             #[cfg(not(target_arch = "wasm32"))]
             let removed = trash::delete(path)
@@ -494,7 +513,18 @@ impl App {
             #[cfg(target_arch = "wasm32")]
             let removed =
                 fs::remove_all(path).map_err(|err| format!("Couldn’t delete “{name}”: {err}"));
-            removed?;
+            if let Err(failure) = removed {
+                // Stop at the first failure, but reload first: the items already moved are
+                // gone from this folder, and leaving the old listing up would show them
+                // still sitting there beside the error.
+                self.reload();
+                return Err(batch_failure(
+                    done,
+                    total,
+                    !cfg!(target_arch = "wasm32"),
+                    failure,
+                ));
+            }
         }
         self.reload();
         self.error = None;
@@ -518,7 +548,8 @@ impl App {
                 "That item is no longer in this folder.".into()
             });
         }
-        for (path, name, is_dir) in &items {
+        let total = items.len();
+        for (done, (path, name, is_dir)) in items.iter().enumerate() {
             // A link to a folder is removed as a link: following it would delete the target's
             // contents instead of the row that was chosen.
             let removed = if fs::is_symlink(path) || !*is_dir {
@@ -526,7 +557,18 @@ impl App {
             } else {
                 fs::remove_dir_all(path)
             };
-            removed.map_err(|err| format!("Couldn’t delete “{name}”: {err}"))?;
+            if let Err(err) = removed {
+                // Stop at the first failure, but reload first: the items already deleted are
+                // gone from this folder, and leaving the old listing up would show them still
+                // sitting there beside the error.
+                self.reload();
+                return Err(batch_failure(
+                    done,
+                    total,
+                    false,
+                    format!("Couldn’t delete “{name}”: {err}"),
+                ));
+            }
         }
         self.reload();
         self.error = None;
@@ -610,5 +652,34 @@ impl App {
         }
         self.navigate(destination);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::batch_failure;
+
+    #[test]
+    fn a_batch_failure_with_nothing_done_keeps_the_single_error() {
+        assert_eq!(
+            batch_failure(0, 5, true, "Couldn’t move “x” to the Trash: nope".into()),
+            "Couldn’t move “x” to the Trash: nope"
+        );
+        assert_eq!(
+            batch_failure(0, 1, false, "Couldn’t delete “x”: nope".into()),
+            "Couldn’t delete “x”: nope"
+        );
+    }
+
+    #[test]
+    fn a_partial_batch_failure_names_how_many_finished() {
+        assert_eq!(
+            batch_failure(2, 5, true, "Couldn’t move “x” to the Trash: nope".into()),
+            "Moved 2 of 5 to Trash; 1 failed: Couldn’t move “x” to the Trash: nope"
+        );
+        assert_eq!(
+            batch_failure(1, 2, false, "Couldn’t delete “y”: nope".into()),
+            "Deleted 1 of 2; 1 failed: Couldn’t delete “y”: nope"
+        );
     }
 }

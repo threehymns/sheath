@@ -364,6 +364,48 @@ fn deleting_for_good_asks_first_and_then_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_partial_delete_reloads_first_and_says_how_many_finished() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.listing.toggle("f:file10.txt");
+    app.sync_focus();
+
+    app.begin_delete();
+    assert_eq!(
+        app.sheet.as_ref().map(|s| s.kind),
+        Some(crate::app::SheetKind::Delete),
+        "the delete sheet opens for the pair"
+    );
+    // The second row in listing order vanishes from disk before the sheet submits; the
+    // listing on screen still shows it, so deleting it fails after the first succeeds.
+    fs::remove_file(dir.path().join("file10.txt")).unwrap();
+    app.submit_sheet(&mut Tx::default());
+
+    let sheet = app.sheet.as_ref().expect("the sheet stays open on failure");
+    let error = sheet.error.as_deref().expect("the failure is shown");
+    assert!(
+        error.starts_with("Deleted 1 of 2; 1 failed:"),
+        "the error names the completed count: {error}"
+    );
+    assert!(
+        error.contains("Couldn’t delete “file10.txt”"),
+        "and the item that failed: {error}"
+    );
+    assert!(
+        !dir.path().join("file2.txt").exists(),
+        "the first item was deleted before the failure"
+    );
+
+    app.settle_scan();
+    assert!(
+        !names(&app).contains(&"file2.txt"),
+        "the listing reloaded before the error propagated, so the deleted row is gone: {:?}",
+        names(&app)
+    );
+}
+
+#[test]
 fn renaming_several_rows_numbers_them_in_the_order_they_read() {
     let dir = fixture();
     let mut app = app(&dir);
