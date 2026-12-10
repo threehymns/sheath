@@ -68,6 +68,10 @@ struct Item {
     inner: String,
     name: String,
     is_dir: bool,
+    // Whether the archive itself carries this entry, as opposed to a folder synthesized
+    // from a deeper member's path: an explicit entry replaces its placeholder (so an
+    // unsupported link keeps its flag), while the first explicit entry still wins.
+    explicit: bool,
     // A link or special file: reading it yields no payload of its own (a link's target
     // text, or nothing), so extraction refuses it instead of writing an empty file.
     unsupported: bool,
@@ -575,16 +579,18 @@ fn add(
             inner: path.clone(),
             name: part.to_owned(),
             is_dir: true,
+            explicit: false,
             unsupported: false,
             size: 0,
             modified,
             source: String::new(),
         });
     }
-    items.entry(inner.clone()).or_insert(Item {
-        inner,
+    let entry = Item {
+        inner: inner.clone(),
         name: leaf,
         is_dir,
+        explicit: true,
         unsupported,
         size: if is_dir { 0 } else { size },
         modified,
@@ -593,7 +599,19 @@ fn add(
         } else {
             source.to_owned()
         },
-    });
+    };
+    match items.entry(inner) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(entry);
+        }
+        std::collections::btree_map::Entry::Occupied(mut slot) => {
+            // A synthesized placeholder gives way to the explicit entry (its flags,
+            // unsupported included); an explicit entry already there keeps first place.
+            if !slot.get().explicit {
+                *slot.get_mut() = entry;
+            }
+        }
+    }
 }
 
 /// An archive's own path, with `/` separators and no `.` or `..` parts. An absolute path loses
