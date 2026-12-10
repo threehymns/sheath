@@ -233,6 +233,13 @@ impl Archive {
                 "“{inner}” names a place outside the extraction folder."
             ));
         }
+        // Before dispatch: a link can carry directory shape (a ZIP symlink named
+        // `link/`), which must not turn the folder branch into a silent extraction.
+        if item.unsupported {
+            return Err(format!(
+                "“{inner}” is a link or special file inside the archive, which Sheath can’t extract yet."
+            ));
+        }
         if !item.is_dir {
             let bytes = self.read(inner)?;
             return write_extracted(to, &bytes);
