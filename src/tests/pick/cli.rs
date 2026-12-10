@@ -1,6 +1,6 @@
 //! The command line, its globs, and the name a Save answers with.
 
-use super::support::{documents, request};
+use super::support::{documents, markdown, request};
 use crate::app::pick::{self, Filter, Mode};
 use std::path::PathBuf;
 
@@ -146,6 +146,56 @@ fn a_title_and_parent_window_are_read_from_the_command_line() {
 #[test]
 fn a_flag_without_its_value_is_refused() {
     assert!(pick::parse(&["--pick".to_owned(), "--name".to_owned()]).is_err());
+}
+
+#[test]
+fn a_switch_given_a_value_is_refused() {
+    for flag in [
+        "--multiple=false",
+        "--multiple=true",
+        "--non-modal=false",
+        "--print0=1",
+    ] {
+        let name = flag.split('=').next().unwrap_or(flag);
+        let error = pick::parse(&["--pick".to_owned(), flag.to_owned()]).unwrap_err();
+        assert_eq!(
+            error,
+            format!("{name} takes no value"),
+            "`{flag}` is a switch spelled as though it were a value"
+        );
+    }
+}
+
+#[test]
+fn a_filter_current_past_the_filters_lands_on_the_last_real_filter() {
+    let mut request = request(Mode::Open, false);
+    request.filters = vec![documents(), markdown()];
+    request.filter_current = Some(99);
+    let pick = pick::Pick::new(&request);
+    assert_eq!(
+        pick.filter, 1,
+        "a stale index starts on the last filter, not the catch-all past them"
+    );
+    assert_eq!(
+        pick.filter().map(|filter| filter.label.as_str()),
+        Some("Markdown")
+    );
+
+    request.filter_current = Some(1);
+    assert_eq!(
+        pick::Pick::new(&request).filter,
+        1,
+        "an in-range index is kept"
+    );
+
+    request.filters.clear();
+    request.filter_current = Some(99);
+    let pick = pick::Pick::new(&request);
+    assert_eq!(
+        pick.filter, 0,
+        "with no filters there is no filter to land on"
+    );
+    assert!(pick.filter().is_none());
 }
 
 #[test]

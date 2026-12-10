@@ -58,7 +58,7 @@ fn status(outcome: Result<(), String>) -> i32 {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("sheath: {error}");
-            1
+            crate::app::pick::FAILED
         }
     }
 }

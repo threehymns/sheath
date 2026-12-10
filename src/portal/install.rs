@@ -38,8 +38,10 @@ pub fn uninstall() -> Result<(), String> {
 fn install_in(data: &Path) -> Result<(), String> {
     let portal = portal_file(data);
     let service = service_file(data);
-    write(&portal, &portal_body())?;
-    write(&service, &service_body()?)?;
+    let portal_body = portal_body();
+    let service_body = service_body()?;
+    write(&portal, &portal_body)?;
+    write(&service, &service_body)?;
     println!("installed {}", portal.display());
     println!("installed {}", service.display());
     println!();

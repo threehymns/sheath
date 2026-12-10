@@ -41,11 +41,20 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
                         .ok_or_else(|| format!("--pick={value} is not open, save or folder"))?;
                 }
             }
-            "--multiple" => request.multiple = true,
+            "--multiple" => {
+                no_value(flag.as_str(), inline.as_deref())?;
+                request.multiple = true;
+            }
             // The portal's `modal=false`: the dialog keeps the window that asked as its parent
             // but stops taking that window's input.
-            "--non-modal" => request.modal = false,
-            "--print0" => request.print0 = true,
+            "--non-modal" => {
+                no_value(flag.as_str(), inline.as_deref())?;
+                request.modal = false;
+            }
+            "--print0" => {
+                no_value(flag.as_str(), inline.as_deref())?;
+                request.print0 = true;
+            }
             // A plain name is the text it spells, so it takes over from bytes an earlier
             // `--name-encoded` left: the last name option on the line is the name.
             "--name" => {
@@ -120,6 +129,14 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
         index += 1;
     }
     Ok(requested.then_some(request))
+}
+
+/// A switch takes no value: `--multiple=false` would otherwise switch on what it spells off.
+fn no_value(flag: &str, inline: Option<&str>) -> Result<(), String> {
+    match inline {
+        Some(_) => Err(format!("{flag} takes no value")),
+        None => Ok(()),
+    }
 }
 
 /// The value a flag takes, either inline (`--in=/tmp`) or as the next word.
