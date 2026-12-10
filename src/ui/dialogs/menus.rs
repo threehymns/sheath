@@ -262,7 +262,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                 MenuItem::new(if many {
                     format!("Rename {count} Items…")
                 } else {
-                    "Rename".to_owned()
+                    "Rename…".to_owned()
                 })
                 .icon(&theme::icons::EDIT)
                 .shortcut(s.keybinds.menu_label(Action::Rename))
@@ -273,7 +273,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
             )
             .item(
                 MenuItem::new(if many {
-                    format!("Move {count} Items…")
+                    format!("Move {count} Items to Folder…")
                 } else {
                     "Move to Folder…".to_owned()
                 })

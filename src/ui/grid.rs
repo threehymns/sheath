@@ -40,7 +40,7 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
                 .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
                 .accepts_drag(|s: &App, _| s.ext_drag_ok())
                 .drop_feedback(|s: &App, info| {
-                    s.ext_drop_feedback(info, &s.cwd.display().to_string())
+                    s.ext_drop_feedback(info, &s.cwd, &s.cwd.display().to_string())
                 })
                 .transition(mount(cut)),
             col()
@@ -258,11 +258,14 @@ fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
     // A folder tile takes files dropped from another app into itself.
     if entry.is_dir {
         let dest = entry.path.clone();
+        let feedback_dest = dest.clone();
         let dest_name = entry.name.clone();
         tile = tile
             .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
             .accepts_drag(|s: &App, _| s.ext_drag_ok())
-            .drop_feedback(move |s: &App, info| s.ext_drop_feedback(info, &dest_name))
+            .drop_feedback(move |s: &App, info| {
+                s.ext_drop_feedback(info, &feedback_dest, &dest_name)
+            })
             .on_drop_hover(move |s: &mut App, over, _| s.ext_row_hover(index, over));
     }
     tile
@@ -277,7 +280,7 @@ fn tile_picture(
     glyph: &'static rune::Icon,
     icon_color: rune::Color,
 ) -> El {
-    if let Some(image) = s
+    let pic = if let Some(image) = s
         .config
         .show_thumbnails
         .then(|| s.thumbnail(entry))
@@ -294,5 +297,6 @@ fn tile_picture(
             .h(THUMB_BOX)
             .center()
             .child(entry_icon(s, entry, glyph, 34.0, icon_color))
-    }
+    };
+    super::table::drag_handle(pic, &entry.id)
 }

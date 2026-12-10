@@ -123,7 +123,7 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
             IconButton::new(&icons::DRIVE)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .label("Open Folder")
+                .label("Open Folder…")
                 .help("Open a folder from this computer")
                 .on_press(|_s: &mut App| crate::vfs::pick_folder())
                 .build(k)

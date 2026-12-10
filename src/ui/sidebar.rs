@@ -103,12 +103,15 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive) -> El {
     // A mounted drive takes files dropped from another app onto its row.
     if let Some(dest) = &drive.mountpoint {
         let dest = dest.clone();
+        let feedback_dest = dest.clone();
         let dest_name = drive.name.clone();
         let hover_id = drive.id.clone();
         built = built
             .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
             .accepts_drag(|s: &App, _| s.ext_drag_ok())
-            .drop_feedback(move |s: &App, info| s.ext_drop_feedback(info, &dest_name))
+            .drop_feedback(move |s: &App, info| {
+                s.ext_drop_feedback(info, &feedback_dest, &dest_name)
+            })
             .on_drop_hover(move |s: &mut App, over, _| s.ext_drive_hover(&hover_id, over));
     }
     built
@@ -184,6 +187,7 @@ fn place_row(
             }),
     };
     let dest = target.clone();
+    let feedback_dest = dest.clone();
     let dest_name = place.name.clone();
     let hover_id = place.id.clone();
     row.build(k)
@@ -201,7 +205,7 @@ fn place_row(
         // insert a place for a drag that starts inside this window.
         .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
         .accepts_drag(|s: &App, _| s.ext_drag_ok())
-        .drop_feedback(move |s: &App, info| s.ext_drop_feedback(info, &dest_name))
+        .drop_feedback(move |s: &App, info| s.ext_drop_feedback(info, &feedback_dest, &dest_name))
         .on_drop_hover(move |s: &mut App, over, _| s.ext_place_hover(&hover_id, over))
 }
 

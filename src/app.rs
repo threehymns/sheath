@@ -195,6 +195,10 @@ pub struct App {
     pub ext_drop_place: Option<String>,
     pub ext_drop_drive: Option<String>,
     pub ext_drop_crumb: Option<PathBuf>,
+    // Whether the file drag currently over the window started on one of this window's own
+    // drag-out handles: its drops here resolve move-or-copy by volume, as an internal drag
+    // does, where another app's drag copies unless it asks to move.
+    pub own_drag_out: bool,
     pub sections_at: BTreeMap<Section, [f32; 4]>,
     pub name_at: BTreeMap<String, f32>,
     pub kind_width: f32,
@@ -387,6 +391,7 @@ impl App {
             ext_drop_place: None,
             ext_drop_drive: None,
             ext_drop_crumb: None,
+            own_drag_out: false,
             sections_at: BTreeMap::new(),
             name_at: BTreeMap::new(),
             kind_width: 150.0,

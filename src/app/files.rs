@@ -146,7 +146,7 @@ pub(super) fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
     copied
 }
 
-fn remove_entry(path: &Path) {
+pub(super) fn remove_entry(path: &Path) {
     if fs::is_symlink(path) || !fs::is_dir(path) {
         let _ = fs::remove_file(path);
     } else {

@@ -162,7 +162,9 @@ fn dragging_a_tile_onto_a_folder_tile_moves_it() {
     rt.frame(0.1);
 
     click(&mut rt, "f:file2.txt");
-    let (x0, y0) = rt.find("f:file2.txt").expect("the file tile");
+    // The tile's name, not its picture: the picture is the drag-out handle.
+    let (rect, _) = rt.presented("f:file2.txt").expect("the file tile");
+    let (x0, y0) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] - 6.0);
     let (x1, y1) = rt.find("f:alpha").expect("the folder tile");
     rt.pointer_down(x0, y0);
     rt.frame(0.05);

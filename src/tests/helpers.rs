@@ -223,8 +223,13 @@ pub(super) fn drag_box(rt: &mut Runtime<App>, to: &str, mods: Mods) {
 }
 
 pub(super) fn name_point(rt: &Runtime<App>, key: &str) -> (f32, f32) {
-    let [x, y, _, h] = rt.presented(key).expect("the row is on screen").0;
-    (x + 12.0, y + h * 0.5)
+    // The name itself: the row's internal-drag handle. The picture at the row's start is the
+    // drag-out handle, a different gesture with its own tests.
+    let [x, y, _, h] = rt
+        .presented(&format!("name-{key}"))
+        .expect("the row's name is drawn")
+        .0;
+    (x + 4.0, y + h * 0.5)
 }
 
 pub(super) fn drag_row(rt: &mut Runtime<App>, from: &str, to: &str) {

@@ -62,7 +62,9 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
         // a folder row is the innermost target and takes its own drops first.
         .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
         .accepts_drag(|s: &App, _| s.ext_drag_ok())
-        .drop_feedback(|s: &App, info| s.ext_drop_feedback(info, &s.cwd.display().to_string()));
+        .drop_feedback(|s: &App, info| {
+            s.ext_drop_feedback(info, &s.cwd, &s.cwd.display().to_string())
+        });
     // The header is the grid's first row, so its column headers name the cells below them. The
     // scrolling body is a row group inside the same grid; the scroll content in between is
     // presentation, leaving the body rows as the group's own.
@@ -434,11 +436,14 @@ fn file_row_body(
     // and the drop falls through to the folder on screen around it.
     if entry.is_dir {
         let dest = entry.path.clone();
+        let feedback_dest = dest.clone();
         let dest_name = entry.name.clone();
         line = line
             .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
             .accepts_drag(|s: &App, _| s.ext_drag_ok())
-            .drop_feedback(move |s: &App, info| s.ext_drop_feedback(info, &dest_name))
+            .drop_feedback(move |s: &App, info| {
+                s.ext_drop_feedback(info, &feedback_dest, &dest_name)
+            })
             .on_drop_hover(move |s: &mut App, over, _| s.ext_row_hover(i, over));
     }
     line
@@ -520,7 +525,7 @@ fn leading(
     glyph: &'static rune::Icon,
     icon_color: rune::Color,
 ) -> El {
-    if let Some(image) = s
+    let pic = if let Some(image) = s
         .config
         .show_thumbnails
         .then(|| s.thumbnail(entry))
@@ -537,7 +542,25 @@ fn leading(
             .h(THUMB_BOX)
             .center()
             .child(entry_icon(s, entry, glyph, 16.0, icon_color))
-    }
+    };
+    drag_handle(pic, &entry.id)
+}
+
+/// The drag-out handle on a row's picture. Dragging it out of the window is an OS drag to
+/// another app (or back onto this window's own targets); press and double-press still select
+/// and open, because a drag-out element's press never reaches the list's own drag handling.
+/// The name beside it keeps the internal drag, with its marquee geography and place bands.
+pub(super) fn drag_handle(pic: El, id: &str) -> El {
+    let pressed = id.to_owned();
+    let ended = id.to_owned();
+    let clicked = id.to_owned();
+    let opened = id.to_owned();
+    pic.drag_out(move |s: &App| s.drag_out_item(&pressed))
+        .drag_threshold(3.0)
+        .on_drag_start(|s: &mut App, _| s.own_drag_out = true)
+        .on_drag_end(move |s: &mut App, outcome, _| s.finish_external_drag(&ended, outcome))
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.click_row_id(&clicked, tx.mods(), tx))
+        .on_double_press(move |s: &mut App| s.activate_id(&opened))
 }
 
 fn kind_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) -> El {
@@ -672,7 +695,9 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
         })
         .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
         .accepts_drag(|s: &App, _| s.ext_drag_ok())
-        .drop_feedback(|s: &App, info| s.ext_drop_feedback(info, &s.cwd.display().to_string()))
+        .drop_feedback(|s: &App, info| {
+            s.ext_drop_feedback(info, &s.cwd, &s.cwd.display().to_string())
+        })
         .child(icon(glyph, 40.0).color(k.c.icon_faint))
         .child(text(title).font(k.ty.ui_medium).color(k.c.text_muted))
         .child(

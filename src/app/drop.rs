@@ -1,6 +1,8 @@
 use super::{App, FILES, FileDrag, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer};
 use crate::places::Section;
-use rune::{DragOperation, DropDescription, DropFeedback, DropInfo, Icon, Tx};
+use rune::{
+    DragItem, DragOperation, DragOutcome, DropDescription, DropFeedback, DropInfo, Icon, Tx,
+};
 use rune_kit::glyphs;
 use std::path::{Path, PathBuf};
 
@@ -468,14 +470,40 @@ impl App {
         self.pick.is_none() && !self.in_archive() && self.sheet.is_none()
     }
 
-    /// The operation this target offers an external drag: the source's own choice (its
-    /// modifiers, resolved by the platform) where it offers a move, a copy otherwise, with
-    /// the destination named the way the platform names it under the drag image.
-    pub fn ext_drop_feedback(&self, info: &DropInfo<'_>, destination_name: &str) -> DropFeedback {
+    /// The operation this target offers a file drag. Another app's drag copies unless the
+    /// source's modifiers ask to move (the platform-resolved default); this window's own
+    /// drag-out resolves as its internal drag does — the copy key copies, otherwise the
+    /// volumes decide. The destination is named the way the platform names it under the
+    /// drag image.
+    pub fn ext_drop_feedback(
+        &self,
+        info: &DropInfo<'_>,
+        destination: &Path,
+        destination_name: &str,
+    ) -> DropFeedback {
         if !self.ext_drag_ok() {
             return DropFeedback::none();
         }
-        match info.default_operation() {
+        let operation = if self.own_drag_out {
+            #[cfg(target_os = "macos")]
+            let copy_key = info.mods().alt;
+            #[cfg(not(target_os = "macos"))]
+            let copy_key = info.mods().ctrl;
+            if copy_key {
+                Some(DragOperation::Copy)
+            } else if info
+                .paths()
+                .iter()
+                .any(|p| crate::vfs::same_volume(p, destination))
+            {
+                Some(DragOperation::Move)
+            } else {
+                Some(DragOperation::Copy)
+            }
+        } else {
+            info.default_operation()
+        };
+        match operation {
             Some(DragOperation::Move) => DropFeedback::from(DragOperation::Move)
                 .description(DropDescription::move_to(destination_name)),
             Some(_) => DropFeedback::from(DragOperation::Copy)
@@ -515,6 +543,74 @@ impl App {
                 self.ext_drop_crumb = None;
             }
             false => {}
+        }
+    }
+
+    /// The paths a drag starting on row `pressed` carries out of the window: the whole
+    /// selection when the pressed row is part of it, the row alone otherwise. A picker and an
+    /// archive carry nothing — neither has a path another app could open.
+    pub fn drag_out_paths(&self, pressed: &str) -> Option<Vec<PathBuf>> {
+        if self.pick.is_some() || self.in_archive() {
+            return None;
+        }
+        let selected = self.selected_ids();
+        let pressed_only = vec![pressed.to_owned()];
+        let carried: &[String] = if selected.iter().any(|id| id == pressed) {
+            &selected
+        } else {
+            &pressed_only
+        };
+        let paths: Vec<PathBuf> = carried
+            .iter()
+            .filter_map(|id| self.entry_snapshot(id))
+            .map(|(path, _, _)| path)
+            .collect();
+        if paths.is_empty() { None } else { Some(paths) }
+    }
+
+    /// What a drag-out element offers the system once its press travels far enough: the
+    /// pressed row's paths as files, movable or copyable by the target's choice, and welcome
+    /// in this app's own windows too (its drop targets then do the landing, as for any
+    /// outside drag).
+    pub fn drag_out_item(&self, pressed: &str) -> Option<DragItem> {
+        let paths = self.drag_out_paths(pressed)?;
+        let mut item = DragItem::new();
+        for path in paths {
+            item = item.file(path);
+        }
+        Some(item.allow_move().within_app())
+    }
+
+    /// A drag-out ended. When the target moved the files it deletes nothing itself — the
+    /// source owns the originals — so a moved outcome removes whatever still stands at the
+    /// carried paths. A drop this window took under the move operation already renamed them,
+    /// and their old paths no longer stand to be removed.
+    pub fn finish_external_drag(&mut self, pressed: &str, outcome: DragOutcome) {
+        self.own_drag_out = false;
+        if outcome != DragOutcome::Moved {
+            return;
+        }
+        let Some(paths) = self.drag_out_paths(pressed) else {
+            return;
+        };
+        let mut removed = false;
+        for path in &paths {
+            if crate::vfs::lexists(path) {
+                super::files::remove_entry(path);
+                removed = true;
+            }
+        }
+        if removed {
+            self.reload();
+        }
+    }
+
+    /// Selects a row by id: the press a drag-out icon gets when the drag never starts.
+    pub fn click_row_id(&mut self, id: &str, mods: rune::Mods, tx: &mut Tx) {
+        if let Some(index) =
+            (0..self.listing.len()).find(|&i| self.listing.row_id(i).is_some_and(|row| row == id))
+        {
+            self.click_row(index, mods, tx);
         }
     }
 

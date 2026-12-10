@@ -828,6 +828,83 @@ fn a_drop_whose_name_is_taken_numbers_the_arrival_instead_of_overwriting() {
 }
 
 #[test]
+fn a_rows_picture_is_a_drag_out_handle_that_still_selects_on_a_click() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    let (row, _) = rt.presented("f:file2.txt").expect("the row is on screen");
+    let icon = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.drag_out
+                && e.rect[0] >= row[0]
+                && e.rect[0] + e.rect[2] <= row[0] + 60.0
+                && e.rect[1] >= row[1]
+                && e.rect[1] < row[1] + row[3]
+        })
+        .expect("the row's picture is a drag-out element");
+    let (x, y) = (
+        icon.rect[0] + icon.rect[2] * 0.5,
+        icon.rect[1] + icon.rect[3] * 0.5,
+    );
+
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.listing.focused().as_deref(),
+        Some("f:file2.txt"),
+        "a press that never becomes a drag still selects, as any press on the row does"
+    );
+}
+
+#[test]
+fn a_drag_out_carries_the_selection_or_the_pressed_row_alone() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.listing.toggle("f:notes.md");
+    app.sync_focus();
+
+    let carried = app
+        .drag_out_item("f:file2.txt")
+        .expect("a selected row offers a drag")
+        .paths()
+        .to_vec();
+    assert_eq!(
+        carried.len(),
+        2,
+        "pressed inside the selection carries it all"
+    );
+
+    let pressed = app
+        .drag_out_item("f:file10.txt")
+        .expect("an unselected row offers itself")
+        .paths()
+        .to_vec();
+    assert_eq!(pressed, vec![dir.path().join("file10.txt")]);
+}
+
+#[test]
+fn a_moved_drag_out_removes_the_originals_a_copy_leaves_them() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+
+    app.finish_external_drag("f:file2.txt", rune::DragOutcome::Copied);
+    assert!(dir.path().join("file2.txt").exists());
+
+    app.finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+    assert!(
+        !dir.path().join("file2.txt").exists(),
+        "the target moved the files, so the source's originals go away"
+    );
+}
+
+#[test]
 fn a_dropped_selection_that_collides_is_refused_and_stays_put() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));

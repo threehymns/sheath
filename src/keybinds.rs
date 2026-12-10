@@ -7,6 +7,11 @@ use crate::icons;
 // The commands, their ids, labels and per-OS chords live in one declaration: adding an action
 // here adds it to the palette, the keybind editor and the defaults. What the command does is the
 // exhaustive `perform` match in `app/commands.rs`; what it looks like is `icon` below.
+//
+// Labels carry "…" when the command asks for more input before it can act (Rename…,
+// Move to Folder…, Go to Folder…) and none when it acts at once or merely opens a view
+// (Settings, Show All Rules). The confirmation-only commands carry none: whether they ask at
+// all depends on settings, and confirming is not supplying input.
 actions::declare_actions! {
     /// The app's commands. The enum stays here so `perform` is an exhaustive match.
     pub enum Action {
@@ -19,8 +24,8 @@ actions::declare_actions! {
         Refresh = "refresh", "Refresh", chord("ctrl+r", "super+r"),
         NewFolder = "new-folder", "New Folder", chord("shift+ctrl+n", "shift+super+n"),
         ToggleHidden = "toggle-hidden", "Show Hidden Files", chord("shift+ctrl+period", "shift+super+period"),
-        Rename = "rename", "Rename", chord("f2", "f2"),
-        Move = "move", "Move to Folder", chord("shift+ctrl+m", "shift+super+m"),
+        Rename = "rename", "Rename…", chord("f2", "f2"),
+        Move = "move", "Move to Folder…", chord("shift+ctrl+m", "shift+super+m"),
         Trash = "trash", "Move to Trash", chord("ctrl+backspace", "super+backspace"),
         Delete = "delete", "Delete Permanently", chord("shift+delete", "shift+super+backspace"),
         Copy = "copy", "Copy", chord("ctrl+c", "super+c"),
