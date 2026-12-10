@@ -167,19 +167,25 @@ fn opening_the_pane_for_another_folder_takes_the_shell_there() {
         rt.state.term.is_open()
     );
 
+    // The follow types only at an empty prompt, so wait until the shell shows one.
+    let mut ready = false;
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if rt.state.term.shell_input_ready() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(ready, "the shell reached an empty prompt");
+
     rt.state.term.open(here.clone());
-    rt.state.term.paste("echo WHERE:$PWD\n");
+    // The shell reports the folder the `cd` took it to (OSC 7), as it reported the folder
+    // it started in above.
     let mut there = false;
     for _ in 0..240 {
         rt.frame(1.0 / 60.0);
-        if rt
-            .state
-            .term
-            .frame
-            .lines
-            .iter()
-            .any(|line| line.text.contains(&format!("WHERE:{}", here.display())))
-        {
+        if rt.state.term.pwd().as_deref() == Some(here.as_path()) {
             there = true;
             break;
         }

@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 
 use super::{COLLAPSE_DRAG, MAX_HEIGHT, MIN_HEIGHT, Terminal};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::engine::ShellKind;
 use crate::grid::Frame;
 
 // The pane's state is built on both targets; only the native build has an engine behind it, so
@@ -103,15 +105,40 @@ impl Terminal {
         self.set_focus(true);
     }
 
-    /// Types a `cd` into the running shell when it reports (OSC 7) a folder other than `dir`.
-    /// A program holding the mouse has the terminal's input, so nothing is typed at it; a
-    /// shell that never reported its folder is left where it is rather than guessed at.
+    /// Whether the shell behind the pane is sitting at an empty prompt, so typing at it
+    /// cannot land in a running program or extend a half-typed command.
+    pub fn shell_input_ready(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(engine) = self.engine.as_mut() {
+            return engine.shell_input_ready();
+        }
+        false
+    }
+
+    /// Whether an open pane has a shell behind it that can take input (paths dropped on it
+    /// are typed at the prompt): no engine, nothing to type into.
+    pub fn accepts_input(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.open && self.engine.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// Types the shell's own navigation command into the running shell when it reports
+    /// (OSC 7) a folder other than `dir`, but only at an empty prompt: a program with the
+    /// terminal's input (mouse tracking or not) would swallow the command as its own
+    /// input, and a half-typed line would be submitted by the command's newline. A shell
+    /// whose readiness cannot be shown is left where it is rather than guessed at.
     #[cfg(not(target_arch = "wasm32"))]
     fn follow_to(&mut self, dir: &std::path::Path) {
         let Some(engine) = self.engine.as_mut() else {
             return;
         };
-        if engine.mouse_tracking() {
+        if !engine.shell_input_ready() {
             return;
         }
         let Some(pwd) = engine.pwd() else {
@@ -120,10 +147,7 @@ impl Terminal {
         if pwd == dir {
             return;
         }
-        #[cfg(windows)]
-        let command = format!("cd {}\n", shell_quote_windows(&dir.display().to_string()));
-        #[cfg(not(windows))]
-        let command = format!("cd -- {}\n", shell_quote(&dir.display().to_string()));
+        let command = navigation_command(engine.shell_kind(), &dir.display().to_string());
         engine.write(command.as_bytes());
         self.scroll_to_bottom();
     }
@@ -177,33 +201,56 @@ impl Terminal {
     }
 }
 
-/// A path quoted for PowerShell (the shell a Windows pane starts, `cmd.exe` only as a last
-/// fallback): plain paths stay plain, anything else is single-quoted with embedded quotes
-/// doubled, which is PowerShell's escape.
-#[cfg(windows)]
+/// The command that takes `kind`'s shell to `path`, in that shell's own form: PowerShell
+/// gets `-LiteralPath` so wildcard characters in folder names stay literal, and `cmd`
+/// gets `/d` so the change also switches drives.
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_command(kind: ShellKind, path: &str) -> String {
+    match kind {
+        ShellKind::PowerShell => {
+            format!("Set-Location -LiteralPath {}\n", shell_quote_windows(path))
+        }
+        ShellKind::Cmd => format!("cd /d {}\n", shell_quote_cmd(path)),
+        ShellKind::Posix => format!("cd -- {}\n", shell_quote(path)),
+    }
+}
+
+/// A path quoted for PowerShell (a pane's Windows shell, and PowerShell wherever it runs):
+/// plain paths stay plain, anything else is single-quoted with embedded quotes doubled,
+/// which is PowerShell's escape. A comma is never plain: unquoted it would separate
+/// arguments, and under `-LiteralPath` a quoted path is one path however it is spelled.
+#[cfg(not(target_arch = "wasm32"))]
 fn shell_quote_windows(path: &str) -> String {
     let plain = !path.is_empty()
         && path.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(
                     b,
-                    b'_' | b'@'
-                        | b'%'
-                        | b'+'
-                        | b'='
-                        | b':'
-                        | b','
-                        | b'.'
-                        | b'/'
-                        | b'-'
-                        | b'~'
-                        | b'\\'
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b'.' | b'/' | b'-' | b'~' | b'\\'
                 )
         });
     if plain {
         return path.to_owned();
     }
     format!("'{}'", path.replace('\'', "''"))
+}
+
+/// A path quoted for the command processor: plain paths stay plain, anything else is
+/// double-quoted, the quoting `cmd` reads.
+#[cfg(not(target_arch = "wasm32"))]
+fn shell_quote_cmd(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'+' | b'=' | b':' | b'.' | b'/' | b'-' | b'~' | b'\\'
+                )
+        });
+    if plain {
+        return path.to_owned();
+    }
+    format!("\"{path}\"")
 }
 
 /// A path quoted for a POSIX shell, as `App` quotes the paths a drop types (the pane crate
@@ -233,4 +280,38 @@ fn shell_quote(path: &str) -> String {
     }
     quoted.push('\'');
     quoted
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_is_written_in_each_shells_own_form() {
+        assert_eq!(
+            navigation_command(ShellKind::Posix, "/home/me/my folder"),
+            "cd -- '/home/me/my folder'\n"
+        );
+        assert_eq!(
+            navigation_command(ShellKind::PowerShell, r"C:\Users\me\my folder"),
+            "Set-Location -LiteralPath 'C:\\Users\\me\\my folder'\n"
+        );
+        // `/d` is what makes a drive change stick in `cmd`.
+        assert_eq!(
+            navigation_command(ShellKind::Cmd, r"D:\my folder"),
+            "cd /d \"D:\\my folder\"\n"
+        );
+        assert_eq!(
+            navigation_command(ShellKind::Cmd, r"D:\plain"),
+            "cd /d D:\\plain\n"
+        );
+    }
+
+    #[test]
+    fn powershell_paths_with_commas_and_wildcards_stay_one_literal_path() {
+        assert_eq!(shell_quote_windows(r"C:\plain\folder"), r"C:\plain\folder");
+        assert_eq!(shell_quote_windows("a,b"), "'a,b'");
+        assert_eq!(shell_quote_windows("a[1]"), "'a[1]'");
+        assert_eq!(shell_quote_windows("it's"), "'it''s'");
+    }
 }

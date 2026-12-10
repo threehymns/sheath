@@ -22,8 +22,34 @@ pub const QUEUE_LIMIT: usize = 2 * 1024 * 1024;
 /// Bytes the reader takes off the pty per read.
 const CHUNK: usize = 256 * 1024;
 
+/// Which shell family the pane started, retained so later commands the pane types (a folder
+/// follow) are written in that shell's own navigation syntax.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellKind {
+    /// A POSIX-style shell: `cd -- <path>`.
+    Posix,
+    /// PowerShell: `Set-Location -LiteralPath <path>`.
+    PowerShell,
+    /// The Windows command processor: `cd /d <path>`, which also switches drives.
+    Cmd,
+}
+
+/// The kind of the shell a program path names, by its file stem.
+fn shell_kind(shell: &OsStr) -> ShellKind {
+    let stem = Path::new(shell)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match stem.as_str() {
+        "cmd" => ShellKind::Cmd,
+        "pwsh" | "powershell" => ShellKind::PowerShell,
+        _ => ShellKind::Posix,
+    }
+}
+
 /// The shell and the two ends of its PTY, with the queue the reader thread fills.
 pub struct Session {
+    pub kind: ShellKind,
     pub master: Box<dyn MasterPty + Send>,
     pub writer: Box<dyn Write + Send>,
     pub child: Box<dyn Child + Send + Sync>,
@@ -341,6 +367,7 @@ pub fn spawn(
     let pending = Arc::new(AtomicBool::new(false));
     read_forever(reader, Arc::clone(&incoming), Arc::clone(&pending), wake);
     Ok(Session {
+        kind: shell_kind(&shell),
         master: pair.master,
         writer,
         child,
