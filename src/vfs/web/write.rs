@@ -6,13 +6,22 @@
 
 use super::browser;
 use super::grant::{grant_for, push_to_grant};
-use super::read::read;
+use super::read::{invalidate, read};
 use super::state::op_done;
 use super::store;
 use super::tree::Item;
 use super::{missing, normalize, with};
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// Drops the cached listing of the folder holding `path`, so the reload a mutation ends with
+/// re-asks the browser for that folder instead of answering from the tree. A path outside a
+/// shared folder has nothing cached to drop.
+fn invalidate_parent(path: &Path) {
+    if let Some(parent) = path.parent() {
+        invalidate(parent);
+    }
+}
 
 pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let path = normalize(path.as_ref());
@@ -45,6 +54,7 @@ pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<(
             tree.insert(path.clone(), false, contents.clone())
         })?;
         browser::write(id, &rel, &contents, op_done);
+        invalidate_parent(&path);
         return Ok(());
     }
     with(|tree| {
@@ -78,6 +88,7 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
     if let Some((id, rel)) = grant_for(&path) {
         with(|tree| tree.insert(path.clone(), true, Vec::new()))?;
         browser::create_dir(id, &rel, op_done);
+        invalidate_parent(&path);
         return Ok(());
     }
     with(|tree| tree.insert(path, true, Vec::new()))
@@ -85,6 +96,11 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
 
 pub fn create_dir_all(path: &Path) -> io::Result<()> {
     let path = normalize(path);
+    // A missing component inside a shared folder is created in the browser as well as in the
+    // tree, exactly as `create_dir` does for one folder: a tree-only entry would vanish the
+    // next time the folder is listed and pruned.
+    let mut granted: Vec<(u32, String)> = Vec::new();
+    let mut created_in_grant = false;
     with(|tree| {
         let mut built = PathBuf::from("/");
         for part in path.components() {
@@ -100,11 +116,24 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
                     ));
                 }
                 Some(_) => {}
-                None => tree.insert(built.clone(), true, Vec::new())?,
+                None => {
+                    tree.insert(built.clone(), true, Vec::new())?;
+                    if let Some((id, rel)) = grant_for(&built) {
+                        granted.push((id, rel));
+                        created_in_grant = true;
+                    }
+                }
             }
         }
         Ok(())
-    })
+    })?;
+    for (id, rel) in granted {
+        browser::create_dir(id, &rel, op_done);
+    }
+    if created_in_grant {
+        invalidate_parent(&path);
+    }
+    Ok(())
 }
 
 pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
@@ -131,6 +160,8 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
             }
             with(|tree| tree.relocate(&from, &to))?;
             browser::move_entry(id, &from_rel, &to_rel, op_done);
+            invalidate_parent(&from);
+            invalidate_parent(&to);
             Ok(())
         }
         (Some((id, from_rel)), None) => {
@@ -156,6 +187,7 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
                 Ok(())
             })?;
             browser::remove_entry(id, &from_rel, false, op_done);
+            invalidate_parent(&from);
             Ok(())
         }
         (None, Some(_)) => {
@@ -168,6 +200,7 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
                     browser::write(id, &rel, &content, op_done);
                 }
             }
+            invalidate_parent(&to);
             Ok(())
         }
         (None, None) => {
@@ -210,7 +243,7 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
                 with(|tree| {
                     let modified = tree.stamp();
                     tree.items.push(Item {
-                        path: to,
+                        path: to.clone(),
                         is_dir: false,
                         len,
                         content,
@@ -219,6 +252,7 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
                         fetched,
                     });
                 });
+                invalidate_parent(&to);
                 Ok(len)
             }
             Some(_) => Err(io::Error::new(
@@ -247,7 +281,8 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
         })?;
         browser::write(id, &to_rel, &content, op_done);
         let len = content.len() as u64;
-        with(|tree| tree.insert(to, false, content))?;
+        with(|tree| tree.insert(to.clone(), false, content))?;
+        invalidate_parent(&to);
         Ok(len)
     } else {
         with(|tree| {
@@ -283,6 +318,7 @@ pub fn remove_file(path: &Path) -> io::Result<()> {
             Ok(())
         })?;
         browser::remove_entry(id, &rel, false, op_done);
+        invalidate_parent(&path);
         return Ok(());
     }
     with(|tree| {
@@ -326,6 +362,7 @@ pub fn remove_dir(path: &Path) -> io::Result<()> {
             Ok(())
         })?;
         browser::remove_entry(id, &rel, false, op_done);
+        invalidate_parent(&path);
         return Ok(());
     }
     with(|tree| {
@@ -361,12 +398,27 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
             Ok(())
         })?;
         browser::remove_entry(id, &rel, true, op_done);
+        invalidate_parent(&path);
         return Ok(());
     }
-    with(|tree| {
+    // The demo tree's own persisted files below the folder go from OPFS too, as `remove_file`
+    // forgets the one file it drops: removing only the tree rows would bring Sheath's KDL
+    // files back on the next visit.
+    let removed = with(|tree| -> io::Result<Vec<PathBuf>> {
         if tree.find(&path).is_none() {
             return Err(missing(&path));
         }
+        Ok(tree
+            .items
+            .iter()
+            .filter(|item| item.path == path || item.path.starts_with(&path))
+            .map(|item| item.path.clone())
+            .collect())
+    })?;
+    for removed_path in &removed {
+        store::forget(removed_path);
+    }
+    with(|tree| {
         tree.items
             .retain(|item| item.path != path && !item.path.starts_with(&path));
         Ok(())

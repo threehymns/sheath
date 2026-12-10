@@ -10,6 +10,25 @@ use super::{missing, normalize, with};
 use std::io;
 use std::path::Path;
 
+/// Drops the cached listing of a shared folder and everything below it, so the next read asks
+/// the browser again. The folder's own row stays; its children go until the fresh listing
+/// lands. Paths outside a shared folder have no cached listing to drop.
+///
+/// Not yet wired to the app's Refresh action: that needs this re-exported from `web/mod.rs`
+/// (and a native stub beside it) plus a call in the reload path.
+pub fn invalidate(path: &Path) {
+    let path = normalize(path);
+    if grant_for(&path).is_none() {
+        return;
+    }
+    with(|tree| {
+        tree.listed
+            .retain(|listed| listed != &path && !listed.starts_with(&path));
+        tree.items
+            .retain(|item| item.path == path || !item.path.starts_with(&path));
+    });
+}
+
 pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
     let path = normalize(path);
     if let Some((id, rel)) = grant_for(&path) {

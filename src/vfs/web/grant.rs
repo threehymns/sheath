@@ -71,17 +71,26 @@ pub(super) fn request_listing(path: PathBuf, id: u32, rel: String) {
         let error = match listing {
             Listing::Entries(entries) => {
                 with(|tree| {
+                    let seen: Vec<PathBuf> =
+                        entries.iter().map(|entry| path.join(&entry.name)).collect();
                     for entry in entries {
                         tree.land(&path, entry);
                     }
+                    tree.prune_absent(&path, &seen);
                 });
                 None
             }
             Listing::Failed(error) => Some(error),
         };
+        // Only a listing that landed marks the folder listed: a failed one leaves the folder
+        // unlisted, so the next read asks the browser again instead of trusting an empty
+        // answer forever.
+        let landed = error.is_none();
         with(|tree| {
             tree.pending.remove(&path);
-            tree.listed.insert(path);
+            if landed {
+                tree.listed.insert(path);
+            }
         });
         if let Some(error) = error {
             state::fail(error);

@@ -154,7 +154,7 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
                 .label("Refresh")
                 .help("Refresh")
                 .shortcut(s.keybinds.accelerator(Action::Refresh))
-                .on_press(|s: &mut App| s.reload())
+                .on_press(|s: &mut App| s.refresh())
                 .build(k)
                 .key("refresh"),
         );

@@ -97,6 +97,14 @@ impl App {
         self.cwd.parent().is_some()
     }
 
+    /// An explicit Refresh: on the web build a granted folder's listing is cached, so the
+    /// cache is dropped first or the reload below would read the same rows back. Internal
+    /// reloads (a landing, a write) must not invalidate — the landing itself would loop.
+    pub fn refresh(&mut self) {
+        crate::vfs::invalidate(&self.cwd);
+        self.reload();
+    }
+
     pub fn reload(&mut self) {
         // A read means the folders below may have changed too, so the index starts over.
         self.finder.invalidate();

@@ -248,7 +248,7 @@ impl App {
             Action::Forward => self.forward(),
             Action::EnclosingFolder => self.up(),
             Action::GoToFolder => self.begin_go_to(),
-            Action::Refresh => self.reload(),
+            Action::Refresh => self.refresh(),
             Action::NewFolder => self.new_folder(tx),
             Action::NewFile => self.new_file(tx),
             Action::ToggleHidden => self.toggle_hidden(),
