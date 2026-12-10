@@ -436,7 +436,7 @@ impl App {
                     .is_some_and(|dir| super::files::same_folder(dir, &destination))
             })
             .collect();
-        let mut planned: Vec<&str> = Vec::new();
+        let mut planned: Vec<String> = Vec::new();
         for (path, name, _) in &items {
             if super::files::into_itself(path, &destination) {
                 return Err(if many {
@@ -445,13 +445,20 @@ impl App {
                     "A folder can’t move into itself or one of its folders.".into()
                 });
             }
-            if fs::lexists(&destination.join(name)) || planned.contains(&name.as_str()) {
+            let folded = name.to_lowercase();
+            if fs::lexists(&destination.join(name)) {
                 return Err(format!(
                     "An item named “{name}” already exists in “{}”.",
                     destination.display()
                 ));
             }
-            planned.push(name.as_str());
+            if planned.contains(&folded) {
+                return Err(format!(
+                    "Two items named “{name}” can’t both land in “{}”.",
+                    destination.display()
+                ));
+            }
+            planned.push(folded);
         }
         for (path, name, _) in &items {
             super::files::rename_or_copy(path, &destination.join(name))

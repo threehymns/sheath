@@ -888,10 +888,12 @@ fn a_moved_drag_out_removes_the_originals_a_copy_leaves_them() {
     let dir = fixture();
     let mut app = app(&dir);
     app.select_id("f:file2.txt");
-
+    // Each outcome answers a drag-out session begun on this row.
+    app.own_drag_pressed = Some("f:file2.txt".to_owned());
     app.finish_external_drag("f:file2.txt", rune::DragOutcome::Copied);
     assert!(dir.path().join("file2.txt").exists());
 
+    app.own_drag_pressed = Some("f:file2.txt".to_owned());
     app.finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
     assert!(
         !dir.path().join("file2.txt").exists(),
@@ -965,6 +967,101 @@ fn dropping_a_row_on_a_busy_drive_does_nothing() {
     rt.frame(0.1);
     assert!(!mount.join("file2.txt").exists());
     assert!(dir.path().join("file2.txt").exists());
+}
+
+#[test]
+fn an_own_drag_dropped_on_a_places_edge_adds_the_place_and_keeps_the_file() {
+    // The edge band inserts a place instead of transferring: the session still ends under
+    // a negotiated Move, and the cleanup must not delete the originals it just bookmarked.
+    let dir = fixture();
+    let mut app = app(&dir);
+    assert!(app.places.insert(
+        crate::places::Section::Favourites,
+        0,
+        &[dir.path().join("alpha")]
+    ));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+    let (rect, _) = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("place-folder"))
+        })
+        .map(|e| (e.rect, ()))
+        .expect("the place is in the sidebar");
+    let edge = (rect[0] + 40.0, rect[1] + 2.0);
+    let source = dir.path().join("file2.txt");
+
+    rt.state.own_drag_out = true;
+    rt.state.own_drag_pressed = Some("f:file2.txt".to_owned());
+    rt.state.select_id("f:file2.txt");
+    rt.drag_files_with(
+        vec![source.clone()],
+        Some(edge),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+    );
+    rt.frame(0.1);
+    rt.drop_files_with(
+        vec![source.clone()],
+        Some(edge),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Move),
+    );
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .places
+            .places(crate::places::Section::Favourites)
+            .iter()
+            .any(|place| place.path == source),
+        "the edge drop inserted the file as a place"
+    );
+
+    rt.state
+        .finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+    assert!(source.exists(), "inserting a place deleted nothing");
+}
+
+#[test]
+fn a_drop_left_standing_in_another_window_survives_the_moved_cleanup() {
+    // The drop lands in a window that never started the drag (own_drag_out false there):
+    // its left-behind record is process-wide, so the source window's cleanup still spares
+    // the file the other window skipped.
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.frame(0.1);
+    let source = dir.path().join("file2.txt");
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    // The receiving window: no own session, a same-folder move drop that no-ops.
+    rt.drop_files_with(
+        vec![source.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Move),
+    );
+    rt.frame(0.1);
+    assert!(source.exists());
+
+    // The source window's session ends.
+    rt.state.own_drag_out = true;
+    rt.state.own_drag_pressed = Some("f:file2.txt".to_owned());
+    rt.state.select_id("f:file2.txt");
+    rt.state
+        .finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+    assert!(
+        source.exists(),
+        "the other window left it standing, and the cleanup believed it"
+    );
 }
 
 #[test]

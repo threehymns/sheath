@@ -65,12 +65,15 @@ impl Window {
                 }
             }
             Action::Paste => {
-                if let Ok(mut clipboard) = arboard::Clipboard::new()
-                    && let Ok(text) = clipboard.get_text()
-                    && let Some(term) = self.tabs.focused_mut()
-                {
-                    term.paste(&text);
-                }
+                // Read on Rune's clipboard worker, as the file manager's terminal does.
+                tx.read_clipboard(|s: &mut Self, content, _| {
+                    let text = content.text();
+                    if !text.is_empty()
+                        && let Some(term) = s.tabs.focused_mut()
+                    {
+                        term.paste(text);
+                    }
+                });
             }
             Action::SelectAll => {
                 if let Some(term) = self.tabs.focused_mut() {

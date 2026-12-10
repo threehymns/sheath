@@ -24,6 +24,22 @@ pub struct DriveAt {
     pub path: Option<PathBuf>,
 }
 
+// Paths this process's drop targets refused, skipped or never reached during an own
+// drag-out, shared across windows: a drop landing in a second Sheath window must protect
+// its originals exactly as a same-window drop does, and the source window's moved cleanup
+// is the only reader. Thread-local because every window runs on the UI thread.
+thread_local! {
+    static DROP_LEFT: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_left_global(paths: &[PathBuf]) {
+    DROP_LEFT.with(|left| left.borrow_mut().extend(paths.iter().cloned()));
+}
+
+fn take_left_global() -> Vec<PathBuf> {
+    DROP_LEFT.with(|left| std::mem::take(&mut *left.borrow_mut()))
+}
+
 pub struct DragPreview {
     pub label: String,
     pub icon: &'static Icon,
@@ -212,7 +228,14 @@ impl App {
     }
 
     pub fn drop_row(&self) -> Option<usize> {
-        self.file_drag.as_ref().and_then(|drag| drag.row)
+        let drag = self.file_drag.as_ref()?;
+        // The highlight follows the folder aimed at, even if a reload has since reordered
+        // the rows under the same index.
+        if let Some(path) = &drag.row_path {
+            return (0..self.listing.len())
+                .find(|&i| self.listing.row(i).is_some_and(|entry| &entry.path == path));
+        }
+        drag.row
     }
 
     pub fn drop_place(&self) -> Option<&str> {
@@ -429,7 +452,7 @@ impl App {
         let many = items.len() > 1;
         // Names are planned against the batch as well as the disk: two same-named hits from a
         // search would otherwise overwrite (or, for folders, half-delete) each other.
-        let mut planned: Vec<&str> = Vec::new();
+        let mut planned: Vec<String> = Vec::new();
         for (path, name, _) in &items {
             if super::files::into_itself(path, destination) {
                 self.error = Some(if many {
@@ -439,14 +462,22 @@ impl App {
                 });
                 return false;
             }
-            if crate::vfs::lexists(&destination.join(name)) || planned.contains(&name.as_str()) {
+            let folded = name.to_lowercase();
+            if crate::vfs::lexists(&destination.join(name)) {
                 self.error = Some(format!(
                     "An item named “{name}” already exists in “{}”.",
                     destination.display()
                 ));
                 return false;
             }
-            planned.push(name.as_str());
+            if planned.contains(&folded) {
+                self.error = Some(format!(
+                    "Two items named “{name}” can’t both land in “{}”.",
+                    destination.display()
+                ));
+                return false;
+            }
+            planned.push(folded);
         }
         for (path, name, _) in &items {
             if let Err(err) = super::files::copy_entry(path, &destination.join(name)) {
@@ -513,7 +544,7 @@ impl App {
         {
             return DropFeedback::none();
         }
-        let operation = if self.own_drag_out {
+        let operation = if self.own_session() {
             #[cfg(target_os = "macos")]
             let (copy_key, move_key) = (info.mods().alt, info.mods().cmd);
             #[cfg(not(target_os = "macos"))]
@@ -635,10 +666,34 @@ impl App {
     /// must not become a deletion of the originals it left standing. A drop this window
     /// took under the move operation already renamed its share, and those old paths no
     /// longer stand to be removed.
+    /// Whether a drag-out that began in this window is the drag over it now: both halves
+    /// of the session state, so a flag stuck by a lost end cannot lend another app's drag
+    /// this window's move semantics.
+    pub fn own_session(&self) -> bool {
+        self.own_drag_out && self.own_drag_pressed.is_some()
+    }
+
+    /// Remembers paths a drop in this window left standing, for the moved cleanup.
+    pub fn record_drop_left(&mut self, paths: &[PathBuf]) {
+        self.own_drop_left.extend(paths.iter().cloned());
+        record_left_global(paths);
+    }
+
+    pub fn clear_own_drop_left(&mut self) {
+        self.own_drop_left.clear();
+        take_left_global();
+    }
+
     pub fn finish_external_drag(&mut self, pressed: &str, outcome: DragOutcome) {
         self.own_drag_out = false;
-        self.own_drag_pressed = None;
-        let left = std::mem::take(&mut self.own_drop_left);
+        let expected = self.own_drag_pressed.take();
+        let mut left = std::mem::take(&mut self.own_drop_left);
+        left.extend(take_left_global());
+        // An end answering a drag this window no longer owns (navigated away, a newer press
+        // superseded it) deletes nothing: its paths would be read off today's listing.
+        if expected.as_deref() != Some(pressed) {
+            return;
+        }
         if outcome != DragOutcome::Moved {
             return;
         }
@@ -693,9 +748,7 @@ impl App {
         // Everything this call does not actually move is remembered for the source-side
         // moved cleanup, so a refused or no-op own drop can never delete its originals.
         let refuse_all = |this: &mut Self| {
-            if this.own_drag_out {
-                this.own_drop_left = sources.to_vec();
-            }
+            this.record_drop_left(sources);
         };
         if !crate::vfs::is_dir(destination) {
             self.error = Some(format!("“{}” isn’t a folder.", destination.display()));
@@ -721,9 +774,7 @@ impl App {
                     .parent()
                     .is_some_and(|dir| super::files::same_folder(dir, destination))
             {
-                if self.own_drag_out {
-                    self.own_drop_left.push(source.clone());
-                }
+                self.record_drop_left(std::slice::from_ref(source));
                 continue;
             }
             let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
@@ -740,17 +791,19 @@ impl App {
                 Ok(()) => made.push(target_name),
                 Err(err) => {
                     error = Some(format!("Couldn’t land “{name}”: {err}"));
-                    if self.own_drag_out {
-                        self.own_drop_left.extend(sources[index..].iter().cloned());
-                    }
+                    self.record_drop_left(&sources[index..]);
                     break;
                 }
             }
         }
-        self.deferred_error = error.clone();
+        self.deferred_error = error
+            .as_ref()
+            .map(|message| (self.cwd.clone(), message.clone()));
         self.error = error;
         if !made.is_empty() {
-            if super::files::same_folder(destination, &self.cwd) || self.listing.is_searching() {
+            if super::files::same_folder(destination, &self.cwd)
+                || destination.starts_with(&self.cwd)
+            {
                 self.pending_select = Some((
                     made.iter()
                         .map(|name| self.id_for_made(destination, name))

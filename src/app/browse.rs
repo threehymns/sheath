@@ -161,8 +161,8 @@ impl App {
         // A read still in flight for the folder around an archive must not land over the
         // archive's own listing, and the other way round.
         if scan.path != self.cwd || scan.archived != self.in_archive() {
-            // That scan was for a folder the window has left; an error it owed dies with it.
-            self.deferred_error = None;
+            // That scan was for a folder the window has left. An error owed by the folder on
+            // screen is not this scan's to apply or discard.
             return false;
         }
         // A search parks the folder's rows while its matches are on screen. A read that lands
@@ -170,7 +170,9 @@ impl App {
         // now rather than as it was when the search began.
         self.listing.adopt(scan.entries);
         self.error = scan.error;
-        if let Some(error) = self.deferred_error.take() {
+        if let Some((folder, error)) = self.deferred_error.take()
+            && folder == self.cwd
+        {
             self.error = Some(error);
         }
         self.apply_rules();

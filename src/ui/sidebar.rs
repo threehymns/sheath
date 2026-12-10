@@ -209,7 +209,7 @@ fn place_row(
         // insert a place for a drag that starts inside this window — an icon drag-out
         // landing on an edge inserts the dragged rows there, as the internal drag does.
         .on_drop_files(move |s: &mut App, files, tx| {
-            if s.own_drag_out
+            if s.own_session()
                 && let Some(point) = tx.drop_point()
                 && let Some(at) = s.places_at.get(&drop_id).cloned()
             {
@@ -221,6 +221,13 @@ fn place_row(
                         at.index + 1
                     };
                     let ids = s.own_drag_ids();
+                    // Nothing was transferred: the moved cleanup must leave the dragged
+                    // originals standing, or inserting the place deletes them.
+                    if let Some(pressed) = s.own_drag_pressed.clone()
+                        && let Some(paths) = s.drag_out_paths(&pressed)
+                    {
+                        s.record_drop_left(&paths);
+                    }
                     s.add_places(at.section, index, &ids);
                     return;
                 }

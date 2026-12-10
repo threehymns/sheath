@@ -650,7 +650,20 @@ impl App {
         error: Option<String>,
         origin_cwd: &Path,
     ) {
-        self.deferred_error = error.clone();
+        match &error {
+            Some(message) => {
+                self.deferred_error = Some((origin_cwd.to_path_buf(), message.clone()));
+            }
+            None => {
+                if self
+                    .deferred_error
+                    .as_ref()
+                    .is_some_and(|(folder, _)| folder == origin_cwd)
+                {
+                    self.deferred_error = None;
+                }
+            }
+        }
         self.error = error;
         if !made.is_empty() {
             self.pending_select = Some((

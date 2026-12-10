@@ -158,7 +158,9 @@ impl App {
         // A drag-out session from the folder being left can have no end left to arrive.
         self.own_drag_out = false;
         self.own_drag_pressed = None;
-        self.own_drop_left.clear();
+        self.clear_own_drop_left();
+        self.places_at.clear();
+        self.drives_at.clear();
         self.ext_drop_row = None;
         self.ext_drop_place = None;
         self.ext_drop_drive = None;

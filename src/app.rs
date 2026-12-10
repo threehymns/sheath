@@ -126,9 +126,11 @@ pub struct App {
     pub history: Vec<Location>,
     pub at: usize,
     pub error: Option<String>,
-    // An error finish_paste reported, held across the reload it starts: the scan landing
+    // An error a paste or drop reported, held across the reload it starts: the scan landing
     // would otherwise clear it with the folder reading fine, and the refusal flash unseen.
-    deferred_error: Option<String>,
+    // Tagged with the folder it belongs to, so a stale scan for another folder landing first
+    // neither applies nor discards it.
+    deferred_error: Option<(PathBuf, String)>,
     pub sheet: Option<Sheet>,
     pub menu: Option<PointerPress>,
     pub menu_rules: bool,

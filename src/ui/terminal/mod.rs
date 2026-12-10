@@ -74,8 +74,12 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
                         s.remember_terminal_height();
                     } else if !s.term.did_open() && drag.dy <= 0.0 {
                         // Only a press that never showed the pane is the click that opens it;
-                        // a drag that opened and collapsed it again stays collapsed.
-                        s.term.expand(s.cwd.clone(), s.term.height());
+                        // a drag that opened and collapsed it again stays collapsed. A click
+                        // is an explicit open, so the shell follows to this folder; a drag
+                        // up (expand, during the gesture) is not.
+                        s.term.open(s.cwd.clone());
+                        s.term.set_focus(false);
+                        s.term.set_height(s.term.height());
                         s.remember_terminal_height();
                     }
                 }
@@ -116,6 +120,9 @@ pub(super) fn pane(s: &App, k: &'static Kit) -> El {
         .on_drop_files(|s: &mut App, files, _| {
             if s.ext_drag_ok() {
                 let paths: Vec<std::path::PathBuf> = files.to_vec();
+                if s.own_session() {
+                    s.record_drop_left(&paths);
+                }
                 s.insert_paths_into_terminal(&paths);
             }
         })
@@ -395,7 +402,7 @@ impl App {
             return true;
         }
         if shift && event.is_command('v') {
-            self.terminal_paste();
+            self.terminal_paste(tx);
             return true;
         }
         false

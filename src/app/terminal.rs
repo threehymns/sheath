@@ -17,16 +17,16 @@ impl App {
         }
     }
 
-    pub fn terminal_paste(&mut self) {
-        // A browser tab has no clipboard to read; the web build never opens a shell anyway.
-        #[cfg(target_arch = "wasm32")]
-        let _ = &self.term;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(mut clipboard) = arboard::Clipboard::new()
-            && let Ok(text) = clipboard.get_text()
-        {
-            self.term.paste(&text);
-        }
+    /// Pastes the system clipboard's text into the shell, read on Rune's clipboard worker:
+    /// a synchronous read here stopped the event thread on the OS round-trip. A browser tab
+    /// has no shell to paste into, and its clipboard asks the browser instead.
+    pub fn terminal_paste(&mut self, tx: &mut Tx) {
+        tx.read_clipboard(|s: &mut App, content, _| {
+            let text = content.text();
+            if !text.is_empty() {
+                s.term.paste(text);
+            }
+        });
     }
 
     /// Asks for the frame a pane change needs when the shell will not ask for one. A key can
