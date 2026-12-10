@@ -185,6 +185,10 @@ pub struct App {
     areas: scroll::Areas,
     pub places_at: BTreeMap<String, PlaceAt>,
     pub drives_at: BTreeMap<String, DriveAt>,
+    // Where each path-bar crumb was laid out, by the folder it goes to.
+    pub crumbs_at: BTreeMap<PathBuf, [f32; 4]>,
+    // Where the terminal pane was laid out, while it is open.
+    pub terminal_at: Option<[f32; 4]>,
     pub sections_at: BTreeMap<Section, [f32; 4]>,
     pub name_at: BTreeMap<String, f32>,
     pub kind_width: f32,
@@ -371,6 +375,8 @@ impl App {
             areas: scroll::Areas::default(),
             places_at: BTreeMap::new(),
             drives_at: BTreeMap::new(),
+            crumbs_at: BTreeMap::new(),
+            terminal_at: None,
             sections_at: BTreeMap::new(),
             name_at: BTreeMap::new(),
             kind_width: 150.0,

@@ -53,6 +53,11 @@ pub struct FileDrag {
     pub place: Option<PathBuf>,
     pub place_id: Option<String>,
     pub drive: Option<String>,
+    // The ancestor folder under the pointer, as a path-bar crumb.
+    pub crumb: Option<PathBuf>,
+    // The terminal pane is under the pointer: dropping there inserts the paths as shell text
+    // instead of moving anything.
+    pub terminal: bool,
     pub insert: Option<(Section, usize)>,
     // The modifier keys last heard held, live: pressing one mid-drag turns a move into a copy
     // (or the reverse) without putting the pointer down again.
@@ -172,6 +177,8 @@ impl App {
             place: None,
             place_id: None,
             drive: None,
+            crumb: None,
+            terminal: false,
             insert: None,
             mods,
             op: Transfer::Move,
@@ -194,6 +201,8 @@ impl App {
                     drag.place = None;
                     drag.place_id = None;
                     drag.drive = None;
+                    drag.crumb = None;
+                    drag.terminal = false;
                     drag.insert = None;
                     drag.target_name = None;
                 }
@@ -227,7 +236,9 @@ impl App {
                 return;
             }
             if drag.dragging {
-                if let Some((section, index)) = drag.insert {
+                if drag.terminal {
+                    self.insert_selection_into_terminal();
+                } else if let Some((section, index)) = drag.insert {
                     let ids = self.selected_ids();
                     self.add_places(section, index, &ids);
                 } else if let Some(destination) = self.drop_target(&drag) {

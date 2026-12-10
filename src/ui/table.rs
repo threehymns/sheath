@@ -630,13 +630,30 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
             },
         )
     };
+    // An empty folder keeps the viewport's own handlers: its right-click is the folder menu,
+    // its keys are the list's keys, and its rect is the rows_view the drag and menu maths read.
+    // Without them an empty folder was the one place none of that reached.
     let mut state = col()
         .key("empty")
+        .role("rowgroup")
+        .label("Files")
         .w_full()
         .h_full()
         .center()
         .gap(6.0)
         .transition(Transition::none())
+        .focusable(true)
+        .no_focus_ring()
+        .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
+        .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
+        .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
+        .on_layout_tx(|s: &mut App, rect, tx: &mut Tx| {
+            if s.rows_view != rect {
+                s.rows_view = rect;
+            } else {
+                tx.live_only();
+            }
+        })
         .child(icon(glyph, 40.0).color(k.c.icon_faint))
         .child(text(title).font(k.ty.ui_medium).color(k.c.text_muted))
         .child(

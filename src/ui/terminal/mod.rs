@@ -97,6 +97,12 @@ pub(super) fn pane(s: &App, k: &'static Kit) -> El {
         .h(s.term.height())
         .min_h(0.0)
         .fill(k.c.bg_base)
+        .on_layout_tx(|s: &mut App, rect, tx: &mut Tx| {
+            // A file drag aims by rect: dropping here types paths, it does not move files.
+            if !s.set_terminal_at(rect) {
+                tx.live_only();
+            }
+        })
         .child(header(s, k))
         .child(screen(s, k).grow(1.0).min_h(0.0))
 }

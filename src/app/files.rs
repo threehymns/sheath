@@ -67,16 +67,44 @@ pub(super) fn into_itself(source: &Path, destination: &Path) -> bool {
     }
 }
 
+/// A path quoted for a POSIX shell, as it would be typed: a plain path stays plain (a leading
+/// `~` keeps its meaning from `copy_path`), and anything with a space or a metacharacter is
+/// single-quoted with embedded quotes escaped the POSIX way.
+pub(super) fn shell_quote(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-' | b'~'
+                )
+        });
+    if plain {
+        return path.to_owned();
+    }
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('\'');
+    for ch in path.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
 /// A path as it would be typed in a shell: under the home folder it starts at `~`.
 ///
 /// Windows shells don't expand a leading tilde, so there the path stays absolute.
 #[cfg(not(target_os = "windows"))]
-fn copy_path(path: &Path) -> String {
+pub(super) fn copy_path(path: &Path) -> String {
     App::short_path(path)
 }
 
 #[cfg(target_os = "windows")]
-fn copy_path(path: &Path) -> String {
+pub(super) fn copy_path(path: &Path) -> String {
     path.display().to_string()
 }
 
@@ -471,6 +499,21 @@ mod tests {
             io::ErrorKind::PermissionDenied,
             "no"
         )));
+    }
+
+    #[test]
+    fn a_shell_path_is_quoted_only_when_it_needs_it() {
+        assert_eq!(shell_quote("/home/you/notes.md"), "/home/you/notes.md");
+        assert_eq!(shell_quote("~/notes.md"), "~/notes.md");
+        assert_eq!(
+            shell_quote("/home/you/my notes.md"),
+            "'/home/you/my notes.md'"
+        );
+        assert_eq!(
+            shell_quote("/home/you/it's.txt"),
+            "'/home/you/it'\\''s.txt'"
+        );
+        assert_eq!(shell_quote(""), "''");
     }
 
     #[test]

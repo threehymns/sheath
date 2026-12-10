@@ -28,6 +28,14 @@ pub struct DragPreview {
     pub at: (f32, f32),
 }
 
+/// The name a crumb shows for `path`: its last part, or the root separator for the root.
+fn crumb_name(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => path.display().to_string(),
+    }
+}
+
 fn inside(rect: [f32; 4], x: f32, y: f32) -> bool {
     x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
 }
@@ -41,6 +49,8 @@ impl App {
             drag.place = None;
             drag.place_id = None;
             drag.drive = None;
+            drag.crumb = None;
+            drag.terminal = false;
             drag.insert = None;
             drag.target_name = None;
             return;
@@ -52,6 +62,8 @@ impl App {
             drag.place = None;
             drag.place_id = None;
             drag.drive = None;
+            drag.crumb = None;
+            drag.terminal = false;
             drag.insert = None;
             drag.target_name = None;
             return;
@@ -61,6 +73,8 @@ impl App {
         drag.place = None;
         drag.place_id = None;
         drag.drive = None;
+        drag.crumb = None;
+        drag.terminal = false;
         drag.insert = None;
         drag.target_name = None;
         drag.op = Transfer::Move;
@@ -104,6 +118,22 @@ impl App {
                     return;
                 }
             }
+        }
+        // An ancestor in the path bar takes the drop like any folder on the way up; the
+        // current folder's own crumb is where the items already are.
+        if let Some((path, _)) = self.crumbs_at.iter().find(|(_, rect)| inside(**rect, x, y)) {
+            if !super::files::same_folder(path, &self.cwd) {
+                drag.place = Some(path.clone());
+                drag.crumb = Some(path.clone());
+                drag.target_name = Some(crumb_name(path));
+                drag.op = self.resolve_transfer(drag, path, false);
+            }
+            return;
+        }
+        // The terminal pane takes no files: a drop there types their paths at the prompt.
+        if self.term.is_open() && self.terminal_at.is_some_and(|rect| inside(rect, x, y)) {
+            drag.terminal = true;
+            return;
         }
         if !inside(self.rows_view, x, y) {
             return;
@@ -179,6 +209,56 @@ impl App {
         self.file_drag
             .as_ref()
             .and_then(|drag| drag.drive.as_deref())
+    }
+
+    pub fn drop_crumb(&self) -> Option<&Path> {
+        self.file_drag
+            .as_ref()
+            .and_then(|drag| drag.crumb.as_deref())
+    }
+
+    /// Records where a path-bar crumb was laid out, and says whether anything moved: false
+    /// lets the layout report skip the view.
+    pub fn set_crumb_at(&mut self, path: PathBuf, rect: [f32; 4]) -> bool {
+        match self.crumbs_at.insert(path, rect) {
+            Some(old) => old != rect,
+            None => true,
+        }
+    }
+
+    /// Records where the terminal pane was laid out.
+    pub fn set_terminal_at(&mut self, rect: [f32; 4]) -> bool {
+        let changed = self.terminal_at != Some(rect);
+        self.terminal_at = Some(rect);
+        changed
+    }
+
+    /// Types the selection's paths at the terminal's prompt, quoted for the shell and
+    /// separated by spaces with a trailing one, as a drop on a terminal has always done: the
+    /// command they belong to is the user's to finish.
+    pub fn insert_paths_into_terminal(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut text = paths
+            .iter()
+            .map(|path| super::files::shell_quote(&super::files::copy_path(path)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        text.push(' ');
+        self.term.set_focus(true);
+        self.term.paste(&text);
+        self.error = None;
+    }
+
+    pub(super) fn insert_selection_into_terminal(&mut self) {
+        let paths: Vec<PathBuf> = self
+            .selected_ids()
+            .iter()
+            .filter_map(|id| self.entry_snapshot(id))
+            .map(|(path, _, _)| path)
+            .collect();
+        self.insert_paths_into_terminal(&paths);
     }
 
     fn place_at(&self, x: f32, y: f32) -> Option<(&String, &PlaceAt)> {
@@ -281,19 +361,27 @@ impl App {
         // The badge names what the release would do: a verb and a destination over a target,
         // and no verb at all where nothing is aimed — a drag over empty space moves nothing,
         // and the badge must not promise otherwise.
-        let label = match drag.insert {
-            Some((section, _)) if count <= 1 => format!("Add “{name}” to {}", section.title()),
-            Some((section, _)) => format!("Add {count} items to {}", section.title()),
-            None => {
-                let verb = match drag.op {
-                    Transfer::Copy => "Copy",
-                    Transfer::Move => "Move",
-                };
-                match (&drag.target_name, count) {
-                    (Some(target), 1) => format!("{verb} “{name}” to “{target}”"),
-                    (Some(target), _) => format!("{verb} {count} items to “{target}”"),
-                    (None, 1) => format!("“{name}”"),
-                    (None, _) => format!("{count} items"),
+        let label = if drag.terminal {
+            if count == 1 {
+                format!("Insert “{name}” path")
+            } else {
+                format!("Insert {count} paths")
+            }
+        } else {
+            match drag.insert {
+                Some((section, _)) if count <= 1 => format!("Add “{name}” to {}", section.title()),
+                Some((section, _)) => format!("Add {count} items to {}", section.title()),
+                None => {
+                    let verb = match drag.op {
+                        Transfer::Copy => "Copy",
+                        Transfer::Move => "Move",
+                    };
+                    match (&drag.target_name, count) {
+                        (Some(target), 1) => format!("{verb} “{name}” to “{target}”"),
+                        (Some(target), _) => format!("{verb} {count} items to “{target}”"),
+                        (None, 1) => format!("“{name}”"),
+                        (None, _) => format!("{count} items"),
+                    }
                 }
             }
         };

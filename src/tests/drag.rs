@@ -621,6 +621,95 @@ fn dropping_a_row_on_a_file_place_lands_in_its_folder() {
 }
 
 #[test]
+fn dropping_a_row_on_an_ancestor_crumb_moves_it_up() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
+    let mut app = app(&dir);
+    app.navigate(dir.path().join("alpha"));
+    app.settle_scan();
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    let root = dir.path().to_path_buf();
+    let rect = rt.state.crumbs_at[&root];
+    let (x1, y1) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+
+    click(&mut rt, "f:inner.txt");
+    let (x0, y0) = name_point(&rt, "f:inner.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(rt.state.drop_crumb(), Some(root.as_path()));
+
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+    assert!(
+        root.join("inner.txt").exists(),
+        "the file moved up to the crumb's folder"
+    );
+    assert!(!dir.path().join("alpha").join("inner.txt").exists());
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn dropping_a_row_on_the_terminal_types_its_path_and_moves_nothing() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.term.open(dir.path().to_path_buf());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    let rect = rt.state.terminal_at.expect("the pane's rect is recorded");
+    let (x1, y1) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert!(
+        rt.state
+            .file_drag
+            .as_ref()
+            .is_some_and(|drag| drag.terminal),
+        "the pane is the target"
+    );
+    assert_eq!(badge_text(&rt).as_deref(), Some("Insert “file2.txt” path"));
+
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+    assert!(dir.path().join("file2.txt").exists(), "nothing moved");
+    assert!(rt.state.term.is_open(), "the pane stays open");
+    assert!(rt.state.error.is_none());
+}
+
+#[test]
+fn an_empty_folder_answers_a_right_click_with_the_folder_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.rows_view[2] > 0.0,
+        true,
+        "the empty view is the rows_view"
+    );
+
+    let (x, y) = rt.find("empty").expect("the empty state is on screen");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.1);
+    assert!(
+        rt.state.empty_menu.is_some(),
+        "the folder's own menu opens over an empty folder, as it does over rows"
+    );
+}
+
+#[test]
 fn a_dropped_selection_that_collides_is_refused_and_stays_put() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));
