@@ -1,4 +1,6 @@
-use super::{App, FILES, FileDrag, PLACE_EDGE_BAND, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer};
+use super::{
+    App, DragExport, FILES, FileDrag, PLACE_EDGE_BAND, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer,
+};
 use crate::places::Section;
 use rune::{
     DragItem, DragOperation, DragOutcome, DropDescription, DropFeedback, DropInfo, Icon, Tx,
@@ -36,6 +38,32 @@ fn record_left_global(paths: &[PathBuf]) {
 
 fn take_left_global() -> Vec<PathBuf> {
     DROP_LEFT.with(|left| std::mem::take(&mut *left.borrow_mut()))
+}
+
+// The export a drag-out payload was built from, recorded when Rune asks for the payload
+// (the drag threshold) because the drag-start action runs later, after queued actions
+// may already have changed the selection. Thread-local, like `DROP_LEFT`, for the same
+// one-UI-thread reason.
+thread_local! {
+    static DRAG_EXPORT: std::cell::RefCell<Option<(String, DragExport)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn record_export_snapshot(pressed: &str, items: DragExport) {
+    DRAG_EXPORT.with(|slot| *slot.borrow_mut() = Some((pressed.to_owned(), items)));
+}
+
+fn take_export_snapshot(pressed: &str) -> Option<DragExport> {
+    DRAG_EXPORT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.take() {
+            Some((owner, items)) if owner == pressed => Some(items),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    })
 }
 
 pub struct DragPreview {
@@ -102,10 +130,43 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 
 #[cfg(windows)]
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::fs::MetadataExt;
-    crate::vfs::symlink_metadata(path)
-        .ok()
-        .map(|meta| (meta.volume_serial_number(), meta.file_index()))
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle, OPEN_EXISTING,
+    };
+    // The entry itself, through a reparse-point handle so a link's own identity is read,
+    // not its target's; the volume serial and 64-bit file index name it stably.
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        return None;
+    }
+    Some((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -796,6 +857,16 @@ impl App {
     /// outside drag).
     pub fn drag_out_item(&self, pressed: &str) -> Option<DragItem> {
         let paths = self.drag_out_paths(pressed)?;
+        // The payload is built now, at the threshold: record exactly these paths (with
+        // their identities) for the cleanup, whatever the selection does before the
+        // drag-start action runs.
+        record_export_snapshot(
+            pressed,
+            paths
+                .iter()
+                .map(|path| (path.clone(), file_identity(path)))
+                .collect(),
+        );
         let mut item = DragItem::new();
         for path in paths {
             item = item.file(path);
@@ -835,14 +906,18 @@ impl App {
         self.own_drag_out = true;
         self.own_drag_pressed = Some(pressed.to_owned());
         self.clear_own_drop_left();
-        self.own_drag_exported = self.drag_out_paths(pressed).map(|paths| {
-            paths
-                .into_iter()
-                .map(|path| {
-                    let identity = file_identity(&path);
-                    (path, identity)
-                })
-                .collect()
+        // The payload-time snapshot when there is one (it names what the receiver was
+        // actually offered); otherwise the pressed row's paths as they stand now.
+        self.own_drag_exported = take_export_snapshot(pressed).or_else(|| {
+            self.drag_out_paths(pressed).map(|paths| {
+                paths
+                    .into_iter()
+                    .map(|path| {
+                        let identity = file_identity(&path);
+                        (path, identity)
+                    })
+                    .collect()
+            })
         });
     }
 
@@ -862,6 +937,7 @@ impl App {
         }
         // Only the recorded export is cleaned up. A session begun without recording (a
         // test driving the fields directly) falls back to the pressed row's paths.
+        let recorded = exported.is_some();
         let items = match exported {
             Some(items) => items,
             None => match self.drag_out_paths(pressed) {
@@ -872,6 +948,11 @@ impl App {
         let mut removed = false;
         for (path, identity) in &items {
             if left.contains(path) {
+                continue;
+            }
+            // An export recorded without an identity (the path was not there when the
+            // payload was built) proves nothing about what stands there now: leave it.
+            if recorded && identity.is_none() {
                 continue;
             }
             // A path that now names a different entry — a replacement created after the
