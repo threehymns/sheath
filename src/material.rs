@@ -223,7 +223,7 @@ pub fn backdrop(_material: Material) -> Option<rune::El> {
 
 /// Creates the window so a material can be drawn behind it, and keeps its handle for applying
 /// one when the setting changes while the app runs. Elsewhere the app is left as it was.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), not(feature = "hot")))]
 pub fn configure<S: 'static>(app: rune::App<S>) -> rune::App<S> {
     app.window_options(rune::WindowOptions {
         transparent: true,
@@ -234,7 +234,7 @@ pub fn configure<S: 'static>(app: rune::App<S>) -> rune::App<S> {
 
 /// A macOS material is drawn by an element under the content, which needs the window itself
 /// to let it through.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "hot")))]
 pub fn configure<S: 'static>(app: rune::App<S>) -> rune::App<S> {
     app.window_options(rune::WindowOptions {
         transparent: true,
@@ -242,7 +242,10 @@ pub fn configure<S: 'static>(app: rune::App<S>) -> rune::App<S> {
     })
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux")),
+    not(feature = "hot")
+))]
 pub fn configure<S: 'static>(app: rune::App<S>) -> rune::App<S> {
     app
 }
@@ -258,13 +261,14 @@ static WINDOW: OnceLock<Mutex<Option<rune::WindowHandle>>> = OnceLock::new();
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
 /// Remembers a freshly created window and asks it for the material the app already chose.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+/// Absent under `hot`, whose launcher builds its own window and never registers one here.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), not(feature = "hot")))]
 pub fn remember(window: rune::WindowHandle) {
     *WINDOW.get_or_init(Default::default).lock().unwrap() = Some(window.clone());
     window.set_window_backdrop(remembered().backdrop());
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), not(feature = "hot")))]
 fn remembered() -> Material {
     match CURRENT.load(Ordering::Relaxed) {
         1 => Material::Mica,
