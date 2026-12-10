@@ -753,9 +753,15 @@ impl App {
                 // Marker and file list come from this one payload: a clipboard change
                 // between two reads can never pair one offer's cut with another's files.
                 Some(cut) => {
-                    let files = gnome_files(data.as_deref().unwrap_or(&[]));
+                    let payload = data.as_deref().unwrap_or(&[]);
+                    let files = gnome_files(payload);
                     if files.is_empty() {
-                        if let Some(held) = internal {
+                        // An offer was there but named nothing usable here (every URI
+                        // was a foreign host's): the held internal cut must not answer
+                        // in its place and move the wrong files.
+                        if payload.windows(7).any(|window| window == b"file://") {
+                            s.error = Some("Those files are on another machine.".to_owned());
+                        } else if let Some(held) = internal {
                             s.paste_paths(&held.paths, held.cut, destination, origin_cwd);
                         }
                     } else {
