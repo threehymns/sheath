@@ -148,10 +148,9 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 MenuItem::new("Paste")
                     .icon(&icons::CLIPBOARD)
                     .shortcut(s.keybinds.menu_label(Action::Paste))
-                    .disabled(s.clipboard.is_none())
-                    .on_select(|s: &mut App| {
+                    .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
                         s.close_empty_menu();
-                        s.paste();
+                        s.paste(tx);
                     }),
             )
             .separator();
@@ -357,9 +356,9 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                     .icon(&theme::icons::COPY)
                     .disabled(archived)
                     .shortcut(s.keybinds.menu_label(Action::Copy))
-                    .on_select(|s: &mut App| {
+                    .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
                         s.close_menu();
-                        s.copy_selection(false);
+                        s.copy_selection(false, tx);
                     }),
             )
             .item(
@@ -367,19 +366,19 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                     .icon(&icons::SCISSORS)
                     .disabled(archived)
                     .shortcut(s.keybinds.menu_label(Action::Cut))
-                    .on_select(|s: &mut App| {
+                    .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
                         s.close_menu();
-                        s.copy_selection(true);
+                        s.copy_selection(true, tx);
                     }),
             )
             .item(
                 MenuItem::new("Paste")
                     .icon(&icons::CLIPBOARD)
                     .shortcut(s.keybinds.menu_label(Action::Paste))
-                    .disabled(s.clipboard.is_none() || archived)
-                    .on_select(|s: &mut App| {
+                    .disabled(archived)
+                    .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
                         s.close_menu();
-                        s.paste();
+                        s.paste(tx);
                     }),
             )
             .item(

@@ -183,7 +183,10 @@ impl App {
             | Action::Cut
             | Action::Duplicate
             | Action::MakeAlias => self.selection_len() > 0,
-            Action::Paste => self.clipboard.is_some(),
+            // Paste is always offered: what the system clipboard holds cannot be known
+            // without asking it, and asking is the paste's own first step. With neither
+            // clipboard holding files it simply does nothing.
+            Action::Paste => true,
             Action::SelectAll => !self.listing.is_empty(),
             Action::OpenTerminal => crate::vfs::is_dir(&self.cwd),
             Action::Reveal => self.listing.focused().is_some(),
@@ -219,7 +222,7 @@ impl App {
             Action::Move => self.begin_move(),
             Action::Trash => self.begin_trash(),
             Action::Delete => self.begin_delete(),
-            Action::Copy => self.copy_selection(false),
+            Action::Copy => self.copy_selection(false, tx),
             Action::CopyPath => self.copy_paths(tx),
             Action::CopyName => self.copy_names(tx),
             Action::AddPlace => self.add_current_place(),
@@ -227,8 +230,8 @@ impl App {
             Action::ToggleLayout => self.toggle_layout(),
             Action::ToggleInspector => self.toggle_setting(Setting::Inspector),
             Action::ToggleFoldersFirst => self.toggle_setting(Setting::FoldersFirst),
-            Action::Cut => self.copy_selection(true),
-            Action::Paste => self.paste(),
+            Action::Cut => self.copy_selection(true, tx),
+            Action::Paste => self.paste(tx),
             Action::Duplicate => self.duplicate_selection(),
             Action::SelectAll => self.select_all(),
             Action::DeselectAll => self.deselect_all(),

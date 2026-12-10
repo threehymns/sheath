@@ -126,6 +126,9 @@ pub struct App {
     pub history: Vec<Location>,
     pub at: usize,
     pub error: Option<String>,
+    // An error finish_paste reported, held across the reload it starts: the scan landing
+    // would otherwise clear it with the folder reading fine, and the refusal flash unseen.
+    deferred_error: Option<String>,
     pub sheet: Option<Sheet>,
     pub menu: Option<PointerPress>,
     pub menu_rules: bool,
@@ -342,6 +345,7 @@ impl App {
             history: Vec::new(),
             at: 0,
             error: None,
+            deferred_error: None,
             sheet: None,
             menu: None,
             menu_rules: false,

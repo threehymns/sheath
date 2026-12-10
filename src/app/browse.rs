@@ -168,6 +168,9 @@ impl App {
         // now rather than as it was when the search began.
         self.listing.adopt(scan.entries);
         self.error = scan.error;
+        if let Some(error) = self.deferred_error.take() {
+            self.error = Some(error);
+        }
         self.apply_rules();
         if scan.sort != self.sort || scan.folders_first != self.config.folders_first {
             self.sort_entries();

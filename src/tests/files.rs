@@ -102,25 +102,25 @@ fn copy_and_paste_puts_a_copy_beside_the_file() {
     app.select_id("f:notes.md");
 
     app.run_action(Action::Copy, &mut tx);
+    let mut rt = runtime(app);
     assert_eq!(
         fs::read_to_string(dir.path().join("notes.md")).unwrap(),
         "# Notes\n\nHello preview.\n",
         "copying leaves the file alone"
     );
-    app.paste();
-    app.settle_scan();
+    paste_via_key(&mut rt);
 
     assert_eq!(
         fs::read_to_string(dir.path().join("notes copy.md")).unwrap(),
         "# Notes\n\nHello preview.\n"
     );
     assert_eq!(
-        app.listing.focused().as_deref(),
+        rt.state.listing.focused().as_deref(),
         Some("f:notes copy.md"),
         "the copy is selected"
     );
 
-    app.paste();
+    paste_via_key(&mut rt);
     assert!(
         dir.path().join("notes copy 2.md").exists(),
         "a second paste numbers itself"
@@ -139,14 +139,15 @@ fn cut_and_paste_moves_the_file_into_the_folder_on_screen() {
         "cut rows are dimmed"
     );
 
-    app.navigate(dir.path().join("alpha"));
-    app.paste();
-    app.settle_scan();
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
 
     assert!(dir.path().join("alpha").join("file2.txt").exists());
     assert!(!dir.path().join("file2.txt").exists());
-    assert!(app.clipboard.is_none(), "a cut is pasted once");
-    assert_eq!(app.listing.focused().as_deref(), Some("f:file2.txt"));
+    assert!(rt.state.clipboard.is_none(), "a cut is pasted once");
+    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:file2.txt"));
 }
 
 #[test]
@@ -179,25 +180,80 @@ fn copying_a_selection_copies_every_row() {
     app.sync_focus();
 
     app.run_action(Action::Copy, &mut tx);
-    app.paste();
-    app.settle_scan();
+    let mut rt = runtime(app);
+    paste_via_key(&mut rt);
 
     assert!(dir.path().join("file2 copy.txt").exists());
     assert!(dir.path().join("file10 copy.txt").exists());
-    assert_eq!(app.selection_len(), 2, "both copies are selected");
+    assert_eq!(rt.state.selection_len(), 2, "both copies are selected");
 }
 
 #[test]
-fn there_is_no_paste_until_something_is_copied() {
+fn pasting_with_nothing_copied_anywhere_does_nothing() {
     let dir = fixture();
-    let mut app = app(&dir);
-    assert!(!app.action_enabled(Action::Paste));
-    app.select_id("f:file2.txt");
-    app.copy_selection(false);
-    assert!(app.action_enabled(Action::Paste));
+    let app = app(&dir);
+    let mut rt = runtime(app);
+    // Paste is always offered — what the system clipboard holds cannot be known without
+    // asking, and asking is the paste's first step — but with neither clipboard holding
+    // files it lands nothing.
+    assert!(rt.state.action_enabled(Action::Paste));
+    paste_via_key(&mut rt);
+    assert!(!dir.path().join("file2 copy.txt").exists());
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
 
-    app.paste();
+    rt.state.select_id("f:file2.txt");
+    rt.state.copy_selection(false, &mut Tx::default());
+    paste_via_key(&mut rt);
     assert!(dir.path().join("file2 copy.txt").exists());
+}
+
+#[test]
+fn a_copy_reaches_the_system_clipboard_and_pastes_from_it() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.state.select_id("f:notes.md");
+    action_key(&mut rt, Action::Copy, rune::Key::Command('c'));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    // The app's own hold forgotten: only what the copy wrote to the system clipboard remains.
+    rt.state.clipboard = None;
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("notes.md")).unwrap(),
+        "# Notes\n\nHello preview.\n",
+        "the paste came from the system clipboard's file offer"
+    );
+    assert!(
+        dir.path().join("notes.md").exists(),
+        "a copy leaves the original"
+    );
+}
+
+#[test]
+fn a_cut_writes_the_marker_so_a_system_paste_moves() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.state.select_id("f:notes.md");
+    action_key(&mut rt, Action::Cut, rune::Key::Command('x'));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    rt.state.clipboard = None;
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(dir.path().join("alpha").join("notes.md").exists());
+    assert!(
+        !dir.path().join("notes.md").exists(),
+        "the cut marker made the system paste a move"
+    );
 }
 
 #[test]
@@ -209,8 +265,8 @@ fn paste_drops_into_the_folder_that_is_selected() {
     app.run_action(Action::Copy, &mut tx);
 
     app.select_id("f:alpha");
-    app.paste();
-    app.settle_scan();
+    let mut rt = runtime(app);
+    paste_via_key(&mut rt);
 
     assert!(
         dir.path().join("alpha").join("notes.md").exists(),
@@ -230,8 +286,8 @@ fn pasting_into_a_folder_where_the_name_is_taken_numbers_the_copy() {
     app.run_action(Action::Copy, &mut tx);
 
     app.select_id("f:alpha");
-    app.paste();
-    app.settle_scan();
+    let mut rt = runtime(app);
+    paste_via_key(&mut rt);
 
     assert_eq!(
         fs::read_to_string(dir.path().join("alpha").join("notes.md")).unwrap(),
@@ -255,12 +311,13 @@ fn pasting_a_folder_into_itself_is_refused() {
     app.select_id("f:alpha");
     app.run_action(Action::Copy, &mut tx);
     // The copied folder is still the one selection, so the paste would land inside it.
-    app.paste();
+    let mut rt = runtime(app);
+    paste_via_key(&mut rt);
 
     assert!(
-        app.error.is_some(),
+        rt.state.error.is_some(),
         "the refusal is reported: {:?}",
-        app.error
+        rt.state.error
     );
     assert!(
         !dir.path().join("alpha").join("alpha").exists()

@@ -1,6 +1,6 @@
 use crate::app::App;
 use crate::vfs as fs;
-use rune::Tx;
+use rune::{ClipboardOffer, Tx};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -65,6 +65,95 @@ pub(super) fn into_itself(source: &Path, destination: &Path) -> bool {
         (Ok(source), Ok(destination)) => destination.starts_with(&source),
         _ => destination.starts_with(source),
     }
+}
+
+/// The MIME type GNOME file managers read to tell a cut from a copy, and KDE's equivalent.
+const GNOME_COPY_MIME: &str = "x-special/gnome-copied-files";
+const KDE_CUT_MIME: &str = "application/x-kde-cutselection";
+
+/// Whether a GNOME copied-files payload marks a cut: its first line is `cut` or `copy`.
+fn gnome_cut(data: Option<&[u8]>) -> Option<bool> {
+    let data = data?;
+    let first = data.split(|b| *b == b'\n').next()?;
+    let first = first.strip_suffix(&[b'\r']).unwrap_or(first);
+    match first {
+        b"cut" => Some(true),
+        b"copy" => Some(false),
+        _ => None,
+    }
+}
+
+/// One `file://` URI per path, percent-encoded, CRLF-terminated: the `text/uri-list` shape
+/// every file manager reads.
+fn uri_list(paths: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for path in paths {
+        out.push_str(&file_uri(path));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn file_uri(path: &Path) -> String {
+    let text = path.display().to_string().replace('\\', "/");
+    let mut encoded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let keep = ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                ':' | '/'
+                    | '-'
+                    | '.'
+                    | '_'
+                    | '~'
+                    | '!'
+                    | '$'
+                    | '&'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '*'
+                    | '+'
+                    | ','
+                    | ';'
+                    | '='
+                    | '@'
+            );
+        if keep {
+            encoded.push(ch);
+        } else {
+            for byte in ch.to_string().bytes() {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    match text.strip_prefix("//") {
+        // A UNC path: the server becomes the URI's authority.
+        Some(_) => format!("file://{}", encoded.trim_start_matches('/')),
+        None if text.starts_with('/') => format!("file://{encoded}"),
+        None => format!("file:///{encoded}"),
+    }
+}
+
+/// The offer a Copy or Cut writes to the system clipboard: the files as a URI list, the
+/// cut/copy markers other file managers read, and the paths as text for a terminal paste.
+fn clipboard_offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
+    let text_paths: Vec<String> = paths.iter().map(|path| copy_path(path)).collect();
+    ClipboardOffer::new()
+        .files(paths.iter().cloned())
+        .mime(
+            GNOME_COPY_MIME,
+            format!(
+                "{}\r\n{}",
+                if cut { "cut" } else { "copy" },
+                uri_list(paths)
+            ),
+        )
+        .mime(
+            KDE_CUT_MIME,
+            if cut { b"1".to_vec() } else { b"0".to_vec() },
+        )
+        .text(text_paths.join("\n"))
 }
 
 /// A path quoted for a POSIX shell, as it would be typed: a plain path stays plain (a leading
@@ -311,7 +400,7 @@ impl App {
         }
     }
 
-    pub fn copy_selection(&mut self, cut: bool) {
+    pub fn copy_selection(&mut self, cut: bool, tx: &mut Tx) {
         if self.archive_read_only() {
             return;
         }
@@ -324,6 +413,10 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        // The system clipboard gets the same offer: file URLs for another file manager, the
+        // GNOME/KDE cut markers so it knows a cut from a copy, and the paths as text for a
+        // terminal. The app's own clipboard keeps the cut-dimming and the fallback paste.
+        tx.copy_formats(clipboard_offer(&paths, cut));
         self.clipboard = Some(Clipboard { paths, cut });
         self.error = None;
     }
@@ -345,14 +438,50 @@ impl App {
         self.cwd.clone()
     }
 
-    pub fn paste(&mut self) {
+    /// Pastes into the chosen destination, system clipboard first: files another app copied
+    /// (with the GNOME/KDE cut markers read before them) land here, and only when the system
+    /// clipboard holds no files does the app's own clipboard answer. The destination is the
+    /// one the press chose, captured before the reads go out.
+    pub fn paste(&mut self, tx: &mut Tx) {
         if self.archive_read_only() {
             return;
         }
+        let destination = self.paste_destination();
+        tx.read_clipboard_format(
+            GNOME_COPY_MIME,
+            move |s: &mut App, data, tx| match gnome_cut(data.as_deref()) {
+                Some(cut) => s.paste_system_files(cut, destination, tx),
+                None => tx.read_clipboard_format(KDE_CUT_MIME, move |s: &mut App, data, tx| {
+                    let cut = data.as_deref() == Some(b"1".as_slice());
+                    s.paste_system_files(cut, destination, tx);
+                }),
+            },
+        );
+    }
+
+    fn paste_system_files(&mut self, cut: bool, destination: PathBuf, tx: &mut Tx) {
+        tx.read_clipboard(move |s: &mut App, content, _| {
+            let files: Vec<PathBuf> = content.files().to_vec();
+            if files.is_empty() {
+                s.paste_internal(destination);
+            } else {
+                s.paste_paths(&files, cut, destination);
+            }
+        });
+    }
+
+    fn paste_internal(&mut self, destination: PathBuf) {
         let Some(clipboard) = self.clipboard.clone() else {
             return;
         };
-        let destination = self.paste_destination();
+        self.paste_paths(&clipboard.paths, clipboard.cut, destination);
+    }
+
+    fn paste_paths(&mut self, paths: &[PathBuf], cut: bool, destination: PathBuf) {
+        let clipboard = Clipboard {
+            paths: paths.to_vec(),
+            cut,
+        };
         let mut made: Vec<(PathBuf, String)> = Vec::new();
         let mut error = None;
         if clipboard.cut {
@@ -388,7 +517,13 @@ impl App {
                 }
                 made.push((destination.clone(), name));
             }
-            if error.is_none() {
+            if error.is_none()
+                && self
+                    .clipboard
+                    .as_ref()
+                    .is_some_and(|held| held.cut && held.paths == clipboard.paths)
+            {
+                // A cut is pasted once — the app's own hold of it, when this paste was its.
                 self.clipboard = None;
             }
         } else {
@@ -483,6 +618,7 @@ impl App {
     }
 
     fn finish_paste(&mut self, made: Vec<(PathBuf, String)>, error: Option<String>) {
+        self.deferred_error = error.clone();
         self.error = error;
         if !made.is_empty() {
             self.pending_select = Some((
@@ -499,6 +635,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_marker_is_read_from_the_gnome_payload() {
+        assert_eq!(gnome_cut(Some(b"cut\r\nfile:///a.txt\r\n")), Some(true));
+        assert_eq!(gnome_cut(Some(b"copy\nfile:///a.txt\n")), Some(false));
+        assert_eq!(gnome_cut(Some(b"other\r\n")), None);
+        assert_eq!(gnome_cut(None), None);
+    }
+
+    #[test]
+    fn a_file_uri_list_encodes_and_terminates_each_path() {
+        let paths = vec![
+            PathBuf::from("/home/you/a b.txt"),
+            PathBuf::from("/home/you/café.txt"),
+        ];
+        assert_eq!(
+            uri_list(&paths),
+            "file:///home/you/a%20b.txt\r\nfile:///home/you/caf%C3%A9.txt\r\n"
+        );
+    }
 
     #[test]
     fn a_path_under_home_is_copied_with_a_tilde() {

@@ -283,6 +283,5 @@ shape of every file.
 
 ## Not there yet
 
-No per-entry icons or badges. Copy and paste use the app's own clipboard rather than the system
-one. The terminal draws text, colours, underline styles and search matches, but not Kitty
-graphics or images, and has no IME pre-editing.
+No per-entry icons or badges. The terminal draws text, colours, underline styles and search
+matches, but not Kitty graphics or images, and has no IME pre-editing.
