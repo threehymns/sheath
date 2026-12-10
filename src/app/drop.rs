@@ -714,7 +714,7 @@ impl App {
                 continue;
             }
             if crate::vfs::lexists(path) {
-                super::files::remove_entry(path);
+                let _ = super::files::remove_entry(path);
                 removed = true;
             }
         }

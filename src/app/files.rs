@@ -129,7 +129,13 @@ fn uri_list(paths: &[PathBuf]) -> String {
 }
 
 fn file_uri(path: &Path) -> String {
-    let text = path.display().to_string().replace('\\', "/");
+    // Backslashes are separators on Windows and ordinary filename characters elsewhere:
+    // only there are they turned into `/`, here they percent-encode as data below.
+    let text = if cfg!(windows) {
+        path.display().to_string().replace('\\', "/")
+    } else {
+        path.display().to_string()
+    };
     let mut encoded = String::with_capacity(text.len());
     for ch in text.chars() {
         let keep = ch.is_ascii_alphanumeric()
@@ -205,6 +211,11 @@ pub(super) fn shell_quote(path: &str) -> String {
     if plain {
         return path.to_owned();
     }
+    // A leading `~/` must stay outside the quotes or the tilde stops expanding: quote the
+    // remainder and let the two halves join into one shell word.
+    if let Some(rest) = path.strip_prefix("~/") {
+        return format!("~{}", shell_quote(&format!("/{rest}")));
+    }
     let mut quoted = String::with_capacity(path.len() + 2);
     quoted.push('\'');
     for ch in path.chars() {
@@ -260,20 +271,18 @@ fn make_link(from: &Path, to: &Path) -> io::Result<()> {
     make_link_at(from, to, fs::is_dir(from))
 }
 
+/// Copies `from` to `to`, which must not already be there: the destination is claimed
+/// exclusively (a created folder, a `create_new` file), so a failure cleans up only what
+/// this copy itself made and leaves another process's entry at `to` untouched.
 pub(super) fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
-    let copied = copy_entry_inner(from, to);
-    if copied.is_err() {
-        // A copy that stops halfway leaves nothing behind to mistake for the whole thing.
-        remove_entry(to);
-    }
-    copied
+    copy_entry_inner(from, to)
 }
 
-pub(super) fn remove_entry(path: &Path) {
+pub(super) fn remove_entry(path: &Path) -> io::Result<()> {
     if fs::is_symlink(path) || !fs::is_dir(path) {
-        let _ = fs::remove_file(path);
+        fs::remove_file(path)
     } else {
-        let _ = fs::remove_dir_all(path);
+        fs::remove_dir_all(path)
     }
 }
 
@@ -297,8 +306,10 @@ pub(super) fn rename_or_copy(from: &Path, to: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(err) if cross_device(&err) => {
             copy_entry(from, to)?;
-            remove_entry(from);
-            Ok(())
+            // A removal failure is the caller's to hear about: the copy at `to` stands
+            // either way (a recursive removal may already have taken some of the source,
+            // so rolling the destination back could lose the only whole copy).
+            remove_entry(from)
         }
         Err(err) => Err(err),
     }
@@ -319,20 +330,69 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
         return make_link_at(&target, to, target_is_dir);
     }
     if fs::is_dir(from) {
-        // The entries are listed before the destination is made, so a destination that somehow
-        // sits inside the source is never its own listing.
-        let entries: Vec<PathBuf> = fs::read_dir(from)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<io::Result<Vec<_>>>()?;
-        fs::create_dir(to)?;
-        for entry in &entries {
-            let name = entry.file_name().expect("a listed entry has a name");
-            copy_entry(entry, &to.join(name))?;
+        if into_itself(from, to) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a folder can't copy into itself",
+            ));
         }
-        Ok(())
+        // The destination is claimed before the source is listed, so the name check a
+        // caller made moments ago has the shortest window to be raced in; `create_dir`
+        // fails exclusive, and that failure touches nothing that was already there.
+        fs::create_dir(to)?;
+        let copied = (|| {
+            let entries: Vec<PathBuf> = fs::read_dir(from)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<io::Result<Vec<_>>>()?;
+            for entry in &entries {
+                let name = entry.file_name().expect("a listed entry has a name");
+                copy_entry(entry, &to.join(name))?;
+            }
+            Ok(())
+        })();
+        if copied.is_err() {
+            // Only the folder this invocation created is removed.
+            let _ = remove_entry(to);
+        }
+        copied
     } else {
-        fs::copy(from, to).map(|_| ())
+        copy_file(from, to)
     }
+}
+
+/// Copies one file to a destination claimed with `create_new`, so a name another process
+/// took first is never overwritten and a half-copy is removed only when this copy made it.
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = fs::File::open(from)?;
+    let mut dest = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let copied: io::Result<()> = io::copy(&mut source, &mut dest)
+        .and_then(|_| dest.set_permissions(source.metadata()?.permissions()));
+    drop(dest);
+    if copied.is_err() {
+        let _ = remove_entry(to);
+    }
+    copied
+}
+
+/// The web build's tree has no `create_new`: the name is checked, then the copy runs, and
+/// a failure removes what the copy may have made.
+#[cfg(target_arch = "wasm32")]
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::lexists(to) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the destination already exists",
+        ));
+    }
+    let copied = fs::copy(from, to).map(|_| ());
+    if copied.is_err() {
+        let _ = remove_entry(to);
+    }
+    copied
 }
 
 impl App {
@@ -699,7 +759,9 @@ impl App {
             }
         }
         self.error = error;
-        if !made.is_empty() {
+        // The selection ids are relative to the folder the paste started in: install them
+        // only while that folder is still on screen, or a same-named row elsewhere wins.
+        if !made.is_empty() && self.cwd.as_path() == origin_cwd {
             self.pending_select = Some((
                 made.iter()
                     .map(|(dir, name)| self.id_for_made_in(origin_cwd, dir, name))
@@ -741,6 +803,17 @@ mod tests {
         assert_eq!(
             uri_list(&paths),
             "file:///home/you/a%20b.txt\r\nfile:///home/you/caf%C3%A9.txt\r\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_unix_name_is_data_in_a_file_uri() {
+        // On Unix a backslash is a filename character, not a separator: it percent-encodes
+        // instead of becoming a path break that points at a different file.
+        assert_eq!(
+            file_uri(Path::new("/tmp/a\\b.txt")),
+            "file:///tmp/a%5Cb.txt"
         );
     }
 
@@ -788,6 +861,8 @@ mod tests {
     fn a_shell_path_is_quoted_only_when_it_needs_it() {
         assert_eq!(shell_quote("/home/you/notes.md"), "/home/you/notes.md");
         assert_eq!(shell_quote("~/notes.md"), "~/notes.md");
+        // A tilde quoted in stays literal: it stays outside the quotes, the rest inside.
+        assert_eq!(shell_quote("~/my notes.md"), "~'/my notes.md'");
         assert_eq!(
             shell_quote("/home/you/my notes.md"),
             "'/home/you/my notes.md'"
