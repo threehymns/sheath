@@ -232,8 +232,18 @@ impl Archive {
         }
         if !item.is_dir {
             let bytes = self.read(inner)?;
-            return fs::write(to, bytes)
-                .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()));
+            let existed = fs::lexists(to);
+            return match fs::write(to, bytes) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    // A destination this write created goes away with its failure; one
+                    // that was already there is left to its owner.
+                    if !existed {
+                        let _ = fs::remove_file(to);
+                    }
+                    Err(format!("Couldn’t write “{}”: {err}", to.display()))
+                }
+            };
         }
         // The folder's members first, every relative path checked before anything is
         // written: one unsafe or conflicting member refuses the folder whole.
@@ -253,38 +263,48 @@ impl Archive {
                 ));
             }
         }
-        fs::create_dir_all(to)
-            .map_err(|err| format!("Couldn’t create “{}”: {err}", to.display()))?;
-        for (sub, rel) in &subs {
-            if sub.is_dir {
-                let target = to.join(rel);
-                fs::create_dir_all(&target)
-                    .map_err(|err| format!("Couldn’t create “{}”: {err}", target.display()))?;
-            }
-        }
-        match kind(&self.file) {
-            // One pass through the tar, writing each wanted member as it streams by:
-            // restarting the reader per member would re-decompress everything before it.
-            Some(Format::Tar(gz)) => {
-                let mut targets = BTreeMap::new();
-                for (sub, rel) in &subs {
-                    if !sub.is_dir {
-                        targets.insert(sub.inner.clone(), to.join(rel));
-                    }
-                }
-                write_tar_matches(&self.file, gz, &targets)
-            }
-            _ => {
-                for (sub, rel) in &subs {
-                    if sub.is_dir {
-                        continue;
-                    }
+        // From here the folder is written: a failure partway (a member that is somehow
+        // both file and folder, a full disk) removes the destination tree this call
+        // created, so no partial extraction is left behind to mistake for the whole.
+        let existed = fs::lexists(to);
+        let result = (|| {
+            fs::create_dir_all(to)
+                .map_err(|err| format!("Couldn’t create “{}”: {err}", to.display()))?;
+            for (sub, rel) in &subs {
+                if sub.is_dir {
                     let target = to.join(rel);
-                    write_extracted(&target, &self.read(&sub.inner)?)?;
+                    fs::create_dir_all(&target)
+                        .map_err(|err| format!("Couldn’t create “{}”: {err}", target.display()))?;
                 }
-                Ok(())
             }
+            match kind(&self.file) {
+                // One pass through the tar, writing each wanted member as it streams by:
+                // restarting the reader per member would re-decompress everything before it.
+                Some(Format::Tar(gz)) => {
+                    let mut targets = BTreeMap::new();
+                    for (sub, rel) in &subs {
+                        if !sub.is_dir {
+                            targets.insert(sub.inner.clone(), to.join(rel));
+                        }
+                    }
+                    write_tar_matches(&self.file, gz, &targets)
+                }
+                _ => {
+                    for (sub, rel) in &subs {
+                        if sub.is_dir {
+                            continue;
+                        }
+                        let target = to.join(rel);
+                        write_extracted(&target, &self.read(&sub.inner)?)?;
+                    }
+                    Ok(())
+                }
+            }
+        })();
+        if result.is_err() && !existed {
+            let _ = fs::remove_dir_all(to);
         }
+        result
     }
 
     /// One entry's bytes, decompressing just that entry.
