@@ -37,7 +37,7 @@ fn free_name(dir: &Path, name: &str, is_dir: bool) -> String {
 /// The name a paste takes in `dir`: the source's own when that name is free there, a numbered
 /// copy only when something already holds it. Pasting into the folder the item came from holds
 /// its own name, so it numbers like a duplicate; pasting anywhere else keeps the name.
-fn paste_name(dir: &Path, name: &str, is_dir: bool) -> String {
+pub(super) fn paste_name(dir: &Path, name: &str, is_dir: bool) -> String {
     if fs::lexists(&dir.join(name)) {
         free_name(dir, name, is_dir)
     } else {
@@ -47,7 +47,7 @@ fn paste_name(dir: &Path, name: &str, is_dir: bool) -> String {
 
 /// Whether two paths name the same folder, spelled however they came: canonical when the disk
 /// answers, lexical otherwise.
-fn same_folder(a: &Path, b: &Path) -> bool {
+pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -57,7 +57,7 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 /// Whether copying or moving the real folder at `source` into `destination` would put it inside
 /// itself. A link is a leaf whoever copies it, so only a folder that is not a link can swallow
 /// its own destination.
-fn into_itself(source: &Path, destination: &Path) -> bool {
+pub(super) fn into_itself(source: &Path, destination: &Path) -> bool {
     if fs::is_symlink(source) || !fs::is_dir(source) {
         return false;
     }
@@ -109,7 +109,7 @@ fn make_link(from: &Path, to: &Path) -> io::Result<()> {
     make_link_at(from, to, fs::is_dir(from))
 }
 
-fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
     let copied = copy_entry_inner(from, to);
     if copied.is_err() {
         // A copy that stops halfway leaves nothing behind to mistake for the whole thing.
@@ -123,6 +123,33 @@ fn remove_entry(path: &Path) {
         let _ = fs::remove_file(path);
     } else {
         let _ = fs::remove_dir_all(path);
+    }
+}
+
+/// Whether a rename failed only because the two paths live on different volumes, which a
+/// copy followed by a removal crosses the way `mv` does.
+fn cross_device(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::CrossesDevices
+        || match err.raw_os_error() {
+            // EXDEV on Unix, ERROR_NOT_SAME_DEVICE on Windows.
+            Some(18) => cfg!(unix),
+            Some(17) => cfg!(windows),
+            _ => false,
+        }
+}
+
+/// Moves `from` to `to`, by rename where the volumes allow it and by copy-then-remove where
+/// they do not: a move between volumes is a copy whose original then goes away, and a failed
+/// copy leaves both sides as they were.
+pub(super) fn rename_or_copy(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) if cross_device(&err) => {
+            copy_entry(from, to)?;
+            remove_entry(from);
+            Ok(())
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -314,7 +341,7 @@ impl App {
                     ));
                     break;
                 }
-                if let Err(err) = fs::rename(path, &target) {
+                if let Err(err) = rename_or_copy(path, &target) {
                     error = Some(format!("Couldn’t move “{name}”: {err}"));
                     break;
                 }
@@ -429,6 +456,21 @@ mod tests {
                 "~".to_string()
             }
         );
+    }
+
+    #[test]
+    fn a_cross_device_rename_is_recognised() {
+        // EXDEV is 18 on Unix; no fixture can put two tempdirs on different volumes, so the
+        // classification the copy-then-remove fallback keys on is what is pinned here.
+        #[cfg(unix)]
+        assert!(cross_device(&io::Error::from_raw_os_error(18)));
+        #[cfg(windows)]
+        assert!(cross_device(&io::Error::from_raw_os_error(17)));
+        assert!(!cross_device(&io::Error::from_raw_os_error(2)));
+        assert!(!cross_device(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "no"
+        )));
     }
 
     #[test]

@@ -70,6 +70,25 @@ fn moving_puts_the_file_in_the_destination_folder() {
 }
 
 #[test]
+fn moving_to_the_folder_the_item_is_already_in_is_a_no_op() {
+    let dir = fixture();
+    let mut app = app(&dir);
+
+    app.select_id("f:file2.txt");
+    app.begin_move();
+    // The sheet opens on the folder on screen; submitting it unchanged asks to move the file
+    // onto itself.
+    app.submit_sheet(&mut Tx::default());
+    app.settle_scan();
+
+    assert!(app.sheet.is_none(), "the sheet closes without an error");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("file2.txt")).unwrap(),
+        "two"
+    );
+}
+
+#[test]
 fn moving_a_folder_into_itself_is_rejected() {
     let dir = fixture();
     let mut app = app(&dir);

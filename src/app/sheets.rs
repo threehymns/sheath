@@ -365,18 +365,26 @@ impl App {
             return Err(format!("“{}” isn’t a folder.", destination.display()));
         }
         let many = items.len() > 1;
-        for (path, name, is_dir) in &items {
-            if *is_dir {
-                let source = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-                if destination.starts_with(&source) {
-                    return Err(if many {
-                        format!("The folder “{name}” can’t move into itself or one of its folders.")
-                    } else {
-                        "A folder can’t move into itself or one of its folders.".into()
-                    });
-                }
+        // Moving an item to the folder it already sits in is nothing to do, not a collision
+        // with itself: the sheet opens prefilled with that folder, and submitting it unchanged
+        // must not refuse.
+        let items: Vec<(PathBuf, String, bool)> = items
+            .into_iter()
+            .filter(|(path, _, _)| {
+                !path
+                    .parent()
+                    .is_some_and(|dir| super::files::same_folder(dir, &destination))
+            })
+            .collect();
+        for (path, name, _) in &items {
+            if super::files::into_itself(path, &destination) {
+                return Err(if many {
+                    format!("The folder “{name}” can’t move into itself or one of its folders.")
+                } else {
+                    "A folder can’t move into itself or one of its folders.".into()
+                });
             }
-            if fs::exists(&destination.join(name)) {
+            if fs::lexists(&destination.join(name)) {
                 return Err(format!(
                     "An item named “{name}” already exists in “{}”.",
                     destination.display()
@@ -384,7 +392,7 @@ impl App {
             }
         }
         for (path, name, _) in &items {
-            fs::rename(path, destination.join(name))
+            super::files::rename_or_copy(path, &destination.join(name))
                 .map_err(|err| format!("Couldn’t move “{name}”: {err}"))?;
         }
         self.reload();
