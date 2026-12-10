@@ -70,6 +70,12 @@ struct Item {
     is_dir: bool,
     size: u64,
     modified: Option<SystemTime>,
+    // The unix permission bits the archive carries, when it carries any: applied to an
+    // extracted file so an executable stays executable.
+    mode: Option<u32>,
+    // Whether the archive itself lists this path, as opposed to a folder synthesized from a
+    // deeper entry's name. Only a listed path can be a duplicate.
+    explicit: bool,
     // The name the archive itself uses, which a read looks the entry up by. A synthesized
     // folder has none.
     source: String,
@@ -225,8 +231,9 @@ impl Archive {
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
         if !item.is_dir {
             let bytes = self.read(inner)?;
-            return fs::write(to, bytes)
-                .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()));
+            fs::write(to, bytes)
+                .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))?;
+            return apply_metadata(to, item.mode, item.modified);
         }
         fs::create_dir_all(to)
             .map_err(|err| format!("Couldn’t create “{}”: {err}", to.display()))?;
@@ -250,6 +257,7 @@ impl Archive {
                 let bytes = self.read(&sub.inner)?;
                 fs::write(&target, bytes)
                     .map_err(|err| format!("Couldn’t write “{}”: {err}", target.display()))?;
+                apply_metadata(&target, sub.mode, sub.modified)?;
             }
         }
         Ok(())
@@ -384,6 +392,40 @@ impl App {
     }
 }
 
+/// Restores an extracted file's unix mode and modified time, the way the archive carried them.
+/// The time is set while the file is still writable, before a read-only mode lands on it.
+#[cfg(unix)]
+fn apply_metadata(
+    to: &Path,
+    mode: Option<u32>,
+    modified: Option<SystemTime>,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(modified) = modified {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(to)
+            .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))?;
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))?;
+    }
+    let mode = mode
+        .map(|mode| mode & 0o777)
+        .filter(|mode| *mode != 0)
+        .unwrap_or(0o644);
+    fs::set_permissions(to, fs::Permissions::from_mode(mode))
+        .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))
+}
+
+#[cfg(not(unix))]
+fn apply_metadata(
+    _to: &Path,
+    _mode: Option<u32>,
+    _modified: Option<SystemTime>,
+) -> Result<(), String> {
+    Ok(())
+}
+
 /// Where an archive's entry is extracted, one folder per archive so two packages with the same
 /// inner name never overwrite each other.
 fn extracted_dir(file: &Path) -> PathBuf {
@@ -409,15 +451,17 @@ fn read_items(file: &Path) -> Result<Vec<Item>, String> {
 fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
+    // The reader folds exact-name repeats into one entry, so the repetition itself is all it
+    // can still report; names that only collide once normalized are caught by `add` instead.
+    if archive.has_duplicate_names() {
+        return Err("duplicate entry in archive".into());
+    }
     let mut items = BTreeMap::new();
     for index in 0..archive.len() {
-        let Ok(entry) = archive.by_index(index) else {
-            continue;
-        };
-        let Ok(name) = entry.name() else {
-            continue;
-        };
+        let entry = archive.by_index(index).map_err(|err| err.to_string())?;
+        let name = entry.name().map_err(|err| err.to_string())?.into_owned();
         let modified = entry.last_modified().and_then(zip_time);
+        let mode = entry.unix_mode();
         add(
             &mut items,
             &name,
@@ -425,7 +469,8 @@ fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
             entry.is_dir(),
             entry.size(),
             modified,
-        );
+            mode,
+        )?;
     }
     Ok(items.into_values().collect())
 }
@@ -436,27 +481,27 @@ fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
     let mut items = BTreeMap::new();
     let entries = archive.entries().map_err(|err| err.to_string())?;
     for entry in entries {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let Ok(path) = entry.path() else {
-            continue;
-        };
+        let entry = entry.map_err(|err| err.to_string())?;
+        let path = entry.path().map_err(|err| err.to_string())?;
         let name = path.to_string_lossy().into_owned();
         let header = entry.header();
         let is_dir = header.entry_type().is_dir();
         let size = header.size().unwrap_or(0);
+        let mode = header.mode().ok();
         let modified = header
             .mtime()
             .ok()
             .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
-        add(&mut items, &name, &name, is_dir, size, modified);
+        add(&mut items, &name, &name, is_dir, size, modified, mode)?;
     }
     Ok(items.into_values().collect())
 }
 
-/// Files an entry under its normalized name, adding the folders its path passes through. A
-/// first write wins, so a real directory entry keeps its own timestamp over a synthesized one.
+/// Files an entry under its normalized name, adding the folders its path passes through. Two
+/// entries the archive itself lists under one normalized path are a duplicate and fail the
+/// open — silently keeping the first would hide one of them. A folder synthesized from a
+/// deeper entry's name is not a listing, so the archive's own directory entry for it simply
+/// takes its place.
 fn add(
     items: &mut BTreeMap<String, Item>,
     name: &str,
@@ -464,10 +509,11 @@ fn add(
     is_dir: bool,
     size: u64,
     modified: Option<SystemTime>,
-) {
+    mode: Option<u32>,
+) -> Result<(), String> {
     let inner = normalize(name);
     if inner.is_empty() {
-        return;
+        return Ok(());
     }
     let mut parts: Vec<&str> = inner.split('/').collect();
     let leaf = parts.pop().unwrap_or_default().to_owned();
@@ -477,35 +523,74 @@ fn add(
             path.push('/');
         }
         path.push_str(part);
+        if items.get(&path).is_some_and(|item| !item.is_dir) {
+            return Err(format!("duplicate entry “{path}”"));
+        }
         items.entry(path.clone()).or_insert_with(|| Item {
             inner: path.clone(),
             name: part.to_owned(),
             is_dir: true,
             size: 0,
             modified,
+            mode: None,
+            explicit: false,
             source: String::new(),
         });
     }
-    items.entry(inner.clone()).or_insert(Item {
-        inner,
-        name: leaf,
-        is_dir,
-        size: if is_dir { 0 } else { size },
-        modified,
-        source: if is_dir {
-            String::new()
-        } else {
-            source.to_owned()
+    if let Some(existing) = items.get(&inner) {
+        if existing.explicit || !existing.is_dir || !is_dir {
+            return Err(format!("duplicate entry “{inner}”"));
+        }
+        let existing = items
+            .get_mut(&inner)
+            .expect("the synthesized folder just found");
+        existing.explicit = true;
+        if modified.is_some() {
+            existing.modified = modified;
+        }
+        if mode.is_some() {
+            existing.mode = mode;
+        }
+        return Ok(());
+    }
+    items.insert(
+        inner.clone(),
+        Item {
+            inner,
+            name: leaf,
+            is_dir,
+            size: if is_dir { 0 } else { size },
+            modified,
+            mode,
+            explicit: true,
+            source: if is_dir {
+                String::new()
+            } else {
+                source.to_owned()
+            },
         },
-    });
+    );
+    Ok(())
 }
 
 /// An archive's own path, with `/` separators and no `.` or `..` parts. An absolute path loses
-/// its root, so an entry can never name a place outside the archive.
+/// its root, so an entry can never name a place outside the archive; a Windows drive (`C:` in
+/// `C:\foo` or `C:/foo`) loses its drive the same way, so no part starts with one.
 fn normalize(name: &str) -> String {
     let name = name.replace('\\', "/");
     let mut parts = Vec::new();
     for part in name.split('/') {
+        // A drive component is only a drive while nothing has been kept yet: past that, a
+        // `C:`-shaped part is an ordinary folder name.
+        let part = if parts.is_empty()
+            && part.len() >= 2
+            && part.as_bytes()[0].is_ascii_alphabetic()
+            && part.as_bytes()[1] == b':'
+        {
+            &part[2..]
+        } else {
+            part
+        };
         match part {
             "" | "." => {}
             ".." => {
@@ -542,12 +627,8 @@ fn read_tar(file: &Path, gz: bool, name: &str) -> Result<Vec<u8>, String> {
     let mut archive = tar::Archive::new(reader);
     let entries = archive.entries().map_err(|err| err.to_string())?;
     for entry in entries {
-        let Ok(mut entry) = entry else {
-            continue;
-        };
-        let Ok(path) = entry.path() else {
-            continue;
-        };
+        let mut entry = entry.map_err(|err| err.to_string())?;
+        let path = entry.path().map_err(|err| err.to_string())?;
         if normalize(&path.to_string_lossy()) != name {
             continue;
         }

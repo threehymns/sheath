@@ -338,3 +338,157 @@ fn the_path_bar_names_the_archive_and_the_folder_inside_it() {
         "the label a screen reader hears names the archive too"
     );
 }
+
+#[test]
+fn a_duplicate_member_fails_the_open_instead_of_hiding_the_second() {
+    let dir = fixture();
+    // The zip writer refuses a repeated name, so write a same-length stand-in and rename its
+    // member in place: the local and central headers both carry the name.
+    let archive = zip_with(
+        &dir,
+        "bundle.zip",
+        &[("readme.txt", b"one\n"), ("readmf.txt", b"two\n")],
+    );
+    let mut bytes = fs::read(&archive).unwrap();
+    while let Some(at) = bytes.windows(6).position(|w| w == b"readmf") {
+        bytes[at..at + 6].copy_from_slice(b"readme");
+    }
+    fs::write(&archive, &bytes).unwrap();
+    let mut app = app(&dir);
+    app.open_archive(archive);
+
+    assert!(
+        !app.in_archive(),
+        "two members under one normalized path refuse to open"
+    );
+    let error = app
+        .error
+        .as_ref()
+        .map(String::as_str)
+        .expect("the refusal is reported");
+    assert!(error.contains("duplicate entry"), "{error}");
+
+    // Members whose names differ on paper but normalize to one path are refused by name.
+    let normalized = zip_with(
+        &dir,
+        "normalized.zip",
+        &[("readme.txt", b"one\n"), ("./readme.txt", b"two\n")],
+    );
+    app.open_archive(normalized);
+    assert!(!app.in_archive(), "a normalized repeat refuses to open too");
+    let error = app
+        .error
+        .as_ref()
+        .map(String::as_str)
+        .expect("the refusal is reported");
+    assert!(error.contains("duplicate entry"), "{error}");
+    assert!(error.contains("readme.txt"), "{error}");
+
+    // Names differing only by case are distinct members here, not duplicates.
+    let cased = zip_with(
+        &dir,
+        "cased.zip",
+        &[("readme.txt", b"one\n"), ("README.txt", b"two\n")],
+    );
+    app.open_archive(cased);
+    assert!(app.in_archive(), "case alone does not make a duplicate");
+    assert_eq!(names(&app).len(), 2, "both casings are listed");
+}
+
+#[test]
+fn a_truncated_tar_gz_fails_the_open_instead_of_opening_empty() {
+    let dir = fixture();
+    let archive = tar_gz_with(&dir, "docs.tar.gz", &[("guide.md", b"# Guide\n")]);
+    let bytes = fs::read(&archive).unwrap();
+    fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
+
+    let mut app = app(&dir);
+    app.open_archive(archive);
+
+    assert!(
+        !app.in_archive(),
+        "a tar.gz cut in half is corrupt, not an empty archive"
+    );
+    let error = app
+        .error
+        .as_ref()
+        .map(String::as_str)
+        .expect("the failure is reported");
+    assert!(error.contains("Couldn’t open"), "{error}");
+}
+
+#[test]
+fn a_windows_drive_member_loses_its_drive() {
+    let dir = fixture();
+    let archive = zip_with(
+        &dir,
+        "bundle.zip",
+        &[("C:/foo.txt", b"foo\n"), ("C:\\bar\\baz.txt", b"baz\n")],
+    );
+    let mut app = app(&dir);
+    app.open_archive(archive);
+
+    assert!(app.in_archive(), "the error is: {:?}", app.error);
+    assert_eq!(
+        names(&app),
+        ["bar", "foo.txt"],
+        "no row is named for the drive the members carried"
+    );
+    app.open_id("f:bar");
+    assert_eq!(names(&app), ["baz.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn extracting_a_zip_entry_keeps_its_mode_and_time() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+
+    let dir = fixture();
+    let path = dir.path().join("run.zip");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .unix_permissions(0o755)
+            .last_modified_time(zip::DateTime::from_date_and_time(2020, 1, 2, 3, 4, 6).unwrap());
+        writer.start_file("run.sh", options).unwrap();
+        writer.write_all(b"#!/bin/sh\n").unwrap();
+        writer.finish().unwrap();
+    }
+    let mut app = app(&dir);
+    app.open_archive(path);
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+
+    app.select_id("f:run.sh");
+    app.begin_extract();
+    app.sheet
+        .as_mut()
+        .unwrap()
+        .edit
+        .replace_text(out.display().to_string());
+    app.submit_sheet(&mut rune::Tx::default());
+
+    assert!(app.sheet.is_none(), "the sheet closes");
+    let extracted = out.join("run.sh");
+    assert_eq!(
+        fs::read_to_string(&extracted).unwrap(),
+        "#!/bin/sh\n",
+        "the bytes arrive whole: {:?}",
+        app.error
+    );
+    let metadata = fs::metadata(&extracted).unwrap();
+    assert_eq!(
+        metadata.mode() & 0o777,
+        0o755,
+        "the executable bit the zip carried survives the extraction"
+    );
+    let expected = chrono::DateTime::parse_from_rfc3339("2020-01-02T03:04:06Z")
+        .unwrap()
+        .timestamp();
+    assert_eq!(
+        metadata.modified().unwrap(),
+        SystemTime::UNIX_EPOCH + Duration::from_secs(expected as u64),
+        "the time the zip carried survives the extraction"
+    );
+}
