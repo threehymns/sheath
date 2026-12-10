@@ -80,12 +80,19 @@ accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "6787ae435c7
 [features]
 # Opt-in Rust hot-patching for desktop development; see "Live editing" in README.md.
 hot = ["rune/hot"]
+# The built-in terminal: a shell on a PTY behind Ghostty's VT core, built with Zig at build
+# time. Off by default so a plain `cargo build` needs no Zig; the pane then opens showing
+# why it has no shell instead of starting one. The standalone `avar` window is a terminal
+# first and always builds one, feature or no feature here.
+terminal = ["rune-tty/ghostty", "dep:ghostty-vt"]
 # The terminal's text row renderer, forwarded to the crate that owns it.
 text-renderer = ["rune-tty/text-renderer"]
 
 [dependencies]
-# The terminal pane, which is also the standalone `avar` window's only dependency.
-rune-tty.workspace = true
+# The terminal pane, which is also the standalone `avar` window's only dependency. Sheath
+# takes it without its `ghostty` default (see `terminal` above); `avar` names the feature
+# itself, because a terminal window with no terminal would be a window showing a notice.
+rune-tty = { workspace = true, default-features = false }
 # The shared keymap, its KDL codec, the palette and keybind editor, and dialog chrome.
 actions.workspace = true
 actions-kdl.workspace = true
@@ -138,6 +145,15 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # people open in a file manager, and `flate2` unwraps the `.tar.gz` most of those ship as.
 tar = "0.4"
 flate2 = "1"
+# The terminal tests drive libghostty directly: a mouse report, a colour scheme, a progress
+# state. They are native only, as the engine is, and follow the `terminal` feature: without
+# it there is no engine for them to drive, and no reason to build libghostty (with Zig) just
+# to run the file manager's tests. A plain dependency, not a dev one, because Cargo does not
+# allow optional dev-dependencies and this one has to stay out of a default test build.
+ghostty-vt = { version = "0.8.0", default-features = false, features = [
+    "kitty-graphics",
+    "png",
+], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
@@ -155,10 +171,3 @@ js-sys = "0.3"
 [dev-dependencies]
 tempfile = "3"
 
-# The terminal tests drive libghostty directly: a mouse report, a colour scheme, a progress
-# state. They are native only, as the engine is.
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-ghostty-vt = { version = "0.8.0", default-features = false, features = [
-    "kitty-graphics",
-    "png",
-] }

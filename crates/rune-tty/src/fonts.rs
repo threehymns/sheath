@@ -16,10 +16,13 @@
 //! be the first thing the user waits on. The walk therefore runs on a thread of its own while the
 //! window opens and the terminal starts, and the glyph atlas picks the face up when it lands.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(has_engine, feature = "text-renderer")
+))]
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A font file the pane can draw with: the family Rune knows it by, and its bytes. Both are
@@ -33,13 +36,13 @@ struct Face {
 static FACE: OnceLock<Option<Face>> = OnceLock::new();
 
 /// The system's colour emoji font, found on the same walk as the Nerd Font.
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 static EMOJI: OnceLock<Option<Face>> = OnceLock::new();
 
 /// Zero until the walk finishes, one after: the glyph atlas rebuilds with the fallback when this
 /// moves, so a face found after the first frame still reaches the grid. Only the raster build
 /// has an atlas to rebuild; the others resolve before launch or have no system fonts.
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 static RESOLVED: AtomicU64 = AtomicU64::new(0);
 
 /// What a window launches with: the font files to register (the theme's, plus the Nerd Font when
@@ -65,11 +68,10 @@ pub fn spec() -> (&'static [&'static [u8]], (&'static str, &'static str)) {
 /// The text renderer resolves before launch instead, so it never starts this.
 #[cfg(not(feature = "text-renderer"))]
 pub fn start() {
-    #[cfg(target_arch = "wasm32")]
-    {
-        return;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
+    // No engine, no glyphs to fall back for: the web build's fonts are the theme's, and a
+    // native build without the terminal feature keeps it that way rather than walking the
+    // font directories for a pane that will only ever show its notice.
+    #[cfg(has_engine)]
     {
         static STARTED: OnceLock<()> = OnceLock::new();
         STARTED.get_or_init(|| {
@@ -91,7 +93,7 @@ pub fn start() {
 /// Moves when the walk has finished, whether or not it found a face; a cache keyed on it rebuilds
 /// once, then stays. Only the raster cache keys on it: the other builds cannot take a family
 /// after launch, so they never look.
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 pub fn generation() -> u64 {
     RESOLVED.load(Ordering::Acquire)
 }
@@ -132,14 +134,14 @@ fn fonts() -> &'static [&'static [u8]] {
 }
 
 /// The Nerd Font's bytes for the glyph atlas, which fills the cells the text path never shapes.
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 pub fn fallback_face() -> Option<&'static [u8]> {
     face_if_ready().map(|face| face.bytes)
 }
 
 /// The system's colour emoji font's bytes, for the atlas. Only the raster build asks: the text
 /// renderer shapes rows with Rune, which finds the emoji font itself.
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 pub fn emoji_face() -> Option<&'static [u8]> {
     emoji().map(|face| face.bytes)
 }
@@ -151,19 +153,22 @@ fn face_if_ready() -> Option<&'static Face> {
     FACE.get().and_then(Option::as_ref)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(has_engine, feature = "text-renderer")
+))]
 fn face() -> Option<&'static Face> {
     FACE.get_or_init(find).as_ref()
 }
 
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 fn emoji() -> Option<&'static Face> {
     EMOJI.get_or_init(find_emoji).as_ref()
 }
 
 /// File-name fragments of the colour emoji font each platform ships, most preferred first. These
 /// are Rune's, so a cell and a Rune text run draw the same emoji.
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 fn emoji_names() -> &'static [&'static str] {
     if cfg!(target_vendor = "apple") {
         &["applecoloremoji"]
@@ -177,7 +182,7 @@ fn emoji_names() -> &'static [&'static str] {
 
 /// Reads the system's colour emoji font, the first candidate by name then by path so a machine
 /// with several always picks the same one. Rune loads the same file into its font collection.
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 fn find_emoji() -> Option<Face> {
     let names = emoji_names();
     let mut candidates: Vec<PathBuf> = font_files()
@@ -216,7 +221,10 @@ fn face() -> Option<&'static Face> {
 
 /// Reads the first candidate that is a Nerd Font. A file that fails to parse is skipped rather
 /// than ending the search: font directories hold plenty that is not a font.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(has_engine, feature = "text-renderer")
+))]
 fn find() -> Option<Face> {
     let mut candidates: Vec<(u8, PathBuf)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -257,7 +265,10 @@ fn find() -> Option<Face> {
 /// would not draw with. Nerd Fonts ship one file per weight and style, and a terminal wants the
 /// regular monospaced one: the `Mono` builds keep every icon on a single cell, where the plain
 /// builds pair a narrow icon with a wide one.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(has_engine, feature = "text-renderer")
+))]
 fn rank(name: &str) -> Option<u8> {
     if !name.contains("nerd") || name.contains("symbols") || name.contains("propo") {
         return None;
@@ -287,7 +298,10 @@ fn rank(name: &str) -> Option<u8> {
 }
 
 /// The platform's font directories, the ones a user installs into and the ones the system ships.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(has_engine, feature = "text-renderer")
+))]
 fn font_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if cfg!(target_os = "macos") {
@@ -322,7 +336,10 @@ fn font_dirs() -> Vec<PathBuf> {
 
 /// Every font file under the platform's directories, plus the ones fontconfig knows about
 /// outside them (a Nix store path, say).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(has_engine, feature = "text-renderer")
+))]
 fn font_files() -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut visited = std::collections::HashSet::new();
@@ -360,7 +377,10 @@ fn font_files() -> Vec<PathBuf> {
 
 /// The font's family name, leaked for the life of the process: the fallback is named by it in
 /// the mono family list.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(has_engine, feature = "text-renderer")
+))]
 fn family(font: &swash::FontRef) -> Option<&'static str> {
     let family = font
         .localized_strings()
@@ -371,7 +391,10 @@ fn family(font: &swash::FontRef) -> Option<&'static str> {
 
 /// `path`'s file name, lowercased without spaces or dots, for a file a font can be: the way a
 /// Nerd Font install names its faces.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(has_engine, feature = "text-renderer")
+))]
 fn file_name(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy().to_lowercase();
     [".ttf", ".otf", ".ttc", ".otc"]
@@ -382,8 +405,13 @@ fn file_name(path: &Path) -> Option<String> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{rank, with_fallback};
+    #[cfg(any(has_engine, feature = "text-renderer"))]
+    use super::rank;
+    use super::with_fallback;
 
+    // The ranking only runs where the walk runs: with an engine, or text rows that resolve
+    // their fallback face before launch.
+    #[cfg(any(has_engine, feature = "text-renderer"))]
     #[test]
     fn only_a_regular_nerd_face_is_a_candidate() {
         // The monospaced build first: its icons all fit one cell.

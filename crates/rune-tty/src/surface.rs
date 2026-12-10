@@ -6,9 +6,9 @@ use crate::PAD;
 use crate::Terminal;
 use crate::grid::CursorShape;
 use crate::pane::MouseAction;
-#[cfg(any(feature = "text-renderer", target_arch = "wasm32"))]
+#[cfg(any(feature = "text-renderer", not(has_engine)))]
 use crate::rows::line_row;
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 use rune::SurfaceFit;
 use rune::{Cursor, Drag, El, Phase, Spring, Transition, Tx, col, el, text};
 use rune_kit::Kit;
@@ -19,9 +19,9 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
     // The text rows are drawn on the font's own line box, the one the pane measured its cell
     // from and the one cell-filling glyphs are drawn to. The theme's line height is for
     // paragraphs. Only the text renderer needs them.
-    #[cfg(any(feature = "text-renderer", target_arch = "wasm32"))]
+    #[cfg(any(feature = "text-renderer", not(has_engine)))]
     let mono = t.text_style(k.ty.mono);
-    #[cfg(any(feature = "text-renderer", target_arch = "wasm32"))]
+    #[cfg(any(feature = "text-renderer", not(has_engine)))]
     let (cell, height) = (t.cell, t.line);
     // The offset is the scroll itself, so it must land on the frame it is asked for: a spring
     // here lags the fraction and then chases a whole line every time the viewport steps, which
@@ -45,7 +45,7 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
     if let Some(picture) = texture(t, scale, k) {
         lines = lines.child(picture);
     }
-    #[cfg(any(feature = "text-renderer", target_arch = "wasm32"))]
+    #[cfg(any(feature = "text-renderer", not(has_engine)))]
     {
         // The row above the viewport, hung one line up so the fraction of it the scroll shows
         // fills the top edge instead of background that fills in when the viewport steps.
@@ -185,7 +185,7 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
 /// one row up inside the scrolled container: the clip cuts the part above the viewport, and the
 /// fraction of a row the scroll shows is already in the image. A notice, an error or an empty
 /// frame is left to the text below.
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 fn texture(t: &Terminal, scale: f32, k: &'static Kit) -> Option<El> {
     if t.notice.is_some() || t.error.is_some() || t.frame.lines.is_empty() {
         return None;
@@ -208,7 +208,7 @@ fn texture(t: &Terminal, scale: f32, k: &'static Kit) -> Option<El> {
     )
 }
 
-#[cfg(any(target_arch = "wasm32", feature = "text-renderer"))]
+#[cfg(any(not(has_engine), feature = "text-renderer"))]
 fn texture(_: &Terminal, _: f32, _: &'static Kit) -> Option<El> {
     None
 }

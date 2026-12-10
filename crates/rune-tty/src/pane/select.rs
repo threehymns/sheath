@@ -6,10 +6,10 @@ use std::time::Instant;
 
 use super::{CLICK_INTERVAL, Terminal};
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     pub fn copy_selection(&mut self) -> Option<String> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             return engine.selected();
         }
@@ -18,7 +18,7 @@ impl Terminal {
 
     /// Whether a selection is on the grid, which is all a key that dismisses one has to know.
     pub fn has_selection(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = &self.engine {
             return engine.has_selection();
         }
@@ -31,7 +31,7 @@ impl Terminal {
     /// moves nothing — it only anchors the drag that may follow — so it asks for no frame and
     /// says it selected nothing.
     pub fn begin_selection(&mut self, at: (u16, u16), clicks: u8, block: bool) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             let selected = engine.begin_selection(at, clicks, block);
             self.fresh |= selected;
@@ -42,7 +42,7 @@ impl Terminal {
     }
 
     pub fn extend_selection(&mut self, at: (u16, u16)) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             let selected = engine.select_to(at);
             self.fresh |= selected;
@@ -53,7 +53,7 @@ impl Terminal {
     }
 
     pub fn clear_selection(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             engine.clear_selection();
         }
@@ -64,7 +64,7 @@ impl Terminal {
 
     /// Selects the whole screen and its history, for a copy that does not need a drag.
     pub fn select_all(&mut self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_ref() {
             let selected = engine.select_all();
             self.fresh |= selected;

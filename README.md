@@ -8,15 +8,18 @@ move, rename and trash operations.
 
 ## Run
 
-Requires a recent stable Rust toolchain (edition 2024, built with 1.98), a GPU adapter
-(Metal, Vulkan or DX12), and Zig 0.17 on `PATH`. The terminal pane builds Ghostty's VT core from
-a pinned source tarball at build time, and its build script looks for `zig` (or `$ZIG`). The web
-build does not: it uses no terminal.
+Requires a recent stable Rust toolchain (edition 2024, built with 1.98) and a GPU adapter
+(Metal, Vulkan or DX12). The built-in terminal is an opt-in Cargo feature, off by default, so a
+plain build needs nothing else: `--features terminal` turns it on, and that build additionally
+needs Zig 0.17 on `PATH` (or `$ZIG`), because the terminal pane builds Ghostty's VT core from a
+pinned source tarball at build time. `avar` below always builds a terminal, so it always needs
+Zig. The web build uses no terminal either way.
 
 ```sh
-cargo run                 # start where you left off, or in your home folder the first time
-cargo run -- ~/Downloads  # start somewhere else
-cargo run -- README.md    # start beside a file, with it selected
+cargo run                        # start where you left off, or in your home folder the first time
+cargo run -- ~/Downloads         # start somewhere else
+cargo run -- README.md           # start beside a file, with it selected
+cargo run --features terminal   # the same, with the built-in terminal pane (needs Zig)
 ```
 
 `rune-tty` (`crates/rune-tty`) is the pane itself; `avar` (`crates/avar`) is a window that is
@@ -189,9 +192,14 @@ are unsupported by this backend.
 
 ## Terminal
 
-The bottom pane is a real terminal: a shell on a PTY in the folder on screen, with Ghostty's VT
-core parsing what the program writes and Rune drawing the cells. It keeps ~250,000 lines of
-scrollback, reflows on resize, and follows the theme's foreground, background and cursor colours
+The terminal is opt-in: build with `--features terminal` (which needs Zig; see "Run" above).
+A default build has no terminal in it — the pane and its menu items still open, showing why
+there is no shell instead of starting one — and everything else is the same file manager.
+
+With the feature on, the bottom pane is a real terminal: a shell on a PTY in the folder on
+screen, with Ghostty's VT core parsing what the program writes and Rune drawing the cells.
+It keeps ~250,000 lines of scrollback, reflows on resize, and follows the theme's foreground,
+background and cursor colours
 while keeping Ghostty's ANSI palette. Desktop builds stream the grid as one texture;
 `cargo run --features text-renderer` builds the earlier text-row renderer instead, and the web
 build always uses it.
@@ -229,7 +237,8 @@ build always uses it.
   only the command bar, Settings and the pane's own shortcut reach the app. Clicking the file list
   takes the keyboard back.
 
-Its height is remembered in `session.kdl`. The web build has no shell and says so.
+Its height is remembered in `session.kdl`. The web build, and a desktop build made without
+`--features terminal`, have no shell and say so in the pane.
 
 ## Controls
 

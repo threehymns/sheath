@@ -81,7 +81,7 @@ pub struct Highlight {
 
 /// The decoded pixels of one kitty graphics image, shared between the frame that places it and
 /// the engine's cache: cloning a frame must not copy a megabyte of image data.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImagePixels {
     pub width: u32,
@@ -91,7 +91,7 @@ pub struct ImagePixels {
 }
 
 /// Which side of the text a kitty graphics placement draws on, from its z-index.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ImageLayer {
     /// Under the cell backgrounds: a wallpaper behind everything the screen draws.
@@ -104,7 +104,7 @@ pub enum ImageLayer {
 
 /// One image placed on the screen. The pixels are shared with the engine's cache and the geometry
 /// is in points, in the same units as a cell, so the raster scales the whole thing at draw time.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placement {
     /// The image it draws. The engine keeps decoded pixels only for the images still placed, so
@@ -158,7 +158,7 @@ pub enum CursorShape {
 }
 
 /// The visible screen at one moment.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
     pub cols: u16,

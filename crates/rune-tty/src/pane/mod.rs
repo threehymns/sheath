@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use rune::{Key, KeyEvent, TextEdit, Waker};
 
 use crate::Theme;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 use crate::engine::Engine;
 use crate::grid::Frame;
 
@@ -112,7 +112,7 @@ pub struct Terminal {
     /// Whether the cell is given (a prepared frame in a test) instead of measured from the font.
     fixed: bool,
     /// Extra space per glyph: the shaper's advance plus this is exactly one cell.
-    #[cfg(any(feature = "text-renderer", target_arch = "wasm32"))]
+    #[cfg(any(feature = "text-renderer", not(has_engine)))]
     tracking: f32,
     /// The folder the shell starts in, waiting for the first poll to start it.
     pending: Option<PathBuf>,
@@ -133,9 +133,9 @@ pub struct Terminal {
     /// The grid's streamed image and the rows it was painted from. The cache diffs each frame
     /// against the last one it painted, so it belongs to this terminal: a window with two panes
     /// streams two images, one per shell, rather than one image they take turns writing.
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+    #[cfg(all(has_engine, not(feature = "text-renderer")))]
     pub(crate) raster: std::cell::RefCell<Option<crate::raster::Cache>>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(has_engine)]
     engine: Option<Engine>,
 }
 
@@ -156,7 +156,7 @@ impl Default for Terminal {
             line: LINE_HEIGHT,
             scale: 1.0,
             fixed: false,
-            #[cfg(any(feature = "text-renderer", target_arch = "wasm32"))]
+            #[cfg(any(feature = "text-renderer", not(has_engine)))]
             tracking: 0.0,
             pending: None,
             error: None,
@@ -167,9 +167,9 @@ impl Default for Terminal {
             link_press: false,
             hover: None,
             hover_cell: None,
-            #[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+            #[cfg(all(has_engine, not(feature = "text-renderer")))]
             raster: std::cell::RefCell::new(None),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(has_engine)]
             engine: None,
         }
     }
@@ -177,7 +177,7 @@ impl Default for Terminal {
 
 // The pane's state is built on both targets; only the native build has an engine behind it, so
 // the web build's copy has fields and methods nothing reads.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     pub fn new() -> Terminal {
         Terminal::default()
@@ -225,12 +225,12 @@ impl Terminal {
     /// Reads the PTY, resizes the grid to the rect it was laid out in, and rebuilds the frame
     /// when anything moved.
     fn poll(&mut self, wake: Option<&Waker>, theme: Theme) -> bool {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(has_engine))]
         {
             let _ = (wake, theme);
             false
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         {
             if !self.open {
                 // A collapsed pane still notices its shell ending, so opening it again starts a
@@ -311,12 +311,12 @@ impl Terminal {
     /// shows as the content jumping back a row at every boundary it crosses.
     fn refresh(&mut self) {
         let fraction = split(self.scroll).1 > 0.0;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             engine.ensure_edges(fraction);
             engine.fill(&mut self.frame);
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(has_engine))]
         let _ = fraction;
         self.fresh = false;
     }
@@ -339,7 +339,7 @@ impl Terminal {
             self.clear_selection();
             return true;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         {
             let Some(engine) = self.engine.as_mut() else {
                 return false;
@@ -350,7 +350,7 @@ impl Terminal {
             }
             consumed
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(has_engine))]
         {
             let _ = event;
             false
@@ -358,12 +358,12 @@ impl Terminal {
     }
 
     pub fn paste(&mut self, text: &str) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             engine.paste(text);
             self.scroll_to_bottom();
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(has_engine))]
         let _ = text;
     }
 
@@ -411,7 +411,7 @@ impl Terminal {
     }
 
     fn max_scroll(&self) -> f32 {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = &self.engine {
             return engine.scrollback() as f32;
         }
@@ -420,13 +420,13 @@ impl Terminal {
 
     fn sync_scroll(&mut self) {
         let (rows, _) = split(self.scroll);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut()
             && engine.set_scroll(rows)
         {
             self.fresh = true;
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(has_engine))]
         let _ = rows;
     }
 
@@ -443,7 +443,7 @@ impl Terminal {
         self.frame = frame;
         self.cell = 8.0;
         self.line = 16.0;
-        #[cfg(any(feature = "text-renderer", target_arch = "wasm32"))]
+        #[cfg(any(feature = "text-renderer", not(has_engine)))]
         {
             self.tracking = 0.0;
         }
@@ -453,7 +453,7 @@ impl Terminal {
     }
 
     /// What the pane is behind by: bytes queued, the oldest one's wait, and bytes parsed.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(has_engine)]
     pub fn stats(&self) -> Option<crate::engine::Stats> {
         self.engine.as_ref().map(|engine| engine.stats())
     }
@@ -465,13 +465,13 @@ impl Terminal {
             return;
         }
         self.focus = focus;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             engine.report_focus(focus);
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(has_engine)]
     fn start(&mut self, dir: PathBuf, wake: Option<&Waker>, theme: Theme) {
         let Some(wake) = wake else {
             self.error = Some("The window is not ready for a terminal yet.".to_owned());

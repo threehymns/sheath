@@ -209,7 +209,7 @@ fn a_drag_that_collapses_again_is_not_a_click() {
 /// A selection made after the grid settled reaches the rows the view draws. A drag extends one
 /// every cell the pointer crosses, and none of those moves arrives with a byte from the shell:
 /// the wash has to come from the readback that follows the selection, not from new output.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
 #[test]
 fn a_selection_reaches_the_frame_without_new_output() {
     use rune_tty::engine::Engine;
@@ -277,7 +277,7 @@ fn a_selection_reaches_the_frame_without_new_output() {
 /// The pane's own frame follows the selection without waiting for the shell: a press and the
 /// drag that widens it carry no output of their own, so the poll right after them is the only
 /// thing that can put the wash on screen.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
 #[test]
 fn a_selection_reaches_the_pane_frame_without_new_output() {
     let dir = tempfile::tempdir().unwrap();

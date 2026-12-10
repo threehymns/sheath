@@ -4,6 +4,7 @@
 //! Desktop builds stream the grid as one texture and build no row elements, so these tests run
 //! with `--features text-renderer`.
 
+#[cfg(feature = "terminal")]
 use rune_tty::Terminal;
 #[cfg(feature = "text-renderer")]
 use rune_tty::grid::{Frame, Line};
@@ -74,7 +75,7 @@ fn the_overscan_row_covers_the_top_edge_at_every_offset() {
 /// A wheel settles the grid before the view reads it. The frame and the offset come from one
 /// moment: if the scroll lands between the poll and the build, the new offset is drawn over the
 /// previous rows and the content jumps back a row at every boundary it crosses.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
 #[test]
 fn a_wheel_moves_the_drawn_rows_before_the_next_poll() {
     use rune::{Key, KeyEvent, Mods};
@@ -488,7 +489,7 @@ fn a_logo_replaced_by_a_popover_leaves_nothing_fading() {
 
 /// The engine decides: a cell-filling character becomes shapes on the frame and a space in the
 /// line's text, so the columns the runs report are still the cells the shapes cover.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
 #[test]
 fn a_box_drawing_cell_is_shapes_and_a_space() {
     use rune_tty::engine::Engine;
@@ -544,7 +545,11 @@ fn a_box_drawing_cell_is_shapes_and_a_space() {
 
 /// The desktop default streams the grid as one image: one texture sized to the viewport and its
 /// two overscan rows, with no row elements behind it.
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(
+    feature = "terminal",
+    not(target_arch = "wasm32"),
+    not(feature = "text-renderer")
+))]
 #[test]
 fn the_grid_streams_as_one_texture_by_default() {
     use crate::tests::helpers::*;

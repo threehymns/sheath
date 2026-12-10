@@ -16,10 +16,10 @@ pub enum MouseAction {
     Hover,
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     pub fn mouse_tracking(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = &self.engine {
             return engine.mouse_tracking();
         }
@@ -27,7 +27,7 @@ impl Terminal {
     }
 
     pub fn mouse(&mut self, action: MouseAction, at: (u16, u16), shift: bool) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             let (action, button) = match action {
                 MouseAction::Press => (
@@ -56,7 +56,7 @@ impl Terminal {
     /// which is how `less`, `vim` and `htop` scroll their own view. Says whether the program
     /// took it; the pane scrolls its own history when none did.
     pub fn mouse_wheel(&mut self, up: bool, at: (u16, u16), shift: bool) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             if !engine.mouse_tracking() {
                 return false;

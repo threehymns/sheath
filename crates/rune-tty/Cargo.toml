@@ -7,8 +7,22 @@ edition = "2024"
 description = "A terminal for Rune apps: Ghostty's VT core on a PTY, and the grid a view draws"
 
 [features]
+# The default, for a crate whose whole job is a terminal (the standalone `avar` window names
+# it explicitly instead of inheriting it). Off, the pane keeps its types and shows a notice
+# instead of a shell, the way the web build always has, and nothing here builds libghostty:
+# no Zig, no pinned Ghostty tarball.
+default = ["ghostty"]
+ghostty = [
+    "dep:ghostty-vt",
+    "dep:portable-pty",
+    "dep:harfrust",
+    "dep:unicode-segmentation",
+    "dep:swash",
+]
 # Builds the text-row renderer instead of the streamed texture. The web build uses it always.
-text-renderer = []
+# It resolves its Nerd Font fallback before launch, which reads faces through `swash`, so it
+# carries that dependency too.
+text-renderer = ["dep:swash"]
 
 [dependencies]
 rune.workspace = true
@@ -18,18 +32,19 @@ rune-theme-opencode.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The emulator: Ghostty's VT core, which parses escape sequences and keeps the grid, scrollback,
 # and reflow, while the caller draws the cells. It builds a pinned Ghostty source with Zig at
-# build time, so nothing native here exists on wasm.
+# build time, so nothing native here exists on wasm, and nothing at all without `ghostty`.
 # `kitty-graphics` turns on the image storage, placement and query half of the kitty graphics
 # protocol, and `png` bundles the decoder libghostty calls for `f=100` payloads.
 ghostty-vt = { version = "0.8.0", default-features = false, features = [
     "kitty-graphics",
     "png",
-] }
+], optional = true }
 # The PTY behind the grid, and the shell process on the other end of it.
-portable-pty = "0.9"
-# The raster renderer draws the pane's glyphs itself, from the mono face.
-swash = "0.2.10"
-# A cell holds a whole grapheme cluster, so its glyphs come from shaping it: the emoji font's
-# ligatures and the placement of a combining mark both need a shaper.
-harfrust = "0.12"
-unicode-segmentation = "1.13"
+portable-pty = { version = "0.9", optional = true }
+# The raster renderer draws the pane's glyphs itself, from the mono face, and a cell holds a
+# whole grapheme cluster, so its glyphs come from shaping it: the emoji font's ligatures and
+# the placement of a combining mark both need a shaper. Font discovery reads a face's family
+# through `swash`, so the text renderer carries it as well as the raster atlas.
+swash = { version = "0.2.10", optional = true }
+harfrust = { version = "0.12", optional = true }
+unicode-segmentation = { version = "1.13", optional = true }
