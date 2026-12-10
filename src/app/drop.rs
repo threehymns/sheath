@@ -692,7 +692,7 @@ impl App {
     fn transfer_paths(&mut self, sources: &[PathBuf], destination: &Path, op: Transfer) -> bool {
         // Everything this call does not actually move is remembered for the source-side
         // moved cleanup, so a refused or no-op own drop can never delete its originals.
-        let mut refuse_all = |this: &mut Self| {
+        let refuse_all = |this: &mut Self| {
             if this.own_drag_out {
                 this.own_drop_left = sources.to_vec();
             }

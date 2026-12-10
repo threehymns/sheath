@@ -77,6 +77,8 @@ impl Terminal {
     /// command bar, the toggle): bringing the pane back with a drag must not type a `cd` into
     /// whatever program happens to be running.
     fn open_inner(&mut self, dir: PathBuf, follow: bool) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = follow;
         if !self.open {
             self.open = true;
             self.fresh = true;
