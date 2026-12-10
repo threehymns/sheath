@@ -18,13 +18,15 @@ use crate::settings::Setting;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsGroup {
     Browser,
+    Window,
     Behavior,
     Columns,
 }
 
 impl SettingsGroup {
-    pub const ALL: [SettingsGroup; 3] = [
+    pub const ALL: [SettingsGroup; 4] = [
         SettingsGroup::Browser,
+        SettingsGroup::Window,
         SettingsGroup::Behavior,
         SettingsGroup::Columns,
     ];
@@ -47,6 +49,7 @@ impl SettingsGroup {
     pub fn label(self) -> &'static str {
         match self {
             SettingsGroup::Browser => "Browser",
+            SettingsGroup::Window => "Window",
             SettingsGroup::Behavior => "Behavior",
             SettingsGroup::Columns => "Columns",
         }
@@ -55,6 +58,7 @@ impl SettingsGroup {
     pub fn key(self) -> &'static str {
         match self {
             SettingsGroup::Browser => "settings-browser",
+            SettingsGroup::Window => "settings-window",
             SettingsGroup::Behavior => "settings-behavior",
             SettingsGroup::Columns => "settings-columns",
         }

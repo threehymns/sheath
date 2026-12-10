@@ -18,6 +18,7 @@ use rune_theme_opencode as theme;
 use crate::app::App;
 use crate::icons;
 use crate::keybinds::Action;
+use crate::material::{self, Material};
 
 use dialogs::{drive_menu, empty_menu, header_menu, place_menu, row_menu, sheet_layer};
 use settings::settings_layer;
@@ -42,8 +43,13 @@ pub(super) fn entry_icon(
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
-    let k = theme::kit(cx.system_dark());
-    s.dark.set(cx.system_dark());
+    let dark = cx.system_dark();
+    // The shell tints itself only where the desktop actually drew the chosen backdrop; Rune
+    // reports what it activated, and on macOS the material element's own fallback decides.
+    let chosen = s.config.material;
+    let k = material::kit(dark, Material::active(chosen, cx.window_backdrop()));
+    let material_supported = Material::supported(cx);
+    s.dark.set(dark);
     let scale = cx.env().scale.max(1.0);
     if s.scale.get() != scale {
         s.scale.set(scale);
@@ -190,7 +196,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.settings.is_some() {
         let (window_width, _) = cx.window_size();
-        settings_layer(s, k, &mut layers, window_width);
+        settings_layer(s, k, &mut layers, window_width, material_supported);
     }
     if !s.notices.entries().is_empty() {
         let mut region = rune_kit::ToastRegion::new();
@@ -260,7 +266,17 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         );
     // The frame is built: a frame that took far longer than one should is written to the log.
     s.frame_built();
-    root
+    // On macOS the material is an element under the content; elsewhere Rune draws the
+    // whole-window backdrop itself and there is nothing to add.
+    match material::backdrop(chosen) {
+        Some(backdrop) => el()
+            .key("window")
+            .w_full()
+            .h_full()
+            .child(backdrop)
+            .child(root),
+        None => root,
+    }
 }
 
 /// The 1pt line two panes meet on. Panes sit flush against it, so the seam is one element the
