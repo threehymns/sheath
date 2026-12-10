@@ -516,3 +516,63 @@ fn a_cut_swaps_the_whole_tab_in_one_frame() {
         }
     }
 }
+
+/// While a pane has the keyboard, its bound copy/paste/select-all chords are handled locally
+/// instead of being typed into the shell. No shell is polled in a test, so the pane has no
+/// engine and a key typed into it is declined: `on_key` answering `true` for a chord is the
+/// local handling, and `false` for the shell's own keys is the fallthrough.
+#[test]
+fn pane_chords_are_handled_locally_while_a_pane_has_the_keyboard() {
+    use actions::Keybinds;
+    use rune::{Key, KeyEvent, Mods, Tx};
+
+    use crate::action::Action;
+
+    let mut window = crate::Window::start();
+    window.tabs = crate::tabs::Tabs::new(std::env::temp_dir());
+    window.keybinds = Keybinds::defaults();
+    window.palette = None;
+    window.settings = None;
+    window.tabs.focused_mut().expect("the pane").set_focus(true);
+
+    let mut tx = Tx::default();
+    for (action, key) in [
+        (Action::Copy, Key::Command('c')),
+        (Action::Paste, Key::Command('v')),
+        (Action::SelectAll, Key::Command('a')),
+    ] {
+        let event = KeyEvent {
+            key,
+            mods: window
+                .keybinds
+                .chord(action)
+                .expect("the action is bound")
+                .modifiers(),
+        };
+        assert!(
+            crate::on_key(&mut window, &event, &mut tx),
+            "{action:?}'s chord is handled locally, not typed into the shell"
+        );
+    }
+
+    // The shell keeps its interrupt and its plain letters.
+    let interrupt = KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    };
+    assert!(
+        !crate::on_key(&mut window, &interrupt, &mut tx),
+        "a bare Ctrl-C is the shell's"
+    );
+    let plain = KeyEvent {
+        key: Key::Text("x".to_owned()),
+        mods: Mods::default(),
+    };
+    assert!(
+        !crate::on_key(&mut window, &plain, &mut tx),
+        "a plain letter is typed"
+    );
+}

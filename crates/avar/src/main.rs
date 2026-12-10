@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use action::Action;
+use action::{Action, routed_action};
 use actions::{Keybinds, Outcome, Recorder};
 use actions_ui::{KeybindHost, Palette, PaletteHost};
 use motion::{TabDirection, TabTiming, TabTransition};
@@ -312,18 +312,14 @@ pub fn on_key(s: &mut Window, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    // A shell with the keyboard keeps every key it can use, Ctrl-C and Escape included. Only the
-    // window's own chords reach it while the shell has focus; everything else is typed.
+    // A shell with the keyboard keeps every key it can use, Ctrl-C and Escape included. While it
+    // has focus only the pane's own chords — copy, paste and select-all, checked first as
+    // Sheath checks its terminal's chords upfront — and the window's own chords reach the
+    // window; everything else is typed into the shell.
     let typing = s.tabs.focused().is_some_and(|term| term.focus);
-    for action in Action::ALL
-        .iter()
-        .copied()
-        .filter(|action| !typing || action.window_chord())
-    {
-        if s.keybinds.matches(action, event) {
-            s.run(action, tx);
-            return true;
-        }
+    if let Some(action) = routed_action(&s.keybinds, typing, event) {
+        s.run(action, tx);
+        return true;
     }
     let Some(term) = s.tabs.focused_mut() else {
         return false;
