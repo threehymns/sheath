@@ -235,7 +235,7 @@ fn file_uri(path: &Path) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        return file_uri_bytes(path.as_os_str().as_bytes());
+        file_uri_bytes(path.as_os_str().as_bytes())
     }
     #[cfg(not(unix))]
     {
