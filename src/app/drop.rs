@@ -99,6 +99,12 @@ impl App {
         drag.insert = None;
         drag.target_name = None;
         drag.op = Transfer::Move;
+        // The folder on screen is a target only under the copy key: a move there lands
+        // nothing, a copy duplicates its items (numbered, as `copy_selection_into` lands them).
+        #[cfg(target_os = "macos")]
+        let copy_held = drag.mods.alt;
+        #[cfg(not(target_os = "macos"))]
+        let copy_held = drag.mods.ctrl;
         let (x, y) = drag.pointer;
         // A mounted drive is a drop target like a place, except it is never an insert point:
         // the whole row takes the drop, and the default there is a copy, because a drive is
@@ -108,7 +114,7 @@ impl App {
             && self.drives.busy(id).is_none()
             // A rect from before a remount names a folder the drive is no longer at.
             && self.drives.find(id).and_then(|drive| drive.path()) == Some(path.as_path())
-            && !super::files::same_folder(path, &self.cwd)
+            && (!super::files::same_folder(path, &self.cwd) || copy_held)
         {
             drag.place = Some(path.clone());
             drag.drive = Some(id.clone());
@@ -119,7 +125,7 @@ impl App {
         if let Some((id, at)) = self.place_at(x, y) {
             let edge = PLACE_INSIDE_BAND;
             if (edge..=at.rect[3] - edge).contains(&(y - at.rect[1])) {
-                if at.path != self.cwd {
+                if !super::files::same_folder(&at.path, &self.cwd) || copy_held {
                     drag.place = Some(at.path.clone());
                     drag.place_id = Some(id.clone());
                     // `at.path` is the place's folder — a file place's holding folder — so a
@@ -158,7 +164,7 @@ impl App {
             .iter()
             .find(|(path, rect)| inside(**rect, x, y) && self.cwd.starts_with(path))
         {
-            if !super::files::same_folder(path, &self.cwd) {
+            if !super::files::same_folder(path, &self.cwd) || copy_held {
                 drag.place = Some(path.clone());
                 drag.crumb = Some(path.clone());
                 drag.target_name = Some(crumb_name(path));
@@ -447,17 +453,20 @@ impl App {
         })
     }
 
-    /// Copies the selection into `destination`, keeping each item's name. A collision refuses
-    /// the whole drop before anything is copied, as a move does: no half-copied batch and no
-    /// silent numbering under the pointer.
+    /// Copies the selection into `destination`, keeping each item's name there. A collision
+    /// elsewhere refuses the whole drop before anything is copied, as a move does: no
+    /// half-copied batch and no silent numbering under the pointer. Into the folder the items
+    /// already sit in — the copy-drag onto a current-folder place, crumb or drive — every
+    /// name is its own collision, so the copies number like a paste in place instead.
     pub fn copy_selection_into(&mut self, destination: &Path) -> bool {
         if self.archive_read_only() {
             return false;
         }
         let targets = self.selected_ids();
-        if targets.is_empty() || super::files::same_folder(destination, &self.cwd) {
+        if targets.is_empty() {
             return false;
         }
+        let own_folder = super::files::same_folder(destination, &self.cwd);
         let items: Vec<(PathBuf, String, bool)> = targets
             .iter()
             .filter_map(|id| self.entry_snapshot(id))
@@ -469,7 +478,9 @@ impl App {
         // Names are planned against the batch as well as the disk: two same-named hits from a
         // search would otherwise overwrite (or, for folders, half-delete) each other.
         let mut planned: Vec<String> = Vec::new();
-        for (path, name, _) in &items {
+        let mut planned_targets: Vec<String> = Vec::new();
+        let mut plan: Vec<(PathBuf, String, String)> = Vec::new();
+        for (path, name, is_dir) in &items {
             if super::files::into_itself(path, destination) {
                 self.error = Some(if many {
                     format!("The folder “{name}” can’t copy into itself or one of its folders.")
@@ -479,7 +490,7 @@ impl App {
                 return false;
             }
             let folded = super::files::folded_name(name);
-            if crate::vfs::lexists(&destination.join(name)) {
+            if !own_folder && crate::vfs::lexists(&destination.join(name)) {
                 self.error = Some(format!(
                     "An item named “{name}” already exists in “{}”.",
                     destination.display()
@@ -494,9 +505,24 @@ impl App {
                 return false;
             }
             planned.push(folded);
+            let target_name = if own_folder {
+                super::files::paste_name(destination, name, *is_dir)
+            } else {
+                name.clone()
+            };
+            let folded_target = super::files::folded_name(&target_name);
+            if planned_targets.contains(&folded_target) {
+                self.error = Some(format!(
+                    "Two items named “{name}” can’t both land in “{}”.",
+                    destination.display()
+                ));
+                return false;
+            }
+            planned_targets.push(folded_target);
+            plan.push((path.clone(), name.clone(), target_name));
         }
-        for (path, name, _) in &items {
-            if let Err(err) = super::files::copy_entry(path, &destination.join(name)) {
+        for (path, name, target_name) in &plan {
+            if let Err(err) = super::files::copy_entry(path, &destination.join(target_name)) {
                 self.error = Some(format!("Couldn’t copy “{name}”: {err}"));
                 return false;
             }
@@ -550,16 +576,6 @@ impl App {
         if !self.ext_drag_ok() {
             return DropFeedback::none();
         }
-        // Every carried item already sits in this folder: there is nothing to land, and
-        // offering a move would negotiate a transfer that then no-ops.
-        if !info.paths().is_empty()
-            && info.paths().iter().all(|p| {
-                p.parent()
-                    .is_some_and(|dir| super::files::same_folder(dir, destination))
-            })
-        {
-            return DropFeedback::none();
-        }
         let operation = if self.own_session() {
             #[cfg(target_os = "macos")]
             let (copy_key, move_key) = (info.mods().alt, info.mods().cmd);
@@ -583,6 +599,18 @@ impl App {
         } else {
             info.default_operation()
         };
+        // Every carried item already sits in this folder: a move there lands nothing, and
+        // offering one would negotiate a transfer that then no-ops. A copy is welcome —
+        // its arrivals number downstream in `transfer_paths`, as a paste in place does.
+        if operation == Some(DragOperation::Move)
+            && !info.paths().is_empty()
+            && info.paths().iter().all(|p| {
+                p.parent()
+                    .is_some_and(|dir| super::files::same_folder(dir, destination))
+            })
+        {
+            return DropFeedback::none();
+        }
         match operation {
             Some(DragOperation::Move) => DropFeedback::from(DragOperation::Move)
                 .description(DropDescription::move_to(destination_name)),
@@ -717,14 +745,28 @@ impl App {
             return;
         };
         let mut removed = false;
+        let mut failures: Vec<String> = Vec::new();
         for path in &paths {
             if left.contains(path) {
                 continue;
             }
             if crate::vfs::lexists(path) {
-                super::files::remove_entry(path);
-                removed = true;
+                match super::files::remove_entry_checked(path) {
+                    Ok(()) => removed = true,
+                    Err(err) => {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        failures.push(format!("Couldn’t remove “{name}”: {err}"));
+                    }
+                }
             }
+        }
+        if !failures.is_empty() {
+            let message = format!("{}.", failures.join("; "));
+            self.deferred_error = Some((self.cwd.clone(), message.clone()));
+            self.error = Some(message);
         }
         if removed {
             self.reload();
@@ -747,8 +789,9 @@ impl App {
     }
 
     /// Files dropped from another app into `destination`, moving or copying as the drag's
-    /// operation says. A name already taken there numbers the arrival, as a paste does:
-    /// nothing is overwritten and the user is not asked mid-drag.
+    /// operation says. A copy whose name is already taken there numbers the arrival, as a
+    /// paste does; a move refuses the whole batch on any such name, as an internal move
+    /// does. Nothing is overwritten and the user is not asked mid-drag.
     pub fn external_drop_into(&mut self, sources: &[PathBuf], destination: &Path, tx: &Tx) {
         if !self.ext_drag_ok() {
             return;
@@ -757,33 +800,114 @@ impl App {
             Some(DragOperation::Move) => Transfer::Move,
             _ => Transfer::Copy,
         };
+        // Dropped back by design: Rune reads `set_drop_operation` only during hover/move
+        // (and `finish_drop` completes only a pending Ask), this handler holds `&Tx`, and
+        // a landed drop has no channel back to its source to report failure on — so
+        // `transfer_paths` refuses before anything moves instead of after.
         self.transfer_paths(sources, destination, op);
     }
 
     fn transfer_paths(&mut self, sources: &[PathBuf], destination: &Path, op: Transfer) -> bool {
         // Everything this call does not actually move is remembered for the source-side
         // moved cleanup, so a refused or no-op own drop can never delete its originals.
-        let refuse_all = |this: &mut Self| {
+        let refuse = |this: &mut Self, message: String| -> bool {
             this.record_drop_left(sources);
+            this.deferred_error = Some((this.cwd.clone(), message.clone()));
+            this.error = Some(message);
+            false
         };
         if !crate::vfs::is_dir(destination) {
-            self.error = Some(format!("“{}” isn’t a folder.", destination.display()));
-            refuse_all(self);
-            return false;
+            return refuse(self, format!("“{}” isn’t a folder.", destination.display()));
         }
+        if crate::vfs::metadata(destination).is_ok_and(|meta| meta.permissions().readonly()) {
+            return refuse(self, format!("“{}” isn’t writable.", destination.display()));
+        }
+        // Preflight every source before anything moves, so no partial transfer is dressed
+        // up as success: each must still stand, none may swallow the destination, and a
+        // move's every target name must be free on the disk and within the batch — the
+        // same refusal an internal move makes. A copy numbers a taken name below, as a
+        // paste does, and a move of an item already in the destination is the no-op the
+        // source-side cleanup already guards, not a collision with itself.
+        let mut missing: Vec<String> = Vec::new();
+        let mut colliding: Vec<String> = Vec::new();
+        let mut planned: Vec<String> = Vec::new();
         for source in sources {
-            if crate::vfs::lexists(source) && super::files::into_itself(source, destination) {
-                self.error =
-                    Some("A folder can’t land inside itself or one of its folders.".into());
-                refuse_all(self);
-                return false;
+            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if !crate::vfs::lexists(source) {
+                missing.push(name);
+                continue;
             }
+            if super::files::into_itself(source, destination) {
+                return refuse(
+                    self,
+                    "A folder can’t land inside itself or one of its folders.".into(),
+                );
+            }
+            if op == Transfer::Move
+                && !source
+                    .parent()
+                    .is_some_and(|dir| super::files::same_folder(dir, destination))
+            {
+                let folded = super::files::folded_name(&name);
+                if (crate::vfs::lexists(&destination.join(&name)) || planned.contains(&folded))
+                    && !colliding.contains(&name)
+                {
+                    colliding.push(name);
+                }
+                planned.push(folded);
+            }
+        }
+        if !missing.is_empty() || !colliding.is_empty() {
+            let quoted = |names: &[String]| {
+                names
+                    .iter()
+                    .map(|name| format!("“{name}”"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut parts = Vec::new();
+            if !missing.is_empty() {
+                parts.push(format!(
+                    "{} no longer {}.",
+                    quoted(&missing),
+                    if missing.len() == 1 {
+                        "exists"
+                    } else {
+                        "exist"
+                    }
+                ));
+            }
+            if !colliding.is_empty() {
+                parts.push(if colliding.len() == 1 {
+                    format!(
+                        "An item named {} already exists in “{}”.",
+                        quoted(&colliding),
+                        destination.display()
+                    )
+                } else {
+                    format!(
+                        "Items named {} already exist in “{}”.",
+                        quoted(&colliding),
+                        destination.display()
+                    )
+                });
+            }
+            return refuse(self, parts.join(" "));
         }
         let mut made: Vec<String> = Vec::new();
         let mut error = None;
         for (index, source) in sources.iter().enumerate() {
-            if !crate::vfs::lexists(source) {
+            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
+            };
+            if !crate::vfs::lexists(source) {
+                // Standing at preflight and gone by its turn: the batch stops here and
+                // reports it, rather than landing the rest as a success.
+                error = Some(format!("“{name}” no longer exists."));
+                self.record_drop_left(&sources[index..]);
+                break;
             }
             if op == Transfer::Move
                 && source
@@ -793,11 +917,11 @@ impl App {
                 self.record_drop_left(std::slice::from_ref(source));
                 continue;
             }
-            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                continue;
+            let target_name = if op == Transfer::Move {
+                name.clone()
+            } else {
+                super::files::paste_name(destination, &name, crate::vfs::is_dir(source))
             };
-            let target_name =
-                super::files::paste_name(destination, &name, crate::vfs::is_dir(source));
             let target = destination.join(&target_name);
             let result = match op {
                 Transfer::Move => super::files::rename_or_copy(source, &target),

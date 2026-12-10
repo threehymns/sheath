@@ -1086,3 +1086,271 @@ fn a_dropped_selection_that_collides_is_refused_and_stays_put() {
         "already here"
     );
 }
+
+#[test]
+fn an_external_move_onto_a_taken_name_refuses_the_whole_batch() {
+    let dir = fixture();
+    fs::write(dir.path().join("incoming.txt"), "already here").unwrap();
+    let (_outside, incoming) = outside_file();
+    let other = _outside.path().join("other.txt");
+    fs::write(&other, "other").unwrap();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    rt.drop_files_with(
+        vec![incoming.clone(), other.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Move),
+    );
+    rt.frame(0.1);
+
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("incoming.txt")),
+        "the colliding name is reported: {:?}",
+        rt.state.error
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("incoming.txt")).unwrap(),
+        "already here",
+        "nothing was overwritten or numbered for a move"
+    );
+    assert!(
+        !dir.path().join("incoming copy.txt").exists(),
+        "a move never numbers its arrivals"
+    );
+    assert!(
+        !dir.path().join("other.txt").exists(),
+        "the free-named half of the batch did not land either"
+    );
+    assert!(
+        incoming.exists() && other.exists(),
+        "both originals stayed put"
+    );
+}
+
+#[test]
+fn an_external_copy_onto_a_taken_name_numbers_it_and_lands_the_rest() {
+    let dir = fixture();
+    fs::write(dir.path().join("incoming.txt"), "already here").unwrap();
+    let (_outside, incoming) = outside_file();
+    let other = _outside.path().join("other.txt");
+    fs::write(&other, "other").unwrap();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    rt.drop_files_with(
+        vec![incoming.clone(), other.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Copy),
+    );
+    rt.frame(0.1);
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("incoming.txt")).unwrap(),
+        "already here"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("incoming copy.txt")).unwrap(),
+        "from outside",
+        "the colliding arrival numbered, as a paste does"
+    );
+    assert!(
+        dir.path().join("other.txt").exists(),
+        "the rest of a copy batch lands"
+    );
+    assert!(
+        incoming.exists() && other.exists(),
+        "a copy leaves the originals"
+    );
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn an_external_drop_with_a_missing_source_refuses_the_whole_batch() {
+    let dir = fixture();
+    let (_outside, incoming) = outside_file();
+    let missing = _outside.path().join("gone.txt");
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    rt.drop_files(vec![incoming.clone(), missing], Some(at));
+    rt.frame(0.1);
+
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("gone.txt")),
+        "the missing source is reported: {:?}",
+        rt.state.error
+    );
+    assert!(
+        !dir.path().join("incoming.txt").exists(),
+        "nothing lands when a source vanished before the drop"
+    );
+    assert!(incoming.exists());
+}
+
+#[test]
+fn a_same_folder_external_drag_offers_a_copy_but_refuses_a_move() {
+    let dir = fixture();
+    let source = dir.path().join("file2.txt");
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+    let ops = rune::DragOperations::COPY | rune::DragOperations::MOVE;
+
+    // The default operation copies: offered even though the file already sits here, and
+    // the drop that follows lands a numbered duplicate beside it.
+    rt.drag_files_with(vec![source.clone()], Some(at), Mods::default(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Copy),
+        "a same-folder copy is offered"
+    );
+    rt.drop_files_with(
+        vec![source.clone()],
+        Some(at),
+        Mods::default(),
+        ops,
+        Some(rune::DragOperation::Copy),
+    );
+    rt.frame(0.1);
+    assert!(source.exists(), "the original stayed");
+    assert!(
+        dir.path().join("file2 copy.txt").exists(),
+        "the same-folder copy landed numbered beside it"
+    );
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+
+    // Shift asks for the platform's move: refused outright, nothing negotiated.
+    rt.drag_files_with(vec![source.clone()], Some(at), shift(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        None,
+        "a same-folder move is refused"
+    );
+}
+
+#[test]
+fn a_copy_drag_onto_the_current_folders_crumb_duplicates_in_place() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
+    let mut app = app(&dir);
+    app.navigate(dir.path().join("alpha"));
+    app.settle_scan();
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    let own = dir.path().join("alpha");
+    let rect = rt.state.crumbs_at[&own];
+    let (x1, y1) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+
+    click(&mut rt, "f:inner.txt");
+    let (x0, y0) = name_point(&rt, "f:inner.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.drop_crumb(),
+        None,
+        "a plain drag onto its own folder aims at nothing"
+    );
+
+    rt.physical_input(PhysicalInput::Modifiers(copy_key()));
+    rt.pointer_move(x1, y1 + 1.0);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.drop_crumb(),
+        Some(own.as_path()),
+        "the copy key makes the current folder a target"
+    );
+    assert_eq!(
+        rt.state.file_drag.as_ref().map(|drag| drag.op),
+        Some(crate::app::Transfer::Copy)
+    );
+
+    rt.pointer_up(x1, y1 + 1.0);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(0.1);
+
+    assert!(
+        own.join("inner.txt").exists(),
+        "a same-folder copy leaves the original"
+    );
+    assert!(
+        own.join("inner copy.txt").exists(),
+        "and lands a numbered duplicate beside it"
+    );
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_external_drop_into_a_readonly_folder_refuses_before_landing_anything() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture();
+    let destination = dir.path().join("alpha");
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o500)).unwrap();
+    let (_outside, incoming) = outside_file();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let at = rt.find("f:alpha").expect("the folder row is on screen");
+
+    rt.drop_files(vec![incoming.clone()], Some(at));
+    rt.frame(0.1);
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(
+        !destination.join("incoming.txt").exists(),
+        "nothing landed in the readonly folder"
+    );
+    assert!(incoming.exists(), "the original stayed put");
+    assert!(
+        rt.state.error.is_some(),
+        "the refusal is reported: {:?}",
+        rt.state.error
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_source_removal_after_a_moved_drag_out_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.own_drag_pressed = Some("f:file2.txt".to_owned());
+    // The folder on screen is unwritable, so the moved cleanup's removal of the
+    // original fails — and must be said, not swallowed.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    app.finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(dir.path().join("file2.txt").exists(), "the original stands");
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("file2.txt")),
+        "the failed removal is reported: {:?}",
+        app.error
+    );
+}
