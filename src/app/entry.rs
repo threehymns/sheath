@@ -281,6 +281,17 @@ pub(super) fn read_preview(path: &Path) -> Option<Preview> {
     Some(preview_bytes(&bytes))
 }
 
+/// The preview a file's bytes make: text when they decode, otherwise a binary note.
+pub(super) fn preview_bytes(bytes: &[u8]) -> Preview {
+    if bytes.contains(&0) {
+        return Preview::Binary;
+    }
+    match String::from_utf8(bytes.to_vec()) {
+        Ok(text) => Preview::Text(text),
+        Err(_) => Preview::Binary,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,16 +312,5 @@ mod tests {
         assert!(!is_search_id("f:notes.md"));
         assert!(!is_search_id(r"f:a\:b"));
         assert!(!is_search_id("other"));
-    }
-}
-
-/// The preview a file's bytes make: text when they decode, otherwise a binary note.
-pub(super) fn preview_bytes(bytes: &[u8]) -> Preview {
-    if bytes.contains(&0) {
-        return Preview::Binary;
-    }
-    match String::from_utf8(bytes.to_vec()) {
-        Ok(text) => Preview::Text(text),
-        Err(_) => Preview::Binary,
     }
 }
