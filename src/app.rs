@@ -281,7 +281,7 @@ impl App {
         if request.is_none()
             && let Some((_, Some(name))) = command_line
         {
-            app.pending_select = Some((vec![format!("f:{name}")], false));
+            app.pending_select = Some((vec![entry::row_id(None, &name)], false));
         }
         app
     }

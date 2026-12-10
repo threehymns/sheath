@@ -602,7 +602,7 @@ impl App {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.cwd.clone());
             self.navigate(parent);
-            self.pending_select = Some((vec![format!("f:{name}")], true));
+            self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
             return Ok(());
         }
         if !fs::is_dir(&destination) {

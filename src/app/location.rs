@@ -202,7 +202,7 @@ impl App {
             self.archive = archive;
         }
         self.visit = Default::default();
-        self.pending_select = select.map(|name| (vec![format!("f:{name}")], false));
+        self.pending_select = select.map(|name| (vec![super::entry::row_id(None, &name)], false));
         self.apply_rules();
         self.reload();
     }
