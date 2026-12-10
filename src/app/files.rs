@@ -760,7 +760,12 @@ impl App {
                         // was a foreign host's): the held internal cut must not answer
                         // in its place and move the wrong files.
                         if payload.windows(7).any(|window| window == b"file://") {
-                            s.error = Some("Those files are on another machine.".to_owned());
+                            // Deferred against the folder this paste started in, so a
+                            // refresh still in flight cannot overwrite the refusal with
+                            // its own (empty) error when it lands.
+                            let message = "Those files are on another machine.".to_owned();
+                            s.deferred_error = Some((origin_cwd.clone(), message.clone()));
+                            s.error = Some(message);
                         } else if let Some(held) = internal {
                             s.paste_paths(&held.paths, held.cut, destination, origin_cwd);
                         }
