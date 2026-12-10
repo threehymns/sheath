@@ -268,10 +268,21 @@ impl App {
     pub fn apply_filter(&mut self) {
         self.stop_scrolling();
         let query = self.search.text.trim().to_lowercase();
-        // An archive's rows are already in memory, so its search only filters the folder on
-        // screen; a folder below takes the recursive walk.
-        let found = if query.is_empty() || self.in_archive() {
+        // A folder below takes the recursive walk; an archive's entries are already in
+        // memory, so its search filters them all — as deep as the folder search reaches.
+        let found = if query.is_empty() {
             None
+        } else if self.in_archive() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.archive
+                    .as_ref()
+                    .map(|archive| archive.search(&query, SEARCH_LIMIT))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                None
+            }
         } else {
             Some(self.finder.find(&self.cwd, &query, SEARCH_LIMIT))
         };

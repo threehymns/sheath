@@ -123,9 +123,48 @@ impl Archive {
                     item.is_dir,
                     item.size,
                     item.modified,
+                    None,
                 ))
             })
             .collect()
+    }
+
+    /// Every entry named like `query` in the folder on screen and below it, relative folders
+    /// carried as a disk search carries them. The items are already in memory, so an archive
+    /// search is a filter, not a walk — and it reaches as deep as the folder search does.
+    pub(super) fn search(&self, query: &str, limit: usize) -> super::scan::Found {
+        let prefix = if self.inner.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.inner)
+        };
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        for item in &self.items {
+            let Some(rest) = item.inner.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rest.is_empty() || !item.name.to_lowercase().contains(query) {
+                continue;
+            }
+            if entries.len() >= limit {
+                truncated = true;
+                break;
+            }
+            let relative = match rest.rsplit_once('/') {
+                Some((folder, _)) if !folder.is_empty() => Some(folder.to_owned()),
+                _ => None,
+            };
+            entries.push(Entry::archived(
+                self.file.join(&item.inner),
+                item.name.clone(),
+                item.is_dir,
+                item.size,
+                item.modified,
+                relative,
+            ));
+        }
+        super::scan::Found { entries, truncated }
     }
 
     /// How many items the folder holds, for the inspector's folder preview.

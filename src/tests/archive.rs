@@ -36,6 +36,48 @@ fn tar_gz_with(dir: &TempDir, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
 }
 
 #[test]
+fn searching_an_archive_reaches_below_the_folder_on_screen() {
+    let dir = fixture();
+    let archive = zip_with(
+        &dir,
+        "bundle.zip",
+        &[
+            ("readme.txt", b"hello\n"),
+            ("src/main.rs", b"fn main() {}\n"),
+            ("src/deep/notes.md", b"# deep\n"),
+        ],
+    );
+    let mut app = app(&dir);
+    app.open_archive(archive);
+
+    app.search.text = "notes".into();
+    app.apply_filter();
+    let rows: Vec<(&str, Option<&str>, &str)> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .map(|entry| {
+            (
+                entry.name.as_str(),
+                entry.relative.as_deref(),
+                entry.id.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![("notes.md", Some("src/deep"), "f:src:deep:notes.md")],
+        "the deep match is listed with the folder it is in: {rows:?}"
+    );
+
+    app.search.clear();
+    app.apply_filter();
+    assert_eq!(
+        names(&app),
+        ["src", "readme.txt"],
+        "clearing the search puts the archive's own rows back"
+    );
+}
+
+#[test]
 fn extracting_a_file_and_a_folder_writes_them_beside_the_archive() {
     let dir = fixture();
     let archive = zip_with(

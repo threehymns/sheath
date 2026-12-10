@@ -104,10 +104,18 @@ impl Entry {
         is_dir: bool,
         size: u64,
         modified: Option<SystemTime>,
+        relative: Option<String>,
     ) -> Entry {
         let kind = crate::format::kind(&name, is_dir, false);
         let is_image = !is_dir && is_image(&path);
-        let id = format!("f:{name}");
+        // A search hit from below carries its folder in its id, as Entry::at does on disk: a
+        // name is only unique within its own folder.
+        let id = match &relative {
+            Some(folder) if !folder.is_empty() => {
+                format!("f:{}:{name}", folder.replace(['/', '\\'], ":"))
+            }
+            _ => format!("f:{name}"),
+        };
         Entry {
             name_key: format!("name-{id}"),
             id,
@@ -118,7 +126,7 @@ impl Entry {
             is_symlink: false,
             is_image,
             is_apk: false,
-            relative: None,
+            relative,
             size: if is_dir { 0 } else { size },
             modified,
             created: None,
