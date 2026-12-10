@@ -18,6 +18,7 @@ use rune_theme_opencode as theme;
 use crate::app::App;
 use crate::icons;
 use crate::keybinds::Action;
+use crate::material::{self, Material};
 
 use dialogs::{empty_menu, header_menu, place_menu, row_menu, sheet_layer};
 use settings::settings_layer;
@@ -42,8 +43,13 @@ pub(super) fn entry_icon(
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
-    let k = theme::kit(cx.system_dark());
-    s.dark.set(cx.system_dark());
+    let dark = cx.system_dark();
+    // The shell tints itself only where the desktop actually drew the chosen backdrop; Rune
+    // reports what it activated, and on macOS the material element's own fallback decides.
+    let chosen = s.config.material;
+    let k = material::kit(dark, Material::active(chosen, cx.window_backdrop()));
+    let material_supported = Material::supported(cx);
+    s.dark.set(dark);
     s.scale.set(cx.env().scale.max(1.0));
     s.begin_view();
     // The picker's filter sheet is a layer, so the list starts before the body.
@@ -169,7 +175,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         sheet_layer(s, sheet, k, &mut layers);
     }
     if s.settings.is_some() {
-        settings_layer(s, k, &mut layers);
+        settings_layer(s, k, &mut layers, material_supported);
     }
     if !s.notices.entries().is_empty() {
         let mut region = rune_kit::ToastRegion::new();
@@ -239,7 +245,17 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         );
     // The frame is built: a frame that took far longer than one should is written to the log.
     s.frame_built();
-    root
+    // On macOS the material is an element under the content; elsewhere Rune draws the
+    // whole-window backdrop itself and there is nothing to add.
+    match material::backdrop(chosen) {
+        Some(backdrop) => el()
+            .key("window")
+            .w_full()
+            .h_full()
+            .child(backdrop)
+            .child(root),
+        None => root,
+    }
 }
 
 /// The 1pt line two panes meet on. Panes sit flush against it, so the seam is one element the
