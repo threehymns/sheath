@@ -250,14 +250,11 @@ impl App {
         self.listing.sort(&self.sort, self.config.folders_first);
     }
 
-    /// Opens the pane in the chosen folder, or in the folder on screen when the chosen row is a
-    /// file. The pane keeps the shell it already has.
+    /// Opens the pane in the chosen folder, or in the folder holding the chosen row when it is
+    /// a file — a search hit below the folder on screen opens in its own folder, not the search
+    /// root. The pane keeps the shell it already has.
     pub fn open_terminal_in_selection(&mut self) {
-        let path = self
-            .selected_entry()
-            .filter(|entry| entry.is_dir)
-            .map(|entry| entry.path.clone())
-            .unwrap_or_else(|| self.cwd.clone());
+        let path = terminal_dir(self.selected_entry(), &self.cwd, self.in_archive());
         self.term.open(path);
     }
 
@@ -481,6 +478,55 @@ impl App {
             format!("{shown} {noun}")
         } else {
             format!("{shown} of {total} {noun}")
+        }
+    }
+}
+
+/// Where "Open Terminal Here" on a row lands: the row for a folder, its holding folder for a
+/// file, `cwd` when nothing is chosen. Archived rows run through the archive file, so they
+/// keep `cwd` (the folder holding the archive), as the menu/command already refuse archives.
+fn terminal_dir(entry: Option<&Entry>, cwd: &Path, archived: bool) -> PathBuf {
+    if archived {
+        return cwd.to_path_buf();
+    }
+    match entry {
+        Some(entry) if entry.is_dir => entry.path.clone(),
+        Some(entry) => entry
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cwd.to_path_buf()),
+        None => cwd.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminal_dir;
+    use crate::app::Entry;
+    use std::path::{Path, PathBuf};
+
+    fn entry(path: &str, is_dir: bool) -> Entry {
+        let mut entry = Entry::fixture(path.rsplit('/').next().unwrap(), is_dir);
+        entry.path = PathBuf::from(path);
+        entry
+    }
+
+    #[test]
+    fn a_file_row_opens_the_terminal_in_its_holding_folder() {
+        let cwd = Path::new("/work");
+        let hit = entry("/work/alpha/deep/notes.md", false);
+        let folder = entry("/work/alpha/deep", true);
+        // (row, archived, want): archived rows stay in `cwd`, like an unchosen row.
+        let cases = [
+            (Some(&hit), false, Path::new("/work/alpha/deep")),
+            (Some(&folder), false, Path::new("/work/alpha/deep")),
+            (Some(&hit), true, cwd),
+            (Some(&folder), true, cwd),
+            (None, false, cwd),
+        ];
+        for (row, archived, want) in cases {
+            assert_eq!(terminal_dir(row, cwd, archived), want);
         }
     }
 }

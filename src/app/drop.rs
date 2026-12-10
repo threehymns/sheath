@@ -122,7 +122,15 @@ impl App {
                 if at.path != self.cwd {
                     drag.place = Some(at.path.clone());
                     drag.place_id = Some(id.clone());
-                    drag.target_name = self.places.get(id).map(|place| place.name.clone());
+                    // `at.path` is the place's folder — a file place's holding folder — so a
+                    // file place is named by that folder here, as the drop lands there.
+                    drag.target_name = self.places.get(id).map(|place| {
+                        if place.folder() == place.path {
+                            place.name.clone()
+                        } else {
+                            crumb_name(&place.folder())
+                        }
+                    });
                     drag.op = self.resolve_transfer(drag, &at.path.clone(), false);
                 }
             } else {

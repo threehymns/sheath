@@ -374,3 +374,131 @@ fn the_sidebar_takes_the_folder_on_screen_as_a_place() {
         .count();
     assert_eq!(count, 1, "adding it twice leaves one row");
 }
+
+#[test]
+fn a_builtin_missing_at_open_appears_when_its_folder_is_created() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join("places.kdl");
+    // The builtin anchors under the real home folder, so point HOME at an empty one for the
+    // load alone and put it back at once.
+    // SAFETY: the test process owns its environment; the window where HOME differs covers
+    // only this `Places::at` call.
+    let previous = std::env::var_os("HOME");
+    unsafe { std::env::set_var("HOME", home.path()) };
+    let places = Places::at(file);
+    unsafe {
+        match &previous {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    let downloads = places
+        .get("downloads")
+        .expect("the builtin is kept even though its folder was missing at open");
+    assert!(
+        !downloads.is_available(),
+        "and reads as unavailable while the folder is missing"
+    );
+    fs::create_dir(home.path().join("Downloads")).unwrap();
+    assert!(
+        places.get("downloads").unwrap().is_available(),
+        "creating the folder makes the same place available without reopening the list"
+    );
+}
+
+#[test]
+fn a_place_highlights_for_a_folder_inside_it_but_a_closer_place_wins() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let nested = alpha.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let dir_id = format!("folder:{}", dir.path().display());
+    let alpha_id = format!("folder:{}", alpha.display());
+    let file = state.path().join("places.kdl");
+    write_places(
+        &file,
+        &[
+            (dir_id.clone(), dir.path().display().to_string()),
+            (alpha_id.clone(), alpha.display().to_string()),
+        ],
+        "",
+    );
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    app.navigate(nested);
+    app.settle_scan();
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    let selected = |id: &str| {
+        tree.nodes
+            .iter()
+            .find_map(|(_, node)| (node.author_id() == Some(id)).then_some(node.is_selected()))
+            .unwrap_or_else(|| panic!("no sidebar row keyed {id:?}"))
+    };
+    assert_eq!(
+        selected(&format!("place-{alpha_id}")),
+        Some(true),
+        "the innermost place holding the folder on screen is current"
+    );
+    assert_ne!(
+        selected(&format!("place-{dir_id}")),
+        Some(true),
+        "its ancestor place is not also current"
+    );
+}
+
+#[test]
+fn dragging_onto_a_file_place_names_the_folder_it_lands_in() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join("places.kdl");
+    let mut app = app(&dir);
+    app.places = Places::at(file.clone());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // Make notes.md a place the way the file-place test does, then drag a file from a
+    // different folder onto it: the drop lands in notes.md's folder (the fixture root).
+    let notes = dir.path().join("notes.md");
+    let (x0, y0) = name_point(&rt, "f:notes.md");
+    let (section, _) = rt
+        .presented("places-favourites")
+        .expect("the favourites section is drawn");
+    let (x1, y1) = (section[0] + 40.0, section[1] + 12.0);
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+
+    let alpha = dir.path().join("alpha");
+    fs::write(alpha.join("inner.txt"), "inner").unwrap();
+    rt.state.navigate(alpha);
+    rt.state.settle_scan();
+    rt.frame(0.1);
+
+    let (x0, y0) = name_point(&rt, "f:inner.txt");
+    let (x1, y1) = rt
+        .find(&format!("place-file:{}", notes.display()))
+        .expect("the file place is on screen");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    rt.frame(0.05);
+
+    let folder_name = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+    assert_eq!(
+        rt.state.drag_preview().map(|preview| preview.label),
+        Some(format!("Move “inner.txt” to “{folder_name}”")),
+        "the preview names the holding folder, not the file place"
+    );
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+}

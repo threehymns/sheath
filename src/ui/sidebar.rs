@@ -8,6 +8,7 @@ use rune_kit::{
     ControlSize, IconButton, IconButtonVariant, Kit, Sidebar, SidebarRow, SidebarSection, Spinner,
 };
 use rune_theme_opencode as theme;
+use std::path::{Path, PathBuf};
 
 pub(super) fn sidebar(s: &App, k: &'static Kit) -> El {
     let mut sidebar = Sidebar::new()
@@ -35,6 +36,18 @@ fn settings_button(s: &App, k: &'static Kit) -> El {
         .key("open-settings")
 }
 
+/// The folder among `folders` that contains `cwd` most closely: the longest one `cwd` starts
+/// with, so nested places highlight the innermost rather than every ancestor.
+fn closest_ancestor<'a>(
+    cwd: &Path,
+    folders: impl IntoIterator<Item = &'a Path>,
+) -> Option<&'a Path> {
+    folders
+        .into_iter()
+        .filter(|folder| cwd.starts_with(folder))
+        .max_by_key(|folder| folder.components().count())
+}
+
 fn place_section(s: &App, k: &'static Kit, section: Section) -> El {
     let shown: Vec<&Place> = s
         .places
@@ -42,10 +55,20 @@ fn place_section(s: &App, k: &'static Kit, section: Section) -> El {
         .iter()
         .filter(|place| place.is_available())
         .collect();
+    // Every shown place competes, across both sections: a place is current when the folder on
+    // screen is inside it and no other place is a closer ancestor of that folder.
+    let folders: Vec<PathBuf> = Section::ALL
+        .iter()
+        .flat_map(|section| s.places.places(*section))
+        .filter(|place| place.is_available())
+        .map(|place| place.folder())
+        .collect();
+    let current = closest_ancestor(&s.cwd, folders.iter().map(PathBuf::as_path));
     let count = shown.len();
     let mut rows = SidebarSection::new(section.title());
     for (index, place) in shown.into_iter().enumerate() {
-        rows = rows.row(place_row(s, k, section, index, count, place));
+        let is_current = current.is_some_and(|folder| folder == place.folder());
+        rows = rows.row(place_row(s, k, section, index, count, place, is_current));
     }
     rows.build(k)
         .key(format!("places-{}", section.key()))
@@ -60,17 +83,24 @@ fn place_section(s: &App, k: &'static Kit, section: Section) -> El {
 /// The drives the machine reports, mounted or not. They are not places, so this section has no
 /// reorder and no entry in `places.kdl`.
 fn drives_section(s: &App, k: &'static Kit) -> El {
+    // A drive is current the same way a place is: the folder on screen inside its mountpoint,
+    // with no other mounted drive mounted closer to it.
+    let current = closest_ancestor(
+        &s.cwd,
+        s.drives.drives().iter().filter_map(|drive| drive.path()),
+    );
     let mut rows = SidebarSection::new("Drives");
     for drive in s.drives.drives() {
-        rows = rows.row(drive_row(s, k, drive));
+        let is_current = current.is_some_and(|mount| drive.path() == Some(mount));
+        rows = rows.row(drive_row(s, k, drive, is_current));
     }
     rows.build(k).key("places-drives")
 }
 
-fn drive_row(s: &App, k: &'static Kit, drive: &Drive) -> El {
+fn drive_row(s: &App, k: &'static Kit, drive: &Drive, is_current: bool) -> El {
     let id = drive.id.clone();
     let open = id.clone();
-    let selected = drive.path().is_some_and(|path| s.cwd == path);
+    let selected = is_current;
     let busy = s.drives.busy(&drive.id);
     let mut row = SidebarRow::new(drive.name.clone());
     row = if let Some(action) = busy {
@@ -154,6 +184,7 @@ fn place_row(
     index: usize,
     count: usize,
     place: &Place,
+    is_current: bool,
 ) -> El {
     let path = place.path.clone();
     // A place that is a file opens its folder, and a drop on it lands there too.
@@ -162,7 +193,6 @@ fn place_row(
     let menu_id = place.id.clone();
     let highlight = s.drop_place() == Some(place.id.as_str())
         || s.ext_drop_place.as_deref() == Some(place.id.as_str());
-    let opens = place.folder();
     let (drag, access) = match section {
         Section::Favourites => (
             &s.favourites_drag,
@@ -175,7 +205,7 @@ fn place_row(
     };
     let mut row = SidebarRow::new(place.name.clone())
         .icon(place.icon)
-        .selected(s.cwd == opens || highlight);
+        .selected(is_current || highlight);
     row = match s.place_rename.as_ref().filter(|rename| rename.id == id) {
         Some(rename) => row.renaming(
             &rename.edit,
@@ -191,7 +221,17 @@ fn place_row(
     };
     let dest = target.clone();
     let feedback_dest = dest.clone();
-    let dest_name = place.name.clone();
+    // A drop on a file place lands in the folder holding it, so the feedback names that
+    // folder, not the file place.
+    let dest_name = if target == place.path {
+        place.name.clone()
+    } else {
+        target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| target.display().to_string())
+    };
     let hover_id = place.id.clone();
     let drop_id = hover_id.clone();
     row.build(k)
