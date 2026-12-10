@@ -47,7 +47,12 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .item(
                 MenuItem::new("Rename on Disk…")
                     .icon(&glyphs::FOLDER)
-                    .disabled(place.path.file_name().is_none())
+                    // The home folder itself is not renamed from a sidebar menu: a misclick
+                    // there renames the folder everything else lives under.
+                    .disabled(
+                        place.path.file_name().is_none()
+                            || crate::app::home_dir().is_some_and(|home| home == place.path),
+                    )
                     .on_select(|s: &mut App| s.begin_menu_place_rename_on_disk()),
             )
             .item(
@@ -188,6 +193,16 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     if !picker {
         menu = menu
             .item(
+                MenuItem::new("Open Terminal Here")
+                    .icon(&icons::TERMINAL)
+                    .shortcut(s.keybinds.menu_label(Action::OpenTerminal))
+                    .disabled(s.in_archive() || !crate::vfs::is_dir(&s.cwd))
+                    .on_select(|s: &mut App| {
+                        s.close_empty_menu();
+                        s.open_terminal_here();
+                    }),
+            )
+            .item(
                 MenuItem::new("Add This Folder to the Sidebar")
                     .icon(&icons::FOLDER_PLUS)
                     .on_select(|s: &mut App| {
@@ -212,6 +227,25 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
 pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>) {
     let count = s.selection_len();
     let many = count > 1;
+    // An archive is read-only: its mutating items are disabled here as the palette disables
+    // the same commands, instead of offering them and failing at the click.
+    let archived = s.in_archive();
+    // The one selected folder, when there is exactly one: it takes a New Folder of its own
+    // and a place in the sidebar from this menu.
+    let single_dir = if count == 1 && !archived {
+        s.listing
+            .focused()
+            .and_then(|id| s.listing.find(id))
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.path.clone())
+    } else {
+        None
+    };
+    let single_id = if single_dir.is_some() {
+        s.listing.focused().map(str::to_owned)
+    } else {
+        None
+    };
     let hidden = s
         .listing
         .focused()
@@ -252,6 +286,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
             .item(
                 MenuItem::new("Open Terminal Here")
                     .icon(&icons::TERMINAL)
+                    .disabled(archived)
                     .on_select(|s: &mut App| {
                         s.close_menu();
                         s.open_terminal_in_selection();
@@ -265,6 +300,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                     "Rename…".to_owned()
                 })
                 .icon(&theme::icons::EDIT)
+                .disabled(archived)
                 .shortcut(s.keybinds.menu_label(Action::Rename))
                 .on_select(|s: &mut App| {
                     s.close_menu();
@@ -278,6 +314,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                     "Move to Folder…".to_owned()
                 })
                 .icon(&glyphs::FOLDER)
+                .disabled(archived)
                 .shortcut(s.keybinds.menu_label(Action::Move))
                 .on_select(|s: &mut App| {
                     s.close_menu();
@@ -293,6 +330,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                 })
                 .icon(&theme::icons::TRASH)
                 .danger(true)
+                .disabled(archived)
                 .shortcut(s.keybinds.menu_label(Action::Trash))
                 .on_select(|s: &mut App| {
                     s.close_menu();
@@ -307,6 +345,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                 })
                 .icon(&theme::icons::WARNING)
                 .danger(true)
+                .disabled(archived)
                 .shortcut(s.keybinds.menu_label(Action::Delete))
                 .on_select(|s: &mut App| {
                     s.close_menu();
@@ -316,6 +355,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
             .item(
                 MenuItem::new("Copy")
                     .icon(&theme::icons::COPY)
+                    .disabled(archived)
                     .shortcut(s.keybinds.menu_label(Action::Copy))
                     .on_select(|s: &mut App| {
                         s.close_menu();
@@ -325,6 +365,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
             .item(
                 MenuItem::new("Cut")
                     .icon(&icons::SCISSORS)
+                    .disabled(archived)
                     .shortcut(s.keybinds.menu_label(Action::Cut))
                     .on_select(|s: &mut App| {
                         s.close_menu();
@@ -335,7 +376,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                 MenuItem::new("Paste")
                     .icon(&icons::CLIPBOARD)
                     .shortcut(s.keybinds.menu_label(Action::Paste))
-                    .disabled(s.clipboard.is_none())
+                    .disabled(s.clipboard.is_none() || archived)
                     .on_select(|s: &mut App| {
                         s.close_menu();
                         s.paste();
@@ -344,6 +385,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
             .item(
                 MenuItem::new("Duplicate")
                     .icon(&theme::icons::OUTLINE_COPY)
+                    .disabled(archived)
                     .shortcut(s.keybinds.menu_label(Action::Duplicate))
                     .on_select(|s: &mut App| {
                         s.close_menu();
@@ -353,22 +395,34 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
             .item(
                 MenuItem::new("Make Alias")
                     .icon(&icons::LINK)
+                    .disabled(archived)
                     .on_select(|s: &mut App| {
                         s.close_menu();
                         s.make_aliases();
                     }),
             );
     }
-    menu = menu.item(
-        MenuItem::new("Copy Path")
-            .icon(&icons::CLIPBOARD)
-            .shortcut(s.keybinds.menu_label(Action::CopyPath))
-            .disabled(count == 0)
-            .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
-                s.close_menu();
-                s.copy_paths(tx);
-            }),
-    );
+    menu = menu
+        .item(
+            MenuItem::new("Copy Name")
+                .icon(&icons::CLIPBOARD)
+                .shortcut(s.keybinds.menu_label(Action::CopyName))
+                .disabled(count == 0)
+                .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
+                    s.close_menu();
+                    s.copy_names(tx);
+                }),
+        )
+        .item(
+            MenuItem::new("Copy Path")
+                .icon(&icons::CLIPBOARD)
+                .shortcut(s.keybinds.menu_label(Action::CopyPath))
+                .disabled(count == 0)
+                .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
+                    s.close_menu();
+                    s.copy_paths(tx);
+                }),
+        );
     if !picker {
         menu = menu.separator().item(
             MenuItem::new("Rules")
@@ -411,6 +465,35 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                     s.toggle_menu_rules();
                 }),
         );
+    }
+    // One folder chosen: make a folder in it, or remember it in the sidebar — the two things
+    // a folder row is most often right-clicked for, neither of which the menu offered (the
+    // empty-space menu has both, for the folder on screen). They stand last so every other
+    // item keeps its place.
+    if !picker && let (Some(dir), Some(id)) = (single_dir, single_id) {
+        menu = menu
+            .item(
+                MenuItem::new("New Folder")
+                    .icon(&icons::FOLDER_PLUS)
+                    .shortcut(s.keybinds.menu_label(Action::NewFolder))
+                    .on_select_tx(move |s: &mut App, tx: &mut rune::Tx| {
+                        s.close_menu();
+                        s.new_folder_in(dir.clone(), tx);
+                    }),
+            )
+            .item(
+                MenuItem::new("Add This Folder to the Sidebar")
+                    .icon(&icons::FOLDER_PLUS)
+                    .on_select(move |s: &mut App| {
+                        s.close_menu();
+                        let at = s.places.places(crate::places::Section::Favourites).len();
+                        s.add_places(
+                            crate::places::Section::Favourites,
+                            at,
+                            std::slice::from_ref(&id),
+                        );
+                    }),
+            );
     }
     menu.on_close(|s: &mut App| s.close_menu()).build(k, layers);
 }

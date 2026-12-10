@@ -89,6 +89,8 @@ fn grid_toolbar(s: &App, k: &'static Kit) -> El {
         .px(GRID_PAD)
         .gap(2.0)
         .center_y()
+        // The list header's menu, so columns can be re-shown from the grid too.
+        .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.open_header_menu(press))
         .child(
             el().key("grid-toolbar-rule")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))
@@ -168,6 +170,9 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
         cut: s.is_cut(&entry.path),
         // A picker draws the rows its filter rejects faint: they are not part of an answer.
         picked: s.pick_matches(entry),
+        // A search hit from below carries its folder, as the list rows show it: two
+        // same-named tiles from different folders must not look identical.
+        relative: entry.relative.as_deref(),
         dark: s.dark.get(),
         column,
     };
@@ -189,6 +194,7 @@ struct TileVersion<'a> {
     drop: bool,
     cut: bool,
     picked: bool,
+    relative: Option<&'a str>,
     dark: bool,
     // Which column of the visual row the tile sits in: the tile's accessible position.
     column: usize,
@@ -239,8 +245,19 @@ fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
                 // A name with no spaces in it has no soft break to wrap at, so plain
                 // `.wrap()` lets the word run past the tile and over its neighbours.
                 .wrap_anywhere()
-                .max_lines(2),
+                .max_lines(if entry.relative.is_some() { 1 } else { 2 }),
         );
+    if let Some(relative) = &entry.relative {
+        tile = tile.child(
+            text(relative.clone())
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .align(Align::Center)
+                .w_full()
+                .max_lines(1)
+                .truncate(),
+        );
+    }
     if s.is_cut(&entry.path) {
         tile = tile.opacity(0.45);
     }

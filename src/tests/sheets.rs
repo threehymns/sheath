@@ -89,6 +89,41 @@ fn moving_to_the_folder_the_item_is_already_in_is_a_no_op() {
 }
 
 #[test]
+fn renaming_a_search_hit_keeps_the_renamed_row_chosen() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("notes-deep.txt"), "deep").unwrap();
+    let mut app = app(&dir);
+
+    app.search.text = "notes".into();
+    app.apply_filter();
+    app.settle_find();
+    let hit = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .find(|entry| entry.name == "notes-deep.txt")
+        .map(|entry| entry.id.clone())
+        .expect("the deep match is listed");
+    assert_eq!(hit, "f:alpha:notes-deep.txt");
+    app.select_id(&hit);
+    app.begin_rename();
+    // Still matches the query, so the row is in the results the find lands next.
+    app.sheet
+        .as_mut()
+        .unwrap()
+        .edit
+        .replace_text("notes-renamed.txt");
+    app.submit_sheet(&mut Tx::default());
+    app.settle_scan();
+    app.settle_find();
+
+    assert!(dir.path().join("alpha").join("notes-renamed.txt").is_file());
+    assert_eq!(
+        app.listing.focused().as_deref(),
+        Some("f:alpha:notes-renamed.txt"),
+        "the renamed hit stays chosen under its search id, not a bare name"
+    );
+}
+
+#[test]
 fn moving_a_folder_into_itself_is_rejected() {
     let dir = fixture();
     let mut app = app(&dir);

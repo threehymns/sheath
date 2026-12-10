@@ -276,7 +276,7 @@ impl App {
         }
         fs::rename(&old_path, &new_path)
             .map_err(|err| format!("Couldn’t rename “{old_name}”: {err}"))?;
-        self.pending_select = Some((vec![format!("f:{new_name}")], true));
+        self.pending_select = Some((vec![self.id_for_made(&folder, &new_name)], true));
         self.reload();
         self.error = None;
         Ok(())
@@ -323,7 +323,15 @@ impl App {
             })?;
         }
         self.pending_select = Some((
-            plan.iter().map(|(_, name)| format!("f:{name}")).collect(),
+            plan.iter()
+                .map(|(path, name)| {
+                    let dir = path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.cwd.clone());
+                    self.id_for_made(&dir, name)
+                })
+                .collect(),
             true,
         ));
         self.reload();
@@ -466,6 +474,21 @@ impl App {
 
     fn go_to(&mut self, sheet: &Sheet) -> Result<(), String> {
         let destination = destination_path(&sheet.edit.text, &self.cwd)?;
+        if fs::is_file(&destination) {
+            // A file path goes to the file, as the command line's does: its folder opens with
+            // the file chosen.
+            let name = destination
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let parent = destination
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.cwd.clone());
+            self.navigate(parent);
+            self.pending_select = Some((vec![format!("f:{name}")], true));
+            return Ok(());
+        }
         if !fs::is_dir(&destination) {
             return Err(format!("“{}” isn’t a folder.", destination.display()));
         }

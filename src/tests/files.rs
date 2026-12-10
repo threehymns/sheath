@@ -274,6 +274,54 @@ fn pasting_a_folder_into_itself_is_refused() {
 }
 
 #[test]
+fn duplicating_a_search_hit_copies_it_beside_the_hit_not_in_the_search_root() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("dup.txt"), "deep").unwrap();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+
+    app.search.text = "dup".into();
+    app.apply_filter();
+    app.settle_find();
+    let hit = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .find(|entry| entry.name == "dup.txt")
+        .map(|entry| entry.id.clone())
+        .expect("the deep match is listed");
+    app.select_id(&hit);
+    app.run_action(Action::Duplicate, &mut tx);
+    app.settle_scan();
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("dup copy.txt")).unwrap(),
+        "deep",
+        "the copy landed beside the hit"
+    );
+    assert!(
+        !dir.path().join("dup copy.txt").exists(),
+        "and not in the folder that was searched"
+    );
+}
+
+#[test]
+fn new_folder_in_a_chosen_folder_makes_it_there() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+
+    app.new_folder_in(dir.path().join("alpha"), &mut tx);
+    app.settle_scan();
+
+    assert!(dir.path().join("alpha").join("New Folder").is_dir());
+    assert!(!dir.path().join("New Folder").exists());
+    assert!(
+        app.listing.focused().is_none()
+            || app.listing.focused().is_some_and(|id| id != "f:New Folder"),
+        "nothing in the folder on screen is chosen for a folder made elsewhere"
+    );
+}
+
+#[test]
 fn duplicating_a_dotted_folder_keeps_the_dots_in_its_name() {
     let dir = fixture();
     let mut app = app(&dir);

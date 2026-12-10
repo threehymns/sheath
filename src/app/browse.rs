@@ -144,6 +144,11 @@ impl App {
         if self.listing.is_searching() {
             self.apply_filter();
         }
+        // A selection owed from a read that landed while the search was still walking (a
+        // renamed search hit, say) answers here, where its rows now are.
+        if let Some((ids, reveal)) = self.pending_select.take() {
+            self.select_after_read(ids, reveal);
+        }
         true
     }
 
@@ -169,6 +174,15 @@ impl App {
         }
         self.apply_filter();
         match self.pending_select.take() {
+            // While a search is still walking, the rows on screen are the folder's own and a
+            // selection owed under a search id (a renamed hit) matches nothing yet: it waits
+            // for the find to land instead of being spent on the wrong list.
+            Some((ids, reveal))
+                if self.listing.is_searching()
+                    && !ids.iter().any(|id| self.listing.find(id).is_some()) =>
+            {
+                self.pending_select = Some((ids, reveal));
+            }
             Some((ids, reveal)) => self.select_after_read(ids, reveal),
             // A refresh answers for the row focused when the new rows land, which a click during
             // the read can have changed. `focus_id` keeps the finished preview on screen while
@@ -234,6 +248,13 @@ impl App {
             .filter(|entry| entry.is_dir)
             .map(|entry| entry.path.clone())
             .unwrap_or_else(|| self.cwd.clone());
+        self.term.open(path);
+    }
+
+    /// Opens the terminal in the folder on screen, whatever is selected: the empty-space
+    /// menu's "here" is this folder, not the selection.
+    pub fn open_terminal_here(&mut self) {
+        let path = self.cwd.clone();
         self.term.open(path);
     }
 

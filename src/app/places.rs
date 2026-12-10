@@ -135,6 +135,9 @@ impl App {
             .get(id)
             .map(|place| place.path.clone())
             .ok_or_else(|| "That place is no longer in the sidebar.".to_owned())?;
+        if crate::app::home_dir().is_some_and(|home| home == old_path) {
+            return Err("The home folder can’t be renamed on disk.".into());
+        }
         let missing = || "That place can’t be renamed on disk.".to_owned();
         let old_name = old_path
             .file_name()

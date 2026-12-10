@@ -276,20 +276,33 @@ impl App {
         self.error = None;
     }
     pub fn new_folder(&mut self, tx: &mut Tx) {
+        let dir = self.cwd.clone();
+        self.new_folder_in(dir, tx);
+    }
+
+    /// Makes a folder in `dir`, whichever folder that is: the folder on screen gets the usual
+    /// pick-and-select landing, another folder (the row menu's "make one in here") just gets
+    /// the folder.
+    pub fn new_folder_in(&mut self, dir: PathBuf, tx: &mut Tx) {
         if self.archive_read_only() {
             return;
         }
+        let in_cwd = dir == self.cwd;
+        let base = if in_cwd { self.cwd.clone() } else { dir };
         let mut name = "New Folder".to_owned();
         let mut n = 2;
-        while fs::exists(&self.cwd.join(&name)) {
+        while fs::lexists(&base.join(&name)) {
             name = format!("New Folder {n}");
             n += 1;
         }
-        let path = self.cwd.join(&name);
+        let path = base.join(&name);
         match fs::create_dir(&path) {
             Ok(()) => {
                 self.error = None;
-                if !self.pick_created_folder(path, &name, tx) {
+                if in_cwd && self.pick_created_folder(path, &name, tx) {
+                    return;
+                }
+                if in_cwd {
                     self.pending_select = Some((vec![format!("f:{name}")], true));
                     self.reload();
                 }
@@ -340,7 +353,7 @@ impl App {
             return;
         };
         let destination = self.paste_destination();
-        let mut made: Vec<String> = Vec::new();
+        let mut made: Vec<(PathBuf, String)> = Vec::new();
         let mut error = None;
         if clipboard.cut {
             for path in &clipboard.paths {
@@ -373,7 +386,7 @@ impl App {
                     error = Some(format!("Couldn’t move “{name}”: {err}"));
                     break;
                 }
-                made.push(name);
+                made.push((destination.clone(), name));
             }
             if error.is_none() {
                 self.clipboard = None;
@@ -393,7 +406,7 @@ impl App {
                 }
                 let new_name = paste_name(&destination, &name, fs::is_dir(path));
                 match copy_entry(path, &destination.join(&new_name)) {
-                    Ok(()) => made.push(new_name),
+                    Ok(()) => made.push((destination.clone(), new_name)),
                     Err(err) => {
                         error = Some(format!("Couldn’t copy “{name}”: {err}"));
                         break;
@@ -402,6 +415,20 @@ impl App {
             }
         }
         self.finish_paste(made, error);
+    }
+
+    /// The listing id a made item answers to after the reload: its plain name in the folder
+    /// on screen, or the search-style id when it was made in a folder below it — a duplicate
+    /// of a search hit lands beside the hit, and a plain `f:name` would select nothing (or
+    /// worse, a same-named row in the folder on screen).
+    pub(super) fn id_for_made(&self, dir: &Path, name: &str) -> String {
+        if let Ok(rel) = dir.strip_prefix(&self.cwd)
+            && !rel.as_os_str().is_empty()
+        {
+            let folder = rel.to_string_lossy().replace(['/', '\\'], ":");
+            return format!("f:{folder}:{name}");
+        }
+        format!("f:{name}")
     }
 
     /// Points new names beside the chosen rows at the rows themselves.
@@ -415,12 +442,16 @@ impl App {
             let Some((path, name, is_dir)) = self.entry_snapshot(&id) else {
                 continue;
             };
-            let new_name = free_name_with(&self.cwd, &name, "alias", is_dir);
-            if let Err(err) = make_link(&path, &self.cwd.join(&new_name)) {
+            let dir = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.cwd.clone());
+            let new_name = free_name_with(&dir, &name, "alias", is_dir);
+            if let Err(err) = make_link(&path, &dir.join(&new_name)) {
                 error = Some(format!("Couldn’t alias “{name}”: {err}"));
                 break;
             }
-            made.push(new_name);
+            made.push((dir, new_name));
         }
         self.finish_paste(made, error);
     }
@@ -435,9 +466,13 @@ impl App {
             let Some((path, name, is_dir)) = self.entry_snapshot(&id) else {
                 continue;
             };
-            let new_name = free_name(&self.cwd, &name, is_dir);
-            match copy_entry(&path, &self.cwd.join(&new_name)) {
-                Ok(()) => made.push(new_name),
+            let dir = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.cwd.clone());
+            let new_name = free_name(&dir, &name, is_dir);
+            match copy_entry(&path, &dir.join(&new_name)) {
+                Ok(()) => made.push((dir, new_name)),
                 Err(err) => {
                     error = Some(format!("Couldn’t duplicate “{name}”: {err}"));
                     break;
@@ -447,11 +482,15 @@ impl App {
         self.finish_paste(made, error);
     }
 
-    fn finish_paste(&mut self, made: Vec<String>, error: Option<String>) {
+    fn finish_paste(&mut self, made: Vec<(PathBuf, String)>, error: Option<String>) {
         self.error = error;
         if !made.is_empty() {
-            self.pending_select =
-                Some((made.iter().map(|name| format!("f:{name}")).collect(), false));
+            self.pending_select = Some((
+                made.iter()
+                    .map(|(dir, name)| self.id_for_made(dir, name))
+                    .collect(),
+                false,
+            ));
         }
         self.reload();
     }

@@ -36,6 +36,30 @@ fn tar_gz_with(dir: &TempDir, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
 }
 
 #[test]
+fn an_archives_row_menu_disables_what_would_change_it() {
+    let dir = fixture();
+    let archive = zip_with(&dir, "bundle.zip", &[("readme.txt", b"hello\n")]);
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    right_click(&mut rt, "f:readme.txt");
+    assert!(rt.state.menu.is_some(), "the menu still opens");
+    // Rename is the fourth item; in an archive it is disabled, so picking it does nothing —
+    // no sheet, and above all no read-only error after the fact.
+    click(&mut rt, "row-menu-item4");
+    rt.frame(0.1);
+    assert!(rt.state.sheet.is_none(), "no rename sheet opens");
+    assert!(
+        rt.state.error.is_none(),
+        "nothing was offered and refused at the click: {:?}",
+        rt.state.error
+    );
+}
+
+#[test]
 fn a_zip_opens_as_a_folder_and_navigates_like_one() {
     let dir = fixture();
     let archive = zip_with(
