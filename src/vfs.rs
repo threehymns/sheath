@@ -38,48 +38,6 @@ pub fn lexists(path: &Path) -> bool {
     }
 }
 
-/// Whether two paths live on the same volume, which is what decides whether a drag moves or
-/// copies between them. A path the disk will not answer for counts as same-volume: the rename
-/// behind a move falls back to copy-then-remove when it turns out otherwise.
-pub fn same_volume(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (metadata(a), metadata(b)) {
-            (Ok(a), Ok(b)) => a.dev() == b.dev(),
-            _ => true,
-        }
-    }
-    #[cfg(windows)]
-    {
-        fn root(path: &Path) -> Option<String> {
-            path.components()
-                .next()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        }
-        match (root(a), root(b)) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
-            _ => true,
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        // The web build's two trees — the demo home and a shared folder — are different
-        // stores however their paths spell, and a rename between them is a copy.
-        fn tree(path: &Path) -> Option<String> {
-            use std::path::Component;
-            path.components().find_map(|c| match c {
-                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
-                _ => None,
-            })
-        }
-        match (tree(a), tree(b)) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        }
-    }
-}
-
 /// Whether `path` itself is a link, whatever it points at. A browser tab has no links.
 pub fn is_symlink(path: &Path) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -107,6 +65,49 @@ pub fn read_link(path: &Path) -> std::io::Result<std::path::PathBuf> {
             io::ErrorKind::Unsupported,
             "this platform has no links",
         ))
+    }
+}
+
+/// Whether `source` and `destination` live on the same volume, reading the source's own
+/// device without following a link at the source itself: a link to another volume still
+/// copies as the link's volume dictates, while the destination folder's volume is the
+/// real one it resolves to.
+pub fn same_volume_from_link(source: &Path, destination: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(source), metadata(destination)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev(),
+            _ => true,
+        }
+    }
+    #[cfg(windows)]
+    {
+        fn root(path: &Path) -> Option<String> {
+            path.components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        }
+        match (root(source), root(destination)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            _ => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // The web build's two trees — the demo home and a shared folder — are different
+        // stores however their paths spell, and a rename between them is a copy.
+        fn tree(path: &Path) -> Option<String> {
+            use std::path::Component;
+            path.components().find_map(|c| match c {
+                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+        }
+        match (tree(source), tree(destination)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
     }
 }
 

@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 
 use super::{COLLAPSE_DRAG, MAX_HEIGHT, MIN_HEIGHT, Terminal};
+#[cfg(has_engine)]
+use crate::engine::ShellKind;
 use crate::grid::Frame;
 
 // The pane's state is built on both targets; only the native build has an engine behind it, so
@@ -36,6 +38,7 @@ impl Terminal {
     /// Hides the pane and ends its shell, so opening it again starts a fresh session in the
     /// folder on screen.
     pub fn close(&mut self) {
+        self.session = self.session.wrapping_add(1);
         // The engine leaves before the collapse, so losing focus does not write a report into a
         // PTY that is about to be hung up.
         #[cfg(has_engine)]
@@ -106,15 +109,40 @@ impl Terminal {
         self.set_focus(true);
     }
 
-    /// Types a `cd` into the running shell when it reports (OSC 7) a folder other than `dir`.
-    /// A program holding the mouse has the terminal's input, so nothing is typed at it; a
-    /// shell that never reported its folder is left where it is rather than guessed at.
+    /// Whether the shell behind the pane is sitting at an empty prompt, so typing at it
+    /// cannot land in a running program or extend a half-typed command.
+    pub fn shell_input_ready(&mut self) -> bool {
+        #[cfg(has_engine)]
+        if let Some(engine) = self.engine.as_mut() {
+            return engine.shell_input_ready();
+        }
+        false
+    }
+
+    /// Whether an open pane has a shell behind it that can take input (paths dropped on it
+    /// are typed at the prompt): no engine, nothing to type into.
+    pub fn accepts_input(&self) -> bool {
+        #[cfg(has_engine)]
+        {
+            self.open && self.engine.is_some()
+        }
+        #[cfg(not(has_engine))]
+        {
+            false
+        }
+    }
+
+    /// Types the shell's own navigation command into the running shell when it reports
+    /// (OSC 7) a folder other than `dir`, but only at an empty prompt: a program with the
+    /// terminal's input (mouse tracking or not) would swallow the command as its own
+    /// input, and a half-typed line would be submitted by the command's newline. A shell
+    /// whose readiness cannot be shown is left where it is rather than guessed at.
     #[cfg(has_engine)]
     fn follow_to(&mut self, dir: &std::path::Path) {
         let Some(engine) = self.engine.as_mut() else {
             return;
         };
-        if engine.mouse_tracking() {
+        if !engine.shell_input_ready() {
             return;
         }
         let Some(pwd) = engine.pwd() else {
@@ -123,11 +151,8 @@ impl Terminal {
         if pwd == dir {
             return;
         }
-        #[cfg(windows)]
-        let command = format!("cd {}\n", shell_quote_windows(&dir.display().to_string()));
-        #[cfg(not(windows))]
-        let command = format!("cd -- {}\n", shell_quote(&dir.display().to_string()));
-        engine.write(command.as_bytes());
+        let command = navigation_bytes(engine.shell_kind(), dir);
+        engine.write(&command);
         self.scroll_to_bottom();
     }
 
@@ -180,33 +205,133 @@ impl Terminal {
     }
 }
 
-/// A path quoted for PowerShell (the shell a Windows pane starts, `cmd.exe` only as a last
-/// fallback): plain paths stay plain, anything else is single-quoted with embedded quotes
-/// doubled, which is PowerShell's escape.
-#[cfg(all(windows, has_engine))]
-fn shell_quote_windows(path: &str) -> String {
+/// The command that takes `kind`'s shell to `path`, in that shell's own form: PowerShell
+/// gets `-LiteralPath` so wildcard characters in folder names stay literal, and `cmd`
+/// gets `/d` so the change also switches drives.
+#[cfg(has_engine)]
+fn navigation_command(kind: ShellKind, path: &str) -> String {
+    match kind {
+        ShellKind::PowerShell => {
+            format!("Set-Location -LiteralPath {}\n", shell_quote_windows(path))
+        }
+        ShellKind::Cmd => format!("cd /d {}\n", shell_quote_cmd(path)),
+        ShellKind::Elvish => format!("cd {}\n", shell_quote_elvish(path)),
+        ShellKind::Posix => format!("cd -- {}\n", shell_quote(path)),
+    }
+}
+
+/// The navigation command as bytes: on Unix a POSIX or Elvish shell keeps the directory's
+/// raw path bytes (a non-UTF-8 name must not be mangled by a lossy display conversion),
+/// while other shells take the string form above, as Windows paths always could.
+#[cfg(has_engine)]
+fn navigation_bytes(kind: ShellKind, dir: &std::path::Path) -> Vec<u8> {
+    #[cfg(unix)]
+    if matches!(kind, ShellKind::Posix | ShellKind::Elvish) {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out: Vec<u8> = if kind == ShellKind::Elvish {
+            b"cd ".to_vec()
+        } else {
+            b"cd -- ".to_vec()
+        };
+        out.extend(shell_quote_bytes(
+            dir.as_os_str().as_bytes(),
+            kind == ShellKind::Elvish,
+        ));
+        out.push(b'\n');
+        return out;
+    }
+    navigation_command(kind, &dir.display().to_string()).into_bytes()
+}
+
+/// A path quoted at the byte level for a POSIX shell, or for Elvish when `elvish`: plain
+/// bytes stay plain, anything else is single-quoted — POSIX-escaped (`'\''`), or with
+/// quotes doubled for Elvish, whose single-quoted strings are literal.
+#[cfg(has_engine)]
+fn shell_quote_bytes(path: &[u8], elvish: bool) -> Vec<u8> {
+    let plain = !path.is_empty()
+        && path.iter().all(|&b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-' | b'~'
+                )
+        });
+    if plain {
+        return path.to_vec();
+    }
+    let mut out = vec![b'\''];
+    for &b in path {
+        if b == b'\'' {
+            if elvish {
+                // Elvish single quotes are literal (backslashes included); a doubled
+                // quote is the only escape.
+                out.extend(b"''");
+            } else {
+                out.extend(b"'\\''");
+            }
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+/// A path quoted for Elvish: plain paths stay plain, anything else is single-quoted with
+/// embedded quotes doubled — Elvish single-quoted strings are literal, backslashes
+/// included, so doubling is the only escape.
+#[cfg(has_engine)]
+fn shell_quote_elvish(path: &str) -> String {
     let plain = !path.is_empty()
         && path.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(
                     b,
-                    b'_' | b'@'
-                        | b'%'
-                        | b'+'
-                        | b'='
-                        | b':'
-                        | b','
-                        | b'.'
-                        | b'/'
-                        | b'-'
-                        | b'~'
-                        | b'\\'
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-' | b'~'
                 )
         });
     if plain {
         return path.to_owned();
     }
     format!("'{}'", path.replace('\'', "''"))
+}
+
+/// A path quoted for PowerShell (a pane's Windows shell, and PowerShell wherever it runs):
+/// plain paths stay plain, anything else is single-quoted with embedded quotes doubled,
+/// which is PowerShell's escape. A comma is never plain: unquoted it would separate
+/// arguments, and under `-LiteralPath` a quoted path is one path however it is spelled.
+#[cfg(has_engine)]
+fn shell_quote_windows(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b'.' | b'/' | b'-' | b'~' | b'\\'
+                )
+        });
+    if plain {
+        return path.to_owned();
+    }
+    format!("'{}'", path.replace('\'', "''"))
+}
+
+/// A path quoted for the command processor: plain paths stay plain, anything else is
+/// double-quoted, the quoting `cmd` reads.
+#[cfg(has_engine)]
+fn shell_quote_cmd(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'+' | b'=' | b':' | b'.' | b'/' | b'-' | b'~' | b'\\'
+                )
+        });
+    if plain {
+        return path.to_owned();
+    }
+    format!("\"{path}\"")
 }
 
 /// A path quoted for a POSIX shell, as `App` quotes the paths a drop types (the pane crate
@@ -236,4 +361,67 @@ fn shell_quote(path: &str) -> String {
     }
     quoted.push('\'');
     quoted
+}
+
+#[cfg(all(test, has_engine))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_is_written_in_each_shells_own_form() {
+        assert_eq!(
+            navigation_command(ShellKind::Posix, "/home/me/my folder"),
+            "cd -- '/home/me/my folder'\n"
+        );
+        assert_eq!(
+            navigation_command(ShellKind::PowerShell, r"C:\Users\me\my folder"),
+            "Set-Location -LiteralPath 'C:\\Users\\me\\my folder'\n"
+        );
+        // `/d` is what makes a drive change stick in `cmd`.
+        assert_eq!(
+            navigation_command(ShellKind::Cmd, r"D:\my folder"),
+            "cd /d \"D:\\my folder\"\n"
+        );
+        assert_eq!(
+            navigation_command(ShellKind::Cmd, r"D:\plain"),
+            "cd /d D:\\plain\n"
+        );
+        // Elvish takes no `--`, and its single quotes are literal: quotes double,
+        // backslashes pass through untouched.
+        assert_eq!(
+            navigation_command(ShellKind::Elvish, "/home/me/my folder"),
+            "cd '/home/me/my folder'\n"
+        );
+        assert_eq!(
+            navigation_command(ShellKind::Elvish, "it's"),
+            "cd 'it''s'\n"
+        );
+        assert_eq!(navigation_command(ShellKind::Elvish, r"a\b"), "cd 'a\\b'\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn navigation_bytes_keep_non_utf8_unix_names() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::PathBuf;
+        let dir = PathBuf::from(OsString::from_vec(b"/tmp/a\xffb".to_vec()));
+        assert_eq!(
+            navigation_bytes(ShellKind::Posix, &dir),
+            b"cd -- '/tmp/a\xffb'\n".to_vec()
+        );
+        let dir = PathBuf::from(OsString::from_vec(b"/tmp/a\xff b".to_vec()));
+        assert_eq!(
+            navigation_bytes(ShellKind::Elvish, &dir),
+            b"cd '/tmp/a\xff b'\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn powershell_paths_with_commas_and_wildcards_stay_one_literal_path() {
+        assert_eq!(shell_quote_windows(r"C:\plain\folder"), r"C:\plain\folder");
+        assert_eq!(shell_quote_windows("a,b"), "'a,b'");
+        assert_eq!(shell_quote_windows("a[1]"), "'a[1]'");
+        assert_eq!(shell_quote_windows("it's"), "'it''s'");
+    }
 }

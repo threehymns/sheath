@@ -53,6 +53,10 @@ pub struct FileDrag {
     // The folder path the row index named when aimed: the drop lands there even if a reload
     // reorders the rows between the last aim and the release.
     pub row_path: Option<PathBuf>,
+    // The pointer and list scroll the last aim resolved: while neither changes, a reordered
+    // listing must not re-aim the resting pointer at whatever row now sits under it.
+    aim_pointer: Option<(f32, f32)>,
+    aim_scroll: f32,
     pub place: Option<PathBuf>,
     pub place_id: Option<String>,
     pub drive: Option<String>,
@@ -90,7 +94,9 @@ pub fn list_drag(s: &mut App, drag: &mut Drag, tx: &mut Tx) {
             }
         }
         Phase::Move => s.drag_to(at, tx.mods()),
-        Phase::Up => s.end_drag(drag.cancelled()),
+        // Rune supplies the modifiers held as the button comes up, even when no Move
+        // carried a late change: the release is what resolves Copy against Move.
+        Phase::Up => s.end_drag(drag.cancelled(), tx.mods()),
     }
 }
 
@@ -125,6 +131,7 @@ impl App {
         // move semantics.
         self.own_drag_out = false;
         self.own_drag_pressed = None;
+        self.own_drag_exported = None;
         self.clear_own_drop_left();
         // Alt sweeps a box over a row; a scrolling list has no empty space to start one.
         if mods.alt && self.index_at_window(at).is_some() {
@@ -184,6 +191,8 @@ impl App {
             dragging: false,
             row: None,
             row_path: None,
+            aim_pointer: None,
+            aim_scroll: 0.0,
             place: None,
             place_id: None,
             drive: None,
@@ -217,11 +226,15 @@ impl App {
                     drag.insert = None;
                     drag.target_name = None;
                 }
+                drag.aim_pointer = Some(drag.pointer);
+                drag.aim_scroll = self.list_scroll();
                 self.file_drag = Some(drag);
                 return;
             }
             drag.dragging = true;
             self.aim_drag(&mut drag);
+            drag.aim_pointer = Some(drag.pointer);
+            drag.aim_scroll = self.list_scroll();
             self.file_drag = Some(drag);
             return;
         }
@@ -241,8 +254,8 @@ impl App {
         self.marquee = Some(marquee);
     }
 
-    pub fn end_drag(&mut self, cancelled: bool) {
-        if let Some(drag) = self.file_drag.take() {
+    pub fn end_drag(&mut self, cancelled: bool, release_mods: Mods) {
+        if let Some(mut drag) = self.file_drag.take() {
             if cancelled {
                 return;
             }
@@ -253,7 +266,11 @@ impl App {
                     let ids = self.selected_ids();
                     self.add_places(section, index, &ids);
                 } else if let Some(destination) = self.drop_target(&drag) {
-                    match drag.op {
+                    // The modifiers held at the release resolve the transfer: one pressed
+                    // after the last Move (over the target, pointer still) still counts.
+                    drag.mods = release_mods;
+                    let op = self.resolve_transfer(&drag, &destination, drag.drive.is_some());
+                    match op {
                         Transfer::Copy => {
                             self.copy_selection_into(&destination);
                         }
@@ -325,9 +342,52 @@ impl App {
         (depth != 0.0).then_some((key, depth))
     }
 
-    pub(super) fn follow_drag(&mut self) {
+    pub(super) fn follow_drag(&mut self, mods: Mods) {
         if let Some(mut drag) = self.file_drag.take() {
-            self.aim_drag(&mut drag);
+            let scroll = self.list_scroll();
+            let moved = drag.aim_pointer != Some(drag.pointer) || drag.aim_scroll != scroll;
+            if moved {
+                // The pointer travelled or the viewport scrolled: aim afresh at whatever
+                // is under the pointer now, with the modifiers held right now.
+                drag.mods = mods;
+                self.aim_drag(&mut drag);
+                drag.aim_pointer = Some(drag.pointer);
+                drag.aim_scroll = scroll;
+            } else {
+                // Neither moved: a listing that landed reordered must not re-aim the
+                // resting pointer at a different row. The aimed folder stands (and the
+                // badge follows a modifier change), unless that folder is gone.
+                if drag.mods != mods {
+                    drag.mods = mods;
+                    if let Some(destination) = self.drop_target(&drag) {
+                        drag.op = self.resolve_transfer(&drag, &destination, drag.drive.is_some());
+                    }
+                }
+                // A terminal target whose pane closed or shell exited under the resting
+                // pointer is no longer a target.
+                if drag.terminal
+                    && !(self.term.accepts_input()
+                        && self.terminal_at.is_some_and(|rect| {
+                            drag.pointer.0 >= rect[0]
+                                && drag.pointer.0 <= rect[0] + rect[2]
+                                && drag.pointer.1 >= rect[1]
+                                && drag.pointer.1 <= rect[1] + rect[3]
+                        }))
+                {
+                    drag.terminal = false;
+                }
+                if let Some(path) = &drag.row_path
+                    && !(0..self.listing.len()).any(|index| {
+                        self.listing
+                            .row(index)
+                            .is_some_and(|entry| entry.is_dir && &entry.path == path)
+                    })
+                {
+                    drag.row = None;
+                    drag.row_path = None;
+                    drag.target_name = None;
+                }
+            }
             self.file_drag = Some(drag);
         } else if let Some(marquee) = self.marquee.take() {
             if marquee.dragging {

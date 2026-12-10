@@ -135,7 +135,7 @@ impl App {
             .get(id)
             .map(|place| place.path.clone())
             .ok_or_else(|| "That place is no longer in the sidebar.".to_owned())?;
-        if crate::app::home_dir().is_some_and(|home| home == old_path) {
+        if crate::app::is_home_path(&old_path) {
             return Err("The home folder can’t be renamed on disk.".into());
         }
         let missing = || "That place can’t be renamed on disk.".to_owned();
@@ -175,7 +175,7 @@ impl App {
         match under_old {
             Ok(rest) => self.navigate(new_path.join(rest)),
             Err(_) if folder == self.cwd => {
-                self.pending_select = Some((vec![format!("f:{new_name}")], true));
+                self.pending_select = Some((vec![super::entry::row_id(None, &new_name)], true));
                 if !self.is_scanning() {
                     self.reload();
                 }
@@ -253,7 +253,7 @@ impl App {
             return;
         };
         self.navigate(parent);
-        self.pending_select = Some((vec![format!("f:{name}")], true));
+        self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
         if !self.is_scanning() {
             self.reload();
         }

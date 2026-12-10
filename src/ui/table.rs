@@ -560,9 +560,7 @@ pub(super) fn drag_handle(pic: El, id: &str) -> El {
     pic.drag_out(move |s: &App| s.drag_out_item(&pressed))
         .drag_threshold(3.0)
         .on_drag_start(move |s: &mut App, _| {
-            s.own_drag_out = true;
-            s.own_drag_pressed = Some(started.clone());
-            s.clear_own_drop_left();
+            s.begin_external_drag(&started);
         })
         .on_drag_end(move |s: &mut App, outcome, _| s.finish_external_drag(&ended, outcome))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| s.click_row_id(&clicked, tx.mods(), tx))

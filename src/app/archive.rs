@@ -18,7 +18,7 @@ use super::entry::{is_image, preview_bytes};
 use super::{App, Entry, Location, PREVIEW_LIMIT, Preview};
 use crate::vfs as fs;
 use rune::Image;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -216,43 +216,103 @@ impl Archive {
 
     /// Writes the entry at `inner` out to `to`: the file itself, or for a folder the folder
     /// and everything below it, relative paths kept. Entry names were normalized when the
-    /// archive was read (no `..` parts), so nothing written escapes `to`.
+    /// archive was read (no `..` parts), so nothing written escapes `to` — and a relative
+    /// path carrying a drive prefix or root is refused outright, since joining one would
+    /// leave `to` behind entirely on Windows.
     pub(super) fn write_entry(&self, inner: &str, to: &Path) -> Result<(), String> {
         let item = self
             .items
             .iter()
             .find(|item| item.inner == inner)
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
+        if archive_path_unsafe(inner) {
+            return Err(format!(
+                "“{inner}” names a place outside the extraction folder."
+            ));
+        }
         if !item.is_dir {
             let bytes = self.read(inner)?;
-            return fs::write(to, bytes)
-                .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()));
+            return write_extracted(to, &bytes);
         }
-        fs::create_dir_all(to)
-            .map_err(|err| format!("Couldn’t create “{}”: {err}", to.display()))?;
+        // The folder's members first, every relative path checked before anything is
+        // written: one unsafe or conflicting member refuses the folder whole.
         let prefix = format!("{inner}/");
-        for sub in &self.items {
-            let Some(rel) = sub.inner.strip_prefix(&prefix) else {
-                continue;
-            };
-            if rel.is_empty() {
-                continue;
-            }
-            let target = to.join(rel);
-            if sub.is_dir {
-                fs::create_dir_all(&target)
-                    .map_err(|err| format!("Couldn’t create “{}”: {err}", target.display()))?;
-            } else {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
-                }
-                let bytes = self.read(&sub.inner)?;
-                fs::write(&target, bytes)
-                    .map_err(|err| format!("Couldn’t write “{}”: {err}", target.display()))?;
+        let subs: Vec<(&Item, String)> = self
+            .items
+            .iter()
+            .filter_map(|sub| {
+                let rel = sub.inner.strip_prefix(&prefix)?;
+                (!rel.is_empty()).then(|| (sub, rel.to_owned()))
+            })
+            .collect();
+        for (_, rel) in &subs {
+            if archive_path_unsafe(rel) {
+                return Err(format!(
+                    "“{rel}” names a place outside the extraction folder."
+                ));
             }
         }
-        Ok(())
+        // From here the folder is written: a failure partway (a member that is somehow
+        // both file and folder, a full disk) removes the destination tree this call
+        // created, so no partial extraction is left behind to mistake for the whole.
+        // The destination is claimed exclusively first: a name another process took
+        // after `paste_name` chose it is a collision, never a tree to adopt and roll back.
+        if fs::lexists(to) {
+            let name = to
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| to.display().to_string());
+            return Err(format!("An item named “{name}” already exists there."));
+        }
+        let mut owned = false;
+        let result = (|| {
+            fs::create_dir(to).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    let name = to
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| to.display().to_string());
+                    format!("An item named “{name}” already exists there.")
+                } else {
+                    format!("Couldn’t create “{}”: {err}", to.display())
+                }
+            })?;
+            owned = true;
+            for (sub, rel) in &subs {
+                if sub.is_dir {
+                    let target = to.join(rel);
+                    fs::create_dir_all(&target)
+                        .map_err(|err| format!("Couldn’t create “{}”: {err}", target.display()))?;
+                }
+            }
+            match kind(&self.file) {
+                // One pass through the tar, writing each wanted member as it streams by:
+                // restarting the reader per member would re-decompress everything before it.
+                Some(Format::Tar(gz)) => {
+                    let mut targets = BTreeMap::new();
+                    for (sub, rel) in &subs {
+                        if !sub.is_dir {
+                            targets.insert(sub.inner.clone(), to.join(rel));
+                        }
+                    }
+                    write_tar_matches(&self.file, gz, &targets)
+                }
+                _ => {
+                    for (sub, rel) in &subs {
+                        if sub.is_dir {
+                            continue;
+                        }
+                        let target = to.join(rel);
+                        write_extracted(&target, &self.read(&sub.inner)?)?;
+                    }
+                    Ok(())
+                }
+            }
+        })();
+        if result.is_err() && owned {
+            let _ = fs::remove_dir_all(to);
+        }
+        result
     }
 
     /// One entry's bytes, decompressing just that entry.
@@ -526,6 +586,123 @@ fn open_reader(file: &Path, gz: bool) -> Result<Box<dyn Read>, String> {
     }
 }
 
+/// Whether an archive path could escape the folder it is joined to: a Windows prefix or
+/// root component (the `C:` a member path can carry past the folder being extracted), or a
+/// drive-shaped segment, which is a prefix waiting at the join on Windows.
+fn archive_path_unsafe(path: &str) -> bool {
+    use std::path::Component;
+    Path::new(path)
+        .components()
+        .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+        || path.split('/').any(|part| {
+            let bytes = part.as_bytes();
+            bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+        })
+}
+
+/// Writes one extracted file, refusing to replace anything already standing at its target:
+/// two members whose names only differ in case land on one file on a case-insensitive
+/// volume, and the second must not silently overwrite the first.
+fn write_extracted(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let conflict = || {
+        let name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.display().to_string());
+        format!("An item named “{name}” already exists there.")
+    };
+    if fs::lexists(target) {
+        return Err(conflict());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
+    }
+    // Claimed exclusively: a destination another process created after the check above
+    // is a collision to report, never a file to replace.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::Write as _;
+        match create_new_file(target) {
+            Ok(mut file) => match file.write_all(bytes) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    drop(file);
+                    let _ = fs::remove_file(target);
+                    Err(format!("Couldn’t write “{}”: {err}", target.display()))
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(conflict()),
+            Err(err) => Err(format!("Couldn’t write “{}”: {err}", target.display())),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        fs::write(target, bytes)
+            .map_err(|err| format!("Couldn’t write “{}”: {err}", target.display()))
+    }
+}
+
+/// Creates `target` exclusively (never truncating an existing file) at the umask's usual
+/// mode: extraction writes no member modes of its own today.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_new_file(target: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .open(target)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+    }
+}
+
+/// Streams a tar once, writing each member named in `targets` (by normalized name) as it
+/// passes: a duplicate normalized name keeps the first member, as the listing did.
+fn write_tar_matches(
+    file: &Path,
+    gz: bool,
+    targets: &BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    let reader = open_reader(file, gz)?;
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive.entries().map_err(|err| err.to_string())?;
+    let mut done: BTreeSet<String> = BTreeSet::new();
+    for entry in entries {
+        let Ok(mut entry) = entry else {
+            continue;
+        };
+        let Ok(path) = entry.path() else {
+            continue;
+        };
+        let name = normalize(&path.to_string_lossy());
+        let Some(target) = targets.get(&name) else {
+            continue;
+        };
+        if done.contains(&name) {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|err| err.to_string())?;
+        write_extracted(target, &bytes)?;
+        done.insert(name);
+    }
+    if let Some(missing) = targets.keys().find(|name| !done.contains(*name)) {
+        return Err(format!("“{missing}” is no longer in the archive."));
+    }
+    Ok(())
+}
+
 fn read_zip(file: &Path, name: &str) -> Result<Vec<u8>, String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
@@ -548,7 +725,7 @@ fn read_tar(file: &Path, gz: bool, name: &str) -> Result<Vec<u8>, String> {
         let Ok(path) = entry.path() else {
             continue;
         };
-        if normalize(&path.to_string_lossy()) != name {
+        if normalize(&path.to_string_lossy()) != normalize(name) {
             continue;
         }
         let mut bytes = Vec::with_capacity(entry.size() as usize);

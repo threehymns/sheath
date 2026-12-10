@@ -489,9 +489,10 @@ fn holding_the_copy_key_mid_drag_turns_a_move_into_a_copy() {
         "the badge says what the release would do"
     );
 
+    // The copy key is still held when the button comes up: the release resolves Copy.
     rt.pointer_up(x1, y1 + 1.0);
-    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
     rt.frame(0.1);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
 
     assert!(dir.path().join("alpha").join("file2.txt").exists());
     assert!(
@@ -658,6 +659,8 @@ fn dropping_a_row_on_an_ancestor_crumb_moves_it_up() {
 fn dropping_a_row_on_the_terminal_types_its_path_and_moves_nothing() {
     let dir = fixture();
     let mut app = app(&dir);
+    // A shell can only start behind the pane once the window's waker is armed.
+    crate::app::setup(&mut app, std::sync::Arc::new(|| {}) as rune::Waker);
     app.term.open(dir.path().to_path_buf());
     let mut rt = runtime(app);
     rt.frame(0.0);
@@ -1037,31 +1040,40 @@ fn an_own_drag_dropped_on_a_places_edge_adds_the_place_and_keeps_the_file() {
 fn a_drop_left_standing_in_another_window_survives_the_moved_cleanup() {
     // The drop lands in a window that never started the drag (own_drag_out false there):
     // its left-behind record is process-wide, so the source window's cleanup still spares
-    // the file the other window skipped.
+    // the file the other window skipped. Two App instances on this thread carry the two
+    // halves, so the record can reach the source window only through the shared record —
+    // a single instance would agree with itself and prove nothing.
     let dir = fixture();
-    let mut rt = runtime(app(&dir));
-    rt.frame(0.0);
-    rt.frame(0.1);
     let source = dir.path().join("file2.txt");
-    let (view, _) = rt.presented("files-table").expect("the list is on screen");
-    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    // The source window starts the drag session and exports the file.
+    let mut source_rt = runtime(app(&dir));
+    source_rt.frame(0.0);
+    source_rt.frame(0.1);
+    source_rt.state.select_id("f:file2.txt");
+    source_rt.state.begin_external_drag("f:file2.txt");
 
     // The receiving window: no own session, a same-folder move drop that no-ops.
-    rt.drop_files_with(
+    let mut receiver_rt = runtime(app(&dir));
+    receiver_rt.frame(0.0);
+    receiver_rt.frame(0.1);
+    let (view, _) = receiver_rt
+        .presented("files-table")
+        .expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+    receiver_rt.drop_files_with(
         vec![source.clone()],
         Some(at),
         Mods::default(),
         rune::DragOperations::COPY | rune::DragOperations::MOVE,
         Some(rune::DragOperation::Move),
     );
-    rt.frame(0.1);
+    receiver_rt.frame(0.1);
     assert!(source.exists());
 
     // The source window's session ends.
-    rt.state.own_drag_out = true;
-    rt.state.own_drag_pressed = Some("f:file2.txt".to_owned());
-    rt.state.select_id("f:file2.txt");
-    rt.state
+    source_rt
+        .state
         .finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
     assert!(
         source.exists(),

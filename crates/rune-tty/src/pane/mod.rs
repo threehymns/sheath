@@ -120,6 +120,9 @@ pub struct Terminal {
     /// Why the pane has no terminal on this build.
     pub notice: Option<String>,
     fresh: bool,
+    /// Which shell session this pane holds, bumped whenever the engine is ended or replaced:
+    /// a clipboard read that began in an earlier session must not paste into the new one.
+    session: u64,
     copies: Vec<String>,
     /// The search field, while the pane is searching its scrollback.
     search: Option<TextEdit>,
@@ -162,6 +165,7 @@ impl Default for Terminal {
             error: None,
             notice: None,
             fresh: false,
+            session: 0,
             copies: Vec::new(),
             search: None,
             link_press: false,
@@ -239,6 +243,7 @@ impl Terminal {
                     engine.drain();
                     if engine.shell_exited() {
                         self.engine = None;
+                        self.session = self.session.wrapping_add(1);
                         self.fresh = true;
                     }
                 }
@@ -367,6 +372,20 @@ impl Terminal {
         let _ = text;
     }
 
+    /// The generation of the shell session now behind the pane.
+    pub fn session_generation(&self) -> u64 {
+        self.session
+    }
+
+    /// Pastes `text` only when the pane still holds the session it was read for: a read that
+    /// outlived its shell (closed and reopened while it was in flight) is discarded instead
+    /// of landing in the replacement shell.
+    pub fn paste_for_session(&mut self, text: &str, session: u64) {
+        if self.session == session {
+            self.paste(text);
+        }
+    }
+
     /// The wheel's delta in points: a whole line per twenty points, kept fractional so a
     /// trackpad glides and a notched wheel still lands on a line.
     pub fn wheel(&mut self, dy: f32) -> bool {
@@ -489,6 +508,7 @@ impl Terminal {
         ) {
             Ok(engine) => {
                 self.engine = Some(engine);
+                self.session = self.session.wrapping_add(1);
                 self.error = None;
                 self.notice = None;
                 self.fresh = true;
