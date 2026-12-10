@@ -240,8 +240,8 @@ fn navigation_bytes(kind: ShellKind, dir: &std::path::Path) -> Vec<u8> {
 }
 
 /// A path quoted at the byte level for a POSIX shell, or for Elvish when `elvish`: plain
-/// bytes stay plain, anything else is single-quoted — POSIX-escaped (`'\''`) or
-/// backslash-escaped, which is Elvish's single-quote escape.
+/// bytes stay plain, anything else is single-quoted — POSIX-escaped (`'\''`), or with
+/// quotes doubled for Elvish, whose single-quoted strings are literal.
 #[cfg(not(target_arch = "wasm32"))]
 fn shell_quote_bytes(path: &[u8], elvish: bool) -> Vec<u8> {
     let plain = !path.is_empty()
@@ -257,12 +257,11 @@ fn shell_quote_bytes(path: &[u8], elvish: bool) -> Vec<u8> {
     }
     let mut out = vec![b'\''];
     for &b in path {
-        if elvish && b == b'\\' {
-            out.push(b'\\');
-        }
         if b == b'\'' {
             if elvish {
-                out.extend(b"\\'");
+                // Elvish single quotes are literal (backslashes included); a doubled
+                // quote is the only escape.
+                out.extend(b"''");
             } else {
                 out.extend(b"'\\''");
             }
@@ -275,7 +274,8 @@ fn shell_quote_bytes(path: &[u8], elvish: bool) -> Vec<u8> {
 }
 
 /// A path quoted for Elvish: plain paths stay plain, anything else is single-quoted with
-/// backslash and quote escaped, Elvish's single-quote escapes.
+/// embedded quotes doubled — Elvish single-quoted strings are literal, backslashes
+/// included, so doubling is the only escape.
 #[cfg(not(target_arch = "wasm32"))]
 fn shell_quote_elvish(path: &str) -> String {
     let plain = !path.is_empty()
@@ -289,7 +289,7 @@ fn shell_quote_elvish(path: &str) -> String {
     if plain {
         return path.to_owned();
     }
-    format!("'{}'", path.replace('\\', "\\\\").replace('\'', "\\'"))
+    format!("'{}'", path.replace('\'', "''"))
 }
 
 /// A path quoted for PowerShell (a pane's Windows shell, and PowerShell wherever it runs):
@@ -382,15 +382,17 @@ mod tests {
             navigation_command(ShellKind::Cmd, r"D:\plain"),
             "cd /d D:\\plain\n"
         );
-        // Elvish takes no `--`, and quotes with backslash escapes.
+        // Elvish takes no `--`, and its single quotes are literal: quotes double,
+        // backslashes pass through untouched.
         assert_eq!(
             navigation_command(ShellKind::Elvish, "/home/me/my folder"),
             "cd '/home/me/my folder'\n"
         );
         assert_eq!(
             navigation_command(ShellKind::Elvish, "it's"),
-            "cd 'it\\'s'\n"
+            "cd 'it''s'\n"
         );
+        assert_eq!(navigation_command(ShellKind::Elvish, r"a\b"), "cd 'a\\b'\n");
     }
 
     #[cfg(unix)]
