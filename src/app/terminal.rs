@@ -17,6 +17,14 @@ impl App {
         self.term.toggle(self.cwd.clone());
     }
 
+    /// Opens the pane in `dir` for an explicit "open here": a shell already showing there is
+    /// taken to `dir` at its empty prompt when it safely can be, and replaced by a fresh
+    /// shell in `dir` when it cannot (busy, half-typed, unmarked prompt, unknown quoting).
+    /// A first open is unchanged: it starts a shell in `dir` either way.
+    pub(super) fn open_terminal_at(&mut self, dir: std::path::PathBuf) {
+        self.term.open_here(dir);
+    }
+
     pub fn terminal_copy(&mut self, tx: &mut Tx) {
         if let Some(text) = self.term.copy_selection()
             && !text.trim().is_empty()

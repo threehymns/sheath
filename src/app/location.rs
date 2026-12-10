@@ -200,6 +200,13 @@ impl App {
         {
             self.archive = archive;
         }
+        // A folder navigation takes a shell sitting at an empty prompt with it, the way the
+        // explicit opens do; a declined follow (busy shell, half-typed line, no prompt mark)
+        // types nothing and leaves the shell where it is. Archives and their search pseudo-
+        // locations are not folders to follow into.
+        if let Location::Folder(path) = &location {
+            self.term.follow(path);
+        }
         self.visit = Default::default();
         self.pending_select = select.map(|name| (vec![format!("f:{name}")], false));
         self.apply_rules();

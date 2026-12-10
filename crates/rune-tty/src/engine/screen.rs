@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use ghostty_vt::render::{CellIteration, CellIterator, CursorVisualStyle, Dirty, RowIterator};
-use ghostty_vt::screen::CellWide;
+use ghostty_vt::screen::{CellSemanticContent, CellWide};
 use ghostty_vt::style::{RgbColor, StyleColor, Underline};
 use rune::Color;
 
@@ -14,6 +14,73 @@ use crate::grid::{CursorShape, Frame, Line, Pen, Run, Shape, UnderlineKind};
 use crate::shapes::{self, Metrics};
 
 impl Engine {
+    /// Whether the shell sits at an empty prompt: libghostty's OSC 133 mark (A seen, no
+    /// command running through C/D) and nothing typed since it — neither written through
+    /// [`write`](Engine::write) nor echoed into the cursor line's input cells. A shell that
+    /// never marks its prompts is never at one, so a follow-up `cd` declines into it.
+    pub fn at_prompt(&mut self) -> bool {
+        self.sync_prompt();
+        self.prompt_marked && !self.input_since_prompt && !self.line_has_input
+    }
+
+    /// Refreshes the prompt mark from libghostty and the cursor line from the screen. A mark
+    /// newly seen starts a prompt cycle, so input typed at the last one no longer counts;
+    /// a mark missed because a whole command cycle arrived in one chunk keeps its input
+    /// marked, which declines a follow-up rather than typing into the wrong line.
+    pub fn sync_prompt(&mut self) {
+        let marked = self.vt.is_cursor_at_prompt().unwrap_or(false);
+        if marked && !self.prompt_marked {
+            self.input_since_prompt = false;
+        }
+        self.prompt_marked = marked;
+        self.line_has_input = marked && self.cursor_line_has_input();
+    }
+
+    /// Whether the cursor's row holds typed input: a cell libghostty tags as input (OSC 133
+    /// B) with text in it. Keystrokes reach the screen only as this echo, so the line's own
+    /// contents are the record of them.
+    fn cursor_line_has_input(&mut self) -> bool {
+        let Ok(snapshot) = self.render.update(&self.vt) else {
+            return false;
+        };
+        let Some(cursor) = snapshot.cursor_viewport().ok().flatten() else {
+            return false;
+        };
+        let Ok(mut rows_iter) = RowIterator::new() else {
+            return false;
+        };
+        let Ok(mut iter) = rows_iter.update(&snapshot) else {
+            return false;
+        };
+        let Ok(mut cells_iter) = CellIterator::new() else {
+            return false;
+        };
+        let mut row = None;
+        for _ in 0..=cursor.y {
+            row = iter.next();
+            if row.is_none() {
+                break;
+            }
+        }
+        let Some(row) = row else {
+            return false;
+        };
+        let Ok(mut cells) = cells_iter.update(row) else {
+            return false;
+        };
+        while let Some(cell) = cells.next() {
+            let Ok(raw) = cell.raw_cell() else {
+                continue;
+            };
+            if raw.semantic_content() == Ok(CellSemanticContent::Input)
+                && raw.codepoint().unwrap_or(0) != 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The first or the last row of the viewport. The last one is walked to, since a row's cells
     /// are only valid until the next `next()`.
     pub fn read_edge(&mut self, last: bool) -> Option<Line> {

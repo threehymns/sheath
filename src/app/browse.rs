@@ -255,14 +255,14 @@ impl App {
     /// root. The pane keeps the shell it already has.
     pub fn open_terminal_in_selection(&mut self) {
         let path = terminal_dir(self.selected_entry(), &self.cwd, self.in_archive());
-        self.term.open(path);
+        self.open_terminal_at(path);
     }
 
     /// Opens the terminal in the folder on screen, whatever is selected: the empty-space
     /// menu's "here" is this folder, not the selection.
     pub fn open_terminal_here(&mut self) {
         let path = self.cwd.clone();
-        self.term.open(path);
+        self.open_terminal_at(path);
     }
 
     pub fn entry_hidden(&self, entry: &Entry) -> bool {

@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use buffers::Buffers;
 use find::SEARCH_BUDGET;
 use pty::Incoming;
+pub use pty::ShellFamily;
 pub use stats::Stats;
 
 use ghostty_vt::key::{Encoder as KeyEncoder, Event as EncoderEvent};
@@ -149,6 +150,15 @@ pub struct Engine {
     /// The directory the running program reported (OSC 7), for the header to fall back to when
     /// the program sets no title.
     pwd: Option<PathBuf>,
+    /// The quoting family of the shell that was started, for a follow-up `cd`.
+    family: ShellFamily,
+    /// Whether libghostty last reported the cursor at an OSC 133 prompt or input area.
+    prompt_marked: bool,
+    /// Whether input was written since that prompt began, through [`write`](Engine::write):
+    /// a half-typed command the follow-up `cd` must not append itself to.
+    input_since_prompt: bool,
+    /// Whether the cursor line holds typed input cells, as last read off the screen.
+    line_has_input: bool,
     /// The search over the screen and its history, while the pane's search field is open.
     find: Option<ghostty_vt::search::Search>,
     /// Whether that search has more of the scrollback to walk through.
@@ -276,6 +286,10 @@ impl Engine {
             // The shell starts in `dir`, so that is its folder until an OSC 7 says otherwise:
             // the header and a later "open here" follow from a known place, not a guess.
             pwd: Some(dir.to_path_buf()),
+            family: session.family,
+            prompt_marked: false,
+            input_since_prompt: false,
+            line_has_input: false,
             find: None,
             search_pending: false,
             placements: ghostty_vt::kitty::graphics::PlacementIterator::new().ok(),
@@ -333,6 +347,9 @@ impl Engine {
             self.keys_stale = true;
             self.history = self.vt.scrollback_rows().unwrap_or(self.history);
             self.tracking = self.vt.is_mouse_tracking().unwrap_or(false);
+            // The prompt mark moves with the bytes too (OSC 133): sampled here, between
+            // chunks of output, so a command's C/D and the next prompt's A are each seen.
+            self.sync_prompt();
         }
         // Bytes left over from the budget, and bytes that arrived while this drain ran, get the
         // next frame, not the one after. The wake is not recorded as pending: one sent from
@@ -414,6 +431,7 @@ impl Engine {
         self.vt.vt_write(bytes);
         let mut replies = Vec::new();
         self.absorb_all(&mut replies);
+        self.sync_prompt();
         // The parse loop refreshes the history count from the same place, and a test that scrolls
         // the viewport needs it to have moved with the bytes it fed.
         self.history = self.vt.scrollback_rows().unwrap_or(self.history);
@@ -422,11 +440,34 @@ impl Engine {
         replies
     }
 
+    /// Writes user input to the shell and remembers that it did: input at a prompt means the
+    /// line is no longer empty, so a follow-up `cd` must not append itself to what was typed.
+    /// Keystrokes reach the PTY without passing through here (see `send_key` in `input`); the
+    /// screen's own input cells cover those, read back in `sync_prompt`.
     pub fn write(&mut self, bytes: &[u8]) {
+        self.write_inner(bytes, true);
+    }
+
+    /// Writes the pane's own follow-up `cd`, which is not user input: typing it must not by
+    /// itself take the shell off its prompt (the next prompt cycle resets the mark either way,
+    /// and the command's own C/D marks end it).
+    pub fn write_follow(&mut self, bytes: &[u8]) {
+        self.write_inner(bytes, false);
+    }
+
+    fn write_inner(&mut self, bytes: &[u8], user_input: bool) {
+        if user_input && !bytes.is_empty() {
+            self.input_since_prompt = true;
+        }
         if let Some(writer) = self.writer.as_mut() {
             let _ = writer.write_all(bytes);
             let _ = writer.flush();
         }
+    }
+
+    /// The quoting family of the shell that was started.
+    pub fn shell_family(&self) -> ShellFamily {
+        self.family
     }
 
     /// Applies the theme the app is drawing in, for a switch between light and dark while the

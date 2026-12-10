@@ -70,6 +70,51 @@ impl Terminal {
         self.open_inner(dir, true);
     }
 
+    /// Opens the pane in `dir` for an explicit "open here": a running session already showing
+    /// is taken to `dir` when it safely can be (see [`follow`](Terminal::follow)), and replaced
+    /// by a fresh shell in `dir` when it cannot — the shell is busy, its line is half typed,
+    /// or its quoting is unknown. A pane that was not already open with a session keeps the
+    /// first-open path unchanged.
+    pub fn open_here(&mut self, dir: PathBuf) {
+        if self.open && self.has_session() {
+            if self.follow(&dir) {
+                self.set_focus(true);
+                return;
+            }
+            self.close();
+        }
+        self.open(dir);
+    }
+
+    /// Whether a shell session is running behind the pane, showing or collapsed.
+    pub fn has_session(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.engine.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// Takes a running shell to `dir` when it safely can go: it is at an empty prompt — the
+    /// OSC 133 mark seen, nothing typed since, no command running, no mouse-tracking program
+    /// in front of it — and its quoting is known. Says whether the shell is in `dir` (already
+    /// there, or typed there); a declined follow types nothing and leaves the shell where it
+    /// is. With no session there is nothing to take anywhere, and this says so.
+    pub fn follow(&mut self, dir: &std::path::Path) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.follow_to(dir)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = dir;
+            false
+        }
+    }
+
     /// Shows the pane in `dir`, starting a shell there the first time and keeping the one it
     /// already has — brought to `dir` first when it is somewhere else: "Open Terminal Here"
     /// means here, and a shell resurfaced in the folder it started in is a pane that ignored
@@ -96,35 +141,64 @@ impl Terminal {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if follow {
-            self.follow_to(&dir);
+        if follow && self.engine.is_some() && !self.follow_to(&dir) {
+            // The follow declined — no prompt mark yet, a program running, a half-typed
+            // line, unknown quoting — so there is no safe way to take this shell to `dir`.
+            // An explicit open still has to land in `dir` (the same guarantee `open_here`
+            // gives), so the un-followable session is replaced by a fresh shell there
+            // instead of resurfacing in the folder it started in. A shell already in
+            // `dir` makes `follow_to` say true and is kept; the drag path passes
+            // `follow = false` and never reaches this.
+            self.close();
+            self.open = true;
+            self.fresh = true;
+            self.pending = Some(dir);
         }
         self.set_focus(true);
     }
 
-    /// Types a `cd` into the running shell when it reports (OSC 7) a folder other than `dir`.
-    /// A program holding the mouse has the terminal's input, so nothing is typed at it; a
-    /// shell that never reported its folder is left where it is rather than guessed at.
+    /// Types a `cd` into the running shell when it reports (OSC 7) a folder other than `dir`
+    /// and sits at an empty prompt. A program holding the mouse has the terminal's input, so
+    /// nothing is typed at it; a shell that never reported its folder — or never marked a
+    /// prompt (OSC 133), still has a half-typed line, or runs a command, or quotes paths in a
+    /// syntax this pane does not know — is left where it is rather than guessed at. Says
+    /// whether the shell is in `dir` afterwards: already there counts, declined does not.
     #[cfg(not(target_arch = "wasm32"))]
-    fn follow_to(&mut self, dir: &std::path::Path) {
+    fn follow_to(&mut self, dir: &std::path::Path) -> bool {
         let Some(engine) = self.engine.as_mut() else {
-            return;
+            return false;
         };
+        // Parse whatever is queued first: a typed character's echo and a command's end mark
+        // are prompt state, and both may still be sitting in the reader's queue.
+        engine.drain();
         if engine.mouse_tracking() {
-            return;
+            return false;
         }
         let Some(pwd) = engine.pwd() else {
-            return;
+            return false;
         };
         if pwd == dir {
-            return;
+            return true;
+        }
+        if !engine.at_prompt() {
+            return false;
         }
         #[cfg(windows)]
         let command = format!("cd {}\n", shell_quote_windows(&dir.display().to_string()));
         #[cfg(not(windows))]
-        let command = format!("cd -- {}\n", shell_quote(&dir.display().to_string()));
-        engine.write(command.as_bytes());
+        let command = {
+            let path = dir.display().to_string();
+            let quoted = match engine.shell_family() {
+                crate::engine::ShellFamily::Posix => shell_quote(&path),
+                crate::engine::ShellFamily::Fish => shell_quote_fish(&path),
+                // Elvish and every other shell: quoting guessed at is a mistyped `cd`.
+                crate::engine::ShellFamily::Other => return false,
+            };
+            format!("cd -- {quoted}\n")
+        };
+        engine.write_follow(command.as_bytes());
         self.scroll_to_bottom();
+        true
     }
 
     pub fn toggle(&mut self, dir: PathBuf) {
@@ -205,20 +279,25 @@ fn shell_quote_windows(path: &str) -> String {
     format!("'{}'", path.replace('\'', "''"))
 }
 
-/// A path quoted for a POSIX shell, as `App` quotes the paths a drop types (the pane crate
-/// cannot reach the app's copy): plain paths stay plain, anything else is single-quoted with
-/// embedded quotes escaped the POSIX way.
-#[cfg(not(target_arch = "wasm32"))]
-fn shell_quote(path: &str) -> String {
-    let plain = !path.is_empty()
+/// Whether a path needs no quoting at all: plain ASCII path characters only.
+#[cfg(all(not(target_arch = "wasm32"), not(windows)))]
+fn plain_path(path: &str) -> bool {
+    !path.is_empty()
         && path.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(
                     b,
                     b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-' | b'~'
                 )
-        });
-    if plain {
+        })
+}
+
+/// A path quoted for a POSIX shell, as `App` quotes the paths a drop types (the pane crate
+/// cannot reach the app's copy): plain paths stay plain, anything else is single-quoted with
+/// embedded quotes escaped the POSIX way.
+#[cfg(all(not(target_arch = "wasm32"), not(windows)))]
+fn shell_quote(path: &str) -> String {
+    if plain_path(path) {
         return path.to_owned();
     }
     let mut quoted = String::with_capacity(path.len() + 2);
@@ -232,4 +311,51 @@ fn shell_quote(path: &str) -> String {
     }
     quoted.push('\'');
     quoted
+}
+
+/// A path quoted for fish: also single-quoted, but fish reads `\'` and `\\` inside single
+/// quotes, so embedded quotes and backslashes are escaped there — the POSIX `'\''` form
+/// unbalances a fish path that holds a backslash before a quote.
+#[cfg(all(not(target_arch = "wasm32"), not(windows)))]
+fn shell_quote_fish(path: &str) -> String {
+    if plain_path(path) {
+        return path.to_owned();
+    }
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('\'');
+    for ch in path.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '\'' => quoted.push_str("\\'"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), not(windows)))]
+mod tests {
+    use super::{shell_quote, shell_quote_fish};
+
+    #[test]
+    fn plain_paths_stay_plain() {
+        assert_eq!(shell_quote("/tmp/plain-dir_1"), "/tmp/plain-dir_1");
+        assert_eq!(shell_quote_fish("/tmp/plain-dir_1"), "/tmp/plain-dir_1");
+    }
+
+    #[test]
+    fn posix_paths_quote_the_posix_way() {
+        assert_eq!(shell_quote("/tmp/a b"), "'/tmp/a b'");
+        assert_eq!(shell_quote("/tmp/a'b"), "'/tmp/a'\\''b'");
+    }
+
+    #[test]
+    fn fish_paths_escape_inside_single_quotes() {
+        assert_eq!(shell_quote_fish("/tmp/a b"), "'/tmp/a b'");
+        assert_eq!(shell_quote_fish("/tmp/a'b"), "'/tmp/a\\'b'");
+        // A backslash before a quote must not end the string early either.
+        assert_eq!(shell_quote_fish("/tmp/a\\'b"), "'/tmp/a\\\\\\'b'");
+        assert_eq!(shell_quote_fish("/tmp/a\\b"), "'/tmp/a\\\\b'");
+    }
 }
