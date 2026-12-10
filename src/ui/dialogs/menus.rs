@@ -50,8 +50,7 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                     // The home folder itself is not renamed from a sidebar menu: a misclick
                     // there renames the folder everything else lives under.
                     .disabled(
-                        place.path.file_name().is_none()
-                            || crate::app::home_dir().is_some_and(|home| home == place.path),
+                        place.path.file_name().is_none() || crate::app::is_home_path(&place.path),
                     )
                     .on_select(|s: &mut App| s.begin_menu_place_rename_on_disk()),
             )

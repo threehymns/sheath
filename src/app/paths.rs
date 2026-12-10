@@ -82,6 +82,28 @@ pub fn home_dir() -> Option<PathBuf> {
         .filter(|p| vfs::is_dir(p))
 }
 
+/// `path` with its parent resolved and its leaf left as spelled: `/home/me/../me` reads as
+/// `/home/me`, while a link named differently from its target stays a different leaf.
+fn resolved_leaf(path: &Path) -> Option<PathBuf> {
+    let leaf = path.file_name()?;
+    let parent = path.parent()?;
+    vfs::canonicalize(parent)
+        .ok()
+        .map(|parent| parent.join(leaf))
+}
+
+/// Whether `path` is the home folder, spelled however it came: resolved through the parent
+/// and leaf above, so an equivalent spelling counts but a renamed-home alias does not.
+pub fn is_home_path(path: &Path) -> bool {
+    let Some(home) = home_dir() else {
+        return false;
+    };
+    match (resolved_leaf(path), resolved_leaf(&home)) {
+        (Some(path), Some(home)) => path == home,
+        _ => path == home.as_path(),
+    }
+}
+
 /// A browser tab's tree hangs from `/`.
 #[cfg(target_arch = "wasm32")]
 pub fn root_dir() -> PathBuf {
@@ -167,8 +189,30 @@ pub(super) fn reveal_external(path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::nearest_folder;
+    use super::{nearest_folder, resolved_leaf};
     use std::fs;
+
+    #[test]
+    fn a_parent_resolves_but_the_leaf_is_left_as_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = dir.path().join("me");
+        fs::create_dir(&me).unwrap();
+        let expected = fs::canonicalize(&me).unwrap();
+        assert_eq!(
+            resolved_leaf(&dir.path().join("me").join("..").join("me")),
+            Some(expected.clone())
+        );
+        #[cfg(unix)]
+        {
+            // A link alias of the folder is a different leaf, never its target.
+            std::os::unix::fs::symlink(&me, dir.path().join("alias")).unwrap();
+            assert_eq!(
+                resolved_leaf(&dir.path().join("alias")),
+                Some(fs::canonicalize(dir.path()).unwrap().join("alias"))
+            );
+            assert_ne!(resolved_leaf(&dir.path().join("alias")), Some(expected));
+        }
+    }
 
     #[test]
     fn a_folder_that_has_gone_opens_the_nearest_one_that_has_not() {
