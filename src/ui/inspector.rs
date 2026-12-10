@@ -281,7 +281,7 @@ fn actions(s: &App, k: &Kit, entry: &crate::app::Entry) -> El {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .shortcut(s.keybinds.accelerator(Action::CopyPath))
-                .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(path.clone()))
+                .on_press(move |_: &mut App, tx: &mut Tx| tx.copy(path.clone()))
                 .build(k),
         )
 }

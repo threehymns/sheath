@@ -139,7 +139,7 @@ fn prompt_sheet(
     let submit = Button::new(action)
         .variant(ButtonVariant::Contrast)
         .control_size(ControlSize::Regular)
-        .on_press_tx(|s: &mut App, tx| s.submit_sheet(tx))
+        .on_press(|s: &mut App, tx: &mut rune::Tx| s.submit_sheet(tx))
         .build(k)
         .key(format!("{id}-submit"))
         .default_button();
@@ -192,7 +192,7 @@ fn trash_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
         .variant(ButtonVariant::Danger)
         .icon(&theme::icons::TRASH)
         .control_size(ControlSize::Regular)
-        .on_press_tx(|s: &mut App, tx| s.submit_sheet(tx))
+        .on_press(|s: &mut App, tx: &mut rune::Tx| s.submit_sheet(tx))
         .build(k)
         .key("trash-submit");
     body = body.child(
@@ -248,7 +248,7 @@ fn delete_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
         .variant(ButtonVariant::Danger)
         .icon(&theme::icons::TRASH)
         .control_size(ControlSize::Regular)
-        .on_press_tx(|s: &mut App, tx| s.submit_sheet(tx))
+        .on_press(|s: &mut App, tx: &mut rune::Tx| s.submit_sheet(tx))
         .build(k)
         .key("delete-submit");
     body = body.child(

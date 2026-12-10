@@ -416,7 +416,7 @@ fn file_path_row(
         Button::new("Copy Path")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(shown.clone()))
+            .on_press(move |_: &mut App, tx: &mut Tx| tx.copy(shown.clone()))
             .build(k)
             .key(key),
     )

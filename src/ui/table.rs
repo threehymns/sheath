@@ -565,10 +565,10 @@ pub(super) fn drag_handle(pic: El, id: &str) -> El {
             s.clear_own_drop_left();
         })
         .on_drag_end(move |s: &mut App, outcome, _| s.finish_external_drag(&ended, outcome))
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.click_row_id(&clicked, tx.mods(), tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| s.click_row_id(&clicked, tx.mods(), tx))
         // A modified double press extends or toggles the selection, as it does on the row:
         // only a plain double press opens from the picture.
-        .on_double_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_double_press(move |s: &mut App, tx: &mut Tx| {
             let mods = tx.mods();
             if mods.shift || mods.cmd || mods.ctrl {
                 s.click_row_id(&opened, mods, tx);
@@ -728,7 +728,7 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .shortcut(s.keybinds.accelerator(Action::NewFolder))
-                .on_press_tx(|s: &mut App, tx: &mut Tx| s.new_folder(tx))
+                .on_press(|s: &mut App, tx: &mut Tx| s.new_folder(tx))
                 .build(k)
                 .key("empty-new-folder"),
         );

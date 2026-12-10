@@ -207,7 +207,7 @@ impl Tabs {
                             .label("Close tab")
                             .help("Close tab")
                             .shortcut(binds.accelerator(Action::CloseTab))
-                            .on_press_tx(move |s: &mut Window, tx: &mut Tx| {
+                            .on_press(move |s: &mut Window, tx: &mut Tx| {
                                 s.tabs.close(id);
                                 s.tab_switched(tx);
                             })
@@ -215,7 +215,7 @@ impl Tabs {
                             .key(format!("tab-{id}-close")),
                     )
                     .hover(k.c.hover)
-                    .on_press_tx(move |s: &mut Window, tx: &mut Tx| {
+                    .on_press(move |s: &mut Window, tx: &mut Tx| {
                         s.tabs.select(id);
                         s.tab_switched(tx);
                     }),
