@@ -159,6 +159,7 @@ impl App {
                     | Action::Move
                     | Action::Trash
                     | Action::Delete
+                    | Action::Copy
                     | Action::Cut
                     | Action::Paste
                     | Action::Duplicate
@@ -169,6 +170,7 @@ impl App {
                     | Action::HideEntry
                     | Action::AddPlace
                     | Action::Extract
+                    | Action::OpenTerminal
             )
         {
             return false;
@@ -213,7 +215,7 @@ impl App {
             Action::Paste => true,
             Action::Extract => self.in_archive() && self.selection_len() > 0,
             Action::SelectAll => !self.listing.is_empty(),
-            Action::OpenTerminal => crate::vfs::is_dir(&self.cwd),
+            Action::OpenTerminal => !self.in_archive() && crate::vfs::is_dir(&self.cwd),
             Action::Reveal => self.listing.focused().is_some(),
             Action::DeselectAll | Action::InvertSelection => self.selection_len() > 0,
             Action::ShowEntry | Action::HideEntry | Action::ViewEntryRules => {

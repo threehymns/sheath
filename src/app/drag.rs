@@ -50,6 +50,9 @@ pub struct FileDrag {
     pending_open: bool,
     pub dragging: bool,
     pub row: Option<usize>,
+    // The folder path the row index named when aimed: the drop lands there even if a reload
+    // reorders the rows between the last aim and the release.
+    pub row_path: Option<PathBuf>,
     pub place: Option<PathBuf>,
     pub place_id: Option<String>,
     pub drive: Option<String>,
@@ -117,6 +120,12 @@ impl App {
     }
 
     pub fn begin_press(&mut self, at: (f32, f32), mods: Mods, tx: &mut Tx) {
+        // A fresh press ends any own drag-out whose end never arrived (its row unmounted
+        // under it): the stuck flag would otherwise lend other apps' drags own-drag
+        // move semantics.
+        self.own_drag_out = false;
+        self.own_drag_pressed = None;
+        self.own_drop_left.clear();
         // Alt sweeps a box over a row; a scrolling list has no empty space to start one.
         if mods.alt && self.index_at_window(at).is_some() {
             self.file_drag = None;
@@ -174,6 +183,7 @@ impl App {
             pending_open: false,
             dragging: false,
             row: None,
+            row_path: None,
             place: None,
             place_id: None,
             drive: None,
@@ -198,6 +208,7 @@ impl App {
                 if drag.dragging {
                     drag.dragging = false;
                     drag.row = None;
+                    drag.row_path = None;
                     drag.place = None;
                     drag.place_id = None;
                     drag.drive = None;

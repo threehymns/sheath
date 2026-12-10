@@ -40,6 +40,7 @@ fn a_picker_disables_the_commands_that_would_change_files() {
         Action::Move,
         Action::Trash,
         Action::Delete,
+        Action::Copy,
         Action::Cut,
         Action::Paste,
         Action::Duplicate,

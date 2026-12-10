@@ -153,6 +153,17 @@ impl App {
             }
         };
         self.stop_scrolling();
+        // A paste error owed by the folder being left must not land in this one.
+        self.deferred_error = None;
+        // A drag-out session from the folder being left can have no end left to arrive.
+        self.own_drag_out = false;
+        self.own_drag_pressed = None;
+        self.own_drop_left.clear();
+        self.ext_drop_row = None;
+        self.ext_drop_place = None;
+        self.ext_drop_drive = None;
+        self.ext_drop_crumb = None;
+        self.crumbs_at.clear();
         self.menu = None;
         self.menu_rules = false;
         self.empty_menu = None;

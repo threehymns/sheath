@@ -194,14 +194,20 @@ pub struct App {
     pub terminal_at: Option<[f32; 4]>,
     // Where an external file drag (from another app) currently rests: the row, place, drive
     // or crumb it would land in, cleared when the drag moves off.
-    pub ext_drop_row: Option<usize>,
+    pub ext_drop_row: Option<String>,
     pub ext_drop_place: Option<String>,
     pub ext_drop_drive: Option<String>,
     pub ext_drop_crumb: Option<PathBuf>,
     // Whether the file drag currently over the window started on one of this window's own
     // drag-out handles: its drops here resolve move-or-copy by volume, as an internal drag
-    // does, where another app's drag copies unless it asks to move.
+    // does, where another app's drag copies unless it asks to move. `own_drag_pressed` is
+    // the row it started on, for drops that act on the dragged rows rather than their paths.
     pub own_drag_out: bool,
+    pub own_drag_pressed: Option<String>,
+    // Sources this window's own drop targets refused, skipped or never reached during the
+    // current own drag-out: the source-side Moved cleanup must leave these standing, or a
+    // no-op drop onto their own folder would delete them after the fact.
+    pub own_drop_left: Vec<PathBuf>,
     pub sections_at: BTreeMap<Section, [f32; 4]>,
     pub name_at: BTreeMap<String, f32>,
     pub kind_width: f32,
@@ -396,6 +402,8 @@ impl App {
             ext_drop_drive: None,
             ext_drop_crumb: None,
             own_drag_out: false,
+            own_drag_pressed: None,
+            own_drop_left: Vec::new(),
             sections_at: BTreeMap::new(),
             name_at: BTreeMap::new(),
             kind_width: 150.0,

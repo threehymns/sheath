@@ -67,6 +67,16 @@ impl Terminal {
     /// means here, and a shell resurfaced in the folder it started in is a pane that ignored
     /// the command it was just given.
     pub fn open(&mut self, dir: PathBuf) {
+        self.open_inner(dir, true);
+    }
+
+    /// Shows the pane in `dir`, starting a shell there the first time and keeping the one it
+    /// already has — brought to `dir` first when it is somewhere else: "Open Terminal Here"
+    /// means here, and a shell resurfaced in the folder it started in is a pane that ignored
+    /// the command it was just given. `follow` is for the explicit opens (the row menu, the
+    /// command bar, the toggle): bringing the pane back with a drag must not type a `cd` into
+    /// whatever program happens to be running.
+    fn open_inner(&mut self, dir: PathBuf, follow: bool) {
         if !self.open {
             self.open = true;
             self.fresh = true;
@@ -84,7 +94,9 @@ impl Terminal {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.follow_to(&dir);
+        if follow {
+            self.follow_to(&dir);
+        }
         self.set_focus(true);
     }
 
@@ -106,7 +118,7 @@ impl Terminal {
             return;
         }
         #[cfg(windows)]
-        let command = format!("cd {}\n", shell_quote(&dir.display().to_string()));
+        let command = format!("cd {}\n", shell_quote_windows(&dir.display().to_string()));
         #[cfg(not(windows))]
         let command = format!("cd -- {}\n", shell_quote(&dir.display().to_string()));
         engine.write(command.as_bytes());
@@ -125,7 +137,9 @@ impl Terminal {
     /// its shell back, a closed one starts a fresh shell in `dir`, and neither takes the
     /// keyboard from the browser.
     pub fn expand(&mut self, dir: PathBuf, height: f32) {
-        self.open(dir);
+        // A drag brings the pane back as it was: no following to `dir`, which here is only
+        // the folder the browser is in, not a folder the user asked the shell to go to.
+        self.open_inner(dir, false);
         self.opened = true;
         self.set_focus(false);
         self.set_height(height);
@@ -158,6 +172,35 @@ impl Terminal {
             self.expand(dir, wanted);
         }
     }
+}
+
+/// A path quoted for PowerShell (the shell a Windows pane starts, `cmd.exe` only as a last
+/// fallback): plain paths stay plain, anything else is single-quoted with embedded quotes
+/// doubled, which is PowerShell's escape.
+#[cfg(windows)]
+fn shell_quote_windows(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@'
+                        | b'%'
+                        | b'+'
+                        | b'='
+                        | b':'
+                        | b','
+                        | b'.'
+                        | b'/'
+                        | b'-'
+                        | b'~'
+                        | b'\\'
+                )
+        });
+    if plain {
+        return path.to_owned();
+    }
+    format!("'{}'", path.replace('\'', "''"))
 }
 
 /// A path quoted for a POSIX shell, as `App` quotes the paths a drop types (the pane crate

@@ -48,6 +48,7 @@ impl App {
         // the rows can still be swept and clicked.
         if self.pick.is_some() {
             drag.row = None;
+            drag.row_path = None;
             drag.place = None;
             drag.place_id = None;
             drag.drive = None;
@@ -61,6 +62,7 @@ impl App {
         // into a package.
         if self.in_archive() {
             drag.row = None;
+            drag.row_path = None;
             drag.place = None;
             drag.place_id = None;
             drag.drive = None;
@@ -72,6 +74,7 @@ impl App {
         }
         let scroll = self.list_scroll();
         drag.row = None;
+        drag.row_path = None;
         drag.place = None;
         drag.place_id = None;
         drag.drive = None;
@@ -86,6 +89,9 @@ impl App {
         // another volume by construction.
         if let Some((id, at)) = self.drive_at(x, y)
             && let Some(path) = &at.path
+            && self.drives.busy(id).is_none()
+            // A rect from before a remount names a folder the drive is no longer at.
+            && self.drives.find(id).and_then(|drive| drive.path()) == Some(path.as_path())
             && !super::files::same_folder(path, &self.cwd)
         {
             drag.place = Some(path.clone());
@@ -123,7 +129,11 @@ impl App {
         }
         // An ancestor in the path bar takes the drop like any folder on the way up; the
         // current folder's own crumb is where the items already are.
-        if let Some((path, _)) = self.crumbs_at.iter().find(|(_, rect)| inside(**rect, x, y)) {
+        if let Some((path, _)) = self
+            .crumbs_at
+            .iter()
+            .find(|(path, rect)| inside(**rect, x, y) && self.cwd.starts_with(path))
+        {
             if !super::files::same_folder(path, &self.cwd) {
                 drag.place = Some(path.clone());
                 drag.crumb = Some(path.clone());
@@ -151,6 +161,7 @@ impl App {
             entry.is_dir && entry.path != self.cwd && !self.listing.is_selected(&entry.id)
         }) {
             drag.row = Some(index);
+            drag.row_path = self.listing.row(index).map(|entry| entry.path.clone());
             if let Some(entry) = self.listing.row(index) {
                 drag.target_name = Some(entry.name.clone());
                 let path = entry.path.clone();
@@ -191,6 +202,9 @@ impl App {
 
     pub(super) fn drop_target(&self, drag: &FileDrag) -> Option<PathBuf> {
         if let Some(path) = &drag.place {
+            return Some(path.clone());
+        }
+        if let Some(path) = &drag.row_path {
             return Some(path.clone());
         }
         let index = drag.row?;
@@ -413,6 +427,9 @@ impl App {
             return false;
         }
         let many = items.len() > 1;
+        // Names are planned against the batch as well as the disk: two same-named hits from a
+        // search would otherwise overwrite (or, for folders, half-delete) each other.
+        let mut planned: Vec<&str> = Vec::new();
         for (path, name, _) in &items {
             if super::files::into_itself(path, destination) {
                 self.error = Some(if many {
@@ -422,13 +439,14 @@ impl App {
                 });
                 return false;
             }
-            if crate::vfs::lexists(&destination.join(name)) {
+            if crate::vfs::lexists(&destination.join(name)) || planned.contains(&name.as_str()) {
                 self.error = Some(format!(
                     "An item named “{name}” already exists in “{}”.",
                     destination.display()
                 ));
                 return false;
             }
+            planned.push(name.as_str());
         }
         for (path, name, _) in &items {
             if let Err(err) = super::files::copy_entry(path, &destination.join(name)) {
@@ -480,16 +498,31 @@ impl App {
         info: &DropInfo<'_>,
         destination: &Path,
         destination_name: &str,
+        via_drive: bool,
     ) -> DropFeedback {
         if !self.ext_drag_ok() {
             return DropFeedback::none();
         }
+        // Every carried item already sits in this folder: there is nothing to land, and
+        // offering a move would negotiate a transfer that then no-ops.
+        if !info.paths().is_empty()
+            && info.paths().iter().all(|p| {
+                p.parent()
+                    .is_some_and(|dir| super::files::same_folder(dir, destination))
+            })
+        {
+            return DropFeedback::none();
+        }
         let operation = if self.own_drag_out {
             #[cfg(target_os = "macos")]
-            let copy_key = info.mods().alt;
+            let (copy_key, move_key) = (info.mods().alt, info.mods().cmd);
             #[cfg(not(target_os = "macos"))]
-            let copy_key = info.mods().ctrl;
+            let (copy_key, move_key) = (info.mods().ctrl, info.mods().shift);
             if copy_key {
+                Some(DragOperation::Copy)
+            } else if move_key {
+                Some(DragOperation::Move)
+            } else if via_drive {
                 Some(DragOperation::Copy)
             } else if info
                 .paths()
@@ -512,11 +545,25 @@ impl App {
         }
     }
 
-    pub fn ext_row_hover(&mut self, index: usize, over: bool) {
+    pub fn ext_row_hover(&mut self, id: &str, over: bool) {
         match over {
-            true => self.ext_drop_row = Some(index),
-            false if self.ext_drop_row == Some(index) => self.ext_drop_row = None,
+            true => self.ext_drop_row = Some(id.to_owned()),
+            false if self.ext_drop_row.as_deref() == Some(id) => self.ext_drop_row = None,
             false => {}
+        }
+    }
+
+    /// The rows a drag-out that began in this window carries, as listing ids: the selection
+    /// when the pressed row is part of it, the pressed row alone otherwise.
+    pub fn own_drag_ids(&self) -> Vec<String> {
+        let Some(pressed) = &self.own_drag_pressed else {
+            return Vec::new();
+        };
+        let selected = self.selected_ids();
+        if selected.iter().any(|id| id == pressed) {
+            selected
+        } else {
+            vec![pressed.clone()]
         }
     }
 
@@ -583,10 +630,15 @@ impl App {
 
     /// A drag-out ended. When the target moved the files it deletes nothing itself — the
     /// source owns the originals — so a moved outcome removes whatever still stands at the
-    /// carried paths. A drop this window took under the move operation already renamed them,
-    /// and their old paths no longer stand to be removed.
+    /// carried paths, except what this window's own drop targets refused, skipped or never
+    /// reached (`own_drop_left`): a drop onto their own folder, or one that failed partway,
+    /// must not become a deletion of the originals it left standing. A drop this window
+    /// took under the move operation already renamed its share, and those old paths no
+    /// longer stand to be removed.
     pub fn finish_external_drag(&mut self, pressed: &str, outcome: DragOutcome) {
         self.own_drag_out = false;
+        self.own_drag_pressed = None;
+        let left = std::mem::take(&mut self.own_drop_left);
         if outcome != DragOutcome::Moved {
             return;
         }
@@ -595,6 +647,9 @@ impl App {
         };
         let mut removed = false;
         for path in &paths {
+            if left.contains(path) {
+                continue;
+            }
             if crate::vfs::lexists(path) {
                 super::files::remove_entry(path);
                 removed = true;
@@ -635,20 +690,29 @@ impl App {
     }
 
     fn transfer_paths(&mut self, sources: &[PathBuf], destination: &Path, op: Transfer) -> bool {
+        // Everything this call does not actually move is remembered for the source-side
+        // moved cleanup, so a refused or no-op own drop can never delete its originals.
+        let mut refuse_all = |this: &mut Self| {
+            if this.own_drag_out {
+                this.own_drop_left = sources.to_vec();
+            }
+        };
         if !crate::vfs::is_dir(destination) {
             self.error = Some(format!("“{}” isn’t a folder.", destination.display()));
+            refuse_all(self);
             return false;
         }
         for source in sources {
             if crate::vfs::lexists(source) && super::files::into_itself(source, destination) {
                 self.error =
                     Some("A folder can’t land inside itself or one of its folders.".into());
+                refuse_all(self);
                 return false;
             }
         }
         let mut made: Vec<String> = Vec::new();
         let mut error = None;
-        for source in sources {
+        for (index, source) in sources.iter().enumerate() {
             if !crate::vfs::lexists(source) {
                 continue;
             }
@@ -657,6 +721,9 @@ impl App {
                     .parent()
                     .is_some_and(|dir| super::files::same_folder(dir, destination))
             {
+                if self.own_drag_out {
+                    self.own_drop_left.push(source.clone());
+                }
                 continue;
             }
             let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
@@ -673,15 +740,23 @@ impl App {
                 Ok(()) => made.push(target_name),
                 Err(err) => {
                     error = Some(format!("Couldn’t land “{name}”: {err}"));
+                    if self.own_drag_out {
+                        self.own_drop_left.extend(sources[index..].iter().cloned());
+                    }
                     break;
                 }
             }
         }
+        self.deferred_error = error.clone();
         self.error = error;
         if !made.is_empty() {
-            if super::files::same_folder(destination, &self.cwd) {
-                self.pending_select =
-                    Some((made.iter().map(|name| format!("f:{name}")).collect(), false));
+            if super::files::same_folder(destination, &self.cwd) || self.listing.is_searching() {
+                self.pending_select = Some((
+                    made.iter()
+                        .map(|name| self.id_for_made(destination, name))
+                        .collect(),
+                    false,
+                ));
             }
             self.reload();
         }

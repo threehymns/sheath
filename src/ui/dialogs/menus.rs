@@ -120,6 +120,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     // A picker only looks: the folder actions that would make, paste or remember something are
     // left out, and what stays is the browsing a dialog still does.
     let picker = s.pick.is_some();
+    let archived = s.in_archive();
     let mut menu = context_menu("empty-menu", el(), Some(at))
         .label("Folder actions")
         .min_width(220.0);
@@ -128,6 +129,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .item(
                 MenuItem::new("New Folder")
                     .icon(&icons::FOLDER_PLUS)
+                    .disabled(archived)
                     .shortcut(s.keybinds.menu_label(Action::NewFolder))
                     .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
                         s.close_empty_menu();
@@ -137,6 +139,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .item(
                 MenuItem::new("New File")
                     .icon(&glyphs::FILE)
+                    .disabled(archived)
                     .shortcut(s.keybinds.menu_label(Action::NewFile))
                     .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
                         s.close_empty_menu();
@@ -147,6 +150,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .item(
                 MenuItem::new("Paste")
                     .icon(&icons::CLIPBOARD)
+                    .disabled(archived)
                     .shortcut(s.keybinds.menu_label(Action::Paste))
                     .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
                         s.close_empty_menu();
@@ -272,7 +276,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
         .item(
             MenuItem::new("Reveal in File Manager")
                 .icon(&glyphs::FOLDER_OPEN)
-                .disabled(count == 0)
+                .disabled(count == 0 || archived)
                 .on_select(|s: &mut App| {
                     s.close_menu();
                     s.reveal_selected();

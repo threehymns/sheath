@@ -115,7 +115,7 @@ fn copy_and_paste_puts_a_copy_beside_the_file() {
         "# Notes\n\nHello preview.\n"
     );
     assert_eq!(
-        rt.state.listing.focused().as_deref(),
+        rt.state.listing.focused(),
         Some("f:notes copy.md"),
         "the copy is selected"
     );
@@ -147,7 +147,7 @@ fn cut_and_paste_moves_the_file_into_the_folder_on_screen() {
     assert!(dir.path().join("alpha").join("file2.txt").exists());
     assert!(!dir.path().join("file2.txt").exists());
     assert!(rt.state.clipboard.is_none(), "a cut is pasted once");
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:file2.txt"));
+    assert_eq!(rt.state.listing.focused(), Some("f:file2.txt"));
 }
 
 #[test]

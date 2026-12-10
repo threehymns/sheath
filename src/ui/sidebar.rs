@@ -100,8 +100,11 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive) -> El {
                 tx.live_only();
             }
         });
-    // A mounted drive takes files dropped from another app onto its row.
-    if let Some(dest) = &drive.mountpoint {
+    // A mounted drive takes files dropped from another app onto its row — unless a mount or
+    // unmount is already in flight on it.
+    if let Some(dest) = &drive.mountpoint
+        && busy.is_none()
+    {
         let dest = dest.clone();
         let feedback_dest = dest.clone();
         let dest_name = drive.name.clone();
@@ -110,7 +113,7 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive) -> El {
             .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
             .accepts_drag(|s: &App, _| s.ext_drag_ok())
             .drop_feedback(move |s: &App, info| {
-                s.ext_drop_feedback(info, &feedback_dest, &dest_name)
+                s.ext_drop_feedback(info, &feedback_dest, &dest_name, true)
             })
             .on_drop_hover(move |s: &mut App, over, _| s.ext_drive_hover(&hover_id, over));
     }
@@ -190,6 +193,7 @@ fn place_row(
     let feedback_dest = dest.clone();
     let dest_name = place.name.clone();
     let hover_id = place.id.clone();
+    let drop_id = hover_id.clone();
     row.build(k)
         .key(format!("place-{id}"))
         .on_secondary_press(move |s: &mut App, press, _: &mut Tx| {
@@ -202,10 +206,31 @@ fn place_row(
             }
         })
         // Files dropped from another app land in the place's folder; the row's edges still
-        // insert a place for a drag that starts inside this window.
-        .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
+        // insert a place for a drag that starts inside this window — an icon drag-out
+        // landing on an edge inserts the dragged rows there, as the internal drag does.
+        .on_drop_files(move |s: &mut App, files, tx| {
+            if s.own_drag_out
+                && let Some(point) = tx.drop_point()
+                && let Some(at) = s.places_at.get(&drop_id).cloned()
+            {
+                let edge = 6.0;
+                if point.y < edge || point.y > at.rect[3] - edge {
+                    let index = if point.y < at.rect[3] * 0.5 {
+                        at.index
+                    } else {
+                        at.index + 1
+                    };
+                    let ids = s.own_drag_ids();
+                    s.add_places(at.section, index, &ids);
+                    return;
+                }
+            }
+            s.external_drop_into(files, &dest, tx)
+        })
         .accepts_drag(|s: &App, _| s.ext_drag_ok())
-        .drop_feedback(move |s: &App, info| s.ext_drop_feedback(info, &feedback_dest, &dest_name))
+        .drop_feedback(move |s: &App, info| {
+            s.ext_drop_feedback(info, &feedback_dest, &dest_name, false)
+        })
         .on_drop_hover(move |s: &mut App, over, _| s.ext_place_hover(&hover_id, over))
 }
 

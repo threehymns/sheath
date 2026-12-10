@@ -45,6 +45,9 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
         // files dropped here land in the folder on screen, as they do anywhere below the rows.
         .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
         .accepts_drag(|s: &App, _| s.ext_drag_ok())
+        .drop_feedback(|s: &App, info| {
+            s.ext_drop_feedback(info, &s.cwd, &s.cwd.display().to_string(), false)
+        })
         .on_drag(
             move |s: &mut App, drag: &mut Drag, _: &mut Tx| match drag.phase {
                 Phase::Down => {
@@ -108,12 +111,20 @@ pub(super) fn pane(s: &App, k: &'static Kit) -> El {
             }
         })
         // Files dragged in from another app type their paths here, as text dropped here
-        // types itself: the pane is a prompt, not a folder.
+        // types itself: the pane is a prompt, not a folder. The same guard as every other
+        // target: a picker (no pane there anyway), an archive or an open sheet takes no drop.
         .on_drop_files(|s: &mut App, files, _| {
-            let paths: Vec<std::path::PathBuf> = files.to_vec();
-            s.insert_paths_into_terminal(&paths);
+            if s.ext_drag_ok() {
+                let paths: Vec<std::path::PathBuf> = files.to_vec();
+                s.insert_paths_into_terminal(&paths);
+            }
         })
-        .on_drop_text(|s: &mut App, text, _| s.term.paste(text))
+        .accepts_drag(|s: &App, _| s.ext_drag_ok())
+        .on_drop_text(|s: &mut App, text, _| {
+            if s.ext_drag_ok() {
+                s.term.paste(text);
+            }
+        })
         .child(header(s, k))
         .child(screen(s, k).grow(1.0).min_h(0.0))
 }

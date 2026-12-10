@@ -58,12 +58,17 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
             }
             if let Some(path) = &folder {
                 let dest = path.clone();
+                let feedback_dest = dest.clone();
+                let dest_name = name.clone();
                 let hover_path = path.clone();
                 crumb = crumb
                     .on_drop_files(move |s: &mut App, files, tx| {
                         s.external_drop_into(files, &dest, tx)
                     })
                     .accepts_drag(|s: &App, _| s.ext_drag_ok())
+                    .drop_feedback(move |s: &App, info| {
+                        s.ext_drop_feedback(info, &feedback_dest, &dest_name, false)
+                    })
                     .on_drop_hover(move |s: &mut App, over, _| {
                         s.ext_crumb_hover(&hover_path, over)
                     });
@@ -95,12 +100,17 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
             }
             if let Some(path) = &folder {
                 let dest = path.clone();
+                let feedback_dest = dest.clone();
+                let dest_name = name.clone();
                 let hover_path = path.clone();
                 crumb = crumb
                     .on_drop_files(move |s: &mut App, files, tx| {
                         s.external_drop_into(files, &dest, tx)
                     })
                     .accepts_drag(|s: &App, _| s.ext_drag_ok())
+                    .drop_feedback(move |s: &App, info| {
+                        s.ext_drop_feedback(info, &feedback_dest, &dest_name, false)
+                    })
                     .on_drop_hover(move |s: &mut App, over, _| {
                         s.ext_crumb_hover(&hover_path, over)
                     });

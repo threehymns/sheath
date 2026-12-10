@@ -75,7 +75,7 @@ const KDE_CUT_MIME: &str = "application/x-kde-cutselection";
 fn gnome_cut(data: Option<&[u8]>) -> Option<bool> {
     let data = data?;
     let first = data.split(|b| *b == b'\n').next()?;
-    let first = first.strip_suffix(&[b'\r']).unwrap_or(first);
+    let first = first.strip_suffix(b"\r").unwrap_or(first);
     match first {
         b"cut" => Some(true),
         b"copy" => Some(false),
@@ -457,37 +457,50 @@ impl App {
             return;
         }
         let destination = here.unwrap_or_else(|| self.paste_destination());
+        // The destination was the press's; the clipboard and the folder it answers for are
+        // the press's too — reads landing frames later must not paste a newer hold, or
+        // number its arrivals against a cwd the window has since left.
+        let origin_cwd = self.cwd.clone();
+        let internal = self.clipboard.clone();
         tx.read_clipboard_format(
             GNOME_COPY_MIME,
             move |s: &mut App, data, tx| match gnome_cut(data.as_deref()) {
-                Some(cut) => s.paste_system_files(cut, destination, tx),
+                Some(cut) => s.paste_system_files(cut, destination, origin_cwd, internal, tx),
                 None => tx.read_clipboard_format(KDE_CUT_MIME, move |s: &mut App, data, tx| {
                     let cut = data.as_deref() == Some(b"1".as_slice());
-                    s.paste_system_files(cut, destination, tx);
+                    s.paste_system_files(cut, destination, origin_cwd, internal, tx);
                 }),
             },
         );
     }
 
-    fn paste_system_files(&mut self, cut: bool, destination: PathBuf, tx: &mut Tx) {
+    fn paste_system_files(
+        &mut self,
+        cut: bool,
+        destination: PathBuf,
+        origin_cwd: PathBuf,
+        internal: Option<Clipboard>,
+        tx: &mut Tx,
+    ) {
         tx.read_clipboard(move |s: &mut App, content, _| {
             let files: Vec<PathBuf> = content.files().to_vec();
             if files.is_empty() {
-                s.paste_internal(destination);
+                if let Some(held) = internal {
+                    s.paste_paths(&held.paths, held.cut, destination, origin_cwd);
+                }
             } else {
-                s.paste_paths(&files, cut, destination);
+                s.paste_paths(&files, cut, destination, origin_cwd);
             }
         });
     }
 
-    fn paste_internal(&mut self, destination: PathBuf) {
-        let Some(clipboard) = self.clipboard.clone() else {
-            return;
-        };
-        self.paste_paths(&clipboard.paths, clipboard.cut, destination);
-    }
-
-    fn paste_paths(&mut self, paths: &[PathBuf], cut: bool, destination: PathBuf) {
+    fn paste_paths(
+        &mut self,
+        paths: &[PathBuf],
+        cut: bool,
+        destination: PathBuf,
+        origin_cwd: PathBuf,
+    ) {
         let clipboard = Clipboard {
             paths: paths.to_vec(),
             cut,
@@ -559,7 +572,7 @@ impl App {
                 }
             }
         }
-        self.finish_paste(made, error);
+        self.finish_paste(made, error, &origin_cwd);
     }
 
     /// The listing id a made item answers to after the reload: its plain name in the folder
@@ -567,7 +580,11 @@ impl App {
     /// of a search hit lands beside the hit, and a plain `f:name` would select nothing (or
     /// worse, a same-named row in the folder on screen).
     pub(super) fn id_for_made(&self, dir: &Path, name: &str) -> String {
-        if let Ok(rel) = dir.strip_prefix(&self.cwd)
+        self.id_for_made_in(&self.cwd, dir, name)
+    }
+
+    pub(super) fn id_for_made_in(&self, cwd: &Path, dir: &Path, name: &str) -> String {
+        if let Ok(rel) = dir.strip_prefix(cwd)
             && !rel.as_os_str().is_empty()
         {
             let folder = rel.to_string_lossy().replace(['/', '\\'], ":");
@@ -598,7 +615,7 @@ impl App {
             }
             made.push((dir, new_name));
         }
-        self.finish_paste(made, error);
+        self.finish_paste(made, error, &self.cwd.clone());
     }
 
     pub fn duplicate_selection(&mut self) {
@@ -624,16 +641,21 @@ impl App {
                 }
             }
         }
-        self.finish_paste(made, error);
+        self.finish_paste(made, error, &self.cwd.clone());
     }
 
-    fn finish_paste(&mut self, made: Vec<(PathBuf, String)>, error: Option<String>) {
+    fn finish_paste(
+        &mut self,
+        made: Vec<(PathBuf, String)>,
+        error: Option<String>,
+        origin_cwd: &Path,
+    ) {
         self.deferred_error = error.clone();
         self.error = error;
         if !made.is_empty() {
             self.pending_select = Some((
                 made.iter()
-                    .map(|(dir, name)| self.id_for_made(dir, name))
+                    .map(|(dir, name)| self.id_for_made_in(origin_cwd, dir, name))
                     .collect(),
                 false,
             ));

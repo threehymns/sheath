@@ -151,7 +151,26 @@ impl App {
         let Some(name) = self.sheet_name(&targets) else {
             return;
         };
-        let mut edit = TextEdit::new(self.cwd.display().to_string());
+        // The offered destination is where the items already are when they share a folder —
+        // for search hits below the folder on screen that is their own folder, not the root
+        // the search ran from, so submitting unchanged stays a no-op for them too.
+        let mut parents: Vec<PathBuf> = Vec::new();
+        for id in &targets {
+            if let Some((path, _, _)) = self.entry_snapshot(id)
+                && let Some(parent) = path.parent()
+            {
+                let parent = parent.to_path_buf();
+                if !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+            }
+        }
+        let start = if parents.len() == 1 {
+            parents.into_iter().next().expect("one parent was counted")
+        } else {
+            self.cwd.clone()
+        };
+        let mut edit = TextEdit::new(start.display().to_string());
         edit.set_selection(0, edit.text.len());
         edit.focused = true;
         self.sheet = Some(Sheet {
@@ -417,6 +436,7 @@ impl App {
                     .is_some_and(|dir| super::files::same_folder(dir, &destination))
             })
             .collect();
+        let mut planned: Vec<&str> = Vec::new();
         for (path, name, _) in &items {
             if super::files::into_itself(path, &destination) {
                 return Err(if many {
@@ -425,12 +445,13 @@ impl App {
                     "A folder can’t move into itself or one of its folders.".into()
                 });
             }
-            if fs::lexists(&destination.join(name)) {
+            if fs::lexists(&destination.join(name)) || planned.contains(&name.as_str()) {
                 return Err(format!(
                     "An item named “{name}” already exists in “{}”.",
                     destination.display()
                 ));
             }
+            planned.push(name.as_str());
         }
         for (path, name, _) in &items {
             super::files::rename_or_copy(path, &destination.join(name))
@@ -535,22 +556,25 @@ impl App {
             if plan.is_empty() {
                 return Err("Those items are no longer in this archive.".into());
             }
+            // A folder and something inside it chosen together (a search can select both)
+            // extract once, under the folder: the descendant's own copy would stray to the
+            // destination's top level.
+            let inners: Vec<String> = plan.iter().map(|(inner, _, _)| inner.clone()).collect();
+            plan.retain(|(inner, _, _)| {
+                !inners
+                    .iter()
+                    .any(|other| other != inner && inner.starts_with(&format!("{other}/")))
+            });
             let archive = self
                 .archive
                 .as_ref()
                 .ok_or_else(|| "That archive is no longer open.".to_owned())?;
-            let mut made: Vec<String> = Vec::new();
             for (inner, name, is_dir) in &plan {
                 let new_name = super::files::paste_name(&destination, name, *is_dir);
                 archive.write_entry(inner, &destination.join(&new_name))?;
-                made.push(new_name);
             }
-            self.pending_select = Some((
-                made.iter()
-                    .map(|name| self.id_for_made(&destination, name))
-                    .collect(),
-                false,
-            ));
+            // No selection is owed: the made items are outside the archive on screen, and
+            // their bare names could re-select a same-named archive entry instead.
             self.reload();
             self.error = None;
             Ok(())

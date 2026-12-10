@@ -422,7 +422,7 @@ fn a_drag_that_comes_back_to_its_start_is_a_click() {
     rt.frame(0.1);
 
     assert!(dir.path().join("file2.txt").is_file(), "no file moved");
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:file2.txt"));
+    assert_eq!(rt.state.listing.focused(), Some("f:file2.txt"));
     assert_eq!(rt.state.selection_len(), 1);
 }
 
@@ -694,9 +694,8 @@ fn an_empty_folder_answers_a_right_click_with_the_folder_menu() {
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
     rt.frame(0.1);
-    assert_eq!(
+    assert!(
         rt.state.rows_view[2] > 0.0,
-        true,
         "the empty view is the rows_view"
     );
 
@@ -735,12 +734,8 @@ fn files_dropped_from_another_app_land_in_the_folder_row_they_fall_on() {
     );
     rt.frame(0.05);
     assert_eq!(
-        rt.state.ext_drop_row,
-        (0..rt.state.listing.len()).find(|&i| rt
-            .state
-            .listing
-            .row(i)
-            .is_some_and(|e| e.name == "alpha")),
+        rt.state.ext_drop_row.as_deref(),
+        Some("f:alpha"),
         "the folder row highlights under an outside drag"
     );
 
@@ -855,7 +850,7 @@ fn a_rows_picture_is_a_drag_out_handle_that_still_selects_on_a_click() {
     rt.pointer_up(x, y);
     rt.frame(0.1);
     assert_eq!(
-        rt.state.listing.focused().as_deref(),
+        rt.state.listing.focused(),
         Some("f:file2.txt"),
         "a press that never becomes a drag still selects, as any press on the row does"
     );
@@ -902,6 +897,74 @@ fn a_moved_drag_out_removes_the_originals_a_copy_leaves_them() {
         !dir.path().join("file2.txt").exists(),
         "the target moved the files, so the source's originals go away"
     );
+}
+
+#[test]
+fn a_moved_outcome_after_a_self_drop_that_left_the_files_does_not_delete_them() {
+    // The data-loss shape: an icon drag dropped back on this window under the move
+    // operation, onto the folder the file already sits in. The transfer no-ops, the session
+    // still ends Moved, and the source-side cleanup must leave the file standing.
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.frame(0.1);
+    let source = dir.path().join("file2.txt");
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    rt.state.own_drag_out = true;
+    rt.drop_files_with(
+        vec![source.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Move),
+    );
+    rt.frame(0.1);
+    assert!(source.exists(), "the self-drop moved nothing");
+
+    rt.state
+        .finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+    assert!(
+        source.exists(),
+        "the moved cleanup left the skipped original standing"
+    );
+}
+
+#[test]
+fn dropping_a_row_on_a_busy_drive_does_nothing() {
+    let dir = fixture();
+    let mount = dir.path().join("stick");
+    fs::create_dir(&mount).unwrap();
+    let mut app = app(&dir);
+    app.drives = crate::drives::Drives::fixed(vec![crate::drives::Drive {
+        id: "volume:stick".to_owned(),
+        name: "Stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: Some(mount.clone()),
+    }])
+    .fixed_busy("volume:stick", crate::drives::DriveAction::Unmount);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let (x1, y1) = rt
+        .find("drive-volume:stick")
+        .expect("the busy drive is on screen");
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.drop_drive(),
+        None,
+        "a drive on its way out takes no drop"
+    );
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+    assert!(!mount.join("file2.txt").exists());
+    assert!(dir.path().join("file2.txt").exists());
 }
 
 #[test]

@@ -117,7 +117,7 @@ fn renaming_a_search_hit_keeps_the_renamed_row_chosen() {
 
     assert!(dir.path().join("alpha").join("notes-renamed.txt").is_file());
     assert_eq!(
-        app.listing.focused().as_deref(),
+        app.listing.focused(),
         Some("f:alpha:notes-renamed.txt"),
         "the renamed hit stays chosen under its search id, not a bare name"
     );

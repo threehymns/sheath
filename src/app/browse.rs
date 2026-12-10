@@ -161,6 +161,8 @@ impl App {
         // A read still in flight for the folder around an archive must not land over the
         // archive's own listing, and the other way round.
         if scan.path != self.cwd || scan.archived != self.in_archive() {
+            // That scan was for a folder the window has left; an error it owed dies with it.
+            self.deferred_error = None;
             return false;
         }
         // A search parks the folder's rows while its matches are on screen. A read that lands
