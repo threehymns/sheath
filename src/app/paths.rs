@@ -94,14 +94,25 @@ fn resolved_leaf(path: &Path) -> Option<PathBuf> {
 
 /// Whether `path` is the home folder, spelled however it came: resolved through the parent
 /// and leaf above, so an equivalent spelling counts but a renamed-home alias does not.
+/// When `HOME` itself is a link, the real directory it points at is home too, so a place
+/// naming that target is protected as well.
 pub fn is_home_path(path: &Path) -> bool {
     let Some(home) = home_dir() else {
         return false;
     };
-    match (resolved_leaf(path), resolved_leaf(&home)) {
-        (Some(path), Some(home)) => path == home,
-        _ => path == home.as_path(),
+    if matches!(
+        (resolved_leaf(path), resolved_leaf(&home)),
+        (Some(path), Some(home)) if path == home
+    ) {
+        return true;
     }
+    if path == home.as_path() {
+        return true;
+    }
+    matches!(
+        (vfs::canonicalize(path), vfs::canonicalize(&home)),
+        (Ok(path), Ok(home)) if path == home
+    )
 }
 
 /// A browser tab's tree hangs from `/`.

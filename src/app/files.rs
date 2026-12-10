@@ -130,15 +130,10 @@ fn gnome_files(data: &[u8]) -> Vec<PathBuf> {
         let Some(rest) = line.strip_prefix(b"file://") else {
             continue;
         };
-        let raw = if rest.starts_with(b"/") {
-            rest
-        } else {
-            match rest.iter().position(|&b| b == b'/') {
-                Some(at) => &rest[at..],
-                None => continue,
-            }
+        let Some(path) = uri_rest_to_path(rest) else {
+            continue;
         };
-        files.push(path_from_bytes(percent_decode(raw)));
+        files.push(path);
     }
     files
 }
@@ -172,6 +167,57 @@ fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
 #[cfg(not(unix))]
 fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The path a `file://` URI's rest (after the scheme) names, or None for a foreign host:
+/// on Unix only an empty or `localhost` authority is a local path — stripping a remote
+/// host would silently retarget the paste at a same-named local file.
+#[cfg(unix)]
+fn uri_rest_to_path(rest: &[u8]) -> Option<PathBuf> {
+    if rest.starts_with(b"/") {
+        return Some(path_from_bytes(percent_decode(rest)));
+    }
+    let at = rest.iter().position(|&b| b == b'/')?;
+    let host = &rest[..at];
+    if host.is_empty() || host == b"localhost" {
+        Some(path_from_bytes(percent_decode(&rest[at..])))
+    } else {
+        None
+    }
+}
+
+/// The Windows form of the same decoder: a drive URI's leading slash is dropped
+/// (`file:///C:/...` is `C:\...`), and a named authority becomes a UNC path.
+#[cfg(not(unix))]
+fn uri_rest_to_path(rest: &[u8]) -> Option<PathBuf> {
+    if let Some(after_slash) = rest.strip_prefix(b"/") {
+        let raw = if after_slash.len() >= 2
+            && after_slash[0].is_ascii_alphabetic()
+            && after_slash[1] == b':'
+        {
+            after_slash
+        } else {
+            rest
+        };
+        let decoded = percent_decode(raw);
+        return Some(PathBuf::from(
+            String::from_utf8_lossy(&decoded).replace('/', "\\"),
+        ));
+    }
+    let at = rest.iter().position(|&b| b == b'/')?;
+    let host = &rest[..at];
+    if host.is_empty() {
+        let decoded = percent_decode(&rest[at..]);
+        return Some(PathBuf::from(
+            String::from_utf8_lossy(&decoded).replace('/', "\\"),
+        ));
+    }
+    let tail = String::from_utf8_lossy(&percent_decode(&rest[at + 1..])).replace('/', "\\");
+    Some(PathBuf::from(format!(
+        "\\\\{}\\{}",
+        String::from_utf8_lossy(host),
+        tail
+    )))
 }
 
 /// One `file://` URI per path, percent-encoded, CRLF-terminated: the `text/uri-list` shape
@@ -973,6 +1019,30 @@ mod tests {
             ]
         );
         assert_eq!(gnome_files(b"copy\r\n"), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_foreign_host_uri_is_not_a_local_file() {
+        // Stripping a remote authority would retarget the paste at a same-named local
+        // file; only empty/localhost authorities are local here.
+        assert_eq!(
+            gnome_files(b"cut\r\nfile://remote-host/tmp/a\r\nfile://localhost/tmp/b\r\n"),
+            vec![PathBuf::from("/tmp/b")]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_and_unc_uris_decode_to_drive_paths() {
+        assert_eq!(
+            uri_rest_to_path(b"/C:/Users/u/a%20b.txt"),
+            Some(PathBuf::from(r"C:\Users\u\a b.txt"))
+        );
+        assert_eq!(
+            uri_rest_to_path(b"server/share/f.txt"),
+            Some(PathBuf::from(r"\\server\share\f.txt"))
+        );
     }
 
     #[cfg(unix)]
