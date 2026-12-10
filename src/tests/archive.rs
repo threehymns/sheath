@@ -361,11 +361,9 @@ fn a_duplicate_member_fails_the_open_instead_of_hiding_the_second() {
         !app.in_archive(),
         "two members under one normalized path refuse to open"
     );
-    let error = app
-        .error
-        .as_ref()
-        .map(String::as_str)
-        .expect("the refusal is reported");
+    let Some(error) = &app.error else {
+        panic!("the refusal is reported")
+    };
     assert!(error.contains("duplicate entry"), "{error}");
 
     // Members whose names differ on paper but normalize to one path are refused by name.
@@ -376,11 +374,9 @@ fn a_duplicate_member_fails_the_open_instead_of_hiding_the_second() {
     );
     app.open_archive(normalized);
     assert!(!app.in_archive(), "a normalized repeat refuses to open too");
-    let error = app
-        .error
-        .as_ref()
-        .map(String::as_str)
-        .expect("the refusal is reported");
+    let Some(error) = &app.error else {
+        panic!("the refusal is reported")
+    };
     assert!(error.contains("duplicate entry"), "{error}");
     assert!(error.contains("readme.txt"), "{error}");
 
@@ -409,11 +405,9 @@ fn a_truncated_tar_gz_fails_the_open_instead_of_opening_empty() {
         !app.in_archive(),
         "a tar.gz cut in half is corrupt, not an empty archive"
     );
-    let error = app
-        .error
-        .as_ref()
-        .map(String::as_str)
-        .expect("the failure is reported");
+    let Some(error) = &app.error else {
+        panic!("the failure is reported")
+    };
     assert!(error.contains("Couldn’t open"), "{error}");
 }
 
