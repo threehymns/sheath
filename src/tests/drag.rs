@@ -425,6 +425,201 @@ fn a_drag_that_comes_back_to_its_start_is_a_click() {
     assert_eq!(rt.state.selection_len(), 1);
 }
 
+/// The platform's copy key held during a drag: Option on macOS, Ctrl elsewhere.
+fn copy_key() -> Mods {
+    #[cfg(target_os = "macos")]
+    {
+        Mods {
+            alt: true,
+            ..Mods::default()
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Mods {
+            ctrl: true,
+            ..Mods::default()
+        }
+    }
+}
+
+fn badge_text(rt: &rune::Runtime<crate::app::App>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| e.path.contains("drag-badge"))
+        .filter_map(|e| e.text)
+        .next()
+}
+
+#[test]
+fn holding_the_copy_key_mid_drag_turns_a_move_into_a_copy() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    let (x1, y1) = rt.find("f:alpha").expect("the folder row is on screen");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.file_drag.as_ref().map(|drag| drag.op),
+        Some(crate::app::Transfer::Move),
+        "a plain drag on the same volume moves"
+    );
+    assert_eq!(
+        badge_text(&rt).as_deref(),
+        Some("Move “file2.txt” to “alpha”")
+    );
+
+    rt.physical_input(PhysicalInput::Modifiers(copy_key()));
+    rt.pointer_move(x1, y1 + 1.0);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.file_drag.as_ref().map(|drag| drag.op),
+        Some(crate::app::Transfer::Copy),
+        "the copy key held mid-drag turns the move into a copy"
+    );
+    assert_eq!(
+        badge_text(&rt).as_deref(),
+        Some("Copy “file2.txt” to “alpha”"),
+        "the badge says what the release would do"
+    );
+
+    rt.pointer_up(x1, y1 + 1.0);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(0.1);
+
+    assert!(dir.path().join("alpha").join("file2.txt").exists());
+    assert!(
+        dir.path().join("file2.txt").exists(),
+        "a copy leaves the original where it was"
+    );
+    assert!(rt.state.error.is_none());
+}
+
+#[test]
+fn dropping_a_row_on_a_mounted_drive_copies_it_there() {
+    let dir = fixture();
+    let mount = dir.path().join("stick");
+    fs::create_dir(&mount).unwrap();
+    let mut app = app(&dir);
+    app.drives = crate::drives::Drives::fixed(vec![crate::drives::Drive {
+        id: "volume:stick".to_owned(),
+        name: "Stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: Some(mount.clone()),
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let (x1, y1) = rt
+        .find("drive-volume:stick")
+        .expect("the mounted drive is on screen");
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(rt.state.drop_drive(), Some("volume:stick"));
+    assert_eq!(
+        rt.state.file_drag.as_ref().map(|drag| drag.op),
+        Some(crate::app::Transfer::Copy),
+        "a drive is another volume: the drop copies"
+    );
+
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+
+    assert!(
+        mount.join("file2.txt").exists(),
+        "the copy landed on the drive"
+    );
+    assert!(
+        dir.path().join("file2.txt").exists(),
+        "the original stayed home"
+    );
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn dropping_a_row_on_an_unmounted_drive_does_nothing() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.drives = crate::drives::Drives::fixed(vec![crate::drives::Drive {
+        id: "volume:stick".to_owned(),
+        name: "Stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: None,
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let (x1, y1) = rt
+        .find("drive-volume:stick")
+        .expect("the unmounted drive is on screen");
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.drop_drive(),
+        None,
+        "an unmounted drive takes no drop"
+    );
+
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+    assert!(dir.path().join("file2.txt").exists());
+}
+
+#[test]
+fn dropping_a_row_on_a_file_place_lands_in_its_folder() {
+    let dir = fixture();
+    let inner = dir.path().join("alpha").join("inner.txt");
+    fs::write(&inner, "inside").unwrap();
+    let mut app = app(&dir);
+    assert!(
+        app.places
+            .insert(crate::places::Section::Favourites, 0, &[inner])
+    );
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    let (rect, _) = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("place-file"))
+        })
+        .map(|e| (e.rect, ()))
+        .expect("the file place is in the sidebar");
+    let (x1, y1) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+
+    assert!(
+        dir.path().join("alpha").join("file2.txt").exists(),
+        "the drop landed in the file place's folder, as opening the place does"
+    );
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
 #[test]
 fn a_dropped_selection_that_collides_is_refused_and_stays_put() {
     let dir = fixture();

@@ -33,8 +33,8 @@ pub(crate) use watch::changed;
 
 pub use actions_ui::Palette;
 pub use commands::SettingsTab;
-pub use drag::{FileDrag, list_drag};
-pub use drop::PlaceAt;
+pub use drag::{FileDrag, Transfer, list_drag};
+pub use drop::{DriveAt, PlaceAt};
 pub(crate) use entry::PREVIEW_LIMIT;
 pub use entry::{Entry, Preview};
 pub use files::Clipboard;
@@ -184,6 +184,7 @@ pub struct App {
     pub rows_view: [f32; 4],
     areas: scroll::Areas,
     pub places_at: BTreeMap<String, PlaceAt>,
+    pub drives_at: BTreeMap<String, DriveAt>,
     pub sections_at: BTreeMap<Section, [f32; 4]>,
     pub name_at: BTreeMap<String, f32>,
     pub kind_width: f32,
@@ -369,6 +370,7 @@ impl App {
             rows_view: [0.0; 4],
             areas: scroll::Areas::default(),
             places_at: BTreeMap::new(),
+            drives_at: BTreeMap::new(),
             sections_at: BTreeMap::new(),
             name_at: BTreeMap::new(),
             kind_width: 150.0,

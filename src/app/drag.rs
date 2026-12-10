@@ -34,6 +34,14 @@ fn edge_depth(rect: [f32; 4], y: f32) -> f32 {
     depth.clamp(-1.0, 1.0)
 }
 
+/// What a drop does with the dragged items: a rename where the volumes allow, a copy where
+/// they do not or the user's modifier says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transfer {
+    Move,
+    Copy,
+}
+
 pub struct FileDrag {
     pub start: (f32, f32),
     pub pointer: (f32, f32),
@@ -44,7 +52,16 @@ pub struct FileDrag {
     pub row: Option<usize>,
     pub place: Option<PathBuf>,
     pub place_id: Option<String>,
+    pub drive: Option<String>,
     pub insert: Option<(Section, usize)>,
+    // The modifier keys last heard held, live: pressing one mid-drag turns a move into a copy
+    // (or the reverse) without putting the pointer down again.
+    pub mods: Mods,
+    // What dropping on the target under the pointer would do, resolved from the modifiers,
+    // the kind of target and the volumes involved.
+    pub op: Transfer,
+    // The name of the folder or drive under the pointer, for the badge.
+    pub target_name: Option<String>,
 }
 
 pub fn list_drag(s: &mut App, drag: &mut Drag, tx: &mut Tx) {
@@ -64,7 +81,7 @@ pub fn list_drag(s: &mut App, drag: &mut Drag, tx: &mut Tx) {
                 }
             }
         }
-        Phase::Move => s.drag_to(at),
+        Phase::Move => s.drag_to(at, tx.mods()),
         Phase::Up => s.end_drag(drag.cancelled()),
     }
 }
@@ -154,16 +171,21 @@ impl App {
             row: None,
             place: None,
             place_id: None,
+            drive: None,
             insert: None,
+            mods,
+            op: Transfer::Move,
+            target_name: None,
         });
         if !pending {
             self.click_row(index, mods, tx);
         }
     }
 
-    pub fn drag_to(&mut self, at: (f32, f32)) {
+    pub fn drag_to(&mut self, at: (f32, f32), mods: Mods) {
         if let Some(mut drag) = self.file_drag.take() {
             drag.pointer = at;
+            drag.mods = mods;
             let travel = (at.0 - drag.start.0).abs().max((at.1 - drag.start.1).abs());
             if travel < DRAG_START {
                 if drag.dragging {
@@ -171,7 +193,9 @@ impl App {
                     drag.row = None;
                     drag.place = None;
                     drag.place_id = None;
+                    drag.drive = None;
                     drag.insert = None;
+                    drag.target_name = None;
                 }
                 self.file_drag = Some(drag);
                 return;
@@ -207,7 +231,14 @@ impl App {
                     let ids = self.selected_ids();
                     self.add_places(section, index, &ids);
                 } else if let Some(destination) = self.drop_target(&drag) {
-                    self.move_selection_into(&destination);
+                    match drag.op {
+                        Transfer::Copy => {
+                            self.copy_selection_into(&destination);
+                        }
+                        Transfer::Move => {
+                            self.move_selection_into(&destination);
+                        }
+                    }
                 }
             } else if drag.pending_open {
                 self.activate_id(&drag.press);

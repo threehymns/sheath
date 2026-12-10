@@ -1,4 +1,4 @@
-use super::{App, FILES, FileDrag, PLACE_ROW_GAP, PLACE_ROW_HEIGHT};
+use super::{App, FILES, FileDrag, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer};
 use crate::places::Section;
 use rune::Icon;
 use rune_kit::glyphs;
@@ -12,6 +12,14 @@ pub struct PlaceAt {
     pub path: PathBuf,
     pub section: Section,
     pub index: usize,
+}
+
+/// Where a drive row was laid out, and the folder it is mounted at (`None` while unmounted,
+/// when the row takes no drop).
+#[derive(Clone)]
+pub struct DriveAt {
+    pub rect: [f32; 4],
+    pub path: Option<PathBuf>,
 }
 
 pub struct DragPreview {
@@ -32,7 +40,9 @@ impl App {
             drag.row = None;
             drag.place = None;
             drag.place_id = None;
+            drag.drive = None;
             drag.insert = None;
+            drag.target_name = None;
             return;
         }
         // An archive is read-only, and its folders are not drop targets: nothing can be written
@@ -41,21 +51,41 @@ impl App {
             drag.row = None;
             drag.place = None;
             drag.place_id = None;
+            drag.drive = None;
             drag.insert = None;
+            drag.target_name = None;
             return;
         }
         let scroll = self.list_scroll();
         drag.row = None;
         drag.place = None;
         drag.place_id = None;
+        drag.drive = None;
         drag.insert = None;
+        drag.target_name = None;
+        drag.op = Transfer::Move;
         let (x, y) = drag.pointer;
+        // A mounted drive is a drop target like a place, except it is never an insert point:
+        // the whole row takes the drop, and the default there is a copy, because a drive is
+        // another volume by construction.
+        if let Some((id, at)) = self.drive_at(x, y)
+            && let Some(path) = &at.path
+            && !super::files::same_folder(path, &self.cwd)
+        {
+            drag.place = Some(path.clone());
+            drag.drive = Some(id.clone());
+            drag.target_name = self.drives.find(id).map(|drive| drive.name.clone());
+            drag.op = self.resolve_transfer(drag, path, true);
+            return;
+        }
         if let Some((id, at)) = self.place_at(x, y) {
             let edge = PLACE_INSIDE_BAND;
             if (edge..=at.rect[3] - edge).contains(&(y - at.rect[1])) {
                 if at.path != self.cwd {
                     drag.place = Some(at.path.clone());
                     drag.place_id = Some(id.clone());
+                    drag.target_name = self.places.get(id).map(|place| place.name.clone());
+                    drag.op = self.resolve_transfer(drag, &at.path.clone(), false);
                 }
             } else {
                 let index = if y - at.rect[1] < at.rect[3] * 0.5 {
@@ -89,6 +119,41 @@ impl App {
             entry.is_dir && entry.path != self.cwd && !self.listing.is_selected(&entry.id)
         }) {
             drag.row = Some(index);
+            if let Some(entry) = self.listing.row(index) {
+                drag.target_name = Some(entry.name.clone());
+                let path = entry.path.clone();
+                drag.op = self.resolve_transfer(drag, &path, false);
+            }
+        }
+    }
+
+    /// What dropping the selection on `destination` does. A held modifier wins — Option (Alt
+    /// elsewhere is checked as its platform's copy key) copies, the platform's move key moves —
+    /// then a drive copies, then the volumes decide: the same volume moves, another copies,
+    /// as Finder and Explorer have always read a drag.
+    fn resolve_transfer(&self, drag: &FileDrag, destination: &Path, is_drive: bool) -> Transfer {
+        #[cfg(target_os = "macos")]
+        let (copy_key, move_key) = (drag.mods.alt, drag.mods.cmd);
+        #[cfg(not(target_os = "macos"))]
+        let (copy_key, move_key) = (drag.mods.ctrl, drag.mods.shift);
+        if copy_key {
+            return Transfer::Copy;
+        }
+        if move_key {
+            return Transfer::Move;
+        }
+        if is_drive {
+            return Transfer::Copy;
+        }
+        let source = self
+            .selected_ids()
+            .into_iter()
+            .next()
+            .and_then(|id| self.entry_snapshot(&id))
+            .map(|(path, _, _)| path);
+        match source {
+            Some(source) if !crate::vfs::same_volume(&source, destination) => Transfer::Copy,
+            _ => Transfer::Move,
         }
     }
 
@@ -110,8 +175,29 @@ impl App {
             .and_then(|drag| drag.place_id.as_deref())
     }
 
+    pub fn drop_drive(&self) -> Option<&str> {
+        self.file_drag
+            .as_ref()
+            .and_then(|drag| drag.drive.as_deref())
+    }
+
     fn place_at(&self, x: f32, y: f32) -> Option<(&String, &PlaceAt)> {
         self.places_at.iter().find(|(_, at)| inside(at.rect, x, y))
+    }
+
+    fn drive_at(&self, x: f32, y: f32) -> Option<(&String, &DriveAt)> {
+        self.drives_at.iter().find(|(_, at)| inside(at.rect, x, y))
+    }
+
+    /// Records where a drive row was laid out, and says whether what the drop indicator reads
+    /// moved: false lets the layout report skip the view.
+    pub fn set_drive_at(&mut self, id: String, rect: [f32; 4], path: Option<PathBuf>) -> bool {
+        let changed = match self.drives_at.get(&id) {
+            Some(old) => old.rect != rect || old.path != path,
+            None => true,
+        };
+        self.drives_at.insert(id, DriveAt { rect, path });
+        changed
     }
 
     /// Records where a sidebar row was laid out, and says whether what the drop indicator reads
@@ -175,8 +261,9 @@ impl App {
 
     pub fn drag_preview(&self) -> Option<DragPreview> {
         // A picker has nowhere to put a dragged row: the rows are swept and clicked, and a
-        // preview that said “Move…” would promise a change the dialog never makes.
-        if self.pick.is_some() {
+        // preview that said “Move…” would promise a change the dialog never makes. An archive
+        // is read-only, so it promises nothing either.
+        if self.pick.is_some() || self.in_archive() {
             return None;
         }
         let drag = self.file_drag.as_ref().filter(|drag| drag.dragging)?;
@@ -191,17 +278,77 @@ impl App {
             _ => &glyphs::FILE,
         };
         let name = first.map(|entry| entry.name.clone()).unwrap_or_default();
+        // The badge names what the release would do: a verb and a destination over a target,
+        // and no verb at all where nothing is aimed — a drag over empty space moves nothing,
+        // and the badge must not promise otherwise.
         let label = match drag.insert {
             Some((section, _)) if count <= 1 => format!("Add “{name}” to {}", section.title()),
             Some((section, _)) => format!("Add {count} items to {}", section.title()),
-            None if count == 1 => format!("Move “{name}”"),
-            None => format!("Move {count} items"),
+            None => {
+                let verb = match drag.op {
+                    Transfer::Copy => "Copy",
+                    Transfer::Move => "Move",
+                };
+                match (&drag.target_name, count) {
+                    (Some(target), 1) => format!("{verb} “{name}” to “{target}”"),
+                    (Some(target), _) => format!("{verb} {count} items to “{target}”"),
+                    (None, 1) => format!("“{name}”"),
+                    (None, _) => format!("{count} items"),
+                }
+            }
         };
         Some(DragPreview {
             label,
             icon,
             at: drag.pointer,
         })
+    }
+
+    /// Copies the selection into `destination`, keeping each item's name. A collision refuses
+    /// the whole drop before anything is copied, as a move does: no half-copied batch and no
+    /// silent numbering under the pointer.
+    pub fn copy_selection_into(&mut self, destination: &Path) -> bool {
+        if self.archive_read_only() {
+            return false;
+        }
+        let targets = self.selected_ids();
+        if targets.is_empty() || super::files::same_folder(destination, &self.cwd) {
+            return false;
+        }
+        let items: Vec<(PathBuf, String, bool)> = targets
+            .iter()
+            .filter_map(|id| self.entry_snapshot(id))
+            .collect();
+        if items.is_empty() {
+            return false;
+        }
+        let many = items.len() > 1;
+        for (path, name, _) in &items {
+            if super::files::into_itself(path, destination) {
+                self.error = Some(if many {
+                    format!("The folder “{name}” can’t copy into itself or one of its folders.")
+                } else {
+                    "A folder can’t copy into itself or one of its folders.".into()
+                });
+                return false;
+            }
+            if crate::vfs::lexists(&destination.join(name)) {
+                self.error = Some(format!(
+                    "An item named “{name}” already exists in “{}”.",
+                    destination.display()
+                ));
+                return false;
+            }
+        }
+        for (path, name, _) in &items {
+            if let Err(err) = super::files::copy_entry(path, &destination.join(name)) {
+                self.error = Some(format!("Couldn’t copy “{name}”: {err}"));
+                return false;
+            }
+        }
+        self.error = None;
+        self.reload();
+        true
     }
 
     pub fn move_selection_into(&mut self, destination: &Path) -> bool {

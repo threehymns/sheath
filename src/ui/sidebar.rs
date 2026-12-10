@@ -85,10 +85,19 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive) -> El {
     } else {
         row.icon(&crate::icons::DRIVE)
     };
-    row.selected(selected)
+    let highlight = s.drop_drive() == Some(drive.id.as_str());
+    let mountpoint = drive.mountpoint.clone();
+    let layout_id = drive.id.clone();
+    row.selected(selected || highlight)
         .on_select(move |s: &mut App, _| s.open_drive(&open))
         .build(k)
         .key(format!("drive-{id}"))
+        .on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
+            // The drop aim reads this; a report that moved nothing skips the view.
+            if !s.set_drive_at(layout_id.clone(), rect, mountpoint.clone()) {
+                tx.live_only();
+            }
+        })
 }
 
 fn busy_indicator(k: &'static Kit, id: &str, action: DriveAction, name: &str) -> El {
@@ -127,7 +136,8 @@ fn place_row(
     place: &Place,
 ) -> El {
     let path = place.path.clone();
-    let target = place.path.clone();
+    // A place that is a file opens its folder, and a drop on it lands there too.
+    let target = place.folder();
     let id = place.id.clone();
     let menu_id = place.id.clone();
     let highlight = s.drop_place() == Some(place.id.as_str());
