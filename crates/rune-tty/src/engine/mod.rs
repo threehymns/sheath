@@ -273,7 +273,9 @@ impl Engine {
             progress: None,
             notes: Vec::new(),
             hold: None,
-            pwd: None,
+            // The shell starts in `dir`, so that is its folder until an OSC 7 says otherwise:
+            // the header and a later "open here" follow from a known place, not a guess.
+            pwd: Some(dir.to_path_buf()),
             find: None,
             search_pending: false,
             placements: ghostty_vt::kitty::graphics::PlacementIterator::new().ok(),

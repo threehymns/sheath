@@ -136,6 +136,62 @@ fn the_shell_is_told_it_is_on_ghostty_s_terminfo() {
     assert!(seen, "the shell sees the terminal the core emulates");
 }
 
+/// Opening the pane again for another folder takes the running shell there: a `cd` is typed
+/// for it, the way a paste would be, and the shell's own report answers from the new folder.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn opening_the_pane_for_another_folder_takes_the_shell_there() {
+    use crate::tests::helpers::*;
+    let dir = fixture();
+    let here = dir.path().join("alpha");
+    let mut app = app(&dir);
+    // The window's own setup arms the waker a spawn needs; a bare runtime has none.
+    crate::app::setup(&mut app, std::sync::Arc::new(|| {}) as rune::Waker);
+    app.term.open(dir.path().to_path_buf());
+    let mut rt = runtime(app);
+    rt.frame(1.0 / 60.0);
+    let mut spawned = false;
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if rt.state.term.pwd() == Some(dir.path().to_path_buf()) {
+            spawned = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        spawned,
+        "the shell started in the folder it was opened in: pwd={:?} error={:?} open={}",
+        rt.state.term.pwd(),
+        rt.state.term.error,
+        rt.state.term.is_open()
+    );
+
+    rt.state.term.open(here.clone());
+    rt.state.term.paste("echo WHERE:$PWD\n");
+    let mut there = false;
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if rt
+            .state
+            .term
+            .frame
+            .lines
+            .iter()
+            .any(|line| line.text.contains(&format!("WHERE:{}", here.display())))
+        {
+            there = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        there,
+        "the shell followed the pane to the folder it was opened in"
+    );
+    rt.state.term.close();
+}
+
 /// Search walks Ghostty's matcher over the screen and its history, marks every match it found
 /// on the rows the pane draws, and moves to the newest one first.
 #[cfg(not(target_arch = "wasm32"))]

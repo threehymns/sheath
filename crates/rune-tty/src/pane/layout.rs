@@ -63,14 +63,16 @@ impl Terminal {
     }
 
     /// Shows the pane in `dir`, starting a shell there the first time and keeping the one it
-    /// already has.
+    /// already has — brought to `dir` first when it is somewhere else: "Open Terminal Here"
+    /// means here, and a shell resurfaced in the folder it started in is a pane that ignored
+    /// the command it was just given.
     pub fn open(&mut self, dir: PathBuf) {
         if !self.open {
             self.open = true;
             self.fresh = true;
             #[cfg(not(target_arch = "wasm32"))]
             if self.engine.is_none() {
-                self.pending = Some(dir);
+                self.pending = Some(dir.clone());
             }
             #[cfg(target_arch = "wasm32")]
             {
@@ -81,7 +83,34 @@ impl Terminal {
                 );
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.follow_to(&dir);
         self.set_focus(true);
+    }
+
+    /// Types a `cd` into the running shell when it reports (OSC 7) a folder other than `dir`.
+    /// A program holding the mouse has the terminal's input, so nothing is typed at it; a
+    /// shell that never reported its folder is left where it is rather than guessed at.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn follow_to(&mut self, dir: &std::path::Path) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        if engine.mouse_tracking() {
+            return;
+        }
+        let Some(pwd) = engine.pwd() else {
+            return;
+        };
+        if pwd == dir {
+            return;
+        }
+        #[cfg(windows)]
+        let command = format!("cd {}\n", shell_quote(&dir.display().to_string()));
+        #[cfg(not(windows))]
+        let command = format!("cd -- {}\n", shell_quote(&dir.display().to_string()));
+        engine.write(command.as_bytes());
+        self.scroll_to_bottom();
     }
 
     pub fn toggle(&mut self, dir: PathBuf) {
@@ -129,4 +158,33 @@ impl Terminal {
             self.expand(dir, wanted);
         }
     }
+}
+
+/// A path quoted for a POSIX shell, as `App` quotes the paths a drop types (the pane crate
+/// cannot reach the app's copy): plain paths stay plain, anything else is single-quoted with
+/// embedded quotes escaped the POSIX way.
+#[cfg(not(target_arch = "wasm32"))]
+fn shell_quote(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-' | b'~'
+                )
+        });
+    if plain {
+        return path.to_owned();
+    }
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('\'');
+    for ch in path.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
