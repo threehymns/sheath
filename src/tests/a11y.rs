@@ -1,7 +1,6 @@
 use super::helpers::*;
 use crate::app::SettingsTab;
 use crate::places::Places;
-use crate::settings::Setting;
 use rune::accesskit::{Node, Role, SortDirection, Toggled, TreeUpdate};
 use rune::{Key, KeyEvent, Mods};
 
