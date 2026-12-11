@@ -178,6 +178,11 @@ impl App {
             if moved {
                 pick.suggestion_moved = true;
             }
+            // Return with no row chosen is the dialog's: the panel must not swallow the
+            // answer a plain Return would give.
+            if !moved && !complete {
+                return false;
+            }
             (pick.suggestion_at, complete)
         };
         if complete {
