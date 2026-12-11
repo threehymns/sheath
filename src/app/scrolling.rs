@@ -165,6 +165,13 @@ impl App {
             self.report_drives(Some(error));
             redraw = true;
         }
+        // A probe that found a mounted drive gone or remounted elsewhere moves a window
+        // inside it (or leaves it) before any finished command lands: the watcher's `gone`
+        // alone misses a drive pulled out from under its mountpoint, whose empty folder
+        // husk still looks present on Linux.
+        if self.follow_gone_mounts(&drive_poll.gone_mounts) {
+            redraw = true;
+        }
         for finished in drive_poll.finished {
             self.finish_drive(finished);
             redraw = true;

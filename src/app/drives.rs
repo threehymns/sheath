@@ -1,5 +1,6 @@
 use super::{App, home_dir, root_dir};
 use crate::drives::{DriveAction, Finished};
+use std::path::{Path, PathBuf};
 
 impl App {
     /// Opens a drive, mounting it first when it is not mounted yet. An unmounted drive starts
@@ -14,7 +15,12 @@ impl App {
                 self.error = None;
                 self.navigate(path);
             }
-            Ok(None) => {}
+            // A worker is mounting (or already was): remember where the window is now, so a
+            // mount that lands after it moves elsewhere does not yank it back.
+            Ok(None) => {
+                let cwd = self.cwd.clone();
+                self.drives.remember_open_from(id, &cwd);
+            }
             Err(error) => self.error = Some(error),
         }
     }
@@ -34,7 +40,7 @@ impl App {
 
     /// Lands a worker's answer: opens a newly mounted drive, or leaves a folder on one that has
     /// just been unmounted.
-    pub(super) fn finish_drive(&mut self, finished: Finished) {
+    pub(crate) fn finish_drive(&mut self, finished: Finished) {
         if let Some(error) = finished.error {
             self.error = Some(error);
             return;
@@ -44,12 +50,51 @@ impl App {
         };
         self.error = None;
         match finished.action {
-            DriveAction::Mount => self.navigate(path),
+            DriveAction::Mount => {
+                // Open it only when the window is still where opening it was asked for and
+                // the list still resolves this drive to the folder the worker mounted at.
+                // Recording the folder rather than a generation accepts that leaving and
+                // coming back to the same folder still opens the drive. A mount no opening
+                // was asked for keeps opening it, as it always has.
+                let still_wanted = match &finished.open_from {
+                    None => true,
+                    Some(from) => {
+                        from == &self.cwd
+                            && self
+                                .drives
+                                .find(&finished.id)
+                                .and_then(|drive| drive.path())
+                                == Some(path.as_path())
+                    }
+                };
+                if still_wanted {
+                    self.navigate(path);
+                }
+            }
             DriveAction::Unmount => self.leave_drive(&path),
         }
     }
 
-    fn leave_drive(&mut self, mounted: &std::path::Path) {
+    /// Follows the mounts a probe found gone or moved: a window inside one follows the same
+    /// drive to its new mountpoint keeping the rest of its path, or leaves the drive when it
+    /// has no new mountpoint. Returns whether the window moved.
+    pub(crate) fn follow_gone_mounts(&mut self, gone: &[(PathBuf, Option<PathBuf>)]) -> bool {
+        let mut moved = false;
+        for (old, new) in gone {
+            let Ok(rest) = self.cwd.strip_prefix(old) else {
+                continue;
+            };
+            let rest = rest.to_path_buf();
+            match new {
+                Some(new_mount) => self.navigate(new_mount.join(rest)),
+                None => self.leave_drive(old),
+            }
+            moved = true;
+        }
+        moved
+    }
+
+    fn leave_drive(&mut self, mounted: &Path) {
         if self.cwd.starts_with(mounted) {
             self.navigate(home_dir().unwrap_or_else(root_dir));
         }

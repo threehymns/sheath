@@ -85,11 +85,18 @@ impl Drive {
 
 /// A finished mount or unmount, ready for the app to act on.
 pub struct Finished {
+    /// The drive the command ran for, so the app can check the list still resolves it to
+    /// `path` before opening it.
+    pub id: String,
     pub action: DriveAction,
     /// The folder to open after mounting, or the folder to leave after unmounting.
     pub path: Option<PathBuf>,
     /// Why the command failed, when it did.
     pub error: Option<String>,
+    /// The folder the window was in when opening this drive was asked for, for a mount a
+    /// worker started. A mount that lands after the window moved elsewhere must not yank it
+    /// back; `None` when no opening was asked for (or the job is not a mount).
+    pub open_from: Option<PathBuf>,
 }
 
 /// What a frame's drive poll found.
@@ -98,6 +105,12 @@ pub struct DrivesPoll {
     /// Whether the sidebar's list or one of its rows changed.
     pub changed: bool,
     pub finished: Vec<Finished>,
+    /// Mounts that vanished or moved between the previous list and this probe's: each old
+    /// mountpoint, with the drive's new mountpoint when the same drive id remounted elsewhere
+    /// and `None` when it is gone or unmounted. The watcher alone misses a drive pulled out
+    /// from under its mountpoint (the empty folder a Linux mount leaves behind still looks
+    /// present), so this diff is the reliable signal that the window is on a gone drive.
+    pub gone_mounts: Vec<(PathBuf, Option<PathBuf>)>,
     /// Why the probe failed, when it failed for a new reason. A machine that cannot list its
     /// drives looks the same as one with none, so the app is told once rather than every probe.
     pub error: Option<String>,
@@ -110,7 +123,27 @@ struct Job {
     name: String,
     /// The folder the drive was mounted at when an unmount started.
     mountpoint: Option<PathBuf>,
+    /// The folder the window was in when opening this drive was asked for. Set by
+    /// `remember_open_from` once the mount worker is running, so it lands in `Finished`
+    /// with the job that carries it and needs no state of its own in the app.
+    open_from: Option<PathBuf>,
     result: Receiver<Result<Option<PathBuf>, String>>,
+}
+
+/// The mounts `old` had that `new` no longer has at the same place: a drive that disappeared
+/// or unmounted, or the same drive id remounted at a new mountpoint. A drive that was never
+/// mounted has nothing to leave, so it never appears here.
+pub(crate) fn gone_mounts(old: &[Drive], new: &[Drive]) -> Vec<(PathBuf, Option<PathBuf>)> {
+    old.iter()
+        .filter_map(|drive| {
+            let was = drive.mountpoint.as_ref()?;
+            let now = new
+                .iter()
+                .find(|candidate| candidate.id == drive.id)
+                .and_then(|candidate| candidate.mountpoint.as_ref());
+            (now != Some(was)).then(|| (was.clone(), now.cloned()))
+        })
+        .collect()
 }
 
 /// Why a platform command failed: its stderr when it wrote one, its stdout otherwise.
@@ -234,6 +267,7 @@ impl Drives {
                 Ok(found) => {
                     poll.cleared = self.error.take().is_some();
                     if found != self.drives {
+                        poll.gone_mounts = gone_mounts(&self.drives, &found);
                         self.drives = found;
                         poll.changed = true;
                     }
@@ -302,9 +336,11 @@ impl Drives {
                 (DriveAction::Unmount, Err(error)) => (None, Some(error)),
             };
             poll.finished.push(Finished {
+                id,
                 action: job.action,
                 path,
                 error,
+                open_from: job.open_from,
             });
         }
 
@@ -333,6 +369,20 @@ impl Drives {
         Some(self.checked.map_or(Duration::ZERO, |checked| {
             REFRESH_EVERY.saturating_sub(checked.elapsed())
         }))
+    }
+
+    /// Records that opening this drive was asked for from `cwd`, for the mount worker already
+    /// in flight for it. The app calls this when `mount` starts that worker (or finds it
+    /// busy): the folder rides the job into `Finished`, where the app can tell a mount that
+    /// lands after the window moved elsewhere from one that lands where it was asked for.
+    /// A job that is not a mount, or none in flight (the drive was already mounted and opened
+    /// at once), takes nothing.
+    pub fn remember_open_from(&mut self, id: &str, cwd: &Path) {
+        if let Some(job) = self.jobs.get_mut(id)
+            && job.action == DriveAction::Mount
+        {
+            job.open_from = Some(cwd.to_path_buf());
+        }
     }
 
     /// Mounts a drive if it is not mounted. A mounted drive answers with its folder at once;
@@ -437,6 +487,7 @@ impl Drives {
                 action,
                 name,
                 mountpoint,
+                open_from: None,
                 result: rx,
             },
         );
