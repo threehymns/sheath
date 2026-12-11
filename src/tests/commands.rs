@@ -36,6 +36,24 @@ fn commands_that_ask_for_input_say_so_with_an_ellipsis() {
 }
 
 #[test]
+fn the_trash_command_names_what_it_does_on_this_platform() {
+    // A browser tab has no system Trash: trashing there deletes for good, so the palette —
+    // which reads `label()` — must say Delete Permanently there instead of promising a
+    // Trash, as the trash sheet and the row menu already do. On desktop the label is
+    // unchanged. The wasm branch is type-checked by `cargo check --target wasm32-unknown-unknown`
+    // (it cannot run under the desktop test harness).
+    #[cfg(target_arch = "wasm32")]
+    assert_eq!(Action::Trash.label(), "Delete Permanently");
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(Action::Trash.label(), "Move to Trash");
+    // The id is stable either way, so searching the palette for "trash" still finds it on web.
+    assert!(
+        actions::matching::<Action>("trash").contains(&Action::Trash),
+        "the palette search finds Trash by its id"
+    );
+}
+
+#[test]
 fn ctrl_p_and_ctrl_shift_p_open_the_command_bar() {
     let dir = fixture();
     let (app, _path) = app_in_config_dir(&dir);

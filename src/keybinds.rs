@@ -11,7 +11,10 @@ use crate::icons;
 // Labels carry "…" when the command asks for more input before it can act (Rename…,
 // Move to Folder…, Go to Folder…) and none when it acts at once or merely opens a view
 // (Settings, Show All Rules). The confirmation-only commands carry none: whether they ask at
-// all depends on settings, and confirming is not supplying input.
+// all depends on settings, and confirming is not supplying input. A browser tab has no system
+// Trash — trashing there deletes for good, as the trash sheet and the row menu already say —
+// so Trash's label is conditional and the palette (which reads `label()`) never promises a
+// Trash that does not exist on web.
 actions::declare_actions! {
     /// The app's commands. The enum stays here so `perform` is an exhaustive match.
     pub enum Action {
@@ -26,7 +29,13 @@ actions::declare_actions! {
         ToggleHidden = "toggle-hidden", "Show or Hide Hidden Files", chord("shift+ctrl+period", "shift+super+period"),
         Rename = "rename", "Rename…", chord("f2", "f2"),
         Move = "move", "Move to Folder…", chord("shift+ctrl+m", "shift+super+m"),
-        Trash = "trash", "Move to Trash", chord("ctrl+backspace", "super+backspace"),
+        Trash = "trash",
+            if cfg!(target_arch = "wasm32") {
+                "Delete Permanently"
+            } else {
+                "Move to Trash"
+            },
+            chord("ctrl+backspace", "super+backspace"),
         Delete = "delete", "Delete Permanently", chord("shift+delete", "shift+super+backspace"),
         Copy = "copy", "Copy", chord("ctrl+c", "super+c"),
         Cut = "cut", "Cut", chord("ctrl+x", "super+x"),
