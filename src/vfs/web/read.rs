@@ -106,7 +106,7 @@ fn unlisted_dirs(dirs: &[PathBuf], listed: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
 /// Browsing keeps `read_dir`'s empty-while-pending answer instead, so no folder opening flashes
 /// an error; this gate is for the mutations that would otherwise read an unlisted folder as an
 /// empty one.
-pub(super) fn require_listed_subtree(path: &Path) -> io::Result<()> {
+pub fn require_listed_subtree(path: &Path) -> io::Result<()> {
     let (dirs, listed) = with(|tree| {
         let mut dirs: Vec<PathBuf> = tree
             .items

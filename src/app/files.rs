@@ -397,6 +397,11 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
     }
     if fs::is_dir(from) {
         let meta = fs::metadata(from)?;
+        // A granted folder the browser has not listed yet reads as empty through read_dir,
+        // which would copy (and, for a cut, then delete) an empty shell of the tree. The
+        // listing gate asks for the listings and WouldBlocks until they land, like an
+        // unfetched file copy; native builds list synchronously and it always passes.
+        fs::require_listed_subtree(from)?;
         // The entries are listed before the destination is made, so a destination that somehow
         // sits inside the source is never its own listing.
         let entries: Vec<PathBuf> = fs::read_dir(from)?

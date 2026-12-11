@@ -161,6 +161,11 @@ mod browser_hooks {
 
     #[allow(dead_code)]
     pub fn invalidate(_path: &Path) {}
+
+    #[allow(dead_code)]
+    pub fn require_listed_subtree(_path: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
