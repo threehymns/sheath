@@ -3,7 +3,14 @@
 //!
 //! Both files are inert until the user names this backend in `portals.conf`; install prints the
 //! snippet to add rather than editing that file, because which interfaces a session delegates is
-//! the session's own choice.
+//! the session's own choice. The `.portal` file goes in the folder `xdg-desktop-portal` scans
+//! for backends, which is `$XDG_DESKTOP_PORTAL_DIR` when the session sets it — a growing number
+//! of Wayland sessions do, pointing it at their own curated folder — and the data folder's
+//! `xdg-desktop-portal/portals` otherwise. Writing to the data folder in that case would leave a
+//! backend no portal ever lists, while the session's `default=` fallback answers the dialog
+//! instead: an invisible one, when it cannot parent itself to the asking window. The
+//! `portals.conf` the snippet belongs in is read from that same scan folder, so it is named
+//! there instead of under the config home the portal would not consult.
 
 use std::path::{Path, PathBuf};
 
@@ -24,52 +31,158 @@ fn service_file_name() -> String {
 
 /// Writes both files, replacing any earlier install, and prints what to add to `portals.conf`.
 pub fn install() -> Result<(), String> {
-    install_in(&data_dir()?)
+    install_in(&layout(&data_dir()?))
 }
 
 /// Removes both files. A file that is already gone is not an error: the install may have been
 /// removed by hand, and the request still did what it asked.
 pub fn uninstall() -> Result<(), String> {
-    uninstall_in(&data_dir()?)
+    uninstall_in(&layout(&data_dir()?))
 }
 
-/// The install, against a chosen data folder, so a test can run it without touching the real
-/// one.
-fn install_in(data: &Path) -> Result<(), String> {
-    let portal = portal_file(data);
+/// Where an install puts its files, and where its `portals.conf` snippet belongs.
+struct Layout {
+    /// The `.portal` file, in the folder `xdg-desktop-portal` scans for backends.
+    portal: PathBuf,
+    /// The D-Bus service file, named after the bus name it activates.
+    service: PathBuf,
+    /// A `.portal` file an install in the data folder left behind, when the scan folder is
+    /// somewhere else now: uninstalling takes it too, or a session that stops setting
+    /// `XDG_DESKTOP_PORTAL_DIR` would resurrect a backend the user removed.
+    legacy_portal: Option<PathBuf>,
+    /// The `portals.conf` to add the snippet to.
+    conf: PathBuf,
+    /// Whether the scan folder came from `XDG_DESKTOP_PORTAL_DIR`.
+    from_env: bool,
+}
+
+/// The layout for a data folder, under the session as it stands.
+fn layout(data: &Path) -> Layout {
+    layout_with(data, portal_dir_env().as_deref())
+}
+
+/// The layout for a data folder and a scan folder: `Some` is the folder
+/// `XDG_DESKTOP_PORTAL_DIR` names, `None` the data folder's own portals folder.
+fn layout_with(data: &Path, scan: Option<&Path>) -> Layout {
     let service = service_file(data);
-    let portal_body = portal_body();
-    let service_body = service_body()?;
-    write(&portal, &portal_body)?;
-    write(&service, &service_body)?;
-    println!("installed {}", portal.display());
-    println!("installed {}", service.display());
+    let legacy = portal_file(data);
+    match scan {
+        Some(dir) => {
+            let portal = dir.join(PORTAL_FILE);
+            Layout {
+                legacy_portal: (portal != legacy).then_some(legacy),
+                portal,
+                service,
+                conf: conf_in(dir),
+                from_env: true,
+            }
+        }
+        None => Layout {
+            portal: legacy,
+            service,
+            conf: portals_conf(),
+            legacy_portal: None,
+            from_env: false,
+        },
+    }
+}
+
+/// `$XDG_DESKTOP_PORTAL_DIR`, when the session sets it to an absolute folder: the one folder
+/// `xdg-desktop-portal` then scans for backends and reads its `portals.conf` from, in place of
+/// both the data folder's portals and the config home's configuration. An empty or relative
+/// value names nothing the portal could find from its own working directory, so it is ignored
+/// the way [`data_dir`] ignores a relative `XDG_DATA_HOME`.
+///
+/// The session's own environment is read first, then the systemd user manager's: that is the
+/// environment `xdg-desktop-portal.service` itself runs with, and a session that sets the
+/// variable there for its services need not export it to the terminal install runs from. A
+/// manager that cannot be asked — no systemd user session — simply names nothing.
+fn portal_dir_env() -> Option<PathBuf> {
+    std::env::var_os("XDG_DESKTOP_PORTAL_DIR")
+        .map(PathBuf::from)
+        .and_then(absolute_dir)
+        .or_else(manager_portal_dir)
+}
+
+fn absolute_dir(dir: PathBuf) -> Option<PathBuf> {
+    (!dir.as_os_str().is_empty() && dir.is_absolute()).then_some(dir)
+}
+
+/// The scan folder in the systemd user manager's environment, when it can be asked.
+fn manager_portal_dir() -> Option<PathBuf> {
+    let output = std::process::Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+        .ok()?;
+    portal_dir_of(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The absolute `XDG_DESKTOP_PORTAL_DIR` in a `KEY=value` environment listing.
+fn portal_dir_of(environment: &str) -> Option<PathBuf> {
+    environment
+        .lines()
+        .filter_map(|line| line.strip_prefix("XDG_DESKTOP_PORTAL_DIR="))
+        .map(PathBuf::from)
+        .find_map(absolute_dir)
+}
+
+/// The `portals.conf` in a scan folder: the session's own `<desktop>-portals.conf` when one is
+/// there, since the portal reads that one instead of the generic name, else `portals.conf`
+/// itself. A folder that cannot be listed names the generic file.
+fn conf_in(dir: &Path) -> PathBuf {
+    let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .filter(|name| {
+            let name = name.to_string_lossy();
+            name != "portals.conf" && name.ends_with("-portals.conf")
+        })
+        .collect();
+    names.sort();
+    names
+        .first()
+        .map(|name| dir.join(name))
+        .unwrap_or_else(|| dir.join("portals.conf"))
+}
+
+/// The install, against a chosen layout, so a test can run it without touching the real folders.
+fn install_in(layout: &Layout) -> Result<(), String> {
+    write(&layout.portal, &portal_body())?;
+    write(&layout.service, &service_body()?)?;
+    println!("installed {}", layout.portal.display());
+    println!("installed {}", layout.service.display());
     println!();
     println!("To make Sheath the file picker, add this to");
-    println!("{}", portals_conf().display());
+    println!("{}", layout.conf.display());
     println!();
     println!("[preferred]");
     // The key is the interface xdg-desktop-portal implements, not the short name: a file
     // choosing `FileChooser=sheath` is read as an unknown key and the picker is never asked.
     println!("org.freedesktop.impl.portal.FileChooser={ID}");
     println!();
-    // A user-local backend definition is only read by newer portals, and never when the session
-    // points the portal at another folder: installing successfully is not the same as being
-    // selectable, so say what the install needs.
-    println!("User-local backend definitions are read by xdg-desktop-portal 1.20.1 and later.");
-    if let Some((major, minor, patch)) = portal_version()
-        && (major, minor, patch) < (1, 20, 1)
-    {
+    if layout.from_env {
         println!(
-            "This system has xdg-desktop-portal {major}.{minor}.{patch}, which will not list {ID}."
+            "XDG_DESKTOP_PORTAL_DIR points the portal at that folder, so the portal file went"
         );
+        println!("there and the line above belongs in the portals.conf beside it.");
+        println!();
     }
-    if std::env::var_os("XDG_DESKTOP_PORTAL_DIR").is_some_and(|value| !value.is_empty()) {
-        println!(
-            "XDG_DESKTOP_PORTAL_DIR is set: the portal scans that folder instead of this one."
-        );
+    // A backend in the data folder is only read by newer portals: installing successfully is
+    // not the same as being selectable, so say what the install needs. A backend in the
+    // session's own scan folder is the older arrangement and needs no such floor.
+    if !layout.from_env {
+        println!("User-local backend definitions are read by xdg-desktop-portal 1.20.1 and later.");
+        if let Some((major, minor, patch)) = portal_version()
+            && (major, minor, patch) < (1, 20, 1)
+        {
+            println!(
+                "This system has xdg-desktop-portal {major}.{minor}.{patch}, which will not list {ID}."
+            );
+        }
+        println!();
     }
-    println!();
     println!(
         "Restart xdg-desktop-portal, or log out and back in, so it reads the new configuration."
     );
@@ -80,8 +193,13 @@ fn install_in(data: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn uninstall_in(data: &Path) -> Result<(), String> {
-    for path in [portal_file(data), service_file(data)] {
+fn uninstall_in(layout: &Layout) -> Result<(), String> {
+    let mut paths = vec![layout.portal.clone()];
+    if let Some(legacy) = &layout.legacy_portal {
+        paths.push(legacy.clone());
+    }
+    paths.push(layout.service.clone());
+    for path in paths {
         match std::fs::remove_file(&path) {
             Ok(()) => println!("removed {}", path.display()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -234,121 +352,4 @@ fn write(path: &Path, body: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_portal_file_names_the_backend_and_its_one_interface() {
-        let body = portal_body();
-        assert!(body.contains("DBusName=org.freedesktop.impl.portal.desktop.sheath"));
-        assert!(body.contains("Interfaces=org.freedesktop.impl.portal.FileChooser"));
-    }
-
-    #[test]
-    fn the_service_file_runs_this_binary_as_the_backend() {
-        let body = service_body().unwrap();
-        assert!(body.contains("Name=org.freedesktop.impl.portal.desktop.sheath"));
-        assert!(
-            body.contains("--portal"),
-            "the service file starts the headless backend, not a window"
-        );
-    }
-
-    #[test]
-    fn the_service_file_is_named_after_the_name_it_activates() {
-        assert_eq!(service_file_name(), format!("{BUS}.service"));
-    }
-
-    #[test]
-    fn install_writes_both_files_and_uninstall_removes_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path();
-        let portal = portal_file(data);
-        let service = service_file(data);
-
-        install_in(data).unwrap();
-        assert!(portal.is_file(), "the .portal file was written");
-        assert!(service.is_file(), "the D-Bus service file was written");
-        assert!(
-            portal.starts_with(data),
-            "nothing is written outside the data folder"
-        );
-
-        // Running install again replaces the files rather than failing.
-        install_in(data).unwrap();
-
-        uninstall_in(data).unwrap();
-        assert!(!portal.exists() && !service.exists(), "both files are gone");
-        uninstall_in(data).unwrap();
-    }
-
-    #[test]
-    fn a_path_with_spaces_is_quoted_and_a_simple_one_is_not() {
-        assert_eq!(quote(Path::new("/usr/bin/sheath")), "/usr/bin/sheath");
-        assert_eq!(quote(Path::new("/home/a b/sheath")), "\"/home/a b/sheath\"");
-        assert_eq!(
-            quote(Path::new("/home/a$b/sheath")),
-            "\"/home/a$b/sheath\"",
-            "D-Bus does not expand a dollar sign, so it is not escaped"
-        );
-    }
-
-    /// The text a key-file reader hands on, after decoding the escapes [`escape`] writes.
-    fn unescape(value: &str) -> String {
-        let mut text = String::new();
-        let mut chars = value.chars();
-        while let Some(c) = chars.next() {
-            if c != '\\' {
-                text.push(c);
-                continue;
-            }
-            match chars.next() {
-                Some('n') => text.push('\n'),
-                Some('r') => text.push('\r'),
-                Some('t') => text.push('\t'),
-                Some(other) => text.push(other),
-                None => text.push('\\'),
-            }
-        }
-        text
-    }
-
-    #[test]
-    fn a_path_with_quotes_newlines_and_backslashes_survives_the_service_file() {
-        for path in [
-            Path::new("/home/a\"b/sheath"),
-            Path::new("/home/a\\b/sheath"),
-            Path::new("/home/a\nb/sheath"),
-            Path::new("/home/a\tb/sheath"),
-            Path::new("/home/a\\\"\nb\\/sheath"),
-        ] {
-            let escaped = exec_path(path);
-            assert!(
-                !escaped.contains(['\n', '\r', '\t']),
-                "{path:?} keeps its value on one line"
-            );
-            assert_eq!(
-                unescape(&escaped),
-                quote(path),
-                "{path:?} is the argv word the backend is started with"
-            );
-        }
-    }
-
-    #[test]
-    fn the_service_file_is_three_lines_whatever_the_path_holds() {
-        let body = service_body().unwrap();
-        assert_eq!(body.lines().count(), 3);
-        assert!(
-            body.lines().all(|line| !line.contains('\t')),
-            "no field spills onto another line"
-        );
-    }
-
-    #[test]
-    fn a_version_banner_yields_its_numbers() {
-        assert_eq!(version_of("xdg-desktop-portal 1.20.3"), Some((1, 20, 3)));
-        assert_eq!(version_of("1.18.4-1"), Some((1, 18, 4)));
-        assert_eq!(version_of("unknown"), None);
-    }
-}
+mod tests;
