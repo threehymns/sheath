@@ -7,6 +7,8 @@
 //! ready index, so it stays in the frame. A browser tab has no filesystem to index, so the web
 //! demo keeps the plain walk over its in-memory tree.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::scan::Found;
@@ -38,6 +40,15 @@ pub(super) struct Finder {
     // the same walk twice.
     #[cfg(not(target_arch = "wasm32"))]
     building: Option<PathBuf>,
+    // The served index no longer reflects the folder, so the next search asks for a rebuild and
+    // keeps serving it until the new one lands: a reload must not blank the matches on screen.
+    #[cfg(not(target_arch = "wasm32"))]
+    stale: bool,
+    // An invalidation landed while a build for the same folder was already running. That build
+    // is not cancelled — it may be nearly done — but it walked a folder already changed, so
+    // `land` asks for one more walk behind it.
+    #[cfg(not(target_arch = "wasm32"))]
+    dirty: bool,
 }
 
 impl Finder {
@@ -48,14 +59,28 @@ impl Finder {
         let _ = waker;
     }
 
-    /// Forgets the index, so the next search walks the folder again.
-    pub(super) fn invalidate(&mut self) {
+    /// Marks the index for `root` stale, so the next search rebuilds it in the background while
+    /// this one keeps being served. A different root drops everything at once.
+    pub(super) fn invalidate(&mut self, root: &Path) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.index = None;
-            self.building = None;
-            self.jobs.cancel();
+            let same = self.index.as_ref().is_some_and(|index| index.root == root)
+                || self.building.as_deref() == Some(root);
+            if !same {
+                self.index = None;
+                self.building = None;
+                self.stale = false;
+                self.dirty = false;
+                self.jobs.cancel();
+                return;
+            }
+            self.stale = true;
+            if self.building.as_deref() == Some(root) {
+                self.dirty = true;
+            }
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = root;
     }
 
     /// Whether the folder is still being walked for the search.
@@ -78,6 +103,14 @@ impl Finder {
             self.building = None;
             let root = index.root.clone();
             self.index = Some(index);
+            self.stale = false;
+            if self.dirty {
+                // Invalidated mid-build: the index just swapped in is already behind the
+                // folder, so it is served stale while one more walk runs behind it.
+                self.dirty = false;
+                self.stale = true;
+                self.build(&root);
+            }
             Some(root)
         }
         #[cfg(target_arch = "wasm32")]
@@ -88,23 +121,55 @@ impl Finder {
 
     /// Every entry under `root` that matches `query`, best matches first. The first search in a
     /// folder comes back empty and starts the walk instead; the caller searches again when
-    /// [`land`](Finder::land) says the index is ready.
-    pub(super) fn find(&mut self, root: &Path, query: &str, limit: usize) -> Found {
+    /// [`land`](Finder::land) says the index is ready. A stale index for `root` is still served
+    /// while its rebuild runs, so a reload never blanks the matches on screen.
+    pub(super) fn find(
+        &mut self,
+        root: &Path,
+        query: &str,
+        limit: usize,
+        show_hidden: bool,
+    ) -> Found {
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = show_hidden;
             // The walk sees hidden names too; `apply_filter` decides whether a row is shown, so
             // a search and a plain folder listing hide the same rows.
             super::scan::search_below(root, query, limit)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.index.as_ref().is_none_or(|index| index.root != root) {
+            // The listing filters hidden and rule-hidden rows out after this returns, so it is
+            // handed a pool four times the limit: filtering the first `limit` ranks alone could
+            // leave the list under-filled while unshown matches sat beyond the cut.
+            let fetch = limit.saturating_mul(4);
+            let same = matches!(&self.index, Some(index) if index.root == root);
+            if !same {
                 self.index = None;
+                self.stale = false;
+                self.dirty = false;
+                if self.building.as_deref() != Some(root) {
+                    self.building = None;
+                    self.jobs.cancel();
+                    self.build(root);
+                }
+                return Found::default();
+            }
+            if self.stale && self.building.is_none() {
                 self.build(root);
             }
-            self.index
-                .as_ref()
-                .map_or_else(Found::default, |index| index.search(query, limit))
+            let Some(index) = &self.index else {
+                return Found::default();
+            };
+            let found = index.search(query, fetch);
+            if show_hidden {
+                // fff's walker skips hidden and ignored names, so with hidden rows shown the
+                // plain walk adds the ones it never visited.
+                let extra = super::scan::search_below(root, query, fetch);
+                merge_found(found, extra, fetch)
+            } else {
+                found
+            }
         }
     }
 
@@ -138,6 +203,8 @@ impl Index {
             // A file manager searches wherever the user is, home folder and root included.
             enable_home_dir_scanning: true,
             enable_fs_root_scanning: true,
+            // A symlinked subfolder's contents are searchable, as they are on the web walk.
+            follow_symlinks: true,
             ..Default::default()
         })
         .ok()
@@ -177,5 +244,92 @@ impl Index {
             }
         }
         Found { entries, truncated }
+    }
+}
+
+/// Adds the supplement's entries to the ranked search, by path: the ranked order leads and the
+/// supplement only contributes the paths the ranked search never visited, cut to `limit`.
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_found(primary: Found, supplement: Found, limit: usize) -> Found {
+    let mut seen: HashSet<PathBuf> = primary
+        .entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    let mut entries = primary.entries;
+    let mut truncated = primary.truncated || supplement.truncated;
+    for entry in supplement.entries {
+        if seen.insert(entry.path.clone()) {
+            entries.push(entry);
+        }
+    }
+    if entries.len() > limit {
+        truncated = true;
+        entries.truncate(limit);
+    }
+    Found { entries, truncated }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::{Found, merge_found};
+    use crate::app::Entry;
+    use std::path::PathBuf;
+
+    fn at(path: &str) -> Entry {
+        let mut entry = Entry::fixture(path.rsplit('/').next().unwrap(), false);
+        entry.path = PathBuf::from(path);
+        entry
+    }
+
+    #[test]
+    fn supplement_adds_only_the_paths_the_ranked_search_missed() {
+        let ranked = Found {
+            entries: vec![at("/r/notes.md"), at("/r/alpha/notes-old.md")],
+            truncated: false,
+        };
+        let extra = Found {
+            entries: vec![
+                at("/r/notes.md"),
+                at("/r/.hidden-notes.md"),
+                at("/r/ignored.log"),
+            ],
+            truncated: false,
+        };
+        let merged = merge_found(ranked, extra, 10);
+        let paths: Vec<String> = merged
+            .entries
+            .iter()
+            .map(|entry| entry.path.display().to_string())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/r/notes.md",
+                "/r/alpha/notes-old.md",
+                "/r/.hidden-notes.md",
+                "/r/ignored.log"
+            ],
+            "ranked matches lead, the missed ones follow, and no path repeats"
+        );
+        assert!(!merged.truncated);
+    }
+
+    #[test]
+    fn supplement_truncates_to_the_limit_and_says_so() {
+        let ranked = Found {
+            entries: vec![at("/r/a-notes.md")],
+            truncated: false,
+        };
+        let extra = Found {
+            entries: vec![at("/r/.b-notes.md"), at("/r/.c-notes.md")],
+            truncated: false,
+        };
+        let merged = merge_found(ranked, extra, 2);
+        assert_eq!(merged.entries.len(), 2);
+        assert!(
+            merged.truncated,
+            "the cut drops matches, so the count is a floor"
+        );
     }
 }

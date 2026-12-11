@@ -497,3 +497,46 @@ fn a_gone_folder_targets_its_nearest_surviving_ancestor() {
         "with no surviving ancestor the caller falls back to home"
     );
 }
+
+#[test]
+fn a_change_deep_in_the_tree_reaches_the_search_showing() {
+    let dir = fixture();
+    fs::create_dir_all(dir.path().join("alpha").join("deep")).unwrap();
+    fs::write(
+        dir.path().join("alpha").join("deep").join("notes-deep.md"),
+        "x",
+    )
+    .unwrap();
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    assert!(
+        until(&mut rt, |state| state.watchers() == 1),
+        "the folder starts watched"
+    );
+
+    rt.state.search = rune::TextEdit::new("notes");
+    rt.state.apply_filter();
+    rt.state.settle_find();
+    assert!(shown(&rt, "notes-deep.md"), "the deep match is on screen");
+    assert!(
+        until(&mut rt, |state| state.watchers() == 1),
+        "the search retargets the watch recursively and it opens"
+    );
+
+    fs::write(
+        dir.path().join("alpha").join("deep").join("notes-late.md"),
+        "x",
+    )
+    .unwrap();
+    assert!(
+        until(&mut rt, |state| {
+            (0..state.listing.len())
+                .filter_map(|i| state.listing.row(i))
+                .any(|entry| entry.name == "notes-late.md")
+        }),
+        "a deep change reaches the showing search through the recursive watch"
+    );
+}

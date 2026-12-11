@@ -2,10 +2,7 @@ use crate::app::Entry;
 use crate::vfs as fs;
 use rune_kit::SortDir;
 use std::cmp::Ordering;
-use std::path::PathBuf;
-
-#[cfg(target_arch = "wasm32")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::entry::compare_time;
 
@@ -85,14 +82,23 @@ pub(crate) struct Found {
 
 /// Every entry named like `query`, from `root` and the folders below it. Hidden names are
 /// collected like any other; the caller filters the rows by the folder's `show_hidden`, the same
-/// way it filters a plain listing. The desktop build hands the walk to fff instead; a browser tab
-/// has no filesystem to index.
-#[cfg(target_arch = "wasm32")]
+/// way it filters a plain listing. A browser tab has no filesystem to index, so this walk is its
+/// whole search; on the desktop it supplements fff, whose walker never visits hidden or ignored
+/// names, with the ones it missed.
 pub(super) fn search_below(root: &Path, query: &str, limit: usize) -> Found {
     let mut entries = Vec::new();
     let mut truncated = false;
     let mut stack = vec![root.to_path_buf()];
+    // A symlinked folder can point back at an ancestor, and the walk follows links so a
+    // symlinked subfolder's contents are searchable: without this the same real folder would
+    // be walked forever under ever longer link paths.
+    let mut seen = std::collections::HashSet::new();
     while let Some(dir) = stack.pop() {
+        if let Ok(real) = fs::canonicalize(&dir)
+            && !seen.insert(real)
+        {
+            continue;
+        }
         let Ok(read) = fs::read_dir(&dir) else {
             continue;
         };

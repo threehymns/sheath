@@ -49,6 +49,10 @@ pub(super) struct Watch {
     want: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
     changes: Option<Receiver<Change>>,
+    // Whether the wanted watcher covers the folders below its folder too, as a search needs:
+    // a match can change deep in the tree while only its top folder is on screen.
+    #[cfg(not(target_arch = "wasm32"))]
+    recursive: bool,
     // The worker's answer once its watcher is open: the folder it watches and its changes, or
     // why the watcher could not be opened.
     #[cfg(not(target_arch = "wasm32"))]
@@ -78,15 +82,24 @@ impl Watch {
     /// frame that switches folders must not wait for it. So a worker opens the watcher and the
     /// first frame that sees it lands it, exactly like a folder read that lands in `poll`.
     pub(super) fn retarget(&mut self, path: &Path) {
+        self.retarget_with(path, self.recursive);
+    }
+
+    /// Points the watch at `path`, recursively when `recursive` says a search is showing there.
+    pub(super) fn retarget_with(&mut self, path: &Path, recursive: bool) {
         let Some(wake) = self.wake.clone() else {
+            // No watcher can open yet, but the mode is owed: `start` opens in it later.
+            self.recursive = recursive;
             return;
         };
-        if self.want.as_deref() == Some(path)
-            || (self.changes.is_some() && self.path.as_deref() == Some(path))
+        if self.recursive == recursive
+            && (self.want.as_deref() == Some(path)
+                || (self.changes.is_some() && self.path.as_deref() == Some(path)))
         {
             return;
         }
         self.stop();
+        self.recursive = recursive;
         self.want = Some(path.to_path_buf());
         let watched = path.to_path_buf();
         let seen = watched.clone();
@@ -106,7 +119,7 @@ impl Watch {
                         };
                         let change = if gone_event(&event, &seen) {
                             Some(Change::Gone)
-                        } else if changed(&event, &seen) {
+                        } else if changed_in(&event, &seen, recursive) {
                             Some(Change::Changed)
                         } else {
                             None
@@ -133,7 +146,12 @@ impl Watch {
                 if matches!(stopped.try_recv(), Err(TryRecvError::Disconnected)) {
                     return;
                 }
-                if let Err(error) = watcher.watch(&watched, notify::RecursiveMode::NonRecursive) {
+                let mode = if recursive {
+                    notify::RecursiveMode::Recursive
+                } else {
+                    notify::RecursiveMode::NonRecursive
+                };
+                if let Err(error) = watcher.watch(&watched, mode) {
                     let _ = opened_tx.send(Err(format!(
                         "Couldn’t watch “{}” to notice changes there: {error}",
                         watched.display()
@@ -151,7 +169,6 @@ impl Watch {
                 let _ = stopped.recv();
             });
         if let Err(error) = spawned {
-            self.want = None;
             self.pending_error = Some(format!(
                 "Couldn’t watch “{}” to notice changes there: {error}",
                 path.display()
@@ -178,10 +195,10 @@ impl Watch {
     /// existed, so a change in between was never seen. The caller turns that into `reload`,
     /// which reads on a worker rather than holding up the frame; an archive or a search defers
     /// the request instead of dropping it.
-    /// Whether a watcher landed, and why opening one failed when it did. The failure clears
-    /// `want`, so the next visit to the folder asks again rather than giving up on it for the
-    /// rest of the session, but nothing here asks again on its own: the caller reports the
-    /// failure once and leaves the folder unwatched until it is entered again.
+    /// Whether a watcher landed, and why opening one failed when it did. The failure keeps
+    /// `want`, so the same ask is not retried, but leaving for another folder and coming back
+    /// asks again rather than giving up on it for the rest of the session: the caller reports
+    /// the failure once and leaves the folder unwatched until it is entered again.
     fn install(&mut self) -> (bool, Option<String>) {
         let Some(opened) = self.opened.take() else {
             return (false, None);
@@ -201,9 +218,11 @@ impl Watch {
             }
             Ok(Err(error)) => {
                 // The platform would not watch the folder. Report it once, through the
-                // caller, instead of leaving the folder silently unwatched.
+                // caller, instead of leaving the folder silently unwatched. `want` stays, so
+                // asking for this folder in this mode again is not retried — a keystroke's
+                // filter sync must not respawn a doomed watcher — while leaving for another
+                // folder and coming back asks afresh, as it always has.
                 let error = self.want.is_some().then_some(error);
-                self.want = None;
                 self.stopped = None;
                 (false, error)
             }
@@ -215,7 +234,7 @@ impl Watch {
             // so this is a worker that stopped another way. Still wanted, it is a failure to
             // report rather than a folder to give up on in silence.
             Err(TryRecvError::Disconnected) => {
-                let error = self.want.take().map(|path| {
+                let error = self.want.clone().map(|path| {
                     format!(
                         "Couldn’t watch “{}” to notice changes there.",
                         path.display()
@@ -293,6 +312,8 @@ impl Watch {
 
     pub(super) fn retarget(&mut self, _path: &Path) {}
 
+    pub(super) fn retarget_with(&mut self, _path: &Path, _recursive: bool) {}
+
     #[cfg(test)]
     pub(super) fn watchers(&self) -> usize {
         0
@@ -310,9 +331,24 @@ impl Watch {
 /// closes are access events: listing the folder and previewing a picture both open files, so
 /// treating those as changes would reload the folder once per preview, in a loop.
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
 pub(crate) fn changed(event: &notify::Event, dir: &Path) -> bool {
+    changed_in(event, dir, false)
+}
+
+/// [`changed`] at any depth when `recursive` — a search showing below `dir` — or direct
+/// children only otherwise. The folder's own path is never a change here in either mode:
+/// [`gone_event`] owns its removal and rename.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn changed_in(event: &notify::Event, dir: &Path, recursive: bool) -> bool {
     !matches!(event.kind, notify::EventKind::Access(_))
-        && event.paths.iter().any(|path| path.parent() == Some(dir))
+        && event.paths.iter().any(|path| {
+            if recursive {
+                path != dir && path.starts_with(dir)
+            } else {
+                path.parent() == Some(dir)
+            }
+        })
 }
 
 /// Whether an event removes or moves the watched folder itself, rather than something in it.
@@ -375,5 +411,59 @@ mod tests {
                 "the reconciliation is asked for once, not every frame"
             );
         }
+    }
+
+    #[test]
+    fn recursive_changes_reach_below_but_the_folders_own_events_are_still_gone() {
+        use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind, RemoveKind};
+        use notify::{Event, EventKind};
+        use std::path::Path;
+
+        let dir = Path::new("/tmp/photos/album");
+        let deep = dir.join("sub").join("deep").join("notes.md");
+        let written = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(deep.clone());
+        assert!(
+            changed_in(&written, dir, true),
+            "in recursive mode a change two folders down reaches the search"
+        );
+        assert!(
+            !changed(&written, dir),
+            "in a plain listing only direct children are changes"
+        );
+
+        let opened =
+            Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any))).add_path(deep.clone());
+        assert!(
+            !changed_in(&opened, dir, true),
+            "opening a deep file to read it is still not a change"
+        );
+
+        let removed = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(dir.to_path_buf());
+        assert!(
+            gone_event(&removed, dir),
+            "the folder itself removed is gone"
+        );
+        assert!(
+            !changed_in(&removed, dir, true),
+            "and never a recursive change, so it cannot mask the gone"
+        );
+
+        let deep_removed = Event::new(EventKind::Remove(RemoveKind::File)).add_path(deep);
+        assert!(
+            !gone_event(&deep_removed, dir),
+            "a deep file removed is not the watched folder gone"
+        );
+        assert!(
+            changed_in(&deep_removed, dir, true),
+            "and is a change a showing search must hear about"
+        );
+
+        let sibling = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(Path::new("/tmp/photos/album2/notes.md").to_path_buf());
+        assert!(
+            !changed_in(&sibling, dir, true),
+            "a sibling whose name extends the folder's is not below it"
+        );
     }
 }

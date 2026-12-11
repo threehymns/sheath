@@ -107,7 +107,7 @@ impl App {
 
     pub fn reload(&mut self) {
         // A read means the folders below may have changed too, so the index starts over.
-        self.finder.invalidate();
+        self.finder.invalidate(&self.cwd);
         // While a search shows, this read refreshes the folder's parked rows; the query runs
         // again once the rebuilt index lands.
         let keep = self.listing.focused().map(str::to_owned);
@@ -245,10 +245,11 @@ impl App {
     // A search-index walk runs on the pool too, so a test waits for it the same way.
     #[cfg(test)]
     pub(crate) fn settle_find(&mut self) {
-        while self.finder.is_building() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        while self.finder.is_building() || self.land_find() {
+            while self.finder.is_building() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
-        self.land_find();
     }
 
     // The read sorted as asked; a sort change since then reorders the rows here. A search's
@@ -280,6 +281,8 @@ impl App {
     pub fn apply_filter(&mut self) {
         self.stop_scrolling();
         let query = self.search.text.trim().to_lowercase();
+        self.watch
+            .retarget_with(&self.cwd, !query.is_empty() && !self.in_archive());
         // A folder below takes the recursive walk; an archive's entries are already in
         // memory, so its search filters them all — as deep as the folder search reaches.
         let found = if query.is_empty() {
@@ -296,7 +299,10 @@ impl App {
                 None
             }
         } else {
-            Some(self.finder.find(&self.cwd, &query, SEARCH_LIMIT))
+            Some(
+                self.finder
+                    .find(&self.cwd, &query, SEARCH_LIMIT, self.show_hidden),
+            )
         };
         self.listing
             .apply(&query, found, &self.rules, self.show_hidden);

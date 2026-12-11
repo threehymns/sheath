@@ -752,3 +752,57 @@ fn a_read_that_lands_after_a_click_keeps_the_clicked_row() {
         "the read does not take the focus back to the row it started on"
     );
 }
+
+#[test]
+fn a_reload_during_a_search_keeps_the_stale_matches_until_the_new_index_lands() {
+    let dir = fixture();
+    fs::create_dir_all(dir.path().join("alpha").join("deep")).unwrap();
+    let mut app = app(&dir);
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    assert_eq!(names(&app), ["notes.md"]);
+
+    // The match arrives after the index was built; only a rebuilt index can find it.
+    fs::write(
+        dir.path().join("alpha").join("deep").join("notes-new.md"),
+        "x",
+    )
+    .unwrap();
+    app.reload();
+    app.settle_scan();
+    assert_eq!(
+        names(&app),
+        ["notes.md"],
+        "the stale matches stay on screen while the rebuild runs, not a blank list"
+    );
+
+    app.settle_find();
+    let mut found = names(&app);
+    found.sort();
+    assert_eq!(found, ["notes-new.md", "notes.md"], "the new index lands");
+}
+
+#[test]
+fn hidden_matches_below_show_when_hidden_rows_are_shown() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join(".notes-hidden.md"), "x").unwrap();
+    let mut app = app(&dir);
+    app.toggle_hidden();
+
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    assert!(
+        names(&app).contains(&".notes-hidden.md"),
+        "a hidden match below is found when hidden rows are shown: {:?}",
+        names(&app)
+    );
+
+    app.toggle_hidden();
+    assert!(
+        !names(&app).contains(&".notes-hidden.md"),
+        "and hidden again they stay out, like a plain listing: {:?}",
+        names(&app)
+    );
+}

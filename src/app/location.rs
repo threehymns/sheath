@@ -182,7 +182,7 @@ impl App {
         self.layout_cut = true;
         match &location {
             Location::Folder(path) => {
-                self.watch.retarget(path);
+                self.watch.retarget_with(path, false);
                 self.save_session(|session| session.remember(path));
                 self.cwd = path.clone();
             }
@@ -191,7 +191,7 @@ impl App {
                     .parent()
                     .map(std::path::Path::to_path_buf)
                     .unwrap_or_else(super::paths::root_dir);
-                self.watch.retarget(&folder);
+                self.watch.retarget_with(&folder, false);
                 self.save_session(|session| session.remember(&folder));
                 self.cwd = folder;
             }
