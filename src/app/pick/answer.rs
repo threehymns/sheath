@@ -38,6 +38,9 @@ impl App {
         // file, and the next one answers with the path.
         if let Some(path) = self.save_confirmation(&paths) {
             if let Some(pick) = &mut self.pick {
+                // The question takes the line where the panel floats: a completion list over it
+                // would cover the question it is asking.
+                pick.stop_suggesting();
                 pick.confirm = Some(path);
             }
             return;
