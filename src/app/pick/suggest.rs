@@ -132,8 +132,8 @@ fn suggestions(
         return Vec::new();
     };
     let base_folded = base.to_lowercase();
-    let mut exact: Vec<Suggestion> = Vec::new();
-    let mut folded: Vec<Suggestion> = Vec::new();
+    // Each fitting name with whether it matched the typed case itself; the sort reads it.
+    let mut fits: Vec<(bool, Suggestion)> = Vec::new();
     for entry in entries.flatten() {
         // A name the field cannot spell is no name it can take: the lossy text would point at
         // a file the folder does not hold.
@@ -163,17 +163,11 @@ fn suggestions(
             name,
             dir: is_dir,
         };
-        if starts {
-            exact.push(suggestion);
-        } else {
-            folded.push(suggestion);
-        }
+        fits.push((starts, suggestion));
     }
-    sort(&mut exact);
-    sort(&mut folded);
-    exact.extend(folded);
-    exact.truncate(LIMIT);
-    exact
+    sort(&mut fits);
+    fits.truncate(LIMIT);
+    fits.into_iter().map(|(_, suggestion)| suggestion).collect()
 }
 
 /// A name the mode answers with. Folders always complete so a picker can be navigated, and a Save
@@ -229,8 +223,10 @@ fn completed_text(dir_text: &str, name: &str, is_dir: bool, sep: char) -> String
     text
 }
 
-/// Folders first, then by name without case; a tie keeps the read's own order. The sort keys are
-/// lowered once rather than once per comparison.
-fn sort(list: &mut [Suggestion]) {
-    list.sort_by_cached_key(|s| (!s.dir, s.name.to_lowercase()));
+/// One list, sorted by three things: folders first, then the names that matched the typed case
+/// itself before the ones that matched only without it, then by name without case. A folder that
+/// fits only without case still comes before a file that fits exactly. A tie keeps the read's own
+/// order, and the folded name is lowered once per name rather than once per comparison.
+fn sort(list: &mut [(bool, Suggestion)]) {
+    list.sort_by_cached_key(|(exact, s)| (!s.dir, !*exact, s.name.to_lowercase()));
 }
