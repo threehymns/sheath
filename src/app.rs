@@ -986,6 +986,11 @@ impl App {
         self.sizer.is_pending()
     }
 
+    /// Whether the landed folder walk skipped anything unreadable, so its size is a floor.
+    pub fn folder_size_incomplete(&self) -> bool {
+        self.sizer.incomplete()
+    }
+
     #[cfg(test)]
     pub(crate) fn watchers(&self) -> usize {
         self.watch.watchers()

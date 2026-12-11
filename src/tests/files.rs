@@ -95,6 +95,109 @@ fn the_inspector_summarises_a_selection_of_several_rows() {
 }
 
 #[test]
+fn a_selection_with_a_folder_shows_no_size_in_the_inspector() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.listing
+        .set_selection(["f:alpha".to_owned(), "f:notes.md".to_owned()].into());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.contains("inspector"))
+        .filter_map(|e| e.text.clone())
+        .collect();
+    assert!(
+        texts.iter().any(|text| text == "—"),
+        "a folder among the chosen rows leaves the Size row blank: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text == "24 B"),
+        "the file's bytes alone are not shown as the selection's size: {texts:?}"
+    );
+}
+
+#[test]
+fn a_pane_width_change_is_remembered_once_the_frame_settles() {
+    let dir = fixture();
+    let mut app = app(&dir);
+
+    app.frame_begins();
+    assert_eq!(
+        app.session.sidebar_width(),
+        None,
+        "panes nobody touched write nothing"
+    );
+
+    app.sidebar.set_width(260.0);
+    app.frame_begins();
+    assert_eq!(app.session.sidebar_width(), Some(260.0));
+    assert_eq!(
+        app.session.inspector_width(),
+        Some(286.0),
+        "the inspector's width as it stands rides along"
+    );
+
+    app.sidebar.set_open(false);
+    app.frame_begins();
+    assert_eq!(
+        app.session.sidebar_open(),
+        Some(false),
+        "closing the sidebar is remembered with its width"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn copy_path_for_an_archive_entry_is_the_archive_itself() {
+    use std::io::Write as _;
+
+    let dir = fixture();
+    let archive = dir.path().join("bundle.zip");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        writer
+            .start_file("readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"hello\n").unwrap();
+        writer.finish().unwrap();
+    }
+    let mut plain = app(&dir);
+    plain.select_id("f:notes.md");
+
+    let mut app = app(&dir);
+    app.open_archive(archive.clone());
+    app.select_id("f:readme.txt");
+    let entry_path = app
+        .selected_entry()
+        .expect("the archive entry is selected")
+        .path
+        .clone();
+    assert!(
+        entry_path.starts_with(&archive),
+        "the row's own path runs through the archive: {}",
+        entry_path.display()
+    );
+    assert_eq!(
+        app.copied_path(&entry_path),
+        archive,
+        "Copy Path carries the archive, the real path the entry lives at"
+    );
+    let entry_path = plain
+        .selected_entry()
+        .expect("the file is selected")
+        .path
+        .clone();
+    assert_eq!(
+        plain.copied_path(&entry_path),
+        entry_path,
+        "a row on disk copies its own path"
+    );
+}
+
+#[test]
 fn copy_and_paste_puts_a_copy_beside_the_file() {
     let dir = fixture();
     let mut app = app(&dir);

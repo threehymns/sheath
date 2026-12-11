@@ -159,11 +159,7 @@ fn selection_inspector(s: &App, k: &Kit) -> El {
                 .child(info_row(
                     k,
                     "Size",
-                    if files == 0 {
-                        "—".into()
-                    } else {
-                        format::size(size)
-                    },
+                    selection_size_label(folders, files, size),
                 )),
         )
         .child(rule(k))
@@ -173,6 +169,17 @@ fn selection_inspector(s: &App, k: &Kit) -> El {
                 .color(k.c.text_faint)
                 .wrap(),
         )
+}
+
+/// The Size row for several chosen rows. A folder's contents are never walked here, so a
+/// folder among them makes the sum of the files alone a partial total wearing a total's
+/// clothes: like a single folder whose size was never calculated, it reads as a dash.
+fn selection_size_label(folders: usize, files: usize, size: u64) -> String {
+    if folders > 0 || files == 0 {
+        "—".into()
+    } else {
+        format::size(size)
+    }
 }
 
 pub(super) fn selection_names(s: &App, ids: &[String], k: &Kit) -> El {
@@ -256,14 +263,25 @@ fn size_label(s: &App, entry: &crate::app::Entry) -> String {
         return format::size(entry.size);
     }
     match s.folder_size {
-        Some((bytes, items)) => format!("{} · {} items", format::size(bytes), items),
+        Some((bytes, items)) => {
+            // A walk that skipped something unreadable counted a floor, not the folder.
+            let size = format::size(bytes);
+            let size = if s.folder_size_incomplete() {
+                format!("at least {size}")
+            } else {
+                size
+            };
+            format!("{size} · {items} items")
+        }
         None if s.folder_size_pending() => "Calculating…".into(),
         None => "—".into(),
     }
 }
 
 fn actions(s: &App, k: &Kit, entry: &crate::app::Entry) -> El {
-    let path = entry.path.to_string_lossy().into_owned();
+    // An archive entry's own path runs through the archive file and names nothing on disk;
+    // `copied_path` stands the archive itself in for its entries.
+    let path = s.copied_path(&entry.path).to_string_lossy().into_owned();
     row()
         .key("actions")
         .w_full()

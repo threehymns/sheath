@@ -478,12 +478,27 @@ impl App {
         self.error = None;
     }
 
+    /// The path Copy Path carries for a row. Inside an archive a row's path runs through
+    /// the archive file (`…/a.zip/inner`) and names nothing on disk, so the archive itself
+    /// stands in for every entry: the one real path an entry lives at. Copy Name is
+    /// untouched — an entry's name is its own whether or not it lives in an archive.
+    pub(crate) fn copied_path(&self, path: &Path) -> PathBuf {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.in_archive()
+            && self.archive_inner(path).is_some()
+            && let Some(archive) = &self.archive
+        {
+            return archive.file.clone();
+        }
+        path.to_path_buf()
+    }
+
     pub fn copy_paths(&mut self, tx: &mut Tx) {
         let paths: Vec<String> = self
             .selected_ids()
             .iter()
             .filter_map(|id| self.entry_snapshot(id))
-            .map(|(path, _, _)| copy_path(&path))
+            .map(|(path, _, _)| copy_path(&self.copied_path(&path)))
             .collect();
         if paths.is_empty() {
             return;
