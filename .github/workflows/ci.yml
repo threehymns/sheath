@@ -52,7 +52,7 @@ jobs:
         run: |
           rustup set auto-self-update disable
           rustup toolchain install stable --profile minimal --no-self-update \
-            --target wasm32-unknown-unknown --component rust-src rustfmt clippy
+            --target wasm32-unknown-unknown --component rust-src --component rustfmt --component clippy
           rustc --version
           cargo fmt --version
 
@@ -104,7 +104,7 @@ jobs:
         run: |
           rustup set auto-self-update disable
           rustup toolchain install stable --profile minimal --no-self-update \
-            --target wasm32-unknown-unknown --component rust-src rustfmt clippy
+            --target wasm32-unknown-unknown --component rust-src --component rustfmt --component clippy
           rustc --version
 
       # Ephemeral token: server and client are this same job, so no extra
@@ -272,7 +272,7 @@ jobs:
         run: |
           rustup set auto-self-update disable
           rustup toolchain install stable --profile minimal --no-self-update \
-            --target wasm32-unknown-unknown --component rust-src rustfmt clippy
+            --target wasm32-unknown-unknown --component rust-src --component rustfmt --component clippy
           rustc --version
 
       - name: cargo check --target wasm32-unknown-unknown
