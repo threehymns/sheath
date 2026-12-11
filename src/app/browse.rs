@@ -192,11 +192,12 @@ impl App {
         }
         self.apply_filter();
         match self.pending_select.take() {
-            // While a search is still walking, the rows on screen are the folder's own and a
-            // selection owed under a search id (a renamed hit) matches nothing yet: it waits
-            // for the find to land instead of being spent on the wrong list.
+            // While a search is still walking — or the landing listing is still empty
+            // (a web folder whose fetch has not landed reads empty first) — a selection
+            // owed matches nothing yet: it waits for the real rows instead of being
+            // spent on the wrong list (navigation clears it via show()).
             Some((ids, reveal))
-                if self.listing.is_searching()
+                if (self.listing.is_searching() || self.listing.is_empty())
                     && !ids.iter().any(|id| self.listing.find(id).is_some()) =>
             {
                 self.pending_select = Some((ids, reveal));
@@ -411,16 +412,26 @@ impl App {
         }
         let before = self.layout;
         self.apply_rules();
-        self.sort_entries();
-        self.apply_filter();
-        if setting == Setting::FoldersFirst {
-            self.reveal_focused();
-        }
-        if self.layout != before {
-            // A layout reset strands the focused tile exactly like a layout toggle does;
-            // reveal it under the new layout (and let the layout count as chosen here).
-            self.layout_cut = false;
-            self.reveal_focused();
+        match setting {
+            // Only the settings whose reset changes what the listing shows get the
+            // re-sort/re-filter a toggle would do; resetting an unrelated setting must
+            // not kill scroll animation or re-read the folder under the user's feet.
+            Setting::ShowHidden => self.apply_filter(),
+            Setting::FoldersFirst => {
+                self.sort_entries();
+                self.apply_filter();
+                self.reveal_focused();
+            }
+            Setting::GridLayout => {
+                self.apply_filter();
+                if self.layout != before {
+                    // A layout reset strands the focused tile exactly like a layout
+                    // toggle does; reveal it under the new layout.
+                    self.layout_cut = false;
+                    self.reveal_focused();
+                }
+            }
+            _ => {}
         }
         self.inspector.set_open(self.config.inspector);
         if !self.config.scroll_inertia {

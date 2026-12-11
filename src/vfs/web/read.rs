@@ -32,6 +32,7 @@ pub fn invalidate(path: &Path) {
         if let Some(dir) = repo_dir {
             tree.repo.listed.remove(&dir);
             tree.repo.pending.remove(&dir);
+            tree.repo.failed.remove(&dir);
         }
     });
 }
@@ -59,7 +60,9 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
     }
     // Each mirrored Projects folder lists itself from its repository the first time it is opened.
     if let Some((dir, repo, branch, _)) = repo_for(&path)
-        && !with(|tree| tree.repo.listed.contains(Path::new(dir)))
+        && !with(|tree| {
+            tree.repo.listed.contains(Path::new(dir)) || tree.repo.failed.contains(Path::new(dir))
+        })
     {
         if !with(|tree| tree.repo.pending.contains(Path::new(dir))) {
             request_repo(dir, repo, branch);
