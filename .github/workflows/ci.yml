@@ -107,6 +107,14 @@ jobs:
             --target wasm32-unknown-unknown --component rust-src --component rustfmt --component clippy
           rustc --version
 
+      # rav1d (via the root crate's image stack) shells out to `nasm`, which
+      # the hosted runner image does not ship.
+      - name: Install nasm
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nasm
+          nasm --version
+
       # ghostty-vt-sys (native-only dependency) panics at build time without
       # Zig 0.17.x on PATH (`zig version` or $ZIG). Only this job compiles
       # native code, so only this job installs Zig. Pinned + checksum-verified.
