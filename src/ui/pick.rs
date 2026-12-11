@@ -53,10 +53,17 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     );
     // The field completes the name being typed. The panel floats over the rows above the footer,
     // anchored to the field, and takes no scrim: the field keeps the keyboard while it shows.
-    let field = TextInput::new(&pick.name)
+    let mut field = TextInput::new(&pick.name)
         .placeholder(placeholder)
         .on_edit(|s: &mut App| s.pick_name())
         .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
+        // A paste is typed text too: the names that fit it must be asked for, as a key asks.
+        .on_input_paste(
+            |s: &mut App, _: &rune::ClipboardContent, _: &mut rune::Tx| {
+                s.begin_pick_suggestions();
+                false
+            },
+        )
         // The focused field sees Escape before the app does, and a picker has no layer under it
         // to close: the completion panel, the replace question and then the dialog take it.
         .on_key(|s: &mut App, event: &rune::KeyEvent, tx: &mut rune::Tx| {
@@ -109,8 +116,16 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
         .key("pick-name")
         .label(placeholder)
         .has_popup(HasPopup::Listbox)
-        .auto_complete(AutoComplete::List)
-        .w_full();
+        .auto_complete(AutoComplete::List);
+    // The field names the listbox it completes into and the row the arrows are on, so a screen
+    // reader can follow the highlight while the keyboard stays in the field.
+    if pick.suggestions_open() {
+        field = field.controls("pick-suggest-content");
+        if let Some(at) = pick.suggestion_highlight() {
+            field = field.active_descendant(format!("pick-suggest-{at}"));
+        }
+    }
+    let field = field.w_full();
     let anchor = Popover::new("pick-suggest")
         .trigger(el().key("pick-name-slot").grow(1.0).child(field))
         // Open first: `content_with` builds only while open, so the other order mounts an empty
