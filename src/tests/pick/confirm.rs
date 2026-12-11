@@ -1,10 +1,11 @@
 //! The Save dialog's replace question: when it is asked, when it is forgotten, and the keys
 //! that answer or dismiss it.
 
-use super::support::request;
-use crate::app::pick::{Mode, Pick};
+use super::support::{documents, request};
+use crate::app::pick::{Mode, Pick, Request};
 use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode};
+use std::fs;
 
 #[test]
 fn a_save_over_a_file_already_there_asks_before_it_answers() {
@@ -209,5 +210,53 @@ fn escape_closes_the_replace_question_before_the_dialog() {
             .pick
             .as_ref()
             .is_some_and(|pick| pick.confirm.is_none())
+    );
+}
+
+#[test]
+fn the_replace_question_takes_the_completion_panel_away() {
+    let dir = fixture();
+    fs::write(dir.path().join("report.pdf"), "old").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        filters: vec![documents()],
+        ..request(Mode::Save, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.key(KeyEvent {
+        key: Key::Text("report".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "the panel floats over the footer while the name is typed"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    // The panel leaves with a transition; let it finish before the tree is read.
+    rt.frame(0.1);
+    rt.frame(0.1);
+    let pick = rt.state.pick.as_ref().expect("still a picker");
+    assert_eq!(
+        pick.confirm.as_deref(),
+        Some(dir.path().join("report.pdf").as_path()),
+        "Return with no row chosen asked about the file that is there"
+    );
+    assert!(rt.presented("pick-confirm").is_some(), "the footer asks");
+    assert!(
+        !pick.suggestions_open(),
+        "the state keeps no panel up while the question is asked: {:?}",
+        pick.suggestions
+    );
+    assert!(
+        rt.presented("pick-suggest-content").is_none(),
+        "the question's line sits where the panel floated, so the panel goes away"
     );
 }
