@@ -54,7 +54,16 @@ fn the_file_area_tab_stops_are_its_viewport_and_its_sort_controls() {
     for (layout, expected) in [
         (
             "list",
-            vec!["files-table", "kind", "modified", "name", "size"],
+            vec![
+                "files-table",
+                "kind",
+                "modified",
+                "name",
+                "resize",
+                "resize",
+                "resize",
+                "size",
+            ],
         ),
         (
             "grid",

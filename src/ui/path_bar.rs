@@ -29,7 +29,13 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
             bar = bar.child(icon(&icons::CHEVRON_RIGHT, 11.0).color(k.c.icon_faint));
         }
         if previous.is_some_and(|p| index > p + 1) {
-            bar = bar.child(text("…").font(k.ty.ui).color(k.c.text_faint).px(4.0));
+            bar = bar.child(
+                text("…")
+                    .a11y_hidden()
+                    .font(k.ty.ui)
+                    .color(k.c.text_faint)
+                    .px(4.0),
+            );
             bar = bar.child(icon(&icons::CHEVRON_RIGHT, 11.0).color(k.c.icon_faint));
         }
         let (name, target) = &crumbs[index];

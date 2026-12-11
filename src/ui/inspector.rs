@@ -255,6 +255,7 @@ fn info_section(s: &App, k: &Kit, entry: &crate::app::Entry, parent: &str) -> El
                 })
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
+                .disabled(s.folder_size_pending())
                 .on_press(|s: &mut App| s.calculate_folder_size())
                 .build(k)
                 .key("calculate-size"),

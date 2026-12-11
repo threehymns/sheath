@@ -171,13 +171,7 @@ pub(crate) fn header_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let Some(at) = s.header_menu else {
         return;
     };
-    let column = |on: bool, label: &str| {
-        MenuItem::new(label).icon(if on {
-            &icons::CHECK_SQUARE
-        } else {
-            &icons::SQUARE
-        })
-    };
+    let column = |on: bool, label: &str| MenuItem::new(label).checked(on);
     context_menu("header-menu", el(), Some(at))
         .label("Column options")
         .min_width(200.0)
@@ -276,7 +270,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 .shortcut(s.keybinds.menu_label(Action::Refresh))
                 .on_select(|s: &mut App| {
                     s.close_empty_menu();
-                    s.reload();
+                    s.refresh();
                 }),
         )
         .separator()

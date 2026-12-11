@@ -1,6 +1,6 @@
 use super::helpers::*;
 use crate::app::{App, SheetKind};
-use rune::accesskit::Role;
+use rune::accesskit::{Role, Toggled};
 use rune::{Key, KeyEvent, Mods, Runtime};
 use std::fs;
 
@@ -534,5 +534,58 @@ fn the_header_menu_draws_the_folders_first_shortcut() {
             .iter()
             .any(|e| e.path.contains("header-menu") && e.text.as_deref() == Some("F6")),
         "Folders First carries its chord, as the other toggles' items do"
+    );
+}
+
+#[test]
+fn the_header_menu_items_read_their_checked_state() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.config.show_size = false;
+    app.config.folders_first = false;
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let (x, y) = rt.find("name").expect("the name header is on screen");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.1);
+    assert!(rt.state.header_menu.is_some(), "the header menu opens");
+
+    let tree = rt.accessibility_tree();
+    let toggled = |key: &str| {
+        tree.nodes
+            .iter()
+            .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node.toggled()))
+            .unwrap_or_else(|| panic!("no menu item keyed {key:?}"))
+    };
+    let label = |key: &str| {
+        tree.nodes
+            .iter()
+            .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node.label()))
+            .unwrap_or_else(|| panic!("no menu item keyed {key:?}"))
+            .map(str::to_owned)
+    };
+    assert_eq!(label("header-menu-item0").as_deref(), Some("Kind Column"));
+    assert_eq!(
+        toggled("header-menu-item0"),
+        Some(Toggled::True),
+        "Kind starts shown, so its item is checked"
+    );
+    assert_eq!(
+        toggled("header-menu-item1"),
+        Some(Toggled::False),
+        "Size starts hidden, so its item is unchecked"
+    );
+    assert_eq!(
+        toggled("header-menu-item2"),
+        Some(Toggled::True),
+        "Date Modified starts shown, so its item is checked"
+    );
+    assert_eq!(label("header-menu-item4").as_deref(), Some("Folders First"));
+    assert_eq!(
+        toggled("header-menu-item4"),
+        Some(Toggled::False),
+        "Folders First starts off, so its item is unchecked"
     );
 }

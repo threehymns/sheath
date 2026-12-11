@@ -2,7 +2,7 @@ use crate::app::{App, RULE_ROW_HEIGHT, RuleDrag, rule_key};
 use crate::config;
 use crate::icons;
 use crate::rules::Kind;
-use rune::{Anim, Drag, El, Phase, Tx, col, icon, row, text};
+use rune::{Anim, Drag, El, Key, Phase, Tx, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode as theme;
 
@@ -288,6 +288,23 @@ fn rule_row(
                     }
                 },
             )
+            .focusable(true)
+            .press_on_return()
+            .on_key(move |s: &mut App, event, _| {
+                if !event.mods.alt || s.rule_edit_dirty() {
+                    return false;
+                }
+                let members = section_indices(s, kind);
+                let target = match event.key {
+                    Key::Up if slot > 0 => slot - 1,
+                    Key::Down if slot + 1 < members.len() => slot + 1,
+                    _ => return false,
+                };
+                if let (Some(&from), Some(&to)) = (members.get(slot), members.get(target)) {
+                    s.move_rule(from, to);
+                }
+                true
+            })
             .on_press(move |s: &mut App| {
                 if !s.rule_dragged {
                     s.toggle_rule_edit(index);

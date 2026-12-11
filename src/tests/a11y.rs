@@ -1,5 +1,7 @@
 use super::helpers::*;
+use crate::app::SettingsTab;
 use crate::places::Places;
+use crate::settings::Setting;
 use rune::accesskit::{Node, Role, SortDirection, Toggled, TreeUpdate};
 use rune::{Key, KeyEvent, Mods};
 
@@ -519,4 +521,235 @@ fn the_terminal_grip_takes_focus_and_resizes_from_the_keyboard() {
         before,
         rt.state.term.height()
     );
+}
+
+/// The author id of the tree's focused node, as Tab tests read it.
+fn focused_author(rt: &rune::Runtime<crate::app::App>) -> Option<String> {
+    let tree = rt.accessibility_tree();
+    tree.nodes
+        .iter()
+        .find_map(|(id, node)| (*id == tree.focus).then_some(node.author_id().map(str::to_owned)))
+        .flatten()
+}
+
+#[test]
+fn settings_tabs_are_tab_stops_naming_the_open_tab() {
+    let dir = fixture();
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    click(&mut rt, "open-settings");
+    assert_eq!(rt.state.settings, Some(SettingsTab::General));
+
+    let tree = rt.accessibility_tree();
+    for tab in SettingsTab::ALL {
+        let node = node(&tree, &format!("settings-tab-{}", tab.id()));
+        assert_eq!(node.role(), Role::Button, "{}", tab.label());
+        assert_eq!(node.label(), Some(tab.label()), "{}", tab.label());
+        assert_eq!(
+            node.toggled(),
+            Some(if tab == SettingsTab::General {
+                Toggled::True
+            } else {
+                Toggled::False
+            }),
+            "{} reads as the open tab only when it is open",
+            tab.label()
+        );
+    }
+
+    // Pressing a tab focuses it, and Return on the focused tab presses it again
+    // rather than reaching the settings' Done button.
+    click(&mut rt, "settings-tab-keybinds");
+    assert_eq!(rt.state.settings, Some(SettingsTab::Keybinds));
+    assert_eq!(
+        focused_author(&rt).as_deref(),
+        Some("settings-tab-keybinds"),
+        "a press focuses the tab"
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.settings,
+        Some(SettingsTab::Keybinds),
+        "Return presses the focused tab, so Done does not close the settings"
+    );
+    let tree = rt.accessibility_tree();
+    assert_eq!(
+        node(&tree, "settings-tab-keybinds").toggled(),
+        Some(Toggled::True)
+    );
+    assert_eq!(
+        node(&tree, "settings-tab-general").toggled(),
+        Some(Toggled::False)
+    );
+}
+
+#[test]
+fn column_resize_grips_are_separators_that_resize_from_the_keyboard() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let before = rt.state.kind_width;
+
+    let tree = rt.accessibility_tree();
+    let grip = node(&tree, "resize");
+    assert_eq!(
+        grip.role(),
+        Role::Splitter,
+        "a focusable separator is a splitter"
+    );
+    assert_eq!(grip.label(), Some("Resize Kind"));
+
+    // Tab until the first grip (the Kind column's, in header order) takes focus.
+    let mut visited: Vec<Option<String>> = Vec::new();
+    let mut focused = false;
+    for _ in 0..80 {
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.05);
+        let author = focused_author(&rt);
+        focused = author.as_deref() == Some("resize");
+        visited.push(author);
+        if focused {
+            break;
+        }
+    }
+    assert!(focused, "Tab reaches a resize grip: {visited:?}");
+
+    let key = |rt: &mut rune::Runtime<crate::app::App>, key: Key, mods: Mods| {
+        rt.key(KeyEvent { key, mods });
+        rt.frame(0.1);
+    };
+    key(&mut rt, Key::Right, Mods::default());
+    assert_eq!(
+        rt.state.kind_width,
+        before + 16.0,
+        "Right widens the column by one step"
+    );
+    key(
+        &mut rt,
+        Key::Right,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(
+        rt.state.kind_width,
+        before + 16.0 + 64.0,
+        "Shift+Right takes the coarse step"
+    );
+    key(&mut rt, Key::Left, Mods::default());
+    assert_eq!(rt.state.kind_width, before + 64.0, "Left narrows it back");
+    key(&mut rt, Key::Home, Mods::default());
+    assert_eq!(
+        rt.state.kind_width, 150.0,
+        "Home resets the column, as a double press does"
+    );
+}
+
+#[test]
+fn sorting_reveals_the_focused_row() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "f:file00.txt");
+    for _ in 0..4 {
+        rt.key(KeyEvent {
+            key: Key::PageDown,
+            mods: Mods::default(),
+        });
+        rt.frame(0.1);
+    }
+    let focused = rt
+        .state
+        .listing
+        .focused()
+        .expect("PageDown focused a row")
+        .to_owned();
+    let before = scroll_offset(&rt);
+    assert!(before > 0.0, "the walk scrolled down: {before}");
+
+    // Reversing the name order carries the focused row to the other end of the
+    // list, away from where the viewport rests.
+    click(&mut rt, "name");
+    assert_eq!(rt.state.sort_column().1, rune_kit::SortDir::Descending);
+    for _ in 0..10 {
+        rt.frame(0.1);
+    }
+    assert!(
+        rt.presented(&focused).is_some(),
+        "the focused row {focused} was scrolled back into view"
+    );
+    assert!(
+        scroll_offset(&rt) < before - 100.0,
+        "the viewport followed it up: {} -> {}",
+        before,
+        scroll_offset(&rt)
+    );
+}
+
+#[test]
+fn folders_first_reveals_the_focused_row() {
+    let dir = long_folder(60);
+    std::fs::create_dir(dir.path().join("zzzdir")).unwrap();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "f:zzzdir");
+    assert_eq!(scroll_offset(&rt), 0.0, "the folder row starts at the top");
+
+    // With folders no longer first, zzzdir falls to the end of the list. The switch is
+    // clicked, not called between frames: a direct call would owe its reveal to a poll
+    // that runs against the pre-sort tree, where the row is already on screen.
+    click(&mut rt, "open-settings");
+    click(&mut rt, "setting-folders-first");
+    assert!(!rt.state.config.folders_first);
+    for _ in 0..10 {
+        rt.frame(0.1);
+    }
+    assert!(
+        rt.presented("f:zzzdir").is_some(),
+        "the focused folder was scrolled into view"
+    );
+    assert!(
+        scroll_offset(&rt) > 0.0,
+        "the viewport followed it down: {}",
+        scroll_offset(&rt)
+    );
+}
+
+#[test]
+fn calculate_size_is_disabled_while_the_walk_is_pending() {
+    let dir = fixture();
+    // A tree deep enough that its walk cannot land before the frame that draws
+    // the pending button.
+    for d in 0..60 {
+        let inner = dir.path().join(format!("alpha/inner{d}"));
+        std::fs::create_dir_all(&inner).unwrap();
+        for i in 0..300 {
+            std::fs::write(inner.join(format!("file{i}.txt")), "x").unwrap();
+        }
+    }
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "f:alpha");
+
+    let tree = rt.accessibility_tree();
+    let button = node(&tree, "calculate-size");
+    assert_eq!(button.label(), Some("Calculate Size"));
+    assert!(!button.is_disabled(), "the walk can be asked for");
+
+    click(&mut rt, "calculate-size");
+    let tree = rt.accessibility_tree();
+    assert!(
+        node(&tree, "calculate-size").is_disabled(),
+        "the button is disabled while its walk is pending"
+    );
+    rt.state.settle_size();
 }

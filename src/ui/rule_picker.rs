@@ -24,6 +24,16 @@ pub(super) fn rule_picker_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     }
     for (index, rule) in s.rules.rules.iter().enumerate() {
         let active = index == selected;
+        // The name the row reads by, as the pick sheet's filter rows are labelled: the
+        // visible name and details together, with ", selected" on the highlighted rule.
+        let details = rule.details();
+        let mut name = match &rule.name {
+            Some(name) => format!("{name}: {details}"),
+            None => details.clone(),
+        };
+        if active {
+            name.push_str(", selected");
+        }
         let mut labels = col().grow(1.0).min_w(0.0).gap(1.0);
         if let Some(name) = &rule.name {
             labels = labels.child(
@@ -34,13 +44,15 @@ pub(super) fn rule_picker_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             );
         }
         labels = labels.child(
-            text(rule.details())
+            text(details)
                 .font(k.ty.caption())
                 .color(k.c.text_muted)
                 .truncate(),
         );
         let mut line = row()
             .key(format!("rule-picker-{index}"))
+            .role("button")
+            .label(name)
             .w_full()
             .h(40.0)
             .px(8.0)
@@ -62,6 +74,8 @@ pub(super) fn rule_picker_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     }
     let panel = col()
         .key("rule-picker")
+        .role("dialog")
+        .label("Rules")
         .w(520.0)
         .max_h(440.0)
         .radius(10.0)

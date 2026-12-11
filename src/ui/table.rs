@@ -4,8 +4,8 @@ use crate::icons;
 use crate::keybinds::Action;
 use chrono::{DateTime, Local};
 use rune::{
-    Align, Cursor, Drag, El, GrowthSpec, Phase, Spring, SurfaceFit, Transition, Tx, col, el, icon,
-    memo, row, text,
+    Align, Cursor, Drag, El, GrowthSpec, Key, Orientation, Phase, Spring, SurfaceFit, Transition,
+    Tx, col, el, icon, memo, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SortDir, TableStyle, file_icon, glyphs};
 use std::borrow::Cow;
@@ -14,6 +14,10 @@ use super::entry_icon;
 
 // Header height, shared by the grid's sort toolbar so both layouts start items at the same y.
 pub(super) const HEADER_HEIGHT: f32 = 32.0;
+
+/// How far one arrow press on a focused resize grip moves the column's edge; Shift takes
+/// the coarse step, as the terminal grip's keys do.
+const COLUMN_GRIP_STEP: f32 = 16.0;
 
 pub(super) fn browser_style(k: &Kit) -> TableStyle {
     TableStyle {
@@ -250,11 +254,38 @@ pub(super) fn sort_label(
 fn column_resize(id: &'static str, title: &'static str, width: f32, rule: rune::Color) -> El {
     row()
         .key("resize")
+        .role("separator")
         .label(format!("Resize {title}"))
+        .orientation(Orientation::Vertical)
+        .focusable(true)
         .pin(None, Some(6.0), Some(-4.0), Some(6.0))
         .w(9.0)
         .justify_center()
         .cursor(Cursor::ResizeColumn)
+        .on_key(move |s: &mut App, event, _| {
+            let step = if event.mods.shift {
+                COLUMN_GRIP_STEP * 4.0
+            } else {
+                COLUMN_GRIP_STEP
+            };
+            match event.key {
+                Key::Left => {
+                    s.resize_column(id, width - step);
+                    s.remember_columns();
+                    true
+                }
+                Key::Right => {
+                    s.resize_column(id, width + step);
+                    s.remember_columns();
+                    true
+                }
+                Key::Home => {
+                    s.reset_column(id);
+                    true
+                }
+                _ => false,
+            }
+        })
         .on_drag(
             move |s: &mut App, drag: &mut Drag, _: &mut Tx| match drag.phase {
                 Phase::Down => drag.data = width,
@@ -726,7 +757,6 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
         .gap(6.0)
         .transition(Transition::none())
         .focusable(true)
-        .no_focus_ring()
         .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
         // As the list's viewport does: a press in an empty folder takes the keyboard
         // from the terminal here too, empty space included.

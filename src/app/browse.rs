@@ -347,6 +347,7 @@ impl App {
             Setting::FoldersFirst => {
                 self.sort_entries();
                 self.apply_filter();
+                self.reveal_focused();
             }
             Setting::ScrollInertia => {
                 if !on {
@@ -435,10 +436,11 @@ impl App {
             self.visit.sort = Some(SortKey::from_column(column).unwrap_or(SortKey::Name));
             self.visit.direction = Some(self.sort.1);
         } else {
-            self.remember_presentation();
+            self.remember_sort();
         }
         self.sort_entries();
         self.apply_filter();
+        self.reveal_focused();
     }
 
     pub fn resize_column(&mut self, column: &str, width: f32) {
