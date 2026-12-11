@@ -317,6 +317,30 @@ impl App {
         self.save_setting(setting);
     }
 
+    /// Chooses the window's backdrop material and applies it to the open window.
+    pub fn set_material(&mut self, material: crate::material::Material) {
+        self.config.set_material(material);
+        // A picker changes nothing on disk, the config file included, as in `save_setting`.
+        if self.pick.is_none() {
+            let _ = self.store.edit(crate::config::CONFIG, |doc| {
+                crate::settings::Settings::write_material(doc, material)
+            });
+        }
+        crate::material::apply(material);
+    }
+
+    /// Back to no material, taking the key out of `config.kdl`.
+    pub fn reset_material(&mut self) {
+        self.config.reset_material();
+        if self.pick.is_none() {
+            let _ = self.store.edit(
+                crate::config::CONFIG,
+                crate::settings::Settings::clear_material,
+            );
+        }
+        crate::material::apply(self.config.material);
+    }
+
     pub fn toggle_layout(&mut self) {
         self.layout = if self.is_grid() {
             Layout::List

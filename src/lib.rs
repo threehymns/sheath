@@ -7,6 +7,7 @@ mod drives;
 mod format;
 mod icons;
 mod keybinds;
+mod material;
 mod notice;
 mod places;
 #[cfg(not(target_arch = "wasm32"))]
@@ -52,6 +53,11 @@ pub fn launch() {
     })
     .on_visibility(app::on_visibility)
     .on_close(app::on_close);
+    // A window material is drawn by the desktop behind a transparent window, and changes to
+    // it are kept on the window's handle. Rune's hot launcher builds its own window, so a
+    // `hot` build keeps the plain window and no material.
+    #[cfg(not(feature = "hot"))]
+    let app = material::configure(app);
     // Rune reads its developer flags from the process command line. The picker's own arguments
     // are kept apart from them and read here, so a dialog titled `--help` is a title rather than
     // the tooling parser's help, and a title is never mistaken for one of Rune's flags.
@@ -73,13 +79,22 @@ pub fn launch() {
         {
             Some(parent) => app
                 .configured_options(
-                    rune::WindowOptions::default()
-                        .transient_for(parent)
+                    // Transparent, as `material::configure` asked for the main window: this
+                    // options value replaces that one, the transient parent riding separately.
+                    rune::WindowOptions {
+                        transparent: true,
+                        ..Default::default()
+                    }
+                    .transient_for(parent)
                         // A frontend can ask for a dialog that keeps its place beside the window
                         // that asked without taking that window's input.
                         .modal(request.modal),
                 )
                 .on_window(|window| {
+                    // This hook replaces the one `material::configure` registered (Rune keeps
+                    // one `on_window`), so the window is remembered for the material here.
+                    #[cfg(not(feature = "hot"))]
+                    crate::material::remember(window.clone());
                     // A compositor without the xdg-foreign importer, or a parent that has gone,
                     // leaves the picker merely centred. Say so: otherwise the fallback is silent
                     // and a bug report cannot tell it from a picker that never tried.
