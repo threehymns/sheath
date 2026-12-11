@@ -1070,6 +1070,150 @@ fn a_drop_left_standing_in_another_window_survives_the_moved_cleanup() {
 }
 
 #[test]
+fn an_own_drag_from_another_window_dropped_on_a_places_edge_adds_the_place_and_keeps_the_file() {
+    // Window A starts the icon drag; window B (this runtime) shows another folder, so
+    // the dragged row is not in B's listing at all. B recognises A's drag from the
+    // process-wide own-session record: the edge inserts a place instead of transferring
+    // the file into the place's folder, as a same-window edge drop does.
+    let dir = fixture();
+    let mut source_window = app(&dir);
+    source_window.select_id("f:file2.txt");
+    source_window.own_drag_out = true;
+    source_window.own_drag_pressed = Some("f:file2.txt".to_owned());
+    // What the drag-out handle does on drag start (`on_drag_start` in the table).
+    source_window.clear_own_drop_left();
+
+    let mut app = app(&dir);
+    assert!(app.places.insert(
+        crate::places::Section::Favourites,
+        0,
+        &[dir.path().join("alpha")]
+    ));
+    app.navigate(dir.path().join("alpha"));
+    app.settle_scan();
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+    assert!(!rt.state.own_session(), "B never started this drag");
+    assert!(
+        rt.state.listing.find("f:file2.txt").is_none(),
+        "the dragged row is not in B's listing"
+    );
+    let (rect, _) = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.key
+                .as_ref()
+                .is_some_and(|k| k.starts_with("place-folder"))
+        })
+        .map(|e| (e.rect, ()))
+        .expect("the place is in B's sidebar");
+    let edge = (rect[0] + 40.0, rect[1] + 2.0);
+    let source = dir.path().join("file2.txt");
+    let ops = rune::DragOperations::COPY | rune::DragOperations::MOVE;
+
+    rt.drag_files_with(vec![source.clone()], Some(edge), Mods::default(), ops);
+    for _ in 0..5 {
+        rt.frame(0.05);
+    }
+    rt.drop_files_with(
+        vec![source.clone()],
+        Some(edge),
+        Mods::default(),
+        ops,
+        Some(rune::DragOperation::Move),
+    );
+    rt.frame(0.1);
+
+    assert!(
+        rt.state
+            .places
+            .places(crate::places::Section::Favourites)
+            .iter()
+            .any(|place| place.path == source),
+        "the edge drop inserted the file as a place"
+    );
+    assert!(
+        !dir.path().join("alpha").join("file2.txt").exists(),
+        "nothing was transferred into the place's folder"
+    );
+    assert!(source.exists());
+
+    // A's session ends under the negotiated Move: inserting the place in B must not
+    // let A's moved cleanup delete the original.
+    source_window.finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+    assert!(source.exists(), "inserting a place deleted nothing");
+}
+
+#[test]
+fn an_own_drag_from_another_window_gets_own_feedback_here() {
+    // The receiving window resolves a sibling window's drag as Sheath's own — by
+    // volume, and by the drive-copy rule — instead of the platform default an alien
+    // drag gets, and the record ends with the source window's session.
+    let dir = fixture();
+    let mount = dir.path().join("stick");
+    fs::create_dir(&mount).unwrap();
+    let mut source_window = app(&dir);
+    source_window.select_id("f:file2.txt");
+    source_window.own_drag_out = true;
+    source_window.own_drag_pressed = Some("f:file2.txt".to_owned());
+    source_window.clear_own_drop_left();
+
+    let mut app = app(&dir);
+    app.drives = crate::drives::Drives::fixed(vec![crate::drives::Drive {
+        id: "volume:stick".to_owned(),
+        name: "Stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: Some(mount.clone()),
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+    assert!(!rt.state.own_session(), "B never started this drag");
+    let source = dir.path().join("file2.txt");
+    let ops = rune::DragOperations::COPY | rune::DragOperations::MOVE;
+    let at_alpha = rt.find("f:alpha").expect("the folder row is on screen");
+
+    // Same volume, no modifier: own semantics offer a move; the alien default copies.
+    rt.drag_files_with(vec![source.clone()], Some(at_alpha), Mods::default(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Move),
+        "a sibling window's own drag resolves by volume here"
+    );
+    rt.drag_files_leave();
+    rt.frame(0.05);
+
+    // A drive copies even on the same volume, where the volume rule alone would move.
+    let at_drive = rt
+        .find("drive-volume:stick")
+        .expect("the mounted drive is on screen");
+    rt.drag_files_with(vec![source.clone()], Some(at_drive), Mods::default(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Copy),
+        "the drive-copy rule applies to a sibling window's drag too"
+    );
+    rt.drag_files_leave();
+    rt.frame(0.05);
+
+    // The source window's session ending clears the record: the same paths dragged
+    // again are an alien drag and fall back to the platform default.
+    source_window.finish_external_drag("f:file2.txt", rune::DragOutcome::Copied);
+    rt.drag_files_with(vec![source.clone()], Some(at_alpha), Mods::default(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Copy),
+        "an ended own session lends its semantics to no later drag"
+    );
+    rt.drag_files_leave();
+}
+
+#[test]
 fn a_dropped_selection_that_collides_is_refused_and_stays_put() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));

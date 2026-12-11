@@ -246,10 +246,11 @@ fn place_row(
             }
         })
         // Files dropped from another app land in the place's folder; the row's edges still
-        // insert a place for a drag that starts inside this window — an icon drag-out
-        // landing on an edge inserts the dragged rows there, as the internal drag does.
+        // insert a place for this app's own icon drag-out — from this window, or from a
+        // sibling window whose published paths match — landing on an edge inserts the
+        // dragged rows there, as the internal drag does.
         .on_drop_files(move |s: &mut App, files, tx| {
-            if s.own_session()
+            if s.own_session_for(files)
                 && let Some(point) = tx.drop_point()
                 && let Some(at) = s.places_at.get(&drop_id).cloned()
             {
@@ -260,15 +261,24 @@ fn place_row(
                     } else {
                         at.index + 1
                     };
-                    let ids = s.own_drag_ids();
-                    // Nothing was transferred: the moved cleanup must leave the dragged
-                    // originals standing, or inserting the place deletes them.
-                    if let Some(pressed) = s.own_drag_pressed.clone()
-                        && let Some(paths) = s.drag_out_paths(&pressed)
-                    {
-                        s.record_drop_left(&paths);
+                    if s.own_session() {
+                        let ids = s.own_drag_ids();
+                        // Nothing was transferred: the moved cleanup must leave the dragged
+                        // originals standing, or inserting the place deletes them.
+                        if let Some(pressed) = s.own_drag_pressed.clone()
+                            && let Some(paths) = s.drag_out_paths(&pressed)
+                        {
+                            s.record_drop_left(&paths);
+                        }
+                        s.add_places(at.section, index, &ids);
+                    } else {
+                        // The drag began in another window: its rows are not in this
+                        // listing, so the place is inserted by the dropped paths, and
+                        // recording them left is what spares the originals in the
+                        // source window's moved cleanup.
+                        s.record_drop_left(files);
+                        s.add_places_by_paths(at.section, index, files);
                     }
-                    s.add_places(at.section, index, &ids);
                     return;
                 }
             }

@@ -40,6 +40,46 @@ fn take_left_global() -> Vec<PathBuf> {
     DROP_LEFT.with(|left| std::mem::take(&mut *left.borrow_mut()))
 }
 
+// The paths the own drag-out currently leaving this process carries, shared across
+// windows like `DROP_LEFT`: a drag that began in window A is over window B, which never
+// set its own `own_drag_out`/`own_drag_pressed`, so B can only recognise it as Sheath's
+// own — insert-a-place edges, the drive-copy rule — by matching the incoming paths
+// against this record. It is published when the drag leaves its source window and
+// cleared when that drag ends (see `clear_own_drop_left` and `finish_external_drag`),
+// so an unrelated external drag never inherits it. The record names the publishing
+// window: the clearing hooks run in every window (a press or a navigation in a sibling
+// window must not end a drag it never started), so only the source window clears it.
+thread_local! {
+    static OWN_DRAG: std::cell::RefCell<(usize, Vec<PathBuf>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+fn record_own_drag_global(owner: usize, paths: &[PathBuf]) {
+    OWN_DRAG.with(|own| *own.borrow_mut() = (owner, paths.to_vec()));
+}
+
+fn clear_own_drag_global(owner: usize) {
+    OWN_DRAG.with(|own| {
+        let mut own = own.borrow_mut();
+        if own.0 == owner {
+            own.1.clear();
+        }
+    });
+}
+
+/// Whether `paths` is the drag this process's own drag-out is carrying: every path in it
+/// is one the source window published, spelled however the platform carried it.
+fn own_drag_global_matches(paths: &[PathBuf]) -> bool {
+    !paths.is_empty()
+        && OWN_DRAG.with(|own| {
+            let own = own.borrow();
+            !own.1.is_empty()
+                && paths
+                    .iter()
+                    .all(|path| own.1.iter().any(|own| super::files::same_folder(own, path)))
+        })
+}
+
 pub struct DragPreview {
     pub label: String,
     pub icon: &'static Icon,
@@ -576,7 +616,7 @@ impl App {
         if !self.ext_drag_ok() {
             return DropFeedback::none();
         }
-        let operation = if self.own_session() {
+        let operation = if self.own_session_for(info.paths()) {
             #[cfg(target_os = "macos")]
             let (copy_key, move_key) = (info.mods().alt, info.mods().cmd);
             #[cfg(not(target_os = "macos"))]
@@ -717,6 +757,14 @@ impl App {
         self.own_drag_out && self.own_drag_pressed.is_some()
     }
 
+    /// Whether the drag carrying `paths` is this process's own drag-out, from this
+    /// window (`own_session`) or from a sibling window (the published paths match):
+    /// either way Sheath's own operation resolution and place edges apply, never the
+    /// platform default an alien drag gets.
+    pub fn own_session_for(&self, paths: &[PathBuf]) -> bool {
+        self.own_session() || own_drag_global_matches(paths)
+    }
+
     /// Remembers paths a drop in this window left standing, for the moved cleanup.
     pub fn record_drop_left(&mut self, paths: &[PathBuf]) {
         self.own_drop_left.extend(paths.iter().cloned());
@@ -726,6 +774,39 @@ impl App {
     pub fn clear_own_drop_left(&mut self) {
         self.own_drop_left.clear();
         take_left_global();
+        // The drag-out handle sets `own_drag_out`/`own_drag_pressed` and then calls
+        // this (`on_drag_start` in the table), so an active session here is a drag
+        // beginning: publish the paths it carries for the other windows. Every other
+        // caller — a fresh press, a navigation — has already cleared the flags, so
+        // it ends this window's record instead (a sibling window's clear leaves a
+        // record it did not publish standing).
+        let owner = self as *const Self as usize;
+        if self.own_session() {
+            let paths = self
+                .own_drag_pressed
+                .as_deref()
+                .and_then(|pressed| self.drag_out_paths(pressed));
+            match paths {
+                Some(paths) => record_own_drag_global(owner, &paths),
+                None => clear_own_drag_global(owner),
+            }
+        } else {
+            clear_own_drag_global(owner);
+        }
+    }
+
+    /// Adds `paths` as places at `index`: a sibling window's own-session edge drop,
+    /// whose listing may hold none of the dragged rows (`add_places` reads ids off
+    /// this window's listing), so the insertion is by path and saved as usual.
+    pub fn add_places_by_paths(&mut self, section: Section, index: usize, paths: &[PathBuf]) {
+        if self.pick.is_some() {
+            return;
+        }
+        if self.places.insert(section, index, paths) {
+            self.places.save();
+            let error = self.places.error().map(str::to_owned);
+            self.report_state(crate::places::FILE, error);
+        }
     }
 
     pub fn finish_external_drag(&mut self, pressed: &str, outcome: DragOutcome) {
@@ -738,6 +819,9 @@ impl App {
         if expected.as_deref() != Some(pressed) {
             return;
         }
+        // This drag-out is over, wherever it landed: the cross-window record goes
+        // with it, so no later alien drag of the same paths borrows its semantics.
+        clear_own_drag_global(self as *const Self as usize);
         if outcome != DragOutcome::Moved {
             return;
         }
