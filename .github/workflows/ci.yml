@@ -355,6 +355,34 @@ jobs:
           "$env:RUNNER_TEMP\zig-x86_64-windows-0.17.1" >> $env:GITHUB_PATH
           & "$env:RUNNER_TEMP\zig-x86_64-windows-0.17.1\zig.exe" version
 
+      # ghostty-vt-sys's build script downloads its pinned source tarball
+      # itself; on windows that downloader (native-tls/schannel via ureq)
+      # fails with "unable to find any user-specified roots in the final
+      # cert chain", while the same download on linux (rustls) works. Seed
+      # the build script's documented GHOSTTY_SOURCE_DIR instead of letting
+      # it download: fetch the GHOSTTY.lock-pinned tarball here with curl,
+      # verify its sha256, extract it, and point the env var at the tree.
+      # No dependency is patched; zig then builds the tree for
+      # x86_64-windows-msvc exactly as the linux job builds it natively.
+      - name: Seed Ghostty source for ghostty-vt-sys
+        shell: pwsh
+        run: |
+          $tarball = "$env:RUNNER_TEMP\libghostty-vt-source.tar.gz"
+          curl.exe -fsSL -o $tarball https://tip.files.ghostty.org/83fb95624b0439ee660c2679b43b38c8b63769cd/libghostty-vt-source.tar.gz
+          $hash = (Get-FileHash -Algorithm SHA256 $tarball).Hash.ToLower()
+          if ($hash -ne "ed57ae9b95581c88f2614e976c1d3f146c02d443a3c26139200eb9de6e645eb4") {
+            throw "Ghostty tarball SHA256 mismatch: $hash"
+          }
+          $dest = "$env:RUNNER_TEMP\ghostty-src"
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          tar -xzf $tarball -C $dest
+          $src = "$dest\libghostty-vt-1.4.0-main+83fb956"
+          if (-not (Test-Path "$src\build.zig")) {
+            throw "Extracted Ghostty source has no build.zig at $src"
+          }
+          "GHOSTTY_SOURCE_DIR=$src" >> $env:GITHUB_ENV
+          Get-ChildItem $src | Select-Object -First 5 Name
+
       # rav1d (via the root crate's image stack) shells out to `nasm` on
       # linux; windows-latest may or may not ship it, so install via choco
       # when absent. Non-fatal here: if this cannot be installed the
