@@ -23,6 +23,36 @@ fn invalidate_parent(path: &Path) {
     }
 }
 
+/// Starts a browser fetch for every unfetched file at or below `from` (a mirrored
+/// repository's rows carry only their size until read), then reports `WouldBlock` while
+/// any was unfetched, so the caller retries once the bytes land instead of writing the
+/// empty content those rows clone. No bytes are fetched for a folder itself.
+fn fetch_unfetched(from: &Path) -> io::Result<()> {
+    let unfetched: Vec<PathBuf> = with(|tree| {
+        tree.items
+            .iter()
+            .filter(|item| {
+                (item.path == from || item.path.starts_with(from)) && !item.is_dir && !item.fetched
+            })
+            .map(|item| item.path.clone())
+            .collect()
+    });
+    if unfetched.is_empty() {
+        return Ok(());
+    }
+    for path in &unfetched {
+        match read(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "the browser is still reading that file",
+    ))
+}
+
 pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let path = normalize(path.as_ref());
     let contents = contents.as_ref().to_vec();
@@ -153,8 +183,25 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     match (grant_for(&from), grant_for(&to)) {
         (Some((id, from_rel)), Some((to_id, to_rel))) => {
             if id != to_id {
+                let is_dir = with(|tree| {
+                    tree.find(&from)
+                        .map(|item| item.is_dir)
+                        .ok_or_else(|| missing(&from))
+                })?;
+                if is_dir {
+                    // `rename_or_copy` would copy such a folder child by child, but a
+                    // shared folder's children are only known once listed, so a move
+                    // that cannot enumerate them must not pretend to cross.
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "a shared folder can only move items inside itself",
+                    ));
+                }
+                // Files cross between shared folders as a copy followed by a removal:
+                // `CrossesDevices` is the kind `rename_or_copy` falls back on, and the
+                // copy reads the bytes here (`read` → `browser::write`).
                 return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
+                    io::ErrorKind::CrossesDevices,
                     "a shared folder can only move items inside itself",
                 ));
             }
@@ -191,7 +238,10 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
             Ok(())
         }
         (None, Some(_)) => {
-            let ops = with(|tree| push_to_grant(tree, &from, &to));
+            // An unfetched file below `from` has no bytes to push yet; fetch it and
+            // surface `WouldBlock` (the caller retries) rather than pushing an empty file.
+            fetch_unfetched(&from)?;
+            let ops = with(|tree| push_to_grant(tree, &from, &to))?;
             with(|tree| tree.relocate(&from, &to))?;
             for (id, rel, is_dir, content) in ops {
                 if is_dir {
@@ -200,6 +250,9 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
                     browser::write(id, &rel, &content, op_done);
                 }
             }
+            // A persisted demo file that moved into a shared folder must not resurrect
+            // in the demo tree from OPFS on the next visit.
+            store::forget(&from);
             invalidate_parent(&to);
             Ok(())
         }
@@ -209,7 +262,11 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
                 Ok(tree.find(&to).map(|item| item.content.clone()))
             })?;
             // `config::write_atomic` writes a temporary file and renames it into place, so the
-            // saved copy is always the destination of a rename.
+            // saved copy is always the destination of a rename. The source's saved copy goes
+            // first (a no-op for the atomic temp, whose name OPFS never keeps), so a rename
+            // between two persisted names — or onto the source's own name — ends with the
+            // destination's bytes saved and no copy left to resurrect the source.
+            store::forget(&from);
             if let Some(content) = saved {
                 store::persist(&to, &content);
             }
@@ -255,10 +312,17 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
                 invalidate_parent(&to);
                 Ok(len)
             }
-            Some(_) => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "a shared folder can only copy items inside itself",
-            )),
+            Some((to_id, to_rel)) => {
+                // Another shared folder: there is no browser-side copy between handles,
+                // so the bytes cross through here — `read` first, which asks the browser
+                // for an unfetched file and surfaces `WouldBlock` until they land.
+                let content = read(&from)?;
+                let len = content.len() as u64;
+                browser::write(to_id, &to_rel, &content, op_done);
+                with(|tree| tree.insert(to.clone(), false, content))?;
+                invalidate_parent(&to);
+                Ok(len)
+            }
             None => {
                 // Copying into the demo tree needs the bytes, which a listing may not have
                 // fetched yet; `read` asks the browser for them.
@@ -269,7 +333,7 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
             }
         }
     } else if let Some((id, to_rel)) = grant_for(&to) {
-        let content = with(|tree| {
+        let (fetched, content) = with(|tree| {
             let item = tree.find(&from).ok_or_else(|| missing(&from))?;
             if item.is_dir {
                 return Err(io::Error::new(
@@ -277,15 +341,18 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
                     format!("{}: is a folder", from.display()),
                 ));
             }
-            Ok(item.content.clone())
+            Ok((item.fetched, item.content.clone()))
         })?;
+        // A mirrored file's row clones empty until fetched; `read` asks for its bytes
+        // and surfaces `WouldBlock` until they land, rather than copying an empty file.
+        let content = if fetched { content } else { read(&from)? };
         browser::write(id, &to_rel, &content, op_done);
         let len = content.len() as u64;
         with(|tree| tree.insert(to.clone(), false, content))?;
         invalidate_parent(&to);
         Ok(len)
     } else {
-        with(|tree| {
+        let (fetched, content) = with(|tree| {
             let item = tree.find(&from).ok_or_else(|| missing(&from))?;
             if item.is_dir {
                 return Err(io::Error::new(
@@ -293,11 +360,12 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
                     format!("{}: is a folder", from.display()),
                 ));
             }
-            let contents = item.content.clone();
-            let len = contents.len() as u64;
-            tree.insert(to, false, contents)?;
-            Ok(len)
-        })
+            Ok((item.fetched, item.content.clone()))
+        })?;
+        let content = if fetched { content } else { read(&from)? };
+        let len = content.len() as u64;
+        with(|tree| tree.insert(to, false, content))?;
+        Ok(len)
     }
 }
 

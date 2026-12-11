@@ -8,24 +8,31 @@ use super::meta::{DirEntry, Metadata, ReadDir};
 use super::repo::{repo_for, request_file as request_repo_file, request_repo};
 use super::{missing, normalize, with};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Drops the cached listing of a shared folder and everything below it, so the next read asks
 /// the browser again. The folder's own row stays; its children go until the fresh listing
-/// lands. Paths outside a shared folder have no cached listing to drop.
-///
-/// Not yet wired to the app's Refresh action: that needs this re-exported from `web/mod.rs`
-/// (and a native stub beside it) plus a call in the reload path.
+/// lands. For a mirrored repository it clears the folder's listed/pending marks instead, so
+/// an explicit Refresh retries a tree fetch that failed earlier (the rows stay until the
+/// retry lands). Paths in neither have no cached listing to drop.
 pub fn invalidate(path: &Path) {
     let path = normalize(path);
-    if grant_for(&path).is_none() {
+    let granted = grant_for(&path).is_some();
+    let repo_dir = repo_for(&path).map(|(dir, ..)| PathBuf::from(dir));
+    if !granted && repo_dir.is_none() {
         return;
     }
     with(|tree| {
-        tree.listed
-            .retain(|listed| listed != &path && !listed.starts_with(&path));
-        tree.items
-            .retain(|item| item.path == path || !item.path.starts_with(&path));
+        if granted {
+            tree.listed
+                .retain(|listed| listed != &path && !listed.starts_with(&path));
+            tree.items
+                .retain(|item| item.path == path || !item.path.starts_with(&path));
+        }
+        if let Some(dir) = repo_dir {
+            tree.repo.listed.remove(&dir);
+            tree.repo.pending.remove(&dir);
+        }
     });
 }
 

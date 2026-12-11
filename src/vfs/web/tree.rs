@@ -169,9 +169,10 @@ impl Tree {
         // A re-listing upserts: the row may have been resized, retimed or turned from a file
         // into a folder (or the other way round) since it was first listed, and a refresh must
         // show that rather than the first answer forever. Bytes already fetched stay fetched
-        // when the listing carries none and the size is unchanged.
+        // when the listing carries none and neither the size nor the modified time changed.
         if let Some(item) = self.find_mut(&path) {
             let same_len = item.len == info.size;
+            let modified_changed = modified.is_some_and(|when| when != item.modified);
             item.is_dir = info.dir;
             item.len = info.size;
             if let Some(modified) = modified {
@@ -184,7 +185,7 @@ impl Tree {
             } else if let Some(text) = info.text {
                 item.content = text.into_bytes();
                 item.fetched = true;
-            } else if !(same_len && item.fetched) {
+            } else if !(same_len && item.fetched && !modified_changed) {
                 item.content.clear();
                 item.fetched = false;
             }
@@ -345,5 +346,69 @@ pub(super) fn ensure_dir(tree: &mut Tree, dir: &Path) {
             readonly: false,
             fetched: true,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::browser::EntryInfo;
+    use super::*;
+
+    fn tree_with_fetched_file() -> Tree {
+        let mut tree = seed();
+        tree.items.push(Item {
+            path: PathBuf::from("/granted/notes.txt"),
+            is_dir: false,
+            len: 3,
+            content: b"old".to_vec(),
+            modified: at(1_700_000_000),
+            readonly: false,
+            fetched: true,
+        });
+        tree
+    }
+
+    fn entry(modified_seconds: u64, text: Option<&str>) -> EntryInfo {
+        EntryInfo {
+            name: "notes.txt".to_owned(),
+            dir: false,
+            size: 3,
+            modified: Some((modified_seconds * 1000) as f64),
+            text: text.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn relisting_with_a_new_modified_time_drops_fetched_bytes() {
+        let mut tree = tree_with_fetched_file();
+        tree.land(Path::new("/granted"), entry(1_700_000_060, None));
+        let item = tree
+            .find(Path::new("/granted/notes.txt"))
+            .expect("row survives");
+        assert!(!item.fetched);
+        assert!(item.content.is_empty());
+        assert_eq!(item.modified, at(1_700_000_060));
+    }
+
+    #[test]
+    fn relisting_with_the_same_modified_time_keeps_fetched_bytes() {
+        let mut tree = tree_with_fetched_file();
+        tree.land(Path::new("/granted"), entry(1_700_000_000, None));
+        let item = tree
+            .find(Path::new("/granted/notes.txt"))
+            .expect("row survives");
+        assert!(item.fetched);
+        assert_eq!(item.content, b"old");
+    }
+
+    #[test]
+    fn relisting_with_text_keeps_the_new_bytes_despite_a_new_modified_time() {
+        let mut tree = tree_with_fetched_file();
+        tree.land(Path::new("/granted"), entry(1_700_000_060, Some("new")));
+        let item = tree
+            .find(Path::new("/granted/notes.txt"))
+            .expect("row survives");
+        assert!(item.fetched);
+        assert_eq!(item.content, b"new");
     }
 }

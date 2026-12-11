@@ -27,7 +27,7 @@ export async function loadFiles(names) {
     return out;
 }
 
-export function saveFile(name, text) {
+export function saveFile(name, text, cb) {
     opfs()
         .then(async (root) => {
             const handle = await root.getFileHandle(name, { create: true });
@@ -35,13 +35,22 @@ export function saveFile(name, text) {
             await writable.write(text);
             await writable.close();
         })
-        .catch((error) => console.warn("sheath: could not save", name, error));
+        .then(() => cb?.(""))
+        .catch((error) => {
+            console.warn("sheath: could not save", name, error);
+            cb?.(String(error));
+        });
 }
 
-export function removeFile(name) {
+export function removeFile(name, cb) {
     opfs()
         .then((root) => root.removeEntry(name))
-        .catch(() => {});
+        .then(() => cb?.(""))
+        .catch((error) => {
+            // Forgetting a file OPFS never kept is not a failure worth showing.
+            if (error?.name === "NotFoundError") cb?.("");
+            else cb?.(String(error));
+        });
 }
 
 // Text files small enough for the inspector's preview, read while the folder is listed.

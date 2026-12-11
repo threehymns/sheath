@@ -94,6 +94,15 @@ pub(super) fn op_done(error: Option<String>) {
     touched();
 }
 
+/// An OPFS save or removal the browser finished. A failure shows in the app, as a shared
+/// folder write's does; there is no listing of Sheath's own files to drop.
+pub(super) fn opfs_done(error: Option<String>) {
+    if let Some(error) = error {
+        fail(error);
+    }
+    touched();
+}
+
 /// The window's waker, so a browser read that lands later draws a frame.
 pub fn set_waker(wake: Waker) {
     STATE.with(|state| state.borrow_mut().wake = Some(wake));

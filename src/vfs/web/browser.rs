@@ -16,9 +16,9 @@ extern "C" {
     #[wasm_bindgen(js_name = loadFiles)]
     fn load_files(names: &Array) -> Promise;
     #[wasm_bindgen(js_name = saveFile)]
-    fn save_file(name: &str, text: &str);
+    fn save_file(name: &str, text: &str, cb: &Function);
     #[wasm_bindgen(js_name = removeFile)]
-    fn remove_file(name: &str);
+    fn remove_file(name: &str, cb: &Function);
     #[wasm_bindgen(js_name = pickFolder)]
     fn pick_folder(cb: &Function);
     #[wasm_bindgen(js_name = listFolder)]
@@ -94,20 +94,22 @@ pub async fn load(names: &[&str]) -> Vec<Option<String>> {
         .collect()
 }
 
-pub fn save(name: &str, text: &str) {
-    save_file(name, text);
-}
-
-pub fn remove(name: &str) {
-    remove_file(name);
-}
-
 /// A callback the page calls with `""` on success, or the error it hit.
 fn completion(cb: impl FnOnce(Option<String>) + 'static) -> Function {
     let callback = Closure::once_into_js(move |value: JsValue| {
         cb(value.as_string().filter(|error| !error.is_empty()));
     });
     callback.unchecked_into()
+}
+
+/// Saves one OPFS file; the callback gets the error, or nothing when it landed.
+pub fn save(name: &str, text: &str, cb: impl FnOnce(Option<String>) + 'static) {
+    save_file(name, text, &completion(cb));
+}
+
+/// Removes one OPFS file; the callback gets the error, or nothing when it landed.
+pub fn remove(name: &str, cb: impl FnOnce(Option<String>) + 'static) {
+    remove_file(name, &completion(cb));
 }
 
 pub fn write(id: u32, path: &str, contents: &[u8], cb: impl FnOnce(Option<String>) + 'static) {
