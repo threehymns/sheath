@@ -32,21 +32,19 @@ impl Sheet {
 }
 
 /// The message for a batch that stopped at its first failure: how many already finished,
-/// then the failure itself. Nothing finished keeps the plain single-item message.
+/// then the failure itself. Nothing finished keeps the plain single-item message. `verb` and
+/// `rest` spell the finished half — "Moved 2 of 5 to Trash", "Copied 1 of 3".
 pub(super) fn batch_failure(
     done: usize,
     total: usize,
-    moved_to_trash: bool,
+    verb: &str,
+    rest: &str,
     failure: String,
 ) -> String {
     if done == 0 {
         return failure;
     }
-    if moved_to_trash {
-        format!("Moved {done} of {total} to Trash; 1 failed: {failure}")
-    } else {
-        format!("Deleted {done} of {total}; 1 failed: {failure}")
-    }
+    format!("{verb} {done} of {total}{rest}; 1 failed: {failure}")
 }
 
 pub(super) fn validate_name(name: &str) -> Result<(), String> {
@@ -62,7 +60,41 @@ pub(super) fn validate_name(name: &str) -> Result<(), String> {
     if name.contains('\0') {
         return Err("That name contains an invalid character.".into());
     }
+    #[cfg(target_os = "windows")]
+    if let Some(problem) = windows_name_problem(name) {
+        return Err(problem.into());
+    }
     Ok(())
+}
+
+/// What Windows would refuse or silently rewrite in `name`, beyond the checks every platform
+/// makes: a trailing dot or space (dropped by the filesystem, so two typed names could land as
+/// one), the punctuation Windows forbids in a name, and the reserved device names — judged on
+/// the stem before the first dot, so `con.txt` is reserved too. Compiled under test on every
+/// platform so the rule is exercised where it does not run.
+#[cfg(any(target_os = "windows", test))]
+#[allow(dead_code)]
+fn windows_name_problem(name: &str) -> Option<&'static str> {
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Some("Names can’t end with a dot or a space on Windows.");
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 32)
+    {
+        return Some("That name contains an invalid character.");
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0');
+    if reserved {
+        return Some("That name is reserved.");
+    }
+    None
 }
 
 fn destination_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
@@ -325,7 +357,7 @@ impl App {
         let Some((old_path, old_name, _)) = self.entry_snapshot(id) else {
             return Err("That item is no longer in this folder.".into());
         };
-        let new_name = sheet.edit.text.clone();
+        let new_name = sheet.edit.text.trim().to_owned();
         validate_name(&new_name)?;
         if new_name == old_name {
             return Ok(());
@@ -335,7 +367,7 @@ impl App {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.cwd.clone());
         let new_path = folder.join(&new_name);
-        if fs::exists(&new_path) {
+        if fs::lexists(&new_path) {
             let same = fs::canonicalize(&new_path)
                 .ok()
                 .zip(fs::canonicalize(&old_path).ok())
@@ -377,20 +409,33 @@ impl App {
             };
             let candidate = format!("{base} {:0width$}{extension}", index + 1);
             let target = path.with_file_name(&candidate);
-            if target != *path && fs::exists(&target) {
+            if target != *path && fs::lexists(&target) {
                 return Err(format!("An item named “{candidate}” already exists."));
             }
             plan.push((path.clone(), candidate));
         }
-        for (path, candidate) in &plan {
-            fs::rename(path, path.with_file_name(candidate)).map_err(|err| {
-                format!(
-                    "Couldn’t rename “{}”: {err}",
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                )
-            })?;
+        // Deepest first: a folder and something inside it chosen together (a search can select
+        // both) rename the descendant while its path still stands, then the folder — the
+        // ancestor's own rename is what would strand the descendant's planned path.
+        let mut order: Vec<usize> = (0..plan.len()).collect();
+        order.sort_by_key(|&index| std::cmp::Reverse(plan[index].0.components().count()));
+        for (done, &index) in order.iter().enumerate() {
+            let (path, candidate) = &plan[index];
+            if let Err(err) = fs::rename(path, path.with_file_name(candidate)) {
+                self.reload();
+                return Err(batch_failure(
+                    done,
+                    plan.len(),
+                    "Renamed",
+                    "",
+                    format!(
+                        "Couldn’t rename “{}”: {err}",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ),
+                ));
+            }
         }
         self.pending_select = Some((
             plan.iter()
@@ -454,6 +499,13 @@ impl App {
                     .is_some_and(|dir| super::files::same_folder(dir, &destination))
             })
             .collect();
+        // A folder and something inside it chosen together move once, under the folder: the
+        // descendant's own move would fail on the path the folder's move took away.
+        let items = super::files::without_descendants(
+            &items,
+            |(path, _, _)| path.as_path(),
+            |(_, _, is_dir)| *is_dir,
+        );
         let mut planned: Vec<String> = Vec::new();
         for (path, name, _) in &items {
             if super::files::into_itself(path, &destination) {
@@ -478,9 +530,21 @@ impl App {
             }
             planned.push(folded);
         }
-        for (path, name, _) in &items {
-            super::files::rename_or_copy(path, &destination.join(name))
-                .map_err(|err| format!("Couldn’t move “{name}”: {err}"))?;
+        let total = items.len();
+        for (done, (path, name, _)) in items.iter().enumerate() {
+            if let Err(err) = super::files::rename_or_copy(path, &destination.join(name)) {
+                // Stop at the first failure, but reload first: the items already moved are
+                // gone from here, and leaving the old listing up would show them still
+                // sitting there beside the error.
+                self.reload();
+                return Err(batch_failure(
+                    done,
+                    total,
+                    "Moved",
+                    "",
+                    format!("Couldn’t move “{name}”: {err}"),
+                ));
+            }
         }
         self.reload();
         self.error = None;
@@ -504,6 +568,12 @@ impl App {
                 "That item is no longer in this folder.".into()
             });
         }
+        // A folder and something inside it chosen together go once, under the folder.
+        let items = super::files::without_descendants(
+            &items,
+            |(path, _, _)| path.as_path(),
+            |(_, _, is_dir)| *is_dir,
+        );
         let total = items.len();
         for (done, (path, name, _)) in items.iter().enumerate() {
             // A browser tab has no system Trash, so the web build removes the item instead.
@@ -521,7 +591,16 @@ impl App {
                 return Err(batch_failure(
                     done,
                     total,
-                    !cfg!(target_arch = "wasm32"),
+                    if cfg!(target_arch = "wasm32") {
+                        "Deleted"
+                    } else {
+                        "Moved"
+                    },
+                    if cfg!(target_arch = "wasm32") {
+                        ""
+                    } else {
+                        " to Trash"
+                    },
                     failure,
                 ));
             }
@@ -548,6 +627,12 @@ impl App {
                 "That item is no longer in this folder.".into()
             });
         }
+        // A folder and something inside it chosen together go once, under the folder.
+        let items = super::files::without_descendants(
+            &items,
+            |(path, _, _)| path.as_path(),
+            |(_, _, is_dir)| *is_dir,
+        );
         let total = items.len();
         for (done, (path, name, is_dir)) in items.iter().enumerate() {
             // A link to a folder is removed as a link: following it would delete the target's
@@ -565,7 +650,8 @@ impl App {
                 return Err(batch_failure(
                     done,
                     total,
-                    false,
+                    "Deleted",
+                    "",
                     format!("Couldn’t delete “{name}”: {err}"),
                 ));
             }
@@ -607,20 +693,24 @@ impl App {
             }
             // A folder and something inside it chosen together (a search can select both)
             // extract once, under the folder: the descendant's own copy would stray to the
-            // destination's top level.
-            let inners: Vec<String> = plan.iter().map(|(inner, _, _)| inner.clone()).collect();
-            plan.retain(|(inner, _, _)| {
-                !inners
-                    .iter()
-                    .any(|other| other != inner && inner.starts_with(&format!("{other}/")))
-            });
+            // destination's top level. The inner paths are virtual, but the component rule
+            // is the same one the disk batches use.
+            let plan = super::files::without_descendants(
+                &plan,
+                |(inner, _, _)| Path::new(inner.as_str()),
+                |(_, _, is_dir)| *is_dir,
+            );
             let archive = self
                 .archive
                 .as_ref()
                 .ok_or_else(|| "That archive is no longer open.".to_owned())?;
-            for (inner, name, is_dir) in &plan {
+            let total = plan.len();
+            for (done, (inner, name, is_dir)) in plan.iter().enumerate() {
                 let new_name = super::files::paste_name(&destination, name, *is_dir);
-                archive.write_entry(inner, &destination.join(&new_name))?;
+                if let Err(failure) = archive.write_entry(inner, &destination.join(&new_name)) {
+                    self.reload();
+                    return Err(batch_failure(done, total, "Extracted", "", failure));
+                }
             }
             // No selection is owed: the made items are outside the archive on screen, and
             // their bare names could re-select a same-named archive entry instead.
@@ -657,16 +747,22 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::batch_failure;
+    use super::{batch_failure, windows_name_problem};
 
     #[test]
     fn a_batch_failure_with_nothing_done_keeps_the_single_error() {
         assert_eq!(
-            batch_failure(0, 5, true, "Couldn’t move “x” to the Trash: nope".into()),
+            batch_failure(
+                0,
+                5,
+                "Moved",
+                " to Trash",
+                "Couldn’t move “x” to the Trash: nope".into()
+            ),
             "Couldn’t move “x” to the Trash: nope"
         );
         assert_eq!(
-            batch_failure(0, 1, false, "Couldn’t delete “x”: nope".into()),
+            batch_failure(0, 1, "Deleted", "", "Couldn’t delete “x”: nope".into()),
             "Couldn’t delete “x”: nope"
         );
     }
@@ -674,12 +770,60 @@ mod tests {
     #[test]
     fn a_partial_batch_failure_names_how_many_finished() {
         assert_eq!(
-            batch_failure(2, 5, true, "Couldn’t move “x” to the Trash: nope".into()),
+            batch_failure(
+                2,
+                5,
+                "Moved",
+                " to Trash",
+                "Couldn’t move “x” to the Trash: nope".into()
+            ),
             "Moved 2 of 5 to Trash; 1 failed: Couldn’t move “x” to the Trash: nope"
         );
         assert_eq!(
-            batch_failure(1, 2, false, "Couldn’t delete “y”: nope".into()),
+            batch_failure(1, 2, "Deleted", "", "Couldn’t delete “y”: nope".into()),
             "Deleted 1 of 2; 1 failed: Couldn’t delete “y”: nope"
         );
+        assert_eq!(
+            batch_failure(1, 3, "Moved", "", "Couldn’t move “y”: nope".into()),
+            "Moved 1 of 3; 1 failed: Couldn’t move “y”: nope"
+        );
+        assert_eq!(
+            batch_failure(1, 3, "Copied", "", "Couldn’t copy “y”: nope".into()),
+            "Copied 1 of 3; 1 failed: Couldn’t copy “y”: nope"
+        );
+        assert_eq!(
+            batch_failure(1, 3, "Renamed", "", "Couldn’t rename “y”: nope".into()),
+            "Renamed 1 of 3; 1 failed: Couldn’t rename “y”: nope"
+        );
+        assert_eq!(
+            batch_failure(1, 3, "Extracted", "", "Couldn’t write “y”: nope".into()),
+            "Extracted 1 of 3; 1 failed: Couldn’t write “y”: nope"
+        );
+    }
+
+    #[test]
+    fn windows_only_name_rules_refuse_device_names_and_punctuation() {
+        for name in [
+            "CON", "con.txt", "Prn", "aux.md", "NUL", "COM1", "com9.txt", "LPT3",
+        ] {
+            assert!(
+                windows_name_problem(name).is_some(),
+                "{name:?} is a reserved device name on Windows"
+            );
+        }
+        for name in [
+            "notes.", "notes ", "a<b", "a>b", "a:b", "a\"b", "a|b", "a?b", "a*b",
+        ] {
+            assert!(
+                windows_name_problem(name).is_some(),
+                "{name:?} is not a name Windows keeps as typed"
+            );
+        }
+        for name in ["notes.txt", "CONSOLE", "COM0", "company.txt", "lpt"] {
+            assert!(
+                windows_name_problem(name).is_none(),
+                "{name:?} is an ordinary name on Windows"
+            );
+        }
     }
 }

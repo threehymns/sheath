@@ -92,8 +92,10 @@ impl App {
     }
 
     pub fn open_config_in_editor(&mut self) {
-        if let Some(path) = self.store.path(crate::config::CONFIG) {
-            let _ = super::paths::open_external(&path);
+        if let Some(path) = self.store.path(crate::config::CONFIG)
+            && let Err(err) = super::paths::open_external(&path)
+        {
+            self.error = Some(err);
         }
     }
 

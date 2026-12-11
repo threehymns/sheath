@@ -1498,3 +1498,80 @@ fn a_failed_source_removal_after_a_moved_drag_out_is_reported() {
         app.error
     );
 }
+
+#[test]
+fn copying_a_search_hit_onto_its_own_folder_numbers_the_copy() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
+    let mut app = app(&dir);
+
+    app.search.text = "inner".into();
+    app.apply_filter();
+    app.settle_find();
+    let hit = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .find(|entry| entry.name == "inner.txt")
+        .map(|entry| entry.id.clone())
+        .expect("the deep match is listed");
+    app.select_id(&hit);
+
+    // The window's folder is the search root, but the hit's own folder is `alpha`: a copy
+    // onto `alpha` is a paste in place for this item and must number, not refuse itself.
+    assert!(
+        app.copy_selection_into(&dir.path().join("alpha")),
+        "the copy lands: {:?}",
+        app.error
+    );
+    assert!(app.error.is_none(), "no error: {:?}", app.error);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("inner.txt")).unwrap(),
+        "inside",
+        "the original stays"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("inner copy.txt")).unwrap(),
+        "inside",
+        "the copy numbered beside the hit"
+    );
+}
+
+#[test]
+fn copying_a_folder_and_a_match_inside_it_copies_once_under_the_folder() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("alpha-note.txt"), "inside").unwrap();
+    let destination = dir.path().join("beta");
+    fs::create_dir(&destination).unwrap();
+    let mut app = app(&dir);
+
+    app.search.text = "alpha".into();
+    app.apply_filter();
+    app.settle_find();
+    let folder = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .find(|entry| entry.name == "alpha")
+        .map(|entry| entry.id.clone())
+        .expect("the folder is listed");
+    let note = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .find(|entry| entry.name == "alpha-note.txt")
+        .map(|entry| entry.id.clone())
+        .expect("the match inside it is listed");
+    app.select_id(&folder);
+    app.listing.toggle(&note);
+    app.sync_focus();
+
+    assert!(
+        app.copy_selection_into(&destination),
+        "the copy lands whole: {:?}",
+        app.error
+    );
+    assert_eq!(
+        fs::read_to_string(destination.join("alpha").join("alpha-note.txt")).unwrap(),
+        "inside",
+        "the match travelled inside its folder"
+    );
+    assert!(
+        !destination.join("alpha-note.txt").exists(),
+        "and did not also copy on its own"
+    );
+}

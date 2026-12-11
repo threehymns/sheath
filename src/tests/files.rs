@@ -1338,3 +1338,120 @@ fn an_alias_of_a_folder_opens_as_a_folder() {
     assert!(alias.symlink_metadata().unwrap().file_type().is_symlink());
     assert!(alias.is_dir());
 }
+
+#[test]
+fn a_copy_batch_of_folded_twins_numbers_the_second_arrival() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    fs::write(dir.path().join("Notes.txt"), "from the root").unwrap();
+    fs::write(dir.path().join("alpha").join("notes.txt"), "from alpha").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![
+            dir.path().join("Notes.txt"),
+            dir.path().join("alpha").join("notes.txt"),
+        ],
+        cut: false,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("beta"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state.error.is_none(),
+        "numbering a folded twin is no error: {:?}",
+        rt.state.error
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("Notes.txt")).unwrap(),
+        "from the root",
+        "the first source keeps the name"
+    );
+    assert!(
+        !dir.path().join("beta").join("notes.txt").exists(),
+        "the second arrival did not land under the folded twin's name to overwrite it"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("notes copy.txt")).unwrap(),
+        "from alpha",
+        "the second is numbered against the first's folded claim"
+    );
+    assert!(dir.path().join("Notes.txt").exists());
+    assert!(dir.path().join("alpha").join("notes.txt").exists());
+}
+
+#[test]
+fn pasting_a_folder_and_a_file_inside_it_copies_once_under_the_folder() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![
+            dir.path().join("alpha"),
+            dir.path().join("alpha").join("inner.txt"),
+        ],
+        cut: false,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("beta"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state.error.is_none(),
+        "the descendant copies with its folder, not against it: {:?}",
+        rt.state.error
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("alpha").join("inner.txt")).unwrap(),
+        "inside",
+        "the copy landed once, under the folder"
+    );
+    assert!(
+        !dir.path().join("beta").join("inner.txt").exists(),
+        "and did not stray to the destination's top level on its own"
+    );
+}
+
+#[test]
+fn pasting_a_cut_folder_and_a_file_inside_it_moves_once_under_the_folder() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![
+            dir.path().join("alpha"),
+            dir.path().join("alpha").join("inner.txt"),
+        ],
+        cut: true,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("beta"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state.error.is_none(),
+        "the descendant does not fail on the path its folder's move took: {:?}",
+        rt.state.error
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("alpha").join("inner.txt")).unwrap(),
+        "inside",
+        "the cut landed once, under the folder"
+    );
+    assert!(
+        !dir.path().join("alpha").exists(),
+        "the folder itself moved"
+    );
+    assert!(
+        rt.state.clipboard.is_none(),
+        "the landed cut is spent, as any landed cut is"
+    );
+}

@@ -18,7 +18,9 @@ fn free_name_with(dir: &Path, name: &str, suffix: &str, is_dir: bool) -> String 
 
 /// As `free_name_with`, with the names a batch has already claimed in `dir` counted as taken
 /// alongside what is on disk, so a planned batch numbers against its own earlier arrivals —
-/// which are not on disk yet while the batch is only being planned.
+/// which are not on disk yet while the batch is only being planned. The claimed set holds
+/// [`folded_name`]s, so a name claimed as `Notes.txt` also claims `notes.txt`: on a volume that
+/// folds case the second arrival would otherwise overwrite the first instead of numbering.
 fn free_name_claimed_with(
     dir: &Path,
     name: &str,
@@ -38,7 +40,7 @@ fn free_name_claimed_with(
     };
     let mut candidate = format!("{stem} {suffix}{extension}");
     let mut n = 2;
-    while fs::lexists(&dir.join(&candidate)) || claimed.contains(&candidate) {
+    while fs::lexists(&dir.join(&candidate)) || claimed.contains(&folded_name(&candidate)) {
         candidate = format!("{stem} {suffix} {n}{extension}");
         n += 1;
     }
@@ -92,13 +94,51 @@ pub(super) fn paste_name(dir: &Path, name: &str, is_dir: bool) -> String {
 
 /// As `paste_name`, with the names an in-flight batch has already claimed in `dir` counted as
 /// taken, so two sources arriving under one name number apart while the batch is still only
-/// being planned and neither arrival is on disk to be found.
-fn paste_name_claimed(dir: &Path, name: &str, is_dir: bool, claimed: &HashSet<String>) -> String {
-    if fs::lexists(&dir.join(name)) || claimed.contains(name) {
+/// being planned and neither arrival is on disk to be found. The claimed set holds
+/// [`folded_name`]s, as in `free_name_claimed_with`.
+pub(super) fn paste_name_claimed(
+    dir: &Path,
+    name: &str,
+    is_dir: bool,
+    claimed: &HashSet<String>,
+) -> String {
+    if fs::lexists(&dir.join(name)) || claimed.contains(&folded_name(name)) {
         free_name_claimed_with(dir, name, "copy", is_dir, claimed)
     } else {
         name.to_owned()
     }
+}
+
+/// The items left once every item sitting below another item in the batch is dropped: a folder
+/// chosen together with something inside it (a search can select both) is acted on once, under
+/// the folder, instead of the descendant failing on a path the folder's own move took away —
+/// or, copied, straying to the destination's top level beside the folder it came from. "Below"
+/// is a component prefix, so `foo/bar` sits under `foo` but `foobar` does not. `is_dir` says
+/// which items can be ancestors: a file is never one. Archive entries pass their virtual inner
+/// paths the same way, so extraction shares the rule.
+pub(super) fn without_descendants<T>(
+    items: &[T],
+    path: impl Fn(&T) -> &Path,
+    is_dir: impl Fn(&T) -> bool,
+) -> Vec<T>
+where
+    T: Clone,
+{
+    items
+        .iter()
+        .enumerate()
+        .filter(|(index, item)| {
+            let own = path(item);
+            !items.iter().enumerate().any(|(other_index, other)| {
+                other_index != *index
+                    && is_dir(other)
+                    && !path(other).as_os_str().is_empty()
+                    && path(other) != own
+                    && own.starts_with(path(other))
+            })
+        })
+        .map(|(_, item)| item.clone())
+        .collect()
 }
 
 /// Whether two paths name the same folder, spelled however they came: canonical when the disk
@@ -672,12 +712,18 @@ impl App {
         // is settled — gone and already-here sources stepped over, a folder headed into
         // itself refused, a cut's collisions named — so a batch that cannot land whole
         // lands nothing, rather than stopping halfway with the earlier items already moved.
+        // A folder and something inside it held together land once, under the folder.
+        let sources = without_descendants(
+            &clipboard.paths,
+            |path| path.as_path(),
+            |path| fs::is_dir(path) && !fs::is_symlink(path),
+        );
         let mut plan: Vec<(PathBuf, String)> = Vec::new();
         if clipboard.cut {
             let mut claimed: HashSet<String> = HashSet::new();
             let mut existing: Vec<String> = Vec::new();
             let mut duplicates: Vec<String> = Vec::new();
-            for path in &clipboard.paths {
+            for path in &sources {
                 if !fs::lexists(path) {
                     missing.push(label(path));
                     continue;
@@ -740,7 +786,7 @@ impl App {
             }
         } else {
             let mut claimed: HashSet<String> = HashSet::new();
-            for path in &clipboard.paths {
+            for path in &sources {
                 if !fs::lexists(path) {
                     missing.push(label(path));
                     continue;
@@ -755,9 +801,11 @@ impl App {
                     break;
                 }
                 // Numbered against the names this batch has already claimed, not only the
-                // disk: planned arrivals are not there yet to be found.
+                // disk: planned arrivals are not there yet to be found. The claims are folded
+                // names, so `Notes.txt` and `notes.txt` in one batch number apart instead of
+                // the second overwriting the first on a volume that folds case.
                 let new_name = paste_name_claimed(&destination, &name, fs::is_dir(path), &claimed);
-                claimed.insert(new_name.clone());
+                claimed.insert(folded_name(&new_name));
                 plan.push((path.clone(), new_name));
             }
         }
@@ -832,10 +880,13 @@ impl App {
         if let Ok(rel) = dir.strip_prefix(cwd)
             && !rel.as_os_str().is_empty()
         {
-            let folder = rel.to_string_lossy().replace(['/', '\\'], ":");
-            return format!("f:{folder}:{name}");
+            // Same escaping as the row constructors (entry::escape_id_relative), so a made
+            // or pasted row's id matches the id a fresh scan would build for it — a colon
+            // in a folder or file name must not alias two different rows to one id.
+            let folder = super::entry::escape_id_relative(&rel.to_string_lossy());
+            return format!("f:{}:{}", folder, super::entry::escape_id_component(name));
         }
-        format!("f:{name}")
+        format!("f:{}", super::entry::escape_id_component(name))
     }
 
     /// Points new names beside the chosen rows at the rows themselves.
@@ -1008,6 +1059,45 @@ mod tests {
             "'/home/you/it'\\''s.txt'"
         );
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn descendants_of_a_selected_folder_drop_but_prefix_cousins_stay() {
+        let items: Vec<(PathBuf, bool)> = vec![
+            (PathBuf::from("/x/foo"), true),
+            (PathBuf::from("/x/foo/bar.txt"), false),
+            (PathBuf::from("/x/foo/deep/nested.txt"), false),
+            (PathBuf::from("/x/foobar"), true),
+            (PathBuf::from("/x/foobar/baz.txt"), false),
+            (PathBuf::from("/x/lone.txt"), false),
+        ];
+        let kept = without_descendants(&items, |(path, _)| path.as_path(), |(_, is_dir)| *is_dir);
+        let kept: Vec<&Path> = kept.iter().map(|(path, _)| path.as_path()).collect();
+        assert_eq!(
+            kept,
+            vec![
+                Path::new("/x/foo"),
+                Path::new("/x/foobar"),
+                Path::new("/x/lone.txt"),
+            ],
+            "a component prefix decides, so `foobar` is no cousin of `foo/bar.txt`"
+        );
+    }
+
+    #[test]
+    fn a_claimed_folded_name_numbers_its_twin_before_anything_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let claimed: HashSet<String> = [folded_name("Notes.txt")].into_iter().collect();
+        assert_eq!(
+            paste_name_claimed(dir.path(), "notes.txt", false, &claimed),
+            "notes copy.txt",
+            "the twin numbers against the folded claim, not only the disk"
+        );
+        assert_eq!(
+            paste_name_claimed(dir.path(), "other.txt", false, &claimed),
+            "other.txt",
+            "an unclaimed name keeps its own"
+        );
     }
 
     #[test]

@@ -434,3 +434,283 @@ fn renaming_several_rows_numbers_them_in_the_order_they_read() {
     );
     assert_eq!(app.selection_len(), 3, "the renamed rows stay chosen");
 }
+
+/// Selects the `alpha` folder and the `alpha-note.txt` inside it, as a search for "alpha"
+/// lists them together: the ancestor-and-descendant shape these tests exercise.
+fn select_alpha_and_its_note(app: &mut crate::app::App) {
+    app.search.text = "alpha".into();
+    app.apply_filter();
+    app.settle_find();
+    let folder = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .find(|entry| entry.name == "alpha")
+        .map(|entry| entry.id.clone())
+        .expect("the folder is listed");
+    let note = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .find(|entry| entry.name == "alpha-note.txt")
+        .map(|entry| entry.id.clone())
+        .expect("the match inside it is listed");
+    app.select_id(&folder);
+    app.listing.toggle(&note);
+    app.sync_focus();
+    assert_eq!(app.selection_len(), 2, "the folder and the match inside it");
+}
+
+#[test]
+fn deleting_a_folder_and_a_match_inside_it_deletes_once_without_an_error() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("alpha-note.txt"), "inside").unwrap();
+    let mut app = app(&dir);
+    app.config.confirm_delete = false;
+    select_alpha_and_its_note(&mut app);
+
+    app.begin_delete();
+    app.settle_scan();
+
+    assert!(
+        app.error.is_none(),
+        "the descendant does not fail on the folder's path: {:?}",
+        app.error
+    );
+    assert!(
+        !dir.path().join("alpha").exists(),
+        "the folder went once, whole"
+    );
+}
+
+#[test]
+fn trashing_a_folder_and_a_match_inside_it_trashes_once_without_an_error() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("alpha-note.txt"), "inside").unwrap();
+    let mut app = app(&dir);
+    app.config.confirm_trash = false;
+    select_alpha_and_its_note(&mut app);
+
+    app.begin_trash();
+    app.settle_scan();
+
+    assert!(
+        app.error.is_none(),
+        "the descendant does not fail on the folder's path: {:?}",
+        app.error
+    );
+    assert!(
+        !dir.path().join("alpha").exists(),
+        "the folder went once, whole"
+    );
+}
+
+#[test]
+fn moving_a_folder_and_a_match_inside_it_moves_once_under_the_folder() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("alpha-note.txt"), "inside").unwrap();
+    let destination = dir.path().join("moved");
+    fs::create_dir(&destination).unwrap();
+    let mut app = app(&dir);
+    select_alpha_and_its_note(&mut app);
+
+    app.begin_move();
+    app.sheet
+        .as_mut()
+        .unwrap()
+        .edit
+        .replace_text(destination.display().to_string());
+    app.submit_sheet(&mut Tx::default());
+    app.settle_scan();
+
+    assert!(app.sheet.is_none(), "the move lands whole: {:?}", app.error);
+    assert_eq!(
+        fs::read_to_string(destination.join("alpha").join("alpha-note.txt")).unwrap(),
+        "inside",
+        "the match travelled inside its folder"
+    );
+    assert!(
+        !destination.join("alpha-note.txt").exists(),
+        "and did not also move on its own"
+    );
+    assert!(!dir.path().join("alpha").exists());
+}
+
+#[test]
+fn renaming_a_folder_and_a_match_inside_it_renames_the_deepest_first() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("alpha-note.txt"), "inside").unwrap();
+    let mut app = app(&dir);
+    select_alpha_and_its_note(&mut app);
+
+    app.begin_rename();
+    assert_eq!(
+        app.sheet.as_ref().map(|s| s.kind),
+        Some(SheetKind::RenameMany),
+        "the pair renames together"
+    );
+    app.submit_sheet(&mut Tx::default());
+    app.settle_scan();
+
+    assert!(
+        app.sheet.is_none(),
+        "the descendant renamed before its folder moved it: {:?}",
+        app.error
+    );
+    assert!(!dir.path().join("alpha").exists());
+    let renamed_folder = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .find(|entry| {
+            entry.path().is_dir() && entry.file_name().to_string_lossy().starts_with("Item")
+        })
+        .expect("the folder took its batch name");
+    let renamed_note = fs::read_dir(renamed_folder.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .find(|entry| entry.path().is_file())
+        .expect("the match inside it kept its place");
+    assert!(
+        renamed_note
+            .file_name()
+            .to_string_lossy()
+            .starts_with("Item"),
+        "under its own batch name: {:?}",
+        renamed_note.file_name()
+    );
+    assert_eq!(fs::read_to_string(renamed_note.path()).unwrap(), "inside");
+}
+
+#[test]
+fn renaming_trims_the_typed_name() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:notes.md");
+    app.begin_rename();
+    app.sheet
+        .as_mut()
+        .unwrap()
+        .edit
+        .replace_text("  renamed.md  ");
+    app.submit_sheet(&mut Tx::default());
+    app.settle_scan();
+
+    assert!(
+        app.sheet.is_none(),
+        "the trimmed name renames: {:?}",
+        app.error
+    );
+    assert!(
+        dir.path().join("renamed.md").is_file(),
+        "no typed spaces survive into the name on disk"
+    );
+    assert_eq!(app.listing.focused(), Some("f:renamed.md"));
+}
+
+#[cfg(unix)]
+#[test]
+fn renaming_onto_a_dangling_link_is_refused() {
+    let dir = fixture();
+    std::os::unix::fs::symlink("nowhere", dir.path().join("dangling")).unwrap();
+    let mut app = app(&dir);
+    app.select_id("f:notes.md");
+    app.begin_rename();
+    app.sheet.as_mut().unwrap().edit.replace_text("dangling");
+    app.submit_sheet(&mut Tx::default());
+
+    let sheet = app.sheet.as_ref().expect("the sheet stays open");
+    assert!(
+        sheet
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("already exists")),
+        "a dangling link still holds its name: {:?}",
+        sheet.error
+    );
+    assert!(dir.path().join("notes.md").is_file());
+    assert!(
+        dir.path()
+            .join("dangling")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link was not written through or replaced"
+    );
+}
+
+#[test]
+fn a_partial_move_reloads_first_and_says_how_many_finished() {
+    let dir = fixture();
+    let destination = dir.path().join("moved");
+    fs::create_dir(&destination).unwrap();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.listing.toggle("f:file10.txt");
+    app.sync_focus();
+
+    app.begin_move();
+    app.sheet
+        .as_mut()
+        .unwrap()
+        .edit
+        .replace_text(destination.display().to_string());
+    // As in the partial-delete test, the second row vanishes before the sheet submits.
+    fs::remove_file(dir.path().join("file10.txt")).unwrap();
+    app.submit_sheet(&mut Tx::default());
+
+    let sheet = app.sheet.as_ref().expect("the sheet stays open on failure");
+    let error = sheet.error.as_deref().expect("the failure is shown");
+    assert!(
+        error.starts_with("Moved 1 of 2; 1 failed:"),
+        "the error names the completed count: {error}"
+    );
+    assert!(
+        error.contains("Couldn’t move “file10.txt”"),
+        "and the item that failed: {error}"
+    );
+    assert_eq!(
+        fs::read_to_string(destination.join("file2.txt")).unwrap(),
+        "two",
+        "the first item moved before the failure"
+    );
+
+    app.settle_scan();
+    assert!(
+        !names(&app).contains(&"file2.txt"),
+        "the listing reloaded before the error propagated, so the moved row is gone: {:?}",
+        names(&app)
+    );
+}
+
+#[test]
+fn a_partial_rename_many_reloads_first_and_says_how_many_finished() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.listing.toggle("f:file10.txt");
+    app.sync_focus();
+
+    app.begin_rename();
+    app.sheet_edit().text = "Photo".into();
+    fs::remove_file(dir.path().join("file10.txt")).unwrap();
+    app.submit_sheet(&mut Tx::default());
+
+    let sheet = app.sheet.as_ref().expect("the sheet stays open on failure");
+    let error = sheet.error.as_deref().expect("the failure is shown");
+    assert!(
+        error.starts_with("Renamed 1 of 2; 1 failed:"),
+        "the error names the completed count: {error}"
+    );
+    assert!(
+        error.contains("Couldn’t rename “file10.txt”"),
+        "and the item that failed: {error}"
+    );
+    assert!(
+        dir.path().join("Photo 1.txt").exists(),
+        "the first item renamed before the failure"
+    );
+
+    app.settle_scan();
+    assert!(
+        !names(&app).contains(&"file2.txt"),
+        "the listing reloaded before the error propagated, so the renamed row is gone: {:?}",
+        names(&app)
+    );
+}

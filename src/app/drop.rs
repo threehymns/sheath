@@ -495,9 +495,10 @@ impl App {
 
     /// Copies the selection into `destination`, keeping each item's name there. A collision
     /// elsewhere refuses the whole drop before anything is copied, as a move does: no
-    /// half-copied batch and no silent numbering under the pointer. Into the folder the items
-    /// already sit in — the copy-drag onto a current-folder place, crumb or drive — every
-    /// name is its own collision, so the copies number like a paste in place instead.
+    /// half-copied batch and no silent numbering under the pointer. Into the folder an item
+    /// already sits in — its own parent, wherever the window's folder is: a search hit dropped
+    /// on its own folder, or the copy-drag onto a current-folder place, crumb or drive — its
+    /// name is its own collision, so that copy numbers like a paste in place instead.
     pub fn copy_selection_into(&mut self, destination: &Path) -> bool {
         if self.archive_read_only() {
             return false;
@@ -506,7 +507,6 @@ impl App {
         if targets.is_empty() {
             return false;
         }
-        let own_folder = super::files::same_folder(destination, &self.cwd);
         let items: Vec<(PathBuf, String, bool)> = targets
             .iter()
             .filter_map(|id| self.entry_snapshot(id))
@@ -514,11 +514,19 @@ impl App {
         if items.is_empty() {
             return false;
         }
+        // A folder and something inside it chosen together copy once, under the folder.
+        let items = super::files::without_descendants(
+            &items,
+            |(path, _, _)| path.as_path(),
+            |(_, _, is_dir)| *is_dir,
+        );
         let many = items.len() > 1;
         // Names are planned against the batch as well as the disk: two same-named hits from a
-        // search would otherwise overwrite (or, for folders, half-delete) each other.
+        // search would otherwise overwrite (or, for folders, half-delete) each other. The
+        // target claims are folded names, as a paste's are.
         let mut planned: Vec<String> = Vec::new();
-        let mut planned_targets: Vec<String> = Vec::new();
+        let mut planned_targets: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut plan: Vec<(PathBuf, String, String)> = Vec::new();
         for (path, name, is_dir) in &items {
             if super::files::into_itself(path, destination) {
@@ -529,6 +537,9 @@ impl App {
                 });
                 return false;
             }
+            let own_folder = path
+                .parent()
+                .is_some_and(|dir| super::files::same_folder(dir, destination));
             let folded = super::files::folded_name(name);
             if !own_folder && crate::vfs::lexists(&destination.join(name)) {
                 self.error = Some(format!(
@@ -546,7 +557,7 @@ impl App {
             }
             planned.push(folded);
             let target_name = if own_folder {
-                super::files::paste_name(destination, name, *is_dir)
+                super::files::paste_name_claimed(destination, name, *is_dir, &planned_targets)
             } else {
                 name.clone()
             };
@@ -558,12 +569,22 @@ impl App {
                 ));
                 return false;
             }
-            planned_targets.push(folded_target);
+            planned_targets.insert(folded_target);
             plan.push((path.clone(), name.clone(), target_name));
         }
-        for (path, name, target_name) in &plan {
+        let total = plan.len();
+        for (done, (path, name, target_name)) in plan.iter().enumerate() {
             if let Err(err) = super::files::copy_entry(path, &destination.join(target_name)) {
-                self.error = Some(format!("Couldn’t copy “{name}”: {err}"));
+                // Reload first, as the sheets do: the copies already landed are on disk in
+                // the destination, and the count says how many of the batch they were.
+                self.reload();
+                self.error = Some(super::sheets::batch_failure(
+                    done,
+                    total,
+                    "Copied",
+                    "",
+                    format!("Couldn’t copy “{name}”: {err}"),
+                ));
                 return false;
             }
         }
