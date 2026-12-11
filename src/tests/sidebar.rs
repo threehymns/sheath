@@ -1,4 +1,5 @@
 use super::helpers::*;
+use crate::drives::{Drive, Drives};
 use crate::places::{Places, Section};
 use std::fs;
 
@@ -501,4 +502,134 @@ fn dragging_onto_a_file_place_names_the_folder_it_lands_in() {
     );
     rt.pointer_up(x1, y1);
     rt.frame(0.1);
+}
+
+#[test]
+fn a_volume_place_with_a_stale_stored_path_shows_and_opens_at_its_drives_mountpoint() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let file = state.path().join("places.kdl");
+    fs::write(
+        &file,
+        "favourites {\n    place \"volume:stick\" name=\"Stick\" path=\"/nonexistent/old-stick\"\n}\n",
+    )
+    .unwrap();
+
+    let mut app = app(&dir);
+    app.places = Places::at(file.clone());
+    app.drives = Drives::fixed(vec![Drive {
+        id: "volume:stick".to_owned(),
+        name: "stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: Some(alpha.clone()),
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let key = "place-volume:stick";
+    assert!(
+        rt.find(key).is_some(),
+        "the place shows although its stored path is gone"
+    );
+    click(&mut rt, key);
+    rt.frame(0.1);
+
+    assert_eq!(
+        rt.state.cwd, alpha,
+        "the place opened at the drive's live mountpoint"
+    );
+    assert_eq!(
+        rt.state.places.get("volume:stick").unwrap().path,
+        alpha,
+        "and its stored path followed the remount"
+    );
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains(&crate::rules::quote(&alpha.display().to_string())),
+        "the file holds the new mountpoint: {text}"
+    );
+}
+
+#[test]
+fn an_unmounted_volume_place_stays_shown_and_its_row_mounts_it() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join("places.kdl");
+    fs::write(
+        &file,
+        "favourites {\n    place \"volume:stick\" name=\"Stick\" path=\"/nonexistent/old-stick\"\n}\n",
+    )
+    .unwrap();
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    app.drives = Drives::fixed(vec![Drive {
+        id: "volume:stick".to_owned(),
+        name: "stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: None,
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let key = "place-volume:stick";
+    assert!(
+        rt.find(key).is_some(),
+        "a listed but unmounted volume keeps its place, like its drive row"
+    );
+    click(&mut rt, key);
+    assert!(
+        rt.state
+            .drives
+            .find("volume:stick")
+            .is_some_and(Drive::is_mounted),
+        "pressing the place mounts the drive"
+    );
+}
+
+#[test]
+fn a_focused_drive_row_opens_its_menu_from_the_keyboard() {
+    use rune::{Key, KeyEvent, Mods};
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.drives = Drives::fixed(vec![Drive {
+        id: "volume:stick".to_owned(),
+        name: "stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: Some(dir.path().join("alpha")),
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // Tab walks into the sidebar's focus group and lands on the drive row. (The row's own
+    // eject button sits in the kit's `a11y_hidden` avatar slot, so Tab passes it by; the
+    // keyboard path to ejecting is this menu, which the ContextMenu key opens on the
+    // focused row exactly as a secondary press does.)
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    rt.frame(0.05);
+    let tree = rt.accessibility_tree();
+    let focused = tree
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == tree.focus).then_some(node.author_id().map(str::to_owned)));
+    assert_eq!(
+        focused,
+        Some(Some("drive-volume:stick".to_owned())),
+        "Tab lands on the drive row"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::ContextMenu,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state.drive_menu.is_some(),
+        "the ContextMenu key opens the drive menu on the focused row"
+    );
+    assert!(rt.find("drive-menu-item3").is_some(), "Eject is offered");
 }

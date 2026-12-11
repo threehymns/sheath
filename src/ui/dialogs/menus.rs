@@ -16,18 +16,33 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     // out of the browser's sidebar from inside a dialog.
     let picker = s.pick.is_some();
     let name = place.name.clone();
-    let icon = if crate::vfs::is_dir(&place.path) {
+    // A volume opens at its drive's mountpoint, and its mount state comes from the drive
+    // list: known-but-unmounted has nothing to open or reveal, only to mount.
+    let live = s.place_live_path(place);
+    let icon = if crate::vfs::is_dir(&live) {
         &glyphs::FOLDER_OPEN
     } else {
         &glyphs::FILE
     };
-    let can_reveal = place.path.parent().is_some();
+    let drive = if place.is_volume() {
+        s.drives.find(&place.id)
+    } else {
+        None
+    };
+    let mounted = drive.and_then(|drive| drive.path());
+    let can_reveal = match drive {
+        Some(_) => mounted.is_some_and(|path| path.parent().is_some()),
+        None => live.parent().is_some(),
+    };
+    let open_disabled = drive.is_some() && mounted.is_none();
+    let busy = drive.is_some_and(|drive| s.drives.busy(&drive.id).is_some());
     let mut menu = context_menu("place-menu", el(), Some(open.press))
         .label("Sidebar place actions")
         .min_width(220.0)
         .item(
             MenuItem::new(format!("Open “{name}”"))
                 .icon(icon)
+                .disabled(open_disabled)
                 .on_select(|s: &mut App| s.open_menu_place()),
         )
         .item(
@@ -36,6 +51,23 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 .disabled(!can_reveal)
                 .on_select(|s: &mut App| s.reveal_menu_place()),
         );
+    if !picker && drive.is_some() {
+        menu = if mounted.is_some() {
+            menu.item(
+                MenuItem::new(format!("Eject “{name}”"))
+                    .icon(&icons::EJECT)
+                    .disabled(busy)
+                    .on_select(|s: &mut App| s.eject_menu_place()),
+            )
+        } else {
+            menu.item(
+                MenuItem::new(format!("Mount “{name}”"))
+                    .icon(&icons::DRIVE)
+                    .disabled(busy)
+                    .on_select(|s: &mut App| s.mount_menu_place()),
+            )
+        };
+    }
     if !picker {
         menu = menu
             .separator()
@@ -48,9 +80,12 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 MenuItem::new("Rename on Disk…")
                     .icon(&glyphs::FOLDER)
                     // The home folder itself is not renamed from a sidebar menu: a misclick
-                    // there renames the folder everything else lives under.
+                    // there renames the folder everything else lives under. A volume's
+                    // folder belongs to its drive, and the temp folder to the system.
                     .disabled(
-                        place.path.file_name().is_none()
+                        place.is_volume()
+                            || place.id == "temp"
+                            || place.path.file_name().is_none()
                             || crate::app::home_dir().is_some_and(|home| home == place.path),
                     )
                     .on_select(|s: &mut App| s.begin_menu_place_rename_on_disk()),
@@ -62,6 +97,72 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
             );
     }
     menu.on_close(|s: &mut App| s.close_place_menu())
+        .build(k, layers);
+}
+
+/// The menu behind a right click on a drive row: open or mount it, show its folder, eject
+/// it, or start a shell there. A picker only opens and reveals, as the place menu does:
+/// mounting and ejecting change the machine, so they stay out of the dialog.
+pub(crate) fn drive_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
+    let Some(open) = &s.drive_menu else {
+        return;
+    };
+    let Some(drive) = s.drives.find(&open.id) else {
+        return;
+    };
+    let picker = s.pick.is_some();
+    let name = drive.name.clone();
+    let mounted = drive.is_mounted();
+    let busy = s.drives.busy(&drive.id).is_some();
+    let can_reveal = drive
+        .mountpoint
+        .as_deref()
+        .is_some_and(|path| path.parent().is_some());
+    let mut menu = context_menu("drive-menu", el(), Some(open.press))
+        .label("Drive actions")
+        .min_width(220.0)
+        .item(
+            MenuItem::new(if mounted {
+                format!("Open “{name}”")
+            } else {
+                format!("Mount “{name}”")
+            })
+            .icon(if mounted {
+                &glyphs::FOLDER_OPEN
+            } else {
+                &icons::DRIVE
+            })
+            // In a picker an unmounted drive stays shut: mounting is a change, not a look.
+            .disabled(busy || (picker && !mounted))
+            .on_select(|s: &mut App| s.open_menu_drive()),
+        )
+        .item(
+            MenuItem::new("Show in Folder")
+                .icon(&glyphs::FOLDER)
+                .disabled(!can_reveal)
+                .on_select(|s: &mut App| s.reveal_menu_drive()),
+        );
+    if !picker {
+        menu = menu
+            .separator()
+            .item(
+                MenuItem::new(if mounted {
+                    format!("Eject “{name}”")
+                } else {
+                    format!("Unmount “{name}”")
+                })
+                .icon(&icons::EJECT)
+                .disabled(!mounted || busy)
+                .on_select(|s: &mut App| s.eject_menu_drive()),
+            )
+            .item(
+                MenuItem::new("Open Terminal Here")
+                    .icon(&icons::TERMINAL)
+                    .disabled(!mounted || busy)
+                    .on_select(|s: &mut App| s.open_terminal_menu_drive()),
+            );
+    }
+    menu.on_close(|s: &mut App| s.close_drive_menu())
         .build(k, layers);
 }
 

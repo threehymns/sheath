@@ -171,6 +171,7 @@ impl App {
         self.empty_menu = None;
         self.header_menu = None;
         self.place_menu = None;
+        self.drive_menu = None;
         self.marquee = None;
         self.file_drag = None;
         self.clear_typeahead();

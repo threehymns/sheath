@@ -1,10 +1,50 @@
 use super::helpers::*;
-use crate::app::{Layout, SheetKind};
+use crate::app::{App, Layout, Sheet, SheetKind};
+use crate::drives::{Drive, Drives};
 use crate::places::Places;
 use crate::rules::Resolved;
 use crate::views::Views;
-use rune::{Key, KeyEvent, Mods};
+use rune::{Key, KeyEvent, Mods, Runtime, TextEdit};
 use std::fs;
+use std::path::PathBuf;
+
+fn mounted_drive(name: &str, mountpoint: PathBuf) -> Drive {
+    Drive {
+        id: format!("volume:{name}"),
+        name: name.to_owned(),
+        device: format!("/dev/{name}"),
+        mountpoint: Some(mountpoint),
+    }
+}
+
+fn unmounted_drive(name: &str) -> Drive {
+    Drive {
+        id: format!("volume:{name}"),
+        name: name.to_owned(),
+        device: format!("/dev/{name}"),
+        mountpoint: None,
+    }
+}
+
+/// Whether the menu item keyed `key` reads as disabled in the accessible tree.
+fn menu_item_disabled(rt: &Runtime<App>, key: &str) -> bool {
+    let tree = rt.accessibility_tree();
+    tree.nodes
+        .iter()
+        .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node.is_disabled()))
+        .unwrap_or_else(|| panic!("no menu item keyed {key:?}"))
+}
+
+/// A places file holding one volume place whose stored path is long gone.
+fn stale_volume_places(state: &tempfile::TempDir) -> PathBuf {
+    let file = state.path().join("places.kdl");
+    fs::write(
+        &file,
+        "favourites {\n    place \"volume:stick\" name=\"Stick\" path=\"/nonexistent/old-stick\"\n}\n",
+    )
+    .unwrap();
+    file
+}
 
 #[test]
 fn right_clicking_a_place_offers_a_menu_and_removing_hides_its_row() {
@@ -272,5 +312,180 @@ fn the_place_menu_shows_a_place_in_its_folder() {
         rt.state.listing.focused().as_deref(),
         Some("f:alpha"),
         "the place is selected there"
+    );
+}
+
+#[test]
+fn right_clicking_a_mounted_drive_offers_open_show_eject_and_a_terminal() {
+    let dir = fixture();
+    let alpha = dir.path().join("alpha");
+    let mut app = app(&dir);
+    app.drives = Drives::fixed(vec![mounted_drive("stick", alpha)]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    right_click(&mut rt, "drive-volume:stick");
+    assert!(rt.state.drive_menu.is_some(), "the drive menu opens");
+    assert!(rt.find("drive-menu-item0").is_some(), "Open is offered");
+    assert!(
+        rt.find("drive-menu-item1").is_some(),
+        "Show in Folder is offered"
+    );
+    assert!(rt.find("drive-menu-item3").is_some(), "Eject is offered");
+    assert!(
+        rt.find("drive-menu-item4").is_some(),
+        "Open Terminal Here is offered"
+    );
+    assert!(
+        !menu_item_disabled(&rt, "drive-menu-item3"),
+        "a mounted drive's Eject is enabled"
+    );
+    assert!(
+        !menu_item_disabled(&rt, "drive-menu-item4"),
+        "and its terminal is enabled"
+    );
+
+    click(&mut rt, "drive-menu-item4");
+    assert!(rt.state.drive_menu.is_none(), "picking an item closes it");
+    assert!(
+        rt.state.term.is_open(),
+        "the terminal pane opens at the drive"
+    );
+}
+
+#[test]
+fn right_clicking_an_unmounted_drive_disables_eject_and_its_terminal() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.drives = Drives::fixed(vec![unmounted_drive("stick")]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    right_click(&mut rt, "drive-volume:stick");
+    assert!(rt.state.drive_menu.is_some(), "the drive menu opens");
+    assert!(
+        menu_item_disabled(&rt, "drive-menu-item3"),
+        "Eject is disabled while the drive is unmounted"
+    );
+    assert!(
+        menu_item_disabled(&rt, "drive-menu-item4"),
+        "and so is its terminal"
+    );
+    assert!(
+        !menu_item_disabled(&rt, "drive-menu-item0"),
+        "but Mount is offered"
+    );
+
+    click(&mut rt, "drive-menu-item0");
+    assert!(rt.state.drive_menu.is_none(), "picking closes the menu");
+    assert!(
+        rt.state
+            .drives
+            .find("volume:stick")
+            .is_some_and(Drive::is_mounted),
+        "the menu mounted the drive"
+    );
+}
+
+#[test]
+fn a_pickers_drive_menu_leaves_out_eject_and_the_terminal() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.drives = Drives::fixed(vec![mounted_drive("stick", dir.path().join("alpha"))]);
+    app.pick = Some(crate::app::pick::Pick::new(
+        &crate::app::pick::parse(&["--pick".to_owned()])
+            .unwrap()
+            .unwrap(),
+    ));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    right_click(&mut rt, "drive-volume:stick");
+    assert!(rt.state.drive_menu.is_some(), "the drive menu opens");
+    assert!(rt.find("drive-menu-item0").is_some(), "Open is offered");
+    assert!(
+        rt.find("drive-menu-item1").is_some(),
+        "Show in Folder is offered"
+    );
+    assert!(
+        rt.find("drive-menu-item2").is_none(),
+        "no separator, Eject or terminal follows in a picker: they change the machine"
+    );
+}
+
+#[test]
+fn a_volume_places_menu_ejects_it_and_refuses_to_rename_it_on_disk() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let file = stale_volume_places(&state);
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    app.drives = Drives::fixed(vec![mounted_drive("stick", alpha)]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let key = "place-volume:stick";
+    assert!(
+        rt.find(key).is_some(),
+        "the volume place shows at its drive's mountpoint, not its stale stored path"
+    );
+    right_click(&mut rt, key);
+    assert!(rt.state.place_menu.is_some(), "the place menu opens");
+    assert!(
+        rt.find("place-menu-item2").is_some(),
+        "Eject is offered for the volume"
+    );
+    assert!(
+        !menu_item_disabled(&rt, "place-menu-item2"),
+        "and is enabled while mounted"
+    );
+    assert!(
+        menu_item_disabled(&rt, "place-menu-item5"),
+        "Rename on Disk is disabled for a volume"
+    );
+
+    click(&mut rt, "place-menu-item2");
+    assert!(rt.state.place_menu.is_none(), "picking closes the menu");
+    assert!(
+        rt.state
+            .drives
+            .find("volume:stick")
+            .is_some_and(|drive| !drive.is_mounted()),
+        "the menu ejected the drive"
+    );
+}
+
+#[test]
+fn renaming_a_volume_or_the_temp_folder_on_disk_is_refused() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let file = stale_volume_places(&state);
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    app.drives = Drives::fixed(vec![mounted_drive("stick", alpha.clone())]);
+
+    let sheet = |id: &str| Sheet {
+        kind: SheetKind::RenamePlace,
+        targets: vec![id.to_owned()],
+        name: id.to_owned(),
+        edit: TextEdit::new("Renamed"),
+        error: None,
+    };
+    assert!(
+        app.rename_place_on_disk(&sheet("volume:stick")).is_err(),
+        "a volume's folder is its drive's, not the sidebar's to rename"
+    );
+    assert!(
+        app.rename_place_on_disk(&sheet("temp")).is_err(),
+        "and the temp folder stays the system's"
+    );
+    assert!(alpha.is_dir(), "nothing moved on disk");
+    assert!(
+        !dir.path().join("Renamed").exists(),
+        "and no renamed folder appeared"
     );
 }

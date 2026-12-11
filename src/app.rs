@@ -47,7 +47,7 @@ pub use input::{list_key, on_key, viewport_key};
 pub use location::Location;
 pub use marquee::Marquee;
 pub use paths::{home_dir, root_dir};
-pub use places::{PlaceMenu, PlaceRename, place_rename_edit};
+pub use places::{DriveMenu, PlaceMenu, PlaceRename, place_rename_edit};
 pub use rules_view::{RULE_ROW_HEIGHT, RuleDrag, RuleEdit, RuleMenu, RuleProp, rule_key};
 pub use scrolling::{FILES, poll};
 pub use sheets::{Sheet, SheetKind};
@@ -142,6 +142,7 @@ pub struct App {
     // The menu for a right click on the header, to keep or drop a column.
     pub header_menu: Option<PointerPress>,
     pub place_menu: Option<PlaceMenu>,
+    pub drive_menu: Option<DriveMenu>,
     pub place_rename: Option<PlaceRename>,
     pub settings: Option<SettingsTab>,
     pub palette: Option<Palette>,
@@ -385,6 +386,7 @@ impl App {
             empty_menu: None,
             header_menu: None,
             place_menu: None,
+            drive_menu: None,
             place_rename: None,
             settings: None,
             palette: None,

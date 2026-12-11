@@ -29,6 +29,7 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         || s.empty_menu.is_some()
         || s.header_menu.is_some()
         || s.place_menu.is_some()
+        || s.drive_menu.is_some()
         || s.settings.is_some()
     {
         return false;

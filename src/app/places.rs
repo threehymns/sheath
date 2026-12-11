@@ -1,10 +1,15 @@
 use super::sheets::validate_name;
 use super::{App, Location, Sheet, SheetKind};
-use crate::places::Section;
+use crate::places::{Place, Section};
 use rune::{PointerPress, TextEdit};
 use std::path::{Path, PathBuf};
 
 pub struct PlaceMenu {
+    pub id: String,
+    pub press: PointerPress,
+}
+
+pub struct DriveMenu {
     pub id: String,
     pub press: PointerPress,
 }
@@ -49,7 +54,9 @@ impl App {
     }
 
     pub fn move_place(&mut self, section: Section, from: usize, to: usize) {
-        if self.places.reorder(section, from, to) {
+        let places = &mut self.places;
+        let drives = &self.drives;
+        if places.reorder(section, from, to, drives) {
             self.save_places();
         }
     }
@@ -82,9 +89,106 @@ impl App {
         }
     }
 
+    /// The folder a place opens right now: a volume follows its drive's mountpoint.
+    pub fn place_live_path(&self, place: &Place) -> PathBuf {
+        place.live_path(&self.drives)
+    }
+
+    /// Whether a place's row shows, volume-aware (see `Place::is_available_on`).
+    pub fn place_visible(&self, place: &Place) -> bool {
+        place.is_available_on(&self.drives)
+    }
+
+    /// The place's live folder, syncing a volume's stored path to its drive's mountpoint
+    /// when the drive has remounted elsewhere. The sync goes through `move_path`, so a
+    /// derived name follows and the file is written (a picker writes nothing).
+    fn resolve_place_path(&mut self, id: &str) -> Option<PathBuf> {
+        let place = self.places.get(id)?;
+        let live = place.live_path(&self.drives);
+        if place.is_volume() && live != place.path {
+            let old = place.path.clone();
+            if self.places.move_path(&old, &live) {
+                self.save_places();
+            }
+        }
+        Some(live)
+    }
+
+    /// Opens the place named `id` at its live folder. A known but unmounted volume mounts
+    /// first, like its drive row: opening it is how a mount is asked for anywhere.
+    pub fn open_place_by_id(&mut self, id: &str) {
+        self.commit_place_rename();
+        if self.places.get(id).is_some_and(|place| place.is_volume())
+            && self
+                .drives
+                .find(id)
+                .is_some_and(|drive| !drive.is_mounted())
+        {
+            self.open_drive(id);
+            return;
+        }
+        let Some(path) = self.resolve_place_path(id) else {
+            return;
+        };
+        self.open_place(path);
+    }
+
     pub fn open_place_menu(&mut self, id: String, press: PointerPress) {
         self.commit_place_rename();
+        self.drive_menu = None;
         self.place_menu = Some(PlaceMenu { id, press });
+    }
+
+    pub fn open_drive_menu(&mut self, id: String, press: PointerPress) {
+        self.commit_place_rename();
+        self.place_menu = None;
+        self.drive_menu = Some(DriveMenu { id, press });
+    }
+
+    pub fn close_drive_menu(&mut self) {
+        self.drive_menu = None;
+    }
+
+    pub fn open_menu_drive(&mut self) {
+        let Some(menu) = self.drive_menu.take() else {
+            return;
+        };
+        self.open_drive(&menu.id);
+    }
+
+    pub fn eject_menu_drive(&mut self) {
+        let Some(menu) = self.drive_menu.take() else {
+            return;
+        };
+        self.unmount_drive(&menu.id);
+    }
+
+    pub fn reveal_menu_drive(&mut self) {
+        let Some(menu) = self.drive_menu.take() else {
+            return;
+        };
+        let Some(mount) = self
+            .drives
+            .find(&menu.id)
+            .and_then(|drive| drive.mountpoint.clone())
+        else {
+            return;
+        };
+        self.reveal_in_folder(mount);
+    }
+
+    pub fn open_terminal_menu_drive(&mut self) {
+        let Some(menu) = self.drive_menu.take() else {
+            return;
+        };
+        let Some(mount) = self
+            .drives
+            .find(&menu.id)
+            .and_then(|drive| drive.mountpoint.clone())
+        else {
+            return;
+        };
+        self.open_terminal_at(mount);
     }
 
     pub fn begin_menu_place_rename(&mut self) {
@@ -107,6 +211,11 @@ impl App {
         let Some(place) = self.places.get(&menu.id) else {
             return;
         };
+        // A volume's folder belongs to its drive, and the temp folder to the system:
+        // neither is renamed from the sidebar, whatever the menu managed to offer.
+        if place.is_volume() || menu.id == "temp" {
+            return;
+        }
         let Some(name) = place
             .path
             .file_name()
@@ -130,11 +239,14 @@ impl App {
         let Some(id) = sheet.targets.first() else {
             return Err("That place is no longer in the sidebar.".into());
         };
-        let old_path = self
+        let place = self
             .places
             .get(id)
-            .map(|place| place.path.clone())
             .ok_or_else(|| "That place is no longer in the sidebar.".to_owned())?;
+        if place.is_volume() || id == "temp" {
+            return Err("That place can’t be renamed on disk.".into());
+        }
+        let old_path = place.path.clone();
         if crate::app::home_dir().is_some_and(|home| home == old_path) {
             return Err("The home folder can’t be renamed on disk.".into());
         }
@@ -216,20 +328,33 @@ impl App {
         let Some(menu) = self.place_menu.take() else {
             return;
         };
-        let Some(path) = self.places.get(&menu.id).map(|place| place.path.clone()) else {
-            return;
-        };
-        self.open_place(path);
+        self.open_place_by_id(&menu.id);
     }
 
     pub fn reveal_menu_place(&mut self) {
         let Some(menu) = self.place_menu.take() else {
             return;
         };
-        let Some(path) = self.places.get(&menu.id).map(|place| place.path.clone()) else {
+        let Some(path) = self.resolve_place_path(&menu.id) else {
             return;
         };
         self.reveal_in_folder(path);
+    }
+
+    /// Mounts the menu place's volume, through its drive row's path (which opens it once
+    /// the mount lands).
+    pub fn mount_menu_place(&mut self) {
+        let Some(menu) = self.place_menu.take() else {
+            return;
+        };
+        self.open_drive(&menu.id);
+    }
+
+    pub fn eject_menu_place(&mut self) {
+        let Some(menu) = self.place_menu.take() else {
+            return;
+        };
+        self.unmount_drive(&menu.id);
     }
 
     pub fn remove_menu_place(&mut self) {

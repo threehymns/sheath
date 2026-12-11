@@ -6,7 +6,7 @@ use rune_theme_opencode as theme;
 use super::inspector::selection_names;
 
 mod menus;
-pub(super) use menus::{empty_menu, header_menu, place_menu, row_menu};
+pub(super) use menus::{drive_menu, empty_menu, header_menu, place_menu, row_menu};
 
 pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
     match sheet.kind {

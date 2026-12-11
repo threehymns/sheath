@@ -18,6 +18,7 @@
 mod builtin;
 
 use crate::config;
+use crate::drives::Drives;
 use crate::icons;
 use builtin::{BUILTINS, builtin};
 use kdl::{KdlDocument, KdlEntry, KdlNode};
@@ -78,6 +79,36 @@ pub struct Place {
 impl Place {
     pub fn is_available(&self) -> bool {
         !self.hidden && crate::vfs::exists(&self.path)
+    }
+
+    /// A volume place, remembered by its drive's id (`volume:…`) rather than a folder path.
+    pub fn is_volume(&self) -> bool {
+        self.id.starts_with("volume:")
+    }
+
+    /// Whether the row shows, knowing the drives: a listed volume's place mirrors its drive
+    /// row (shown mounted or mountable, so the place menu can mount it), while an unlisted
+    /// one (a probe that found nothing, the web build) falls back to its stored path.
+    pub fn is_available_on(&self, drives: &Drives) -> bool {
+        if self.hidden {
+            return false;
+        }
+        if self.is_volume() && drives.find(&self.id).is_some() {
+            return true;
+        }
+        crate::vfs::exists(&self.path)
+    }
+
+    /// The folder this place opens right now: a volume follows its drive to the drive's
+    /// current mountpoint when the drive is listed and mounted, so a remount elsewhere wins
+    /// over the stored path. Anything else opens where it is stored.
+    pub fn live_path(&self, drives: &Drives) -> PathBuf {
+        if self.is_volume()
+            && let Some(mount) = drives.find(&self.id).and_then(|drive| drive.path())
+        {
+            return mount.to_path_buf();
+        }
+        self.path.clone()
     }
 
     pub fn folder(&self) -> PathBuf {
@@ -278,7 +309,7 @@ impl Places {
         None
     }
 
-    pub fn reorder(&mut self, section: Section, from: usize, to: usize) -> bool {
+    pub fn reorder(&mut self, section: Section, from: usize, to: usize, drives: &Drives) -> bool {
         if from == to {
             return false;
         }
@@ -286,7 +317,7 @@ impl Places {
         let slots: Vec<usize> = places
             .iter()
             .enumerate()
-            .filter(|(_, place)| place.is_available())
+            .filter(|(_, place)| place.is_available_on(drives))
             .map(|(index, _)| index)
             .collect();
         if from >= slots.len() || to >= slots.len() {
