@@ -980,3 +980,89 @@ fn an_archive_search_skips_matches_under_hidden_folders_when_hidden_rows_are_off
         "with hidden rows shown the match under .config appears: {found:?}"
     );
 }
+
+#[test]
+fn a_disk_search_hit_under_a_hidden_folder_stays_out_until_hidden_rows_are_shown() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join(".config")).unwrap();
+    fs::write(dir.path().join(".config").join("notes.txt"), "hidden\n").unwrap();
+    fs::create_dir(dir.path().join("visible")).unwrap();
+    fs::write(dir.path().join("visible").join("notes.txt"), "seen\n").unwrap();
+    let mut app = app(&dir);
+    assert!(!app.show_hidden, "hidden rows start off");
+
+    let matching = |app: &crate::app::App| {
+        (0..app.listing.len())
+            .filter_map(|i| app.listing.row(i))
+            .filter(|entry| entry.name == "notes.txt")
+            .map(|entry| entry.relative.as_ref().map(|relative| relative.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    let found = matching(&app);
+    assert!(
+        found
+            .iter()
+            .any(|relative| relative.as_deref() == Some("visible")),
+        "the visible match is found: {found:?}"
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|relative| relative.as_deref() == Some(".config")),
+        "no match comes from under .config while hidden rows are off: {found:?}"
+    );
+
+    app.toggle_hidden();
+    let found = matching(&app);
+    assert!(
+        found
+            .iter()
+            .any(|relative| relative.as_deref() == Some(".config")),
+        "with hidden rows shown the match under .config appears: {found:?}"
+    );
+}
+
+#[test]
+fn navigation_clears_the_error_banner_of_the_folder_left_behind() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.error = Some("Couldn’t read somewhere: no".to_owned());
+
+    app.navigate(dir.path().join("alpha"));
+    // The banner is cleared by showing the new location, before its read lands.
+    assert_eq!(
+        app.error, None,
+        "leaving a folder takes its error banner with it"
+    );
+    app.settle_scan();
+    assert_eq!(app.error, None, "and the clean read keeps it gone");
+}
+
+#[test]
+fn up_is_available_from_an_archive_root_even_at_the_filesystem_root() {
+    use std::io::Write as _;
+
+    let dir = fixture();
+    let archive = dir.path().join("bundle.zip");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        writer
+            .start_file("notes.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"root\n").unwrap();
+        writer.finish().unwrap();
+    }
+    let mut app = app(&dir);
+    app.cwd = std::path::PathBuf::from("/");
+    assert!(!app.can_up(), "no Up above the filesystem root");
+
+    app.open_archive(archive);
+    app.cwd = std::path::PathBuf::from("/");
+    assert!(
+        app.can_up(),
+        "Up leaves an archive at its root even when the folder around it is /"
+    );
+}

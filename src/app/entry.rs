@@ -169,7 +169,15 @@ impl Entry {
     }
 
     pub fn hidden(&self) -> bool {
+        // A search hit under a hidden folder is hidden itself, however plain its leaf
+        // name reads: the folder part of its id (`relative`) carries the folders it was
+        // found under, and any dot component among them hides the row.
         self.name.starts_with('.')
+            || self.relative.as_deref().is_some_and(|relative| {
+                relative
+                    .split(['/', '\\'])
+                    .any(|part| part.starts_with('.'))
+            })
     }
 
     pub fn kind(&self) -> &str {

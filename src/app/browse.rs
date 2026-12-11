@@ -94,7 +94,7 @@ impl App {
     }
 
     pub fn can_up(&self) -> bool {
-        self.cwd.parent().is_some()
+        self.in_archive() || self.cwd.parent().is_some()
     }
 
     /// An explicit Refresh: on the web build a granted folder's listing is cached, so the
@@ -383,7 +383,7 @@ impl App {
         if self.rule_presentation().layout.is_some() {
             self.visit.layout = Some(self.layout);
         } else {
-            self.remember_presentation();
+            self.remember_layout();
         }
     }
 

@@ -96,6 +96,11 @@ pub fn state_dir() -> Option<PathBuf> {
     }
 }
 
+/// Counts atomic writes in this process, so each temporary name is unique to its write:
+/// two writers (this process's own overlapping saves, or a second Sheath window) must never
+/// share one temp file and rename each other's half-written text into place.
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Writes a sibling temporary file, then renames it, so a failed write leaves the old file whole.
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let Some(dir) = path.parent() else {
@@ -106,7 +111,8 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config".to_owned());
-    let temp = dir.join(format!(".{name}.tmp"));
+    let count = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!(".{name}.{}.{count}.tmp", std::process::id()));
     fs::write(&temp, text).map_err(|err| format!("Couldn’t write {}: {err}", temp.display()))?;
     fs::rename(&temp, path).map_err(|err| {
         let _ = fs::remove_file(&temp);

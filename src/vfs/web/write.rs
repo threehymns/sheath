@@ -56,15 +56,35 @@ fn fetch_unfetched(from: &Path) -> io::Result<()> {
     }
     for path in &unfetched {
         match read(path) {
-            Ok(_) => {}
+            Ok(_) => {
+                // A demo read serves the bytes in hand without marking the row fetched,
+                // so a row whose read landed is marked here; without this the recheck
+                // below would WouldBlock forever on a file already read.
+                with(|tree| {
+                    if let Some(item) = tree.find_mut(path) {
+                        item.fetched = true;
+                    }
+                });
+            }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
             Err(err) => return Err(err),
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "the browser is still reading that file",
-    ))
+    // Recheck the rows this call started unfetched: a read that landed (here or above)
+    // leaves none behind, and only a still-pending one gates the caller.
+    let still_unfetched = with(|tree| {
+        unfetched.iter().any(|path| {
+            tree.find(path)
+                .is_some_and(|item| !item.is_dir && !item.fetched)
+        })
+    });
+    if still_unfetched {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "the browser is still reading that file",
+        ));
+    }
+    Ok(())
 }
 
 pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
@@ -115,6 +135,7 @@ pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<(
                 item.content = contents;
                 item.len = len;
                 item.modified = modified;
+                item.fetched = true;
             }
             return Ok(());
         }
@@ -265,6 +286,9 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
             Ok(())
         }
         (None, Some(_)) => {
+            // The same listing gate as a cross-device folder move: an unlisted mirrored
+            // folder would push only its seeded shell into the shared folder.
+            require_listed_subtree(&from)?;
             // An unfetched file below `from` has no bytes to push yet; fetch it and
             // surface `WouldBlock` (the caller retries) rather than pushing an empty file.
             fetch_unfetched(&from)?;
@@ -284,6 +308,11 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
             Ok(())
         }
         (None, None) => {
+            // A move relocates the whole subtree: gate an unlisted mirrored folder the
+            // way a copy is gated, and fetch a mirrored file's bytes before relocating
+            // its row, as the move into a shared folder does above.
+            require_listed_subtree(&from)?;
+            fetch_unfetched(&from)?;
             let saved = with(|tree| -> io::Result<Option<Vec<u8>>> {
                 tree.relocate(&from, &to)?;
                 Ok(tree.find(&to).map(|item| item.content.clone()))
@@ -325,8 +354,8 @@ fn dir_copy_plan(
 /// Copies a folder whole, child by child, for a direct caller of `copy`: the app never
 /// asks this of a folder (it makes the folder and copies each child itself), but no caller
 /// may be handed an error for a copy the per-file paths below already know how to carry.
-/// The entries are snapshotted before the destination is made, a shared source is gated on
-/// its listing as a cross-device rename is, and a failure removes the destination this copy
+/// The entries are snapshotted before the destination is made, the source is gated on its
+/// listing as a cross-device rename is, and a failure removes the destination this copy
 /// made — the app's `copy_entry` leaves a failed copy nothing behind, and so does this.
 fn copy_dir(from: &Path, to: &Path) -> io::Result<u64> {
     if to.starts_with(from) {
@@ -335,9 +364,10 @@ fn copy_dir(from: &Path, to: &Path) -> io::Result<u64> {
             format!("{}: cannot copy a folder into itself", from.display()),
         ));
     }
-    if grant_for(from).is_some() {
-        require_listed_subtree(from)?;
-    }
+    // Unconditional: the gate itself passes demo folders (nothing retained to wait for)
+    // at the cost of the tree scan, and gating only shared folders let an unlisted
+    // mirrored repository copy as an empty shell.
+    require_listed_subtree(from)?;
     let snapshot: Vec<(PathBuf, bool)> = with(|tree| {
         tree.items
             .iter()

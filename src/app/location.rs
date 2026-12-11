@@ -173,6 +173,12 @@ impl App {
             }
         };
         self.stop_scrolling();
+        // A reveal, an error banner or a watcher reconcile owed by the folder being left
+        // must not land in this one. (The archive failure above returns before this and
+        // keeps the error it just raised.)
+        self.pending_reveal = None;
+        self.error = None;
+        self.reconcile_owed = false;
         // A paste error owed by the folder being left must not land in this one.
         self.deferred_error = None;
         // A drag-out session from the folder being left can have no end left to arrive.
@@ -263,5 +269,42 @@ impl App {
             sort,
             folders_first,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::App;
+    use crate::settings::Settings;
+    use std::fs;
+
+    #[test]
+    fn showing_a_location_clears_the_reveal_error_and_reconcile_owed_by_the_folder_left_behind() {
+        let root = std::env::temp_dir().join(format!("sheath-show-clears-{}", std::process::id()));
+        let alpha = root.join("alpha");
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&alpha).unwrap();
+        let mut app = App::open_with(root.clone(), Settings::default());
+        app.settle_scan();
+        app.pending_reveal = Some("f:notes.md".to_owned());
+        app.error = Some("stale banner".to_owned());
+        app.reconcile_owed = true;
+
+        app.navigate(alpha);
+        assert_eq!(
+            app.pending_reveal, None,
+            "a reveal owed by the old folder must not scroll the new one"
+        );
+        assert_eq!(
+            app.error, None,
+            "the old folder's banner must not show in the new one"
+        );
+        assert!(
+            !app.reconcile_owed,
+            "a watcher reconcile owed by the old folder must not fire here"
+        );
+
+        app.settle_scan();
+        fs::remove_dir_all(&root).ok();
     }
 }

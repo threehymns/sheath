@@ -473,7 +473,11 @@ fn a_failed_write_is_the_stores_error_not_a_rule_error() {
     )
     .unwrap();
     let (mut app, _path) = app_in_config_dir(&dir);
-    fs::create_dir(dir.path().join(".config.kdl.tmp")).unwrap();
+    // Atomic writes rename a uniquely named temp over config.kdl; a folder standing at
+    // the target path refuses the rename, which is the failure under test.
+    let target = dir.path().join("config.kdl");
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(&target).unwrap();
 
     app.save_layout_rule();
     assert!(
@@ -500,7 +504,10 @@ fn a_failed_rule_edit_is_the_stores_error_too() {
     )
     .unwrap();
     let (mut app, _path) = app_in_config_dir(&dir);
-    fs::create_dir(dir.path().join(".config.kdl.tmp")).unwrap();
+    // As above: a folder at the target path refuses the atomic rename.
+    let target = dir.path().join("config.kdl");
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(&target).unwrap();
 
     app.open_rule_edit(0);
     app.save_rule_edit();
@@ -705,4 +712,88 @@ fn a_rule_reads_back_from_the_text_the_editor_writes() {
         again.rules[1].excludes[0].path.as_deref(),
         Some("/w/keep.log")
     );
+}
+
+#[test]
+fn sorting_in_a_layout_ruled_folder_does_not_freeze_the_ruled_layout_into_the_views_file() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        format!(
+            "folder-rule \"here\" {{\n    match path=\"{}\"\n    layout grid\n}}\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+
+    let (mut app, _path) = app_in_config_dir(&dir);
+    assert!(app.is_grid(), "the rule opened the folder in the grid");
+    app.sort_by("size");
+
+    let view = app.views.get(dir.path());
+    assert_eq!(
+        view.layout, None,
+        "the ruled layout is not frozen as this folder's remembered layout: {view:?}"
+    );
+    assert_eq!(
+        view.sort,
+        Some(crate::rules::SortKey::Size),
+        "only the changed sort is remembered"
+    );
+
+    // The rule still decides the layout on the next visit.
+    app.navigate(dir.path().join("alpha"));
+    app.back();
+    assert!(app.is_grid(), "the rule wins the layout again");
+}
+
+#[test]
+fn toggling_layout_in_a_sort_ruled_folder_does_not_freeze_the_ruled_sort() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        format!(
+            "folder-rule \"here\" {{\n    match path=\"{}\"\n    sort size\n    direction descending\n}}\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+
+    let (mut app, _path) = app_in_config_dir(&dir);
+    assert_eq!(
+        app.sort,
+        ("size".to_owned(), SortDir::Descending),
+        "the rule opened the folder sorted by size, descending"
+    );
+    app.toggle_layout();
+
+    let view = app.views.get(dir.path());
+    assert_eq!(
+        view.sort, None,
+        "the ruled sort is not frozen as this folder's remembered sort: {view:?}"
+    );
+    assert_eq!(view.direction, None, "nor its ruled direction");
+    assert!(
+        view.layout.is_some(),
+        "only the changed layout is remembered"
+    );
+}
+
+#[test]
+fn a_typo_top_level_node_is_reported_as_an_unknown_node() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "foldr-rule \"here\" {\n    layout grid\n}\n",
+    )
+    .unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    assert!(app.rules.rules.is_empty(), "a refused file leaves no rules");
+    let error = app
+        .rule_error
+        .as_deref()
+        .expect("the typo is reported as a rule error");
+    assert!(error.contains("unknown"), "{error}");
+    assert!(error.contains("foldr-rule"), "{error}");
 }
