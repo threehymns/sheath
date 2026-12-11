@@ -172,7 +172,10 @@ impl App {
                     complete = true;
                 }
                 Key::Tab => complete = true,
-                Key::Enter => complete = pick.suggestion_moved,
+                // Return takes a row the keyboard moved to; with no row highlighted it is the
+                // dialog's, so a Save can ask its replace question and an Open can answer.
+                Key::Enter if pick.suggestion_moved => complete = true,
+                Key::Enter => return false,
                 _ => return false,
             }
             if moved {

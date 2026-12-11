@@ -5,8 +5,23 @@ use super::support::{documents, markdown, request};
 use crate::app::App;
 use crate::app::pick::{Mode, Pick, Request};
 use crate::tests::helpers::*;
+use rune::accesskit::{Node, NodeId, Role, TreeUpdate};
 use rune::{Key, KeyEvent, Mods, Runtime};
 use std::fs;
+
+fn node<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
+    tree.nodes
+        .iter()
+        .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node))
+        .unwrap_or_else(|| panic!("no accessibility node keyed {key:?}"))
+}
+
+fn node_id(tree: &TreeUpdate, key: &str) -> NodeId {
+    tree.nodes
+        .iter()
+        .find_map(|(id, node)| (node.author_id() == Some(key)).then_some(*id))
+        .unwrap_or_else(|| panic!("no accessibility node keyed {key:?}"))
+}
 
 fn type_text(rt: &mut Runtime<App>, text: &str) {
     rt.key(KeyEvent {
@@ -419,5 +434,136 @@ fn a_row_click_stops_completing_the_name_it_put_there() {
             .as_ref()
             .is_some_and(|pick| pick.suggestions_open()),
         "a name the rows put in the field opens no completion panel"
+    );
+}
+
+#[test]
+fn a_case_folded_folder_sorts_before_an_exact_case_file() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    fs::write(dir.path().join("Bravo.txt"), "b").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "B");
+    assert_eq!(
+        suggestions(&rt),
+        ["beta/", "Bravo.txt"],
+        "a folder whose case folded here still sorts before an exact-case file"
+    );
+
+    // Among names of the same kind the exact case comes first.
+    fs::write(dir.path().join("Alpha.txt"), "a").unwrap();
+    fs::write(dir.path().join("alpha2.txt"), "a").unwrap();
+    rt.state.pick_name().text.clear();
+    rt.frame(0.1);
+    type_text(&mut rt, "A");
+    assert_eq!(
+        suggestions(&rt),
+        ["alpha/", "Alpha.txt", "alpha2.txt"],
+        "the folder first, then the name whose case matched, then the folded one"
+    );
+}
+
+#[test]
+fn a_paste_asks_for_completions_like_a_typed_key() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    clipboard.set_content(rune::ClipboardContent::new("fil"));
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.pick_name().text,
+        "fil",
+        "the pasted text lands in the field"
+    );
+    assert_eq!(
+        suggestions(&rt),
+        ["file10.txt", "file2.txt"],
+        "a paste asks for the names a typed key asks for"
+    );
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "the panel comes up for what the paste typed"
+    );
+}
+
+#[test]
+fn a_plain_return_with_no_row_chosen_opens_the_file() {
+    let dir = fixture();
+    fs::write(dir.path().join("notes.md.bak"), "old").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    // A report is written only when the dialog answers, so it proves Return reached it.
+    let report = dir.path().join("report.txt");
+    rt.state.pick.as_mut().unwrap().filter_out = Some(report.clone());
+
+    type_text(&mut rt, "notes.md");
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.suggestions_open()),
+        "the panel offers the longer name, and no row is highlighted"
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        report.exists(),
+        "Return with no row highlighted is the dialog's, and it answered"
+    );
+}
+
+#[test]
+fn the_field_names_its_listbox_and_the_row_it_highlights() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "fil");
+    let tree = rt.accessibility_tree();
+    let listbox = node(&tree, "pick-suggest-content");
+    assert_eq!(listbox.role(), Role::ListBox);
+    assert_eq!(listbox.label(), Some("Name suggestions"));
+    let listbox_id = node_id(&tree, "pick-suggest-content");
+
+    let field = node(&tree, "pick-name");
+    assert_eq!(field.label(), Some("Name or path"));
+    assert!(
+        field.controls().contains(&listbox_id),
+        "the field names the listbox it offers"
+    );
+    assert_eq!(
+        field.active_descendant(),
+        None,
+        "no row is highlighted before the keyboard moves"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    let tree = rt.accessibility_tree();
+    assert_eq!(
+        node(&tree, "pick-name").active_descendant(),
+        Some(node_id(&tree, "pick-suggest-0")),
+        "the field names the row its keyboard highlighted"
     );
 }

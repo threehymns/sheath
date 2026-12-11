@@ -5,6 +5,15 @@ use super::support::request;
 use crate::app::pick::{Mode, Pick};
 use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode};
+use std::fs;
+
+fn type_text(rt: &mut rune::Runtime<crate::app::App>, text: &str) {
+    rt.key(KeyEvent {
+        key: Key::Text(text.into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+}
 
 #[test]
 fn a_save_over_a_file_already_there_asks_before_it_answers() {
@@ -209,5 +218,79 @@ fn escape_closes_the_replace_question_before_the_dialog() {
             .pick
             .as_ref()
             .is_some_and(|pick| pick.confirm.is_none())
+    );
+}
+
+#[test]
+fn a_plain_return_with_no_row_chosen_asks_the_replace_question() {
+    let dir = fixture();
+    fs::write(dir.path().join("notes.md.bak"), "old").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // The exact name is no completion of itself, but the longer name beside it is: the panel
+    // is up and no row is highlighted.
+    type_text(&mut rt, "notes.md");
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.suggestions_open()),
+        "the panel is up before Return"
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick.as_ref().and_then(|pick| pick.confirm.clone()),
+        Some(dir.path().join("notes.md")),
+        "Return with no row highlighted is the dialog's, so Save asks its replace question"
+    );
+}
+
+#[test]
+fn the_replace_question_hides_the_completion_panel() {
+    let dir = fixture();
+    fs::write(dir.path().join("notes.md.bak"), "old").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "notes.md");
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "the panel is on screen before the question"
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_some()),
+        "the question is up"
+    );
+    assert!(
+        !rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.suggestions_open()),
+        "the question takes the panel down"
+    );
+    rt.invalidate();
+    for _ in 0..5 {
+        rt.frame(0.1);
+    }
+    assert!(
+        rt.presented("pick-suggest-content").is_none(),
+        "the panel does not draw where the question's line sits"
     );
 }

@@ -375,8 +375,9 @@ impl Pick {
         self.filters.get(self.filter)
     }
 
-    /// Whether the completion panel is up now: the user is typing, names fit, and no sheet or
-    /// row choice has taken the window over.
+    /// Whether the completion panel is up now: the user is typing, names fit, and no sheet, row
+    /// choice or replace question has taken the window over. The question's line sits where the
+    /// panel floats, so the two are never up together.
     pub fn suggestions_open(&self) -> bool {
         self.suggesting
             && self.name.focused
@@ -384,6 +385,7 @@ impl Pick {
             && !self.suggestions.is_empty()
             && !self.menu
             && self.choice_menu.is_none()
+            && self.confirm.is_none()
     }
 
     /// The row the panel fills, once the keyboard has moved through it. No row is filled while

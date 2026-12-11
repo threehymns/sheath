@@ -53,9 +53,21 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     );
     // The field completes the name being typed. The panel floats over the rows above the footer,
     // anchored to the field, and takes no scrim: the field keeps the keyboard while it shows.
+    // A paste asks for completions as a typed key does, and the field names its listbox and the
+    // highlighted row so a screen reader follows the panel while the field keeps the keyboard.
+    let highlighted = pick
+        .suggestion_highlight()
+        .map(|at| format!("pick-suggest-{at}"));
     let field = TextInput::new(&pick.name)
         .placeholder(placeholder)
         .on_edit(|s: &mut App| s.pick_name())
+        .active_descendant(highlighted.clone())
+        .on_input_paste(
+            |s: &mut App, _: &rune::ClipboardContent, _: &mut rune::Tx| {
+                s.begin_pick_suggestions();
+                false
+            },
+        )
         .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
         // The focused field sees Escape before the app does, and a picker has no layer under it
         // to close: the completion panel, the replace question and then the dialog take it.
@@ -108,6 +120,8 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
         .build(k)
         .key("pick-name")
         .label(placeholder)
+        .controls("pick-suggest-content")
+        .active_descendant(highlighted.unwrap_or_default())
         .has_popup(HasPopup::Listbox)
         .auto_complete(AutoComplete::List)
         .w_full();
