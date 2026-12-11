@@ -49,6 +49,13 @@ pub(super) struct Finder {
     // `land` asks for one more walk behind it.
     #[cfg(not(target_arch = "wasm32"))]
     dirty: bool,
+    // The paths below the served index's folder that fff's walker never visits — hidden and
+    // ignored names — enumerated once per index generation and matched in memory per keystroke.
+    // It follows the index's lifecycle: a different folder drops it with the index, the same
+    // folder keeps serving it while a reload rebuilds in the background, and the rebuild landing
+    // clean clears it so the next search re-enumerates beside the new generation.
+    #[cfg(not(target_arch = "wasm32"))]
+    supplement: Option<Supplement>,
 }
 
 impl Finder {
@@ -71,9 +78,12 @@ impl Finder {
                 self.building = None;
                 self.stale = false;
                 self.dirty = false;
+                self.supplement = None;
                 self.jobs.cancel();
                 return;
             }
+            // The supplement is kept with the index it was enumerated beside and cleared when
+            // the rebuild lands clean, so stale matches never mix generations.
             self.stale = true;
             if self.building.as_deref() == Some(root) {
                 self.dirty = true;
@@ -117,10 +127,15 @@ impl Finder {
             self.stale = false;
             if self.dirty {
                 // Invalidated mid-build: the index just swapped in is already behind the
-                // folder, so it is served stale while one more walk runs behind it.
+                // folder, so it is served stale while one more walk runs behind it. The
+                // supplement stays with it until that walk lands clean.
                 self.dirty = false;
                 self.stale = true;
                 self.build(&root);
+            } else {
+                // The rebuild landed clean: the supplement enumerated beside the replaced
+                // index is dropped, so the next search re-enumerates beside the new one.
+                self.supplement = None;
             }
             Some(root)
         }
@@ -159,6 +174,7 @@ impl Finder {
                 self.index = None;
                 self.stale = false;
                 self.dirty = false;
+                self.supplement = None;
                 if self.building.as_deref() != Some(root) {
                     self.building = None;
                     self.jobs.cancel();
@@ -173,14 +189,13 @@ impl Finder {
                 return Found::default();
             };
             let found = index.search(query, fetch);
-            if show_hidden {
-                // fff's walker skips hidden and ignored names, so with hidden rows shown the
-                // plain walk adds the ones it never visited.
-                let extra = super::scan::search_below(root, query, fetch);
-                merge_found(found, extra, fetch)
-            } else {
-                found
-            }
+            // fff's walker skips hidden and ignored names, so the supplement adds the ones it
+            // never visited — unconditionally: the listing filters hidden rows out of what this
+            // returns when hidden rows are off, exactly as it filters a plain listing, so an
+            // ignored (but not hidden) name surfaces either way and a hidden one only when shown.
+            let _ = show_hidden;
+            let extra = self.supplement_matches(root, query, fetch);
+            merge_found(found, extra, fetch)
         }
     }
 
@@ -192,6 +207,23 @@ impl Finder {
         let folder = root.to_path_buf();
         self.building = Some(folder.clone());
         self.jobs.request(folder, Index::read);
+    }
+
+    /// The cached supplement's candidates named like `query`. Built lazily on first need beside
+    /// a ready index, then matched in memory: one walk per index generation, not one per
+    /// keystroke. While the index is stale its rebuild runs behind it, so the supplement
+    /// enumerated beside it keeps being served; a missing one is enumerated only for a current
+    /// index, never ahead of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn supplement_matches(&mut self, root: &Path, query: &str, limit: usize) -> Found {
+        let cached = matches!(&self.supplement, Some(supplement) if supplement.root == root);
+        if !cached && !self.stale {
+            self.supplement = Some(Supplement::read(root));
+        }
+        match &self.supplement {
+            Some(supplement) if supplement.root == root => supplement.matching(query, limit),
+            _ => Found::default(),
+        }
     }
 }
 
@@ -258,6 +290,65 @@ impl Index {
     }
 }
 
+/// One path the supplement enumerated below a folder, with the name and folder it was found
+/// under, so a query matches it in memory and only a match is read back into a row.
+#[cfg(not(target_arch = "wasm32"))]
+struct Candidate {
+    path: PathBuf,
+    name: String,
+    relative: Option<String>,
+}
+
+/// The paths below a folder that fff's walker never visits — hidden and ignored names —
+/// enumerated once beside an index generation.
+#[cfg(not(target_arch = "wasm32"))]
+struct Supplement {
+    root: PathBuf,
+    candidates: Vec<Candidate>,
+    // The enumeration hit its cap, so candidates below it may be missing.
+    truncated: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Supplement {
+    fn read(root: &Path) -> Supplement {
+        let found = super::scan::enumerate_below(root);
+        Supplement {
+            root: root.to_path_buf(),
+            candidates: found
+                .entries
+                .into_iter()
+                .map(|entry| Candidate {
+                    path: entry.path,
+                    name: entry.name,
+                    relative: entry.relative,
+                })
+                .collect(),
+            truncated: found.truncated,
+        }
+    }
+
+    /// The candidates named like `query`, up to `limit` rows, in enumeration order.
+    fn matching(&self, query: &str, limit: usize) -> Found {
+        let mut entries = Vec::new();
+        let mut truncated = self.truncated;
+        for candidate in &self.candidates {
+            if !super::scan::contains_folded(&candidate.name, query) {
+                continue;
+            }
+            if entries.len() >= limit {
+                truncated = true;
+                break;
+            }
+            // A path the folder lost since enumeration has no row to give.
+            if let Some(entry) = Entry::at(candidate.path.clone(), candidate.relative.clone()) {
+                entries.push(entry);
+            }
+        }
+        Found { entries, truncated }
+    }
+}
+
 /// Adds the supplement's entries to the ranked search, by path: the ranked order leads and the
 /// supplement only contributes the paths the ranked search never visited, cut to `limit`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -283,8 +374,9 @@ fn merge_found(primary: Found, supplement: Found, limit: usize) -> Found {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{Finder, Found, merge_found};
+    use super::{Finder, Found, Supplement, merge_found};
     use crate::app::Entry;
+    use std::fs;
     use std::path::PathBuf;
 
     /// A build whose worker vanished (a panic on the pool drops its answer) is neither
@@ -366,6 +458,80 @@ mod tests {
         assert!(
             merged.truncated,
             "the cut drops matches, so the count is a floor"
+        );
+    }
+
+    #[test]
+    fn supplement_matches_its_cached_candidates_without_rewalking() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("alpha")).unwrap();
+        fs::write(dir.path().join("alpha/.notes-hidden.md"), "x").unwrap();
+        fs::write(dir.path().join("alpha/ignored-notes.log"), "x").unwrap();
+        fs::write(dir.path().join("other.txt"), "x").unwrap();
+        let supplement = Supplement::read(dir.path());
+
+        // A file arriving after enumeration is not a candidate until the next generation
+        // enumerates again: a query matches the cache, it never walks the tree.
+        fs::write(dir.path().join("late-notes.md"), "x").unwrap();
+        let found = supplement.matching("notes", 10);
+        let names: Vec<&str> = found
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&".notes-hidden.md"),
+            "a hidden candidate matches: {names:?}"
+        );
+        assert!(
+            names.contains(&"ignored-notes.log"),
+            "an ignored candidate matches: {names:?}"
+        );
+        assert!(
+            !names.contains(&"late-notes.md"),
+            "the cached set is matched, not re-walked: {names:?}"
+        );
+        assert!(
+            found
+                .entries
+                .iter()
+                .all(|entry| entry.relative.as_deref() == Some("alpha")),
+            "matches below carry the folder they were found in"
+        );
+        assert!(!found.truncated);
+
+        let capped = supplement.matching("notes", 1);
+        assert_eq!(capped.entries.len(), 1);
+        assert!(
+            capped.truncated,
+            "the cut drops matches, so the count is a floor"
+        );
+    }
+
+    #[test]
+    fn a_supplement_is_dropped_with_its_index_and_kept_while_it_is_stale() {
+        let root = PathBuf::from("/some/root");
+        let supplement = Supplement {
+            root: root.clone(),
+            candidates: Vec::new(),
+            truncated: false,
+        };
+        let mut finder = Finder {
+            building: Some(root.clone()),
+            supplement: Some(supplement),
+            ..Finder::default()
+        };
+
+        finder.invalidate(&root);
+        assert!(
+            finder.supplement.is_some(),
+            "the same folder keeps serving it stale, like the index beside it"
+        );
+
+        finder.invalidate(&PathBuf::from("/elsewhere"));
+        assert!(
+            finder.supplement.is_none(),
+            "a different folder drops it with the index"
         );
     }
 }

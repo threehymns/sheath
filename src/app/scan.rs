@@ -74,6 +74,12 @@ pub(super) fn sort_rows(
 // How many matches a search below the folder collects before it stops walking.
 pub(super) const SEARCH_LIMIT: usize = 5_000;
 
+// How many entries the desktop supplement's cached enumeration collects: four search pools'
+// worth, so the walk it caches beside an index stays bounded on a huge tree while covering far
+// more than any one search returns.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const SUPPLEMENT_LIMIT: usize = SEARCH_LIMIT * 4;
+
 #[derive(Default)]
 pub(crate) struct Found {
     pub(crate) entries: Vec<Entry>,
@@ -150,6 +156,15 @@ pub(super) fn search_below(root: &Path, query: &str, limit: usize) -> Found {
             .then_with(|| rune_kit::natural_cmp(&a.name, &b.name))
     });
     Found { entries, truncated }
+}
+
+/// Every entry below `root`, hidden and ignored names included, up to `SUPPLEMENT_LIMIT`:
+/// the unfiltered enumeration behind [`search_below`] with an empty query, which the desktop
+/// search caches beside its index and matches each query against in memory, so a keystroke
+/// never walks the tree again. The walk stops at the cap and says so in `truncated`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn enumerate_below(root: &Path) -> Found {
+    search_below(root, "", SUPPLEMENT_LIMIT)
 }
 
 impl Scan {

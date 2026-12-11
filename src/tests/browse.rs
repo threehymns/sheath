@@ -828,6 +828,104 @@ fn hidden_matches_below_show_when_hidden_rows_are_shown() {
 }
 
 #[test]
+fn a_gitignored_match_below_shows_when_hidden_rows_are_off() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".gitignore"), "ignored-notes.log\n").unwrap();
+    fs::write(dir.path().join("alpha").join("ignored-notes.log"), "x").unwrap();
+    let mut app = app(&dir);
+    assert!(!app.show_hidden, "hidden rows start off");
+
+    app.search = rune::TextEdit::new("ignored-notes");
+    app.apply_filter();
+    app.settle_find();
+    assert_eq!(
+        names(&app),
+        ["ignored-notes.log"],
+        "an ignored match below surfaces with hidden rows off: {:?}",
+        names(&app)
+    );
+    assert_eq!(
+        app.listing
+            .row(0)
+            .and_then(|entry| entry.relative.as_deref()),
+        Some("alpha"),
+        "the match is listed with the folder it was found in"
+    );
+}
+
+#[test]
+fn a_hidden_match_below_stays_out_until_hidden_rows_are_shown() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join(".notes-hidden.md"), "x").unwrap();
+    let mut app = app(&dir);
+    assert!(!app.show_hidden, "hidden rows start off");
+
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    assert!(
+        names(&app).contains(&"notes.md"),
+        "the visible match is found: {:?}",
+        names(&app)
+    );
+    assert!(
+        !names(&app).contains(&".notes-hidden.md"),
+        "the supplement does not leak hidden rows past the listing's filter: {:?}",
+        names(&app)
+    );
+
+    app.toggle_hidden();
+    assert!(
+        names(&app).contains(&".notes-hidden.md"),
+        "with hidden rows shown the hidden match appears: {:?}",
+        names(&app)
+    );
+}
+
+#[test]
+fn an_ignored_file_that_arrives_late_waits_for_the_reload_that_rebuilds_the_supplement() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".gitignore"), "late-ignored.log\n").unwrap();
+    let mut app = app(&dir);
+
+    app.search = rune::TextEdit::new("late-ignored");
+    app.apply_filter();
+    app.settle_find();
+    assert!(
+        !names(&app).contains(&"late-ignored.log"),
+        "nothing matches yet"
+    );
+
+    // The file arrives after the index and its supplement were built. Searching again matches
+    // the cache beside them, so it does not surface on a keystroke alone.
+    fs::write(dir.path().join("alpha").join("late-ignored.log"), "x").unwrap();
+    app.apply_filter();
+    assert!(
+        !names(&app).contains(&"late-ignored.log"),
+        "the cached supplement is matched, not re-walked: {:?}",
+        names(&app)
+    );
+
+    // A reload keeps serving the stale supplement while the rebuild runs, like the stale
+    // index, and the file surfaces only once the rebuild lands and re-enumerates.
+    app.reload();
+    app.settle_scan();
+    assert!(
+        !names(&app).contains(&"late-ignored.log"),
+        "the stale matches stay while the rebuild runs: {:?}",
+        names(&app)
+    );
+    app.settle_find();
+    assert!(
+        names(&app).contains(&"late-ignored.log"),
+        "the rebuilt supplement finds it: {:?}",
+        names(&app)
+    );
+}
+
+#[test]
 fn an_archive_search_skips_matches_under_hidden_folders_when_hidden_rows_are_off() {
     use std::io::Write as _;
 
