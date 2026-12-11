@@ -27,9 +27,16 @@ pub fn run() -> Option<i32> {
         return Some(crate::app::pick::FAILED);
     }
     // The picker's own arguments, not Rune's: a tooling flag after `--pick` is Rune's and is
-    // no reason to refuse the dialog.
-    match crate::app::pick::parse(crate::app::pick::command_line()) {
-        Ok(_) => None,
+    // no reason to refuse the dialog. Picker options the classification routed here with no
+    // `--pick` among them are refused rather than silently stripped.
+    let picker = crate::app::pick::command_line();
+    match crate::app::pick::parse(picker) {
+        Ok(Some(_)) => None,
+        Ok(None) if picker.is_empty() => None,
+        Ok(None) => {
+            eprintln!("sheath: picker options need --pick");
+            Some(crate::app::pick::FAILED)
+        }
         Err(error) => {
             eprintln!("sheath: {error}");
             Some(crate::app::pick::FAILED)
@@ -37,20 +44,42 @@ pub fn run() -> Option<i32> {
     }
 }
 
-/// The commands that replace the window entirely.
-fn trailer(args: &[String]) -> Option<i32> {
+/// A command that replaces the window entirely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Trailer {
+    Install,
+    Uninstall,
+    Serve,
+}
+
+/// Which trailer command `args` spells, exactly: `portal install|uninstall` is two words and
+/// `--portal` is one, so trailing words are a usage error rather than ignored. `Err` is a
+/// trailer word misspelt or with trailing args; `None` is no trailer at all.
+pub(crate) fn classify_trailer(args: &[String]) -> Option<Result<Trailer, ()>> {
     match args.first()?.as_str() {
-        "portal" => Some(match args.get(1).map(String::as_str) {
-            Some("install") => status(crate::portal::install::install()),
-            Some("uninstall") => status(crate::portal::install::uninstall()),
-            _ => {
-                eprintln!("{USAGE}");
-                crate::app::pick::FAILED
-            }
-        }),
-        "--portal" => Some(status(portal_backend::serve())),
+        "portal" if args.len() == 2 => match args.get(1).map(String::as_str) {
+            Some("install") => Some(Ok(Trailer::Install)),
+            Some("uninstall") => Some(Ok(Trailer::Uninstall)),
+            _ => Some(Err(())),
+        },
+        "portal" => Some(Err(())),
+        "--portal" if args.len() == 1 => Some(Ok(Trailer::Serve)),
+        "--portal" => Some(Err(())),
         _ => None,
     }
+}
+
+/// The commands that replace the window entirely.
+fn trailer(args: &[String]) -> Option<i32> {
+    Some(match classify_trailer(args)? {
+        Ok(Trailer::Install) => status(crate::portal::install::install()),
+        Ok(Trailer::Uninstall) => status(crate::portal::install::uninstall()),
+        Ok(Trailer::Serve) => status(portal_backend::serve()),
+        Err(()) => {
+            eprintln!("{USAGE}");
+            crate::app::pick::FAILED
+        }
+    })
 }
 
 fn status(outcome: Result<(), String>) -> i32 {

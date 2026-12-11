@@ -64,7 +64,8 @@ names that fit, a shortlist rather than the folder's whole list. A name that beg
 completes once its dot is typed, whether or not hidden files are shown; otherwise the folder's
 hidden names stay out until Show Hidden Files is on. Escape closes the completion panel
 before it reaches the replace question. The dialog answers the browser's view shortcuts — Select
-All, Show Hidden Files, Back, Forward, Refresh and New Folder — and none of the other commands
+All, Deselect All, Invert Selection, Show Hidden Files, Back, Forward, Enclosing Folder, Refresh,
+New Folder, List/Grid and the Inspector toggle — and none of the other commands
 that would change a file: no rename or trash reaches the rows it shows. A letter typed over the
 rows jumps to the name it starts, as the browser does. A Save over a file that is already there
 asks first, and Escape closes that question before the dialog.

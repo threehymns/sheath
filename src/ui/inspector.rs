@@ -1,6 +1,5 @@
 use crate::app::{App, PREVIEW_LIMIT, Preview};
 use crate::format;
-use crate::keybinds::Action;
 use rune::{Align, El, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, file_icon, glyphs};
 
@@ -302,10 +301,11 @@ fn actions(s: &App, k: &Kit, entry: &crate::app::Entry) -> El {
                 .grow(1.0),
         )
         .child(
+            // No shortcut is drawn: this button copies the inspected entry alone, while
+            // the CopyPath chord copies every selected path.
             Button::new("Copy Path")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
-                .shortcut(s.keybinds.accelerator(Action::CopyPath))
                 .on_press(move |_: &mut App, tx: &mut Tx| tx.copy(path.clone()))
                 .build(k),
         )

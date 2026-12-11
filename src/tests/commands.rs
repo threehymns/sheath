@@ -375,3 +375,71 @@ fn the_command_bar_reaches_the_toolbars_switches() {
     run(&mut rt, "folders", "command-toggle-folders-first");
     assert!(!rt.state.config.folders_first);
 }
+
+#[test]
+fn a_picker_palette_offers_no_go_to_folder_sheet() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(crate::app::pick::Pick::new(
+        &crate::app::pick::parse(&["--pick".to_owned()])
+            .unwrap()
+            .unwrap(),
+    ));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    assert!(
+        !rt.state.action_enabled(Action::GoToFolder),
+        "Go to Folder is out of a dialog's commands, however it is reached"
+    );
+    rt.state.open_palette();
+    rt.invalidate();
+    rt.frame(0.1);
+    click(&mut rt, "command-go-to-folder");
+    assert!(
+        rt.state.sheet.is_none(),
+        "picking it in the palette opens no Navigate sheet over the dialog"
+    );
+
+    // The sidebar's Settings button is no side door either: disabled in a picker, so a
+    // press there changes nothing.
+    rt.state.close_palette();
+    rt.invalidate();
+    rt.frame(0.1);
+    click(&mut rt, "open-settings");
+    assert!(
+        rt.state.settings.is_none(),
+        "the settings button stays shut inside a dialog"
+    );
+}
+
+#[test]
+fn resetting_a_binding_whose_default_another_action_holds_says_so() {
+    let dir = fixture();
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // Rename moves off F2 and Move takes F2, so Rename's default is held by another
+    // action and resetting Rename must refuse rather than steal it back.
+    rt.state
+        .set_binding(Action::Rename, Some(&"ctrl+shift+r".parse().unwrap()))
+        .expect("the new chord is free");
+    let rename_default = actions::default_shortcut(Action::Rename).expect("Rename is bound");
+    rt.state
+        .set_binding(Action::Move, Some(&rename_default))
+        .expect("F2 is free once Rename moved");
+
+    rt.state.reset_binding(Action::Rename);
+    assert!(
+        rt.state.keybinds.is_custom(Action::Rename),
+        "the reset refused: the chord stays the custom one"
+    );
+    assert!(
+        matches!(
+            rt.state.recorders[&Action::Rename].error(),
+            Some(rune::ShortcutError::Conflict)
+        ),
+        "and the recorder carries the conflict for the field to show"
+    );
+}

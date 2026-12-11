@@ -142,23 +142,21 @@ pub(crate) fn drive_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 .disabled(!can_reveal)
                 .on_select(|s: &mut App| s.reveal_menu_drive()),
         );
-    if !picker {
+    // An unmounted drive has Mount above and nothing to eject or open a shell in, so the
+    // pair stands only while it is mounted, as the place menu pairs mount and eject.
+    if !picker && mounted {
         menu = menu
             .separator()
             .item(
-                MenuItem::new(if mounted {
-                    format!("Eject “{name}”")
-                } else {
-                    format!("Unmount “{name}”")
-                })
-                .icon(&icons::EJECT)
-                .disabled(!mounted || busy)
-                .on_select(|s: &mut App| s.eject_menu_drive()),
+                MenuItem::new(format!("Eject “{name}”"))
+                    .icon(&icons::EJECT)
+                    .disabled(busy)
+                    .on_select(|s: &mut App| s.eject_menu_drive()),
             )
             .item(
                 MenuItem::new("Open Terminal Here")
                     .icon(&icons::TERMINAL)
-                    .disabled(!mounted || busy)
+                    .disabled(busy)
                     .on_select(|s: &mut App| s.open_terminal_menu_drive()),
             );
     }
@@ -203,10 +201,12 @@ pub(crate) fn header_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
         )
         .separator()
         .item(
-            column(s.config.folders_first, "Folders First").on_select(|s: &mut App| {
-                s.close_header_menu();
-                s.toggle_setting(crate::settings::Setting::FoldersFirst);
-            }),
+            column(s.config.folders_first, "Folders First")
+                .shortcut(s.keybinds.menu_label(Action::ToggleFoldersFirst))
+                .on_select(|s: &mut App| {
+                    s.close_header_menu();
+                    s.toggle_setting(crate::settings::Setting::FoldersFirst);
+                }),
         )
         .on_close(|s: &mut App| s.close_header_menu())
         .build(k, layers);
@@ -367,8 +367,11 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                     s.close_menu();
                     s.open_selected();
                 }),
-        )
-        .item(
+        );
+    // A browser tab has no file manager to reveal in: the item stays out, like the
+    // System Icons switch stays out of the web build's settings.
+    if !cfg!(target_arch = "wasm32") {
+        menu = menu.item(
             MenuItem::new("Reveal in File Manager")
                 .icon(&glyphs::FOLDER_OPEN)
                 .shortcut(s.keybinds.menu_label(Action::Reveal))
@@ -378,6 +381,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                     s.reveal_selected();
                 }),
         );
+    }
     if !picker {
         // A picker draws no terminal pane, so a shell started here would run where nobody can
         // see it. The browser keeps it above the first separator, where it always was.
@@ -422,7 +426,15 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
             )
             .separator()
             .item(
-                MenuItem::new(if many {
+                // A browser tab has no Trash: trashing there deletes for good, so the item
+                // says so, as the trash sheet does.
+                MenuItem::new(if cfg!(target_arch = "wasm32") {
+                    if many {
+                        format!("Delete {count} Items Permanently")
+                    } else {
+                        "Delete Permanently".to_owned()
+                    }
+                } else if many {
                     format!("Move {count} Items to Trash")
                 } else {
                     "Move to Trash".to_owned()
@@ -490,8 +502,10 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                         s.close_menu();
                         s.duplicate_selection();
                     }),
-            )
-            .item(
+            );
+        // A browser tab has no filesystem aliases to make, so the item stays out there.
+        if !cfg!(target_arch = "wasm32") {
+            menu = menu.item(
                 MenuItem::new("Make Alias")
                     .icon(&icons::LINK)
                     .disabled(archived)
@@ -501,6 +515,7 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                         s.make_aliases();
                     }),
             );
+        }
         // Inside an archive the one write on offer is out of it: Extract stands where the
         // disabled mutations are, so the menu still answers "how do I change this?" — by
         // taking a copy out.
@@ -602,10 +617,11 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                         s.new_folder_in(dir.clone(), tx);
                     }),
             )
+            // No shortcut is drawn: this item adds the selected folder, while the
+            // AddPlace chord adds the folder on screen, so the chord is not this item's.
             .item(
                 MenuItem::new("Add This Folder to the Sidebar")
                     .icon(&icons::FOLDER_PLUS)
-                    .shortcut(s.keybinds.menu_label(Action::AddPlace))
                     .on_select(move |s: &mut App| {
                         s.close_menu();
                         let at = s.places.places(crate::places::Section::Favourites).len();

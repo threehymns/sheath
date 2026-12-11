@@ -31,6 +31,9 @@ fn settings_button(s: &App, k: &'static Kit) -> El {
         .label("Settings")
         .help("Settings")
         .shortcut(s.keybinds.accelerator(Action::OpenSettings))
+        // A dialog has no settings way in: the command is out of the picker's palette and
+        // menu alike, and the sidebar's button is no side door.
+        .disabled(s.pick.is_some())
         .on_press(|s: &mut App| s.open_settings())
         .build(k)
         .key("open-settings")

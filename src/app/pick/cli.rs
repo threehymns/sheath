@@ -26,6 +26,9 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
         parent_window: None,
         choices: Vec::new(),
     };
+    // The first picker option seen before `--pick` was ever asked for: it is an orphan only
+    // if no `--pick` turns up later, but it is the one to name when none does.
+    let mut orphan: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].clone();
@@ -33,6 +36,9 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
             None => (arg.clone(), None),
         };
+        if !requested && orphan.is_none() && super::args::picker_option(&flag) {
+            orphan = Some(flag.clone());
+        }
         match flag.as_str() {
             "--pick" => {
                 requested = true;
@@ -127,6 +133,11 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             _ => {}
         }
         index += 1;
+    }
+    // Picker options with no `--pick` anywhere on the line opened no dialog: refuse them
+    // rather than dropping them and opening the browser as though nothing was asked.
+    if !requested && let Some(flag) = orphan {
+        return Err(format!("{flag} is a picker option and needs --pick"));
     }
     Ok(requested.then_some(request))
 }

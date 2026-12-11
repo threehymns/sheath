@@ -154,13 +154,13 @@ impl App {
         }
     }
 
-    /// Whether Accept has a folder to step into rather than an answer: an Open whose field names
-    /// a folder, or whose focused row is one. The button enables on the rule Return follows, so
-    /// the primary action is not dead while a folder is the obvious next place.
+    /// Whether Accept has a folder to step into rather than an answer: an Open or a Save whose
+    /// field names a folder, or whose focused row is one. The button enables on the rule Return
+    /// follows, so the primary action is not dead while a folder is the obvious next place.
     pub fn pick_would_enter(&self) -> bool {
         self.pick
             .as_ref()
-            .is_some_and(|pick| pick.mode == Mode::Open)
+            .is_some_and(|pick| matches!(pick.mode, Mode::Open | Mode::Save))
             && self.pick_folder_to_enter().is_some()
     }
 

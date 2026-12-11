@@ -197,13 +197,17 @@ impl App {
         self.rule_picker = None;
     }
 
-    pub fn rule_picker_move(&mut self, delta: isize) {
+    pub fn rule_picker_move(&mut self, delta: isize, tx: &mut rune::Tx) {
         let count = self.rules.rules.len();
         if count == 0 {
             return;
         }
         let at = self.rule_picker.unwrap_or(0) as isize;
-        self.rule_picker = Some((at + delta).clamp(0, count as isize - 1) as usize);
+        let next = (at + delta).clamp(0, count as isize - 1) as usize;
+        self.rule_picker = Some(next);
+        // The rows live in a scroll area, so a highlight past its edge is scrolled into
+        // view, as the picker's sheets and the file list bring theirs.
+        tx.scroll_into_view_in("rule-picker-scroll", format!("rule-picker-{next}"));
     }
 
     pub fn choose_rule(&mut self, index: usize) {

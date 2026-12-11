@@ -17,8 +17,18 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.rule_picker.is_some() {
         match event.key {
             Key::Escape => s.close_rule_picker(),
-            Key::Down => s.rule_picker_move(1),
-            Key::Up => s.rule_picker_move(-1),
+            Key::Down => s.rule_picker_move(1, tx),
+            Key::Up => s.rule_picker_move(-1, tx),
+            Key::PageDown => s.rule_picker_move(5, tx),
+            Key::PageUp => s.rule_picker_move(-5, tx),
+            Key::Home => {
+                let count = s.rules.rules.len() as isize;
+                s.rule_picker_move(-count, tx);
+            }
+            Key::End => {
+                let count = s.rules.rules.len() as isize;
+                s.rule_picker_move(count, tx);
+            }
             Key::Enter => s.confirm_rule_picker(),
             _ => return false,
         }

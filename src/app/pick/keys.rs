@@ -223,7 +223,10 @@ impl App {
         match event.key {
             Key::Escape => pick.menu = false,
             Key::Up => pick.menu_at = pick.menu_at.saturating_sub(1),
+            Key::Tab if event.mods.shift => pick.menu_at = pick.menu_at.saturating_sub(1),
             Key::Down | Key::Tab => pick.menu_at = (pick.menu_at + 1).min(last),
+            Key::PageUp => pick.menu_at = pick.menu_at.saturating_sub(5),
+            Key::PageDown => pick.menu_at = (pick.menu_at + 5).min(last),
             Key::Home => pick.menu_at = 0,
             Key::End => pick.menu_at = last,
             Key::Enter => {
@@ -259,7 +262,10 @@ impl App {
         match event.key {
             Key::Escape => pick.choice_menu = None,
             Key::Up => pick.choice_at = pick.choice_at.saturating_sub(1),
+            Key::Tab if event.mods.shift => pick.choice_at = pick.choice_at.saturating_sub(1),
             Key::Down | Key::Tab => pick.choice_at = (pick.choice_at + 1).min(last),
+            Key::PageUp => pick.choice_at = pick.choice_at.saturating_sub(5),
+            Key::PageDown => pick.choice_at = (pick.choice_at + 5).min(last),
             Key::Home => pick.choice_at = 0,
             Key::End => pick.choice_at = last,
             Key::Enter => {

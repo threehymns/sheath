@@ -156,7 +156,7 @@ fn passed_through(name: &str) -> bool {
 }
 
 /// Whether `name` is one of the picker's options at all, switch or value.
-fn picker_option(name: &str) -> bool {
+pub(super) fn picker_option(name: &str) -> bool {
     matches!(name, "--multiple" | "--non-modal" | "--print0") || picker_value(name)
 }
 

@@ -511,3 +511,28 @@ fn right_clicking_a_header_keeps_or_drops_a_column() {
         "the menu also flips the folders-first setting"
     );
 }
+
+#[test]
+fn the_header_menu_draws_the_folders_first_shortcut() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.set_binding(
+        crate::keybinds::Action::ToggleFoldersFirst,
+        Some(&"f6".parse().unwrap()),
+    )
+    .expect("F6 is free");
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let (x, y) = rt.find("name").expect("the name header is on screen");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.1);
+    assert!(rt.state.header_menu.is_some(), "the header menu opens");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.path.contains("header-menu") && e.text.as_deref() == Some("F6")),
+        "Folders First carries its chord, as the other toggles' items do"
+    );
+}

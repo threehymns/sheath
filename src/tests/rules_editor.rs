@@ -495,6 +495,176 @@ fn cancelling_the_rule_editor_leaves_the_file_alone() {
 }
 
 #[test]
+fn a_dirty_rule_form_refuses_another_row_a_new_rule_and_another_tab() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"here\" {\n    match path=\"/old\"\n    layout grid\n}\n\
+         folder-rule \"there\" {\n    match path=\"/new\"\n    layout list\n}\n",
+    )
+    .unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    open_rule_editor(&mut rt);
+    rt.state
+        .rule_fields_mut()
+        .get_mut("m0.path")
+        .expect("the matcher's path field")
+        .text = "/edited".to_owned();
+    rt.state.apply_rule_fields();
+    assert!(
+        rt.state.rule_edit.as_ref().is_some_and(|edit| edit.dirty()),
+        "the draft is dirty"
+    );
+
+    click(&mut rt, "rule-there-0");
+    assert_eq!(
+        rt.state.rule_edit.as_ref().map(|edit| edit.index),
+        Some(0),
+        "opening another row does not replace the dirty draft"
+    );
+    assert_eq!(
+        rt.state
+            .rule_edit
+            .as_ref()
+            .and_then(|edit| edit.fields.get("m0.path"))
+            .map(|field| field.text.as_str()),
+        Some("/edited"),
+        "and the typed path is still there"
+    );
+
+    click(&mut rt, "add-folder-rule");
+    assert_eq!(
+        rt.state.rule_edit.as_ref().map(|edit| edit.index),
+        Some(0),
+        "a new rule does not replace the dirty draft either"
+    );
+    assert!(
+        !rt.state.rule_edit.as_ref().is_some_and(|edit| edit.new),
+        "no new-rule form took its place"
+    );
+}
+
+#[test]
+fn a_dirty_rule_form_keeps_the_rules_tab_when_another_is_picked() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"here\" {\n    match path=\"/old\"\n    layout grid\n}\n",
+    )
+    .unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    open_rule_editor(&mut rt);
+    rt.state
+        .rule_fields_mut()
+        .get_mut("m0.path")
+        .expect("the matcher's path field")
+        .text = "/edited".to_owned();
+    rt.state.apply_rule_fields();
+
+    click(&mut rt, "settings-tab-general");
+    assert_eq!(
+        rt.state.settings,
+        Some(crate::app::SettingsTab::Rules),
+        "the tab switch refuses while the draft is dirty"
+    );
+    assert!(
+        rt.state.rule_edit.is_some(),
+        "and the form stays open on the tab it belongs to"
+    );
+
+    // Cancelling the draft frees the tab again, as cancelling always has.
+    click(&mut rt, "rule-editor-cancel");
+    click(&mut rt, "settings-tab-general");
+    assert_eq!(
+        rt.state.settings,
+        Some(crate::app::SettingsTab::General),
+        "once clean of the draft, the tab switches"
+    );
+}
+
+#[test]
+fn the_settings_scrim_discards_a_rule_form_before_the_settings() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"here\" {\n    match path=\"/old\"\n    layout grid\n}\n",
+    )
+    .unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    open_rule_editor(&mut rt);
+    assert!(rt.state.rule_edit.is_some(), "the form is open");
+
+    let ([x, y, ..], _) = rt.presented("settings-scrim").expect("the scrim is drawn");
+    rt.pointer_down(x + 4.0, y + 4.0);
+    rt.pointer_up(x + 4.0, y + 4.0);
+    rt.frame(0.1);
+
+    assert!(
+        rt.state.rule_edit.is_none(),
+        "the scrim dismisses the form, as Escape does"
+    );
+    assert_eq!(
+        rt.state.settings,
+        Some(crate::app::SettingsTab::Rules),
+        "and the settings stay up around where it was"
+    );
+}
+
+#[test]
+fn the_rule_picker_walks_by_page_home_and_end_and_scrolls() {
+    let dir = fixture();
+    let mut config = String::new();
+    for at in 0..30 {
+        config.push_str(&format!(
+            "folder-rule \"r{at}\" {{\n    match path=\"/p{at}\"\n    layout list\n}}\n"
+        ));
+    }
+    fs::write(dir.path().join("config.kdl"), config).unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.state.open_rule_picker();
+    rt.frame(0.1);
+    assert_eq!(rt.state.rule_picker, Some(0));
+
+    let key = |rt: &mut rune::Runtime<crate::app::App>, key: rune::Key| {
+        rt.key(rune::KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.1);
+    };
+    key(&mut rt, rune::Key::PageDown);
+    assert_eq!(rt.state.rule_picker, Some(5), "PageDown walks five rules");
+    key(&mut rt, rune::Key::PageUp);
+    assert_eq!(rt.state.rule_picker, Some(0), "PageUp walks five back");
+    key(&mut rt, rune::Key::End);
+    assert_eq!(rt.state.rule_picker, Some(29), "End is the last rule");
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (viewport, _) = rt
+        .presented("rule-picker-scroll")
+        .expect("the picker list scrolls");
+    let (last, _) = rt
+        .presented("rule-picker-29")
+        .expect("the last rule is drawn");
+    assert!(
+        last[1] >= viewport[1] - 0.5 && last[1] + last[3] <= viewport[1] + viewport[3] + 0.5,
+        "the highlight scrolled into view: {last:?} in {viewport:?}"
+    );
+    key(&mut rt, rune::Key::Home);
+    assert_eq!(rt.state.rule_picker, Some(0), "Home is the first rule");
+}
+
+#[test]
 fn the_rule_editor_says_which_sections_are_empty() {
     let dir = fixture();
     fs::write(dir.path().join("config.kdl"), "folder-rule \"here\" {\n}\n").unwrap();

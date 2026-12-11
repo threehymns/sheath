@@ -144,7 +144,11 @@ fn actions(k: &Kit, edit: &RuleEdit) -> Vec<El> {
                 .on_press(|s: &mut App| s.save_rule_edit())
                 .build(k)
                 .key("rule-editor-save")
-                .w(SAVE_WIDTH),
+                .w(SAVE_WIDTH)
+                // Save is offered only while editing a new or changed rule, and then it
+                // is the default button: Settings' Done gives the place up while a form
+                // is open, so Return saves rather than closing over the draft.
+                .default_button(),
         );
         width += ACTIONS_SPACING + SAVE_WIDTH;
     }

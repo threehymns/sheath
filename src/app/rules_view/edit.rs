@@ -10,13 +10,26 @@ use super::prop::{RuleMenu, RuleProp};
 use super::rule_positions;
 
 impl App {
+    /// Whether a rule form is open with unsaved changes: opening another form, starting
+    /// a new rule or leaving the Rules tab would replace that draft, so each refuses
+    /// while this holds, as a drag off a dirty row refuses to close it.
+    pub(crate) fn rule_edit_dirty(&self) -> bool {
+        self.rule_edit.as_ref().is_some_and(|edit| edit.dirty())
+    }
+
     pub fn open_rule_edit(&mut self, index: usize) {
+        if self.rule_edit_dirty() {
+            return;
+        }
         if let Some(rule) = self.rules.rules.get(index) {
             self.rule_edit = Some(RuleEdit::opened(index, rule));
         }
     }
 
     pub fn open_new_rule(&mut self, kind: Kind) {
+        if self.rule_edit_dirty() {
+            return;
+        }
         let index = self.rules.rules.len();
         let rule = self.new_rule(kind);
         self.rule_edit = Some(RuleEdit::added(index, rule));

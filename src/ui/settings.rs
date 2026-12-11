@@ -116,6 +116,22 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         size: DONE_SIZE,
         gap: DONE_GAP,
     };
+    // Done is the default button only while no rule form is open: while one is, its Save
+    // is the default instead, so Return does not close the settings over a draft.
+    let done_button = done
+        .place(
+            Button::new("Done")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut App| s.close_settings())
+                .build(k),
+        )
+        .key("close-settings");
+    let done_button = if s.rule_edit.is_none() {
+        done_button.default_button()
+    } else {
+        done_button
+    };
     let dialog = k.elevate(
         row()
             .key("settings-dialog")
@@ -131,21 +147,13 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .child(sidebar)
             .child(panel)
             .child(done.backdrop(k.c.bg_deep, k.c.border_weak))
-            .child(
-                done.place(
-                    Button::new("Done")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut App| s.close_settings())
-                        .build(k),
-                )
-                .key("close-settings")
-                .default_button(),
-            ),
+            .child(done_button),
         &k.elevation.overlay,
     );
     layers.push(
-        scrim("settings-scrim", |s: &mut App| s.close_settings()).fill(k.alpha(k.c.black, 0.32)),
+        // The scrim dismisses as Escape does: over a rule form it discards the form and
+        // keeps the settings, instead of closing everything around the draft.
+        scrim("settings-scrim", |s: &mut App| s.dismiss_settings()).fill(k.alpha(k.c.black, 0.32)),
     );
     layers.push(
         col()

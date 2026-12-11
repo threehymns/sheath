@@ -2,7 +2,7 @@ use crate::app::App;
 use crate::config;
 use crate::keybinds::{Action, Keybinds};
 use crate::settings::Setting;
-use actions::{Outcome, Recorder};
+use actions::{Outcome, Recorder, default_shortcut};
 use actions_ui::{KeybindHost, Palette, PaletteHost};
 use rune::{El, PhysicalInput, Shortcut, ShortcutError, Tx, col};
 
@@ -65,6 +65,11 @@ impl App {
     }
 
     pub fn open_tab(&mut self, tab: SettingsTab) {
+        // A dirty rule draft is not dropped by switching tabs: the editor stays on the
+        // Rules tab until it is saved or cancelled, as a drag off a dirty row refuses.
+        if tab != SettingsTab::Rules && self.rule_edit_dirty() {
+            return;
+        }
         self.rule_query = None;
         self.rule_reveal = None;
         self.rule_delete_ask = None;
@@ -141,16 +146,29 @@ impl App {
 
     pub fn reset_binding(&mut self, action: Action) {
         self.keybinds.reset(action);
+        // Resetting refuses when another action holds the default chord now: the binding
+        // stays custom, and the recorder says why instead of the undo quietly doing
+        // nothing every time it is clicked.
+        let refused = self.keybinds.is_custom(action);
         // A picker changes nothing on disk, the keybinds file included.
-        if self.pick.is_none() {
+        if self.pick.is_none() && !refused {
             let _ = self.store.edit(crate::config::KEYBINDS, |doc| {
                 actions_kdl::keybinds::set(doc, &self.keybinds, action)
             });
         }
-        self.recorders.insert(action, Recorder::default());
+        let recorder = self.recorders.entry(action).or_default();
+        *recorder = Recorder::default();
+        if refused {
+            recorder.finish(default_shortcut(action), Err(ShortcutError::Conflict));
+        }
     }
 
     pub fn action_enabled(&self, action: Action) -> bool {
+        // A browser tab has no filesystem aliases to make and no file manager to reveal
+        // in, so neither command is offered there however it is reached.
+        if cfg!(target_arch = "wasm32") && matches!(action, Action::MakeAlias | Action::Reveal) {
+            return false;
+        }
         // A picker changes nothing on disk beyond its New Folder: the commands that would
         // rename, move, trash, paste or duplicate stay out however they are reached — a
         // palette invocation bypasses the picker's own key routing.
@@ -177,6 +195,7 @@ impl App {
                     | Action::ViewFolderRules
                     | Action::ViewEntryRules
                     | Action::PickRule
+                    | Action::GoToFolder
             )
         {
             return false;

@@ -354,7 +354,7 @@ fn right_clicking_a_mounted_drive_offers_open_show_eject_and_a_terminal() {
 }
 
 #[test]
-fn right_clicking_an_unmounted_drive_disables_eject_and_its_terminal() {
+fn right_clicking_an_unmounted_drive_omits_eject_and_its_terminal() {
     let dir = fixture();
     let mut app = app(&dir);
     app.drives = Drives::fixed(vec![unmounted_drive("stick")]);
@@ -364,12 +364,8 @@ fn right_clicking_an_unmounted_drive_disables_eject_and_its_terminal() {
     right_click(&mut rt, "drive-volume:stick");
     assert!(rt.state.drive_menu.is_some(), "the drive menu opens");
     assert!(
-        menu_item_disabled(&rt, "drive-menu-item3"),
-        "Eject is disabled while the drive is unmounted"
-    );
-    assert!(
-        menu_item_disabled(&rt, "drive-menu-item4"),
-        "and so is its terminal"
+        rt.find("drive-menu-item2").is_none(),
+        "no separator, Eject or terminal follows an unmounted drive: Mount is the offer"
     );
     assert!(
         !menu_item_disabled(&rt, "drive-menu-item0"),
