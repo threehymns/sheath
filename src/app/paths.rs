@@ -445,6 +445,30 @@ mod tests {
         );
     }
 
+    /// Proof against a real `org.freedesktop.FileManager1` provider (Nautilus, Dolphin,
+    /// Nemo) on the session bus: ignored by default, and inert even under `--ignored`
+    /// unless `SHEATH_TEST_FILEMANAGER=1` names the intent, so a local `--ignored` run
+    /// never dials a bus nobody meant to provide. The CI residual job sets both, with
+    /// Nautilus running under Xvfb on a private session bus.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a real FileManager1 provider on the session bus (SHEATH_TEST_FILEMANAGER=1)"]
+    fn show_items_answers_through_a_real_file_manager() {
+        if std::env::var("SHEATH_TEST_FILEMANAGER").ok().as_deref() != Some("1") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        fs::write(&file, "x").unwrap();
+
+        assert!(
+            super::show_in_file_manager(&file),
+            "a real file manager on the session bus answered ShowItems without error \
+             for {}",
+            file.display()
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn reveal_still_succeeds_when_no_file_manager_selects_the_item() {
