@@ -177,6 +177,140 @@ fn the_grid_switch_writes_the_global_setting() {
 }
 
 #[test]
+fn settings_the_codec_skips_are_reported_and_the_defaults_still_apply() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "settings {\n    bogus #true\n    show-hidden \"yes\"\n}\n",
+    )
+    .unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    assert_eq!(
+        app.notices.entries().len(),
+        1,
+        "the skipped entries raise one toast"
+    );
+    let notice = &app.notices.entries()[0].options;
+    assert_eq!(notice.file, crate::config::CONFIG);
+    assert!(
+        notice.detail.contains("bogus"),
+        "the unknown setting is named: {}",
+        notice.detail
+    );
+    assert!(
+        notice.detail.contains("show-hidden"),
+        "the non-boolean setting is named: {}",
+        notice.detail
+    );
+    assert!(
+        notice.report.contains("what this file holds"),
+        "Copy hands over the schema: {}",
+        notice.report
+    );
+    assert!(
+        !app.config.show_hidden,
+        "the default stands in for the skipped value"
+    );
+    assert!(
+        app.config.inspector,
+        "and for the settings the file never named"
+    );
+}
+
+#[test]
+fn keybinds_the_codec_skips_are_reported_and_the_defaults_still_apply() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("keybinds.kdl"),
+        "keybinds {\n    rename \"f3x\"\n    missing \"f4\"\n}\n",
+    )
+    .unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    assert_eq!(
+        app.notices.entries().len(),
+        1,
+        "the skipped entries raise one toast"
+    );
+    let notice = &app.notices.entries()[0].options;
+    assert_eq!(notice.file, crate::config::KEYBINDS);
+    assert!(
+        notice.detail.contains("rename") && notice.detail.contains("f3x"),
+        "the unparsable chord is named: {}",
+        notice.detail
+    );
+    assert!(
+        notice.detail.contains("missing"),
+        "the unknown command is named: {}",
+        notice.detail
+    );
+    let f2: rune::Shortcut = "f2".parse().unwrap();
+    assert_eq!(
+        app.keybinds.chord(Action::Rename),
+        Some(&f2),
+        "the default stands in for the skipped chord"
+    );
+}
+
+#[test]
+fn a_loaded_conflict_gives_the_chord_to_the_first_declared_action() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("keybinds.kdl"),
+        "keybinds {\n    rename \"ctrl+c\"\n}\n",
+    )
+    .unwrap();
+
+    let binds = saved_keybinds(&dir);
+    let ctrl_c: rune::Shortcut = "ctrl+c".parse().unwrap();
+    assert_eq!(
+        binds.chord(Action::Rename),
+        Some(&ctrl_c),
+        "Rename is declared before Copy, so it keeps the chord"
+    );
+    assert_eq!(
+        binds.chord(Action::Copy),
+        None,
+        "Copy's claim on its own default is dropped unbound"
+    );
+}
+
+#[test]
+fn ctrl_backspace_records_a_chord_instead_of_clearing() {
+    let dir = fixture();
+    let (mut app, _path) = app_in_config_dir(&dir);
+    // Ctrl+Backspace is Trash's default; free it so Rename can take it.
+    app.set_binding(Action::Trash, None).unwrap();
+    app.recorders
+        .get_mut(&Action::Rename)
+        .expect("Rename has a recorder")
+        .begin();
+    let changed = app.record_key(
+        Action::Rename,
+        &PhysicalInput::Key {
+            key: PhysicalKeyCode::Backspace,
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        },
+    );
+    assert!(changed, "the recorder took the key");
+    let chord: rune::Shortcut = "ctrl+backspace".parse().unwrap();
+    assert_eq!(app.keybinds.chord(Action::Rename), Some(&chord));
+    assert_eq!(
+        saved_keybinds(&dir).chord(Action::Rename),
+        Some(&chord),
+        "the file has the recorded chord"
+    );
+}
+
+#[test]
 fn saved_settings_load_at_launch() {
     let dir = fixture();
     let path = dir.path().join("config.kdl");

@@ -95,11 +95,15 @@ impl Recorder {
                     return Outcome::Consumed;
                 }
                 self.finishing = Some(key);
-                if key == PhysicalKeyCode::Escape {
+                // Only a modifier-free Escape or Backspace is a command (cancel, clear):
+                // with modifiers held they name a chord like any other key, so e.g.
+                // Ctrl+Backspace can be recorded as one.
+                let plain = !mods.ctrl && !mods.alt && !mods.shift && !mods.cmd && !mods.logo;
+                if plain && key == PhysicalKeyCode::Escape {
                     self.cancel();
                     return Outcome::Consumed;
                 }
-                if key == PhysicalKeyCode::Backspace {
+                if plain && key == PhysicalKeyCode::Backspace {
                     return Outcome::Change(None);
                 }
                 match Shortcut::from_physical_key(key, mods) {

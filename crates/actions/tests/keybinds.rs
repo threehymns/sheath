@@ -99,6 +99,41 @@ fn reset_restores_the_default_and_clearing_unbinds() {
 }
 
 #[test]
+fn entries_cannot_load_a_conflict_the_first_claimant_keeps_the_chord() {
+    // Rename is declared before Copy, so it keeps Ctrl+C and Copy is dropped unbound, even
+    // though Ctrl+C is Copy's default and the entry never named Copy.
+    let binds = Keybinds::<Test>::from_entries([(Test::Rename, Some(chord("ctrl+c")))]);
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+c")));
+    assert_eq!(binds.chord(Test::Copy), None);
+
+    // Declaration order, not entry order: Rename wins F3 although Copy's entry came first.
+    let binds = Keybinds::<Test>::from_entries([
+        (Test::Copy, Some(chord("f3"))),
+        (Test::Rename, Some(chord("f3"))),
+    ]);
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("f3")));
+    assert_eq!(binds.chord(Test::Copy), None);
+}
+
+#[test]
+fn reset_does_not_steal_a_chord_another_action_now_holds() {
+    let mut binds = Keybinds::<Test>::defaults();
+    binds
+        .set(Test::Copy, None)
+        .expect("clearing always succeeds");
+    binds
+        .set(Test::Rename, Some(&chord("ctrl+c")))
+        .expect("Ctrl+C is free once Copy lets go");
+    binds.reset(Test::Copy);
+    assert_eq!(
+        binds.chord(Test::Copy),
+        None,
+        "Copy's default belongs to Rename now, so resetting Copy keeps its binding"
+    );
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+c")));
+}
+
+#[test]
 fn entries_apply_over_the_defaults() {
     let binds =
         Keybinds::<Test>::from_entries([(Test::Rename, Some(chord("f3"))), (Test::Copy, None)]);

@@ -76,28 +76,60 @@ impl App {
             return false;
         }
         let kind = rule.kind;
-        let index = self
-            .rules
-            .rules
-            .iter()
-            .rposition(|existing| existing.kind == kind)
-            .map_or(self.rules.rules.len(), |at| at + 1);
-        let written = match rule.to_kdl().parse::<KdlNode>() {
+        // A rule with the same kind, matches and excludes is the same rule's next word (Save
+        // Layout for this folder, pinning this entry the other way): replace it in place
+        // rather than stacking a duplicate the later one would have to outvote.
+        let existing = self.rules.rules.iter().rposition(|other| {
+            other.kind == kind && other.matches == rule.matches && other.excludes == rule.excludes
+        });
+        let index = existing.unwrap_or_else(|| {
+            self.rules
+                .rules
+                .iter()
+                .rposition(|other| other.kind == kind)
+                .map_or(self.rules.rules.len(), |at| at + 1)
+        });
+        // Keep the name a replaced rule already carries; only its word changes.
+        let mut named;
+        let rule = match existing {
+            Some(at) if self.rules.rules[at].name.is_some() => {
+                named = rule.clone();
+                named.name.clone_from(&self.rules.rules[at].name);
+                &named
+            }
+            _ => rule,
+        };
+        let text = rule.to_kdl();
+        let written = match text.parse::<KdlNode>() {
             Ok(node) => self.store.edit(config::CONFIG, |doc| {
-                let at = rule_insertion(doc, kind);
-                // Break the line first: a last node with no terminator or trailing newline would
-                // run into the new rule and stop parsing.
-                if at > 0
-                    && let Some(format) = doc
-                        .nodes_mut()
-                        .get_mut(at - 1)
-                        .and_then(KdlNode::format_mut)
-                    && !format.terminator.contains('\n')
-                    && !format.trailing.contains('\n')
-                {
-                    format.trailing.push('\n');
+                let replaced = existing
+                    .and_then(|index| rule_positions(doc).get(index).copied())
+                    .map(|at| {
+                        let leading = doc.nodes()[at]
+                            .format()
+                            .map(|format| format.leading.clone())
+                            .unwrap_or_default();
+                        let replacement = format!("{leading}{text}")
+                            .parse::<KdlNode>()
+                            .unwrap_or_else(|_| node.clone());
+                        doc.nodes_mut()[at] = replacement;
+                    });
+                if replaced.is_none() {
+                    let at = rule_insertion(doc, kind);
+                    // Break the line first: a last node with no terminator or trailing newline
+                    // would run into the new rule and stop parsing.
+                    if at > 0
+                        && let Some(format) = doc
+                            .nodes_mut()
+                            .get_mut(at - 1)
+                            .and_then(KdlNode::format_mut)
+                        && !format.terminator.contains('\n')
+                        && !format.trailing.contains('\n')
+                    {
+                        format.trailing.push('\n');
+                    }
+                    doc.nodes_mut().insert(at, node.clone());
                 }
-                doc.nodes_mut().insert(at, node.clone());
             }),
             Err(err) => Err(format!("Couldn’t write the rule: {err}")),
         };
@@ -198,7 +230,7 @@ impl App {
         // A search parks the folder's rows while its matches are shown; a count rule still
         // measures the folder, as it does for the layout the rows are painted with.
         let count = self.listing.folder_len();
-        let focus = self.rules.first_folder(&self.cwd, count);
+        let focus = self.rules.last_folder(&self.cwd, count);
         self.rule_reveal = focus
             .and_then(|index| rule_key(&self.rules.rules, index))
             .map(|key| (key, 1));
@@ -212,7 +244,7 @@ impl App {
         let focus = self.listing.focused().and_then(|id| {
             let entry = self.listing.find(id)?;
             let path = entry.path.to_string_lossy();
-            self.rules.first_entry(&EntryRef {
+            self.rules.last_entry(&EntryRef {
                 path: &path,
                 name: &entry.name,
                 is_dir: entry.is_dir,

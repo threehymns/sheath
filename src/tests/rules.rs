@@ -281,10 +281,82 @@ fn a_file_that_does_not_parse_is_never_written_back() {
             .is_err(),
         "the store refuses to write a document it could not read"
     );
+    assert!(
+        store.write_error.is_some(),
+        "and the refusal is left where the panels show write errors"
+    );
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
         "settings {\n    show-hidden #true\n",
         "the file is untouched"
+    );
+}
+
+#[test]
+fn revealing_a_folder_or_entry_opens_the_last_matching_rule() {
+    let rules = rules(
+        "folder-rule \"base\" {\n    match path=\"/w\"\n    layout grid\n}\n\
+         folder-rule \"narrow\" {\n    match path=\"/w\"\n    layout list\n}\n\
+         entry-rule \"first\" {\n    match name=\"*.log\"\n    hidden #true\n}\n\
+         entry-rule \"second\" {\n    match name=\"*.log\"\n    hidden #false\n}\n",
+    );
+    assert_eq!(
+        rules.resolve(Path::new("/w"), 0).layout,
+        Some(Layout::List),
+        "the later folder rule decides"
+    );
+    assert_eq!(
+        rules.last_folder(Path::new("/w"), 0),
+        Some(1),
+        "the reveal opens the deciding folder rule, not the first match"
+    );
+    let entry = crate::rules::EntryRef {
+        path: "/w/a.log",
+        name: "a.log",
+        is_dir: false,
+    };
+    assert_eq!(
+        rules.hidden(&entry),
+        Some(false),
+        "the later entry rule decides"
+    );
+    assert_eq!(
+        rules.last_entry(&entry),
+        Some(3),
+        "the reveal opens the deciding entry rule, not the first match"
+    );
+}
+
+#[test]
+fn a_rule_file_that_breaks_on_reload_leaves_no_rules() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        format!(
+            "folder-rule \"here\" {{\n    match path=\"{}\"\n    layout grid\n}}\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    let (mut app, _path) = app_in_config_dir(&dir);
+    assert_eq!(app.rules.rules.len(), 1, "the good file's rule is live");
+
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"here\" {\n    match path=\"/w\"\n    layout sideways\n}\n",
+    )
+    .unwrap();
+    app.store = Store::at(dir.path().to_path_buf());
+    app.reload_rules();
+
+    assert!(
+        app.rules.rules.is_empty(),
+        "a refused file leaves no rules, as it would at startup"
+    );
+    assert!(
+        app.rule_error.is_some(),
+        "and the refusal is reported: {:?}",
+        app.rule_error
     );
 }
 
@@ -484,6 +556,48 @@ fn saving_the_layout_as_a_rule_writes_one_that_applies() {
     assert!(text.contains("layout grid"), "{text}");
     assert!(!app.rules.rules.is_empty(), "the rule is live");
     assert!(app.is_grid());
+}
+
+#[test]
+fn saving_the_layout_twice_replaces_the_rule_instead_of_duplicating_it() {
+    let dir = fixture();
+    let (mut app, _path) = app_in_config_dir(&dir);
+    app.layout = Layout::Grid;
+    app.save_layout_rule();
+    app.layout = Layout::List;
+    app.save_layout_rule();
+
+    assert_eq!(app.rules.rules.len(), 1, "one rule for this folder");
+    let text = fs::read_to_string(dir.path().join("config.kdl")).unwrap();
+    assert_eq!(text.matches("folder-rule").count(), 1, "{text}");
+    assert!(
+        text.contains("layout list"),
+        "the second save is the word: {text}"
+    );
+    assert_eq!(
+        app.rules.rules[0].props.layout,
+        crate::rules::Prop::Set(Layout::List)
+    );
+}
+
+#[test]
+fn pinning_an_entry_the_other_way_replaces_its_rule() {
+    let dir = fixture();
+    let (mut app, _path) = app_in_config_dir(&dir);
+    app.select_id("f:.secret");
+    app.pin_entry(false);
+    app.reload();
+    app.settle_scan();
+    app.select_id("f:.secret");
+    app.pin_entry(true);
+
+    assert_eq!(app.rules.rules.len(), 1, "one rule for this entry");
+    let text = fs::read_to_string(dir.path().join("config.kdl")).unwrap();
+    assert_eq!(text.matches("entry-rule").count(), 1, "{text}");
+    assert!(
+        text.contains("hidden #true"),
+        "the second pin is the word: {text}"
+    );
 }
 
 #[test]

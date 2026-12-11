@@ -388,10 +388,12 @@ impl Store {
             return Err(error);
         };
         if !self.writable(name) {
-            return Err(format!(
+            let error = format!(
                 "{} does not parse, so nothing is written to it",
                 path.display()
-            ));
+            );
+            self.write_error = Some(error.clone());
+            return Err(error);
         }
         let Some(doc) = self.files.get(name).and_then(|file| file.doc.clone()) else {
             let error = format!(

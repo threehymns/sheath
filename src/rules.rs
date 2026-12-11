@@ -82,7 +82,7 @@ impl SortKey {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Matcher {
     pub path: Option<String>,
     pub name: Option<String>,
@@ -343,17 +343,21 @@ impl Rules {
         resolved
     }
 
-    pub fn first_folder(&self, path: &Path, count: usize) -> Option<usize> {
+    /// The last folder rule that applies: `resolve` lets the last `Set` win property by
+    /// property, so the last match is the rule deciding what is on screen, and the one a
+    /// reveal should open.
+    pub fn last_folder(&self, path: &Path, count: usize) -> Option<usize> {
         let path = path.to_string_lossy();
         self.rules
             .iter()
-            .position(|rule| rule.applies_to_folder(&path, count))
+            .rposition(|rule| rule.applies_to_folder(&path, count))
     }
 
-    pub fn first_entry(&self, entry: &EntryRef<'_>) -> Option<usize> {
+    /// The last entry rule that applies, for the same reason as `last_folder`.
+    pub fn last_entry(&self, entry: &EntryRef<'_>) -> Option<usize> {
         self.rules
             .iter()
-            .position(|rule| rule.applies_to_entry(entry))
+            .rposition(|rule| rule.applies_to_entry(entry))
     }
 
     /// Whether any rule is about entries, so a filter can skip the rows' paths entirely when

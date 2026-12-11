@@ -56,7 +56,8 @@ use rune::time::Instant;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use rune::{Latest, PointerPress, TextEdit, Tx, Waker};
+use kdl::KdlDocument;
+use rune::{Latest, PointerPress, Shortcut, TextEdit, Tx, Waker};
 use rune_kit::shell::Reorder;
 use rune_kit::{PaneState, SortDir, ToastEvent, ToastPage, ToastStackState};
 
@@ -317,8 +318,9 @@ impl App {
         app.history.push(Location::Folder(path.clone()));
         app.at = 0;
         app.enter(path);
+        let session_error = session_problem.or_else(|| app.session.error().map(str::to_owned));
         for (file, error) in [
-            (crate::session::FILE, app.session.error().map(str::to_owned)),
+            (crate::session::FILE, session_error),
             (crate::views::FILE, app.views.error().map(str::to_owned)),
             (crate::places::FILE, app.places.error().map(str::to_owned)),
         ] {
@@ -455,7 +457,12 @@ impl App {
                     self.rule_error = None;
                 }
             }
-            Some(Err(error)) => self.rule_error = Some(error),
+            Some(Err(error)) => {
+                // A file the schema refuses leaves no rules, at startup or on a reload alike:
+                // keeping the last good set would let a broken edit go on ruling.
+                self.rules = Rules::default();
+                self.rule_error = Some(error);
+            }
             None => {}
         }
         self.raise_config_notices();
@@ -473,16 +480,61 @@ impl App {
                 ));
             }
         }
-        if let Some(error) = self.rule_error.clone() {
+        // Entries a codec skips are reported too, one message per file naming each bad entry,
+        // while the codec's defaults still stand in for them. A file that does not parse
+        // reports that instead (its loaded document is the last one that did), and a refused
+        // rule folds any settings problems into its own message below, so a file raises one
+        // toast however many of its entries are wrong.
+        let config_semantic = if self.store.problem(config::CONFIG).is_none() {
+            Self::semantic_problem(config::CONFIG, self.store.doc(config::CONFIG))
+        } else {
+            None
+        };
+        if self.rule_error.is_none()
+            && let Some(detail) = config_semantic.clone()
+        {
             let report = config::schema_problem(
                 config::CONFIG,
                 self.store.path(config::CONFIG).as_deref(),
-                &error,
+                &detail,
+            );
+            found.push(Notice::new(
+                config::CONFIG,
+                format!("{} has an entry it cannot read", config::CONFIG),
+                detail,
+                report,
+            ));
+        }
+        if self.store.problem(config::KEYBINDS).is_none()
+            && let Some(detail) =
+                Self::semantic_problem(config::KEYBINDS, self.store.doc(config::KEYBINDS))
+        {
+            let report = config::schema_problem(
+                config::KEYBINDS,
+                self.store.path(config::KEYBINDS).as_deref(),
+                &detail,
+            );
+            found.push(Notice::new(
+                config::KEYBINDS,
+                format!("{} has an entry it cannot read", config::KEYBINDS),
+                detail,
+                report,
+            ));
+        }
+        if let Some(error) = self.rule_error.clone() {
+            let detail = match &config_semantic {
+                Some(extra) => format!("{error}; {extra}"),
+                None => error,
+            };
+            let report = config::schema_problem(
+                config::CONFIG,
+                self.store.path(config::CONFIG).as_deref(),
+                &detail,
             );
             found.push(Notice::new(
                 config::CONFIG,
                 format!("{} has a rule it cannot read", config::CONFIG),
-                error,
+                detail,
                 report,
             ));
         }
@@ -511,6 +563,52 @@ impl App {
                 self.show_notice(notice);
             }
         }
+    }
+
+    /// What a codec would skip in `doc`, as one message naming each bad entry: an unknown
+    /// setting, a setting whose value is not `#true`/`#false`, an unknown command, or a chord
+    /// that does not parse. Validation only; the codecs still apply their defaults.
+    fn semantic_problem(name: &str, doc: Option<&KdlDocument>) -> Option<String> {
+        let doc = doc?;
+        let head = if name == config::CONFIG {
+            "settings"
+        } else if name == config::KEYBINDS {
+            "keybinds"
+        } else {
+            return None;
+        };
+        let mut problems = Vec::new();
+        for node in doc.nodes() {
+            if node.name().value() != head {
+                continue;
+            }
+            for child in node.children().into_iter().flat_map(|kids| kids.nodes()) {
+                let entry = child.name().value();
+                if name == config::CONFIG {
+                    if !crate::settings::Setting::ALL
+                        .iter()
+                        .any(|setting| setting.name() == entry)
+                    {
+                        problems.push(format!("unknown setting `{entry}`"));
+                    } else if child.get(0).and_then(|value| value.as_bool()).is_none() {
+                        problems.push(format!("`{entry}` needs #true or #false"));
+                    }
+                } else if Action::from_id(entry).is_none() {
+                    problems.push(format!("unknown command `{entry}`"));
+                } else {
+                    match child.get(0).and_then(|value| value.as_string()) {
+                        None => problems.push(format!("`{entry}` needs a quoted chord")),
+                        Some(raw) => {
+                            let raw = raw.trim();
+                            if !raw.is_empty() && raw.parse::<Shortcut>().is_err() {
+                                problems.push(format!("`{entry}` chord `{raw}` does not parse"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (!problems.is_empty()).then(|| problems.join("; "))
     }
 
     /// Puts a notice on the stack. Showing a key that is already there updates that toast in

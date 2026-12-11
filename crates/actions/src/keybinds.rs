@@ -18,7 +18,10 @@ impl<A: Action> Keybinds<A> {
         }
     }
 
-    /// The defaults with `entries` applied: a chord overrides, `None` clears.
+    /// The defaults with `entries` applied: a chord overrides, `None` clears. A chord two
+    /// actions claim goes to the first of them in declaration order (`A::ALL`); the later
+    /// duplicates are dropped unbound, so loading a file cannot create the conflict `set`
+    /// refuses.
     pub fn from_entries(entries: impl IntoIterator<Item = (A, Option<Shortcut>)>) -> Keybinds<A> {
         let mut binds = Keybinds::defaults();
         for (action, chord) in entries {
@@ -28,6 +31,16 @@ impl<A: Action> Keybinds<A> {
                 }
                 None => {
                     binds.chords.remove(&action);
+                }
+            }
+        }
+        let mut claimed: Vec<Shortcut> = Vec::new();
+        for &action in A::ALL {
+            if let Some(chord) = binds.chords.get(&action).cloned() {
+                if claimed.contains(&chord) {
+                    binds.chords.remove(&action);
+                } else {
+                    claimed.push(chord);
                 }
             }
         }
@@ -92,10 +105,23 @@ impl<A: Action> Keybinds<A> {
         self.chords.get(&action) != default_shortcut(action).as_ref()
     }
 
+    /// Restores the default chord, unless another action holds it now: resetting must not
+    /// silently steal a chord the way `set` refuses to.
     pub fn reset(&mut self, action: A) {
         match default_shortcut(action) {
-            Some(chord) => self.chords.insert(action, chord),
-            None => self.chords.remove(&action),
+            Some(chord) => {
+                if self
+                    .chords
+                    .iter()
+                    .any(|(other, bound)| *other != action && *bound == chord)
+                {
+                    return;
+                }
+                self.chords.insert(action, chord);
+            }
+            None => {
+                self.chords.remove(&action);
+            }
         };
     }
 }
