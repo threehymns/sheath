@@ -53,13 +53,17 @@ pub fn write_child(doc: &mut KdlDocument, parent: &str, name: &str, body: &str) 
     }
 }
 
+/// Takes the child out of every block with that name, not just the first: reads scan every
+/// such block, so leaving a later copy behind would bring the value back on the next load.
 pub fn remove_child(doc: &mut KdlDocument, parent: &str, name: &str) {
-    let Some(index) = parent_index(doc, parent) else {
-        return;
-    };
-    if let Some(children) = doc.nodes_mut()[index].children_mut().as_mut() {
-        children
-            .nodes_mut()
-            .retain(|node| node.name().value() != name);
+    for node in doc.nodes_mut() {
+        if node.name().value() != parent {
+            continue;
+        }
+        if let Some(children) = node.children_mut().as_mut() {
+            children
+                .nodes_mut()
+                .retain(|child| child.name().value() != name);
+        }
     }
 }
