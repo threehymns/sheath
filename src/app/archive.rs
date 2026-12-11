@@ -14,7 +14,7 @@
 //! the archive's folders are never drop targets. Extracting an entry writes beside the archive,
 //! never in it, and is the one write the read-only rule allows.
 
-use super::entry::{is_image, preview_bytes};
+use super::entry::preview_bytes;
 use super::{App, Entry, Location, PREVIEW_LIMIT, Preview};
 use crate::vfs as fs;
 use rune::Image;
@@ -22,8 +22,12 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+/// The most an archived entry's bytes a preview will fetch into memory. It matches the
+/// picture decoders' own allocation cap: beyond it the decode would fail anyway, so the
+/// worker refuses the entry from its size alone, before opening the archive.
+pub(super) const MAX_ARCHIVE_PREVIEW_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The archive shapes this app browses.
 pub(super) fn is_archive(path: &Path) -> bool {
@@ -198,6 +202,16 @@ impl Archive {
             .map(|item| item.size)
     }
 
+    /// The name the archive itself stored the entry under, for a read by name on a worker.
+    /// Looking it up here touches only the entries already in memory; the bytes are fetched
+    /// where the lookup's answer is used, off the frame thread.
+    pub(super) fn source_of(&self, inner: &str) -> Option<String> {
+        self.items
+            .iter()
+            .find(|item| item.inner == inner && !item.is_dir)
+            .map(|item| item.source.clone())
+    }
+
     /// Every file below `inner`, as a folder's size reads: their bytes, and how many items
     /// (folders and files) it took to hold them.
     pub(super) fn total(&self, inner: &str) -> (u64, usize) {
@@ -266,16 +280,9 @@ impl Archive {
     /// One entry's bytes, decompressing just that entry.
     pub(super) fn read(&self, inner: &str) -> Result<Vec<u8>, String> {
         let source = self
-            .items
-            .iter()
-            .find(|item| item.inner == inner && !item.is_dir)
-            .map(|item| item.source.as_str())
+            .source_of(inner)
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
-        match kind(&self.file) {
-            Some(Format::Zip) => read_zip(&self.file, source),
-            Some(Format::Tar(gz)) => read_tar(&self.file, gz, source),
-            None => Err("That file is not an archive.".into()),
-        }
+        read_entry_bounded(&self.file, &source, u64::MAX)
     }
 }
 
@@ -336,37 +343,60 @@ impl App {
         self.show(location, None);
     }
 
-    /// The inspector's preview of an entry inside the open archive.
-    pub(super) fn archived_preview(&mut self, inner: &str, is_dir: bool) -> Option<Preview> {
+    /// The inspector's preview of an entry inside the open archive that is answered from
+    /// what is already in memory: a folder's entry count, and a picture, whose bytes are
+    /// decoded on the preview worker (`archived_picture`). A text entry's bytes are read
+    /// on the reader worker instead — `row_preview` queues them through
+    /// `archived_text_source` and `archived_preview_bytes`, so selecting a row reads
+    /// nothing here.
+    pub(super) fn archived_preview(
+        &mut self,
+        inner: &str,
+        is_dir: bool,
+        is_image: bool,
+        is_apk: bool,
+    ) -> Option<Preview> {
         let archive = self.archive.as_ref()?;
         if is_dir {
             return Some(Preview::Folder(Some(archive.children(inner))));
         }
-        if is_image(Path::new(inner)) {
+        if is_image || is_apk {
             return Some(Preview::Image);
         }
-        if archive.size_of(inner)? > PREVIEW_LIMIT {
-            return Some(Preview::TooLarge);
-        }
-        let bytes = archive.read(inner).ok()?;
-        Some(preview_bytes(&bytes))
+        None
     }
 
-    /// Hands the inspector a picture's bytes, since it has no path the decoder could read.
+    /// Where an archived text entry's bytes are read from, for the reader worker: the
+    /// archive file, the entry's name as the archive itself stored it, and the size the
+    /// listing carries. Looking them up touches only the entries already in memory.
+    pub(super) fn archived_text_source(&self, inner: &str) -> Option<(PathBuf, String, u64)> {
+        let archive = self.archive.as_ref()?;
+        Some((
+            archive.file.clone(),
+            archive.source_of(inner)?,
+            archive.size_of(inner)?,
+        ))
+    }
+
+    /// Asks the preview worker for an archived picture: the key names the archive file and
+    /// the entry inside it, and the worker fetches and decodes the bytes there. Nothing is
+    /// read on this thread, and an entry past the fetch limit is refused by the worker from
+    /// its size, before the archive is opened.
     pub(super) fn archived_picture(
         &mut self,
         path: &Path,
         inner: &str,
         modified: Option<SystemTime>,
+        size: u64,
     ) -> Result<Option<Image>, String> {
-        let bytes = self
-            .archive
-            .as_ref()
-            .ok_or("No archive is open.")?
-            .read(inner)?;
+        let archive = self.archive.as_ref().ok_or("No archive is open.")?;
+        let Some(source) = archive.source_of(inner) else {
+            return Err(format!("“{inner}” is no longer in the archive."));
+        };
+        let file = archive.file.clone();
         Ok(self
             .previews
-            .request_bytes(path, modified, Arc::from(bytes)))
+            .request_archive(path, modified, size, &file, source))
     }
 
     /// Extracts one entry to the cache folder and hands it to the desktop, the way a file
@@ -611,31 +641,77 @@ fn open_reader(file: &Path, gz: bool) -> Result<Box<dyn Read>, String> {
     }
 }
 
-fn read_zip(file: &Path, name: &str) -> Result<Vec<u8>, String> {
+/// One entry's bytes by the name the archive stored it under, read up to `limit` bytes: the
+/// header's own size refuses an oversized entry before its data is touched, and the read stops
+/// one byte past the limit so an entry that lies about its size still cannot fill memory. For
+/// a tar this still scans from the archive's start to reach the entry — on the preview worker
+/// that is time off the frame thread, which is where previews fetch.
+pub(super) fn read_entry_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+    match kind(file) {
+        Some(Format::Zip) => read_zip_bounded(file, name, limit),
+        Some(Format::Tar(gz)) => read_tar_bounded(file, gz, name, limit),
+        None => Err("That file is not an archive.".into()),
+    }
+}
+
+/// The text preview of one archived entry, read on a worker. Its listed size refuses an
+/// oversized entry as a file on disk is refused from its metadata, and the bounded read
+/// stops at the same limit, so an entry that grew past it previews nothing.
+pub(super) fn archived_preview_bytes(file: &Path, source: &str, size: u64) -> Option<Preview> {
+    if size > PREVIEW_LIMIT {
+        return Some(Preview::TooLarge);
+    }
+    let bytes = read_entry_bounded(file, source, PREVIEW_LIMIT).ok()?;
+    Some(preview_bytes(&bytes))
+}
+
+fn too_large(limit: u64) -> String {
+    format!(
+        "That entry is larger than {} and will not be read whole.",
+        crate::format::size(limit)
+    )
+}
+
+fn read_zip_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
     let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
+    if entry.size() > limit {
+        return Err(too_large(limit));
+    }
     let mut bytes = Vec::with_capacity(entry.size() as usize);
-    entry
+    (&mut entry)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| err.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large(limit));
+    }
     Ok(bytes)
 }
 
-fn read_tar(file: &Path, gz: bool, name: &str) -> Result<Vec<u8>, String> {
+fn read_tar_bounded(file: &Path, gz: bool, name: &str, limit: u64) -> Result<Vec<u8>, String> {
     let reader = open_reader(file, gz)?;
     let mut archive = tar::Archive::new(reader);
     let entries = archive.entries().map_err(|err| err.to_string())?;
     for entry in entries {
         let mut entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path().map_err(|err| err.to_string())?;
-        if normalize(&path.to_string_lossy()) != name {
+        if normalize(&path.to_string_lossy()) != normalize(name) {
             continue;
         }
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry
+        let declared = entry.header().size().unwrap_or(0);
+        if declared > limit {
+            return Err(too_large(limit));
+        }
+        let mut bytes = Vec::with_capacity(declared as usize);
+        (&mut entry)
+            .take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|err| err.to_string())?;
+        if bytes.len() as u64 > limit {
+            return Err(too_large(limit));
+        }
         return Ok(bytes);
     }
     Err(format!("“{name}” is no longer in the archive."))
@@ -661,4 +737,85 @@ fn zip_time(time: zip::DateTime) -> Option<SystemTime> {
         )
         .into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("sheath-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn an_entry_past_the_limit_is_refused_from_its_declared_size() {
+        let zip_path = temp("bounded.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            writer
+                .start_file("big.bin", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&[7u8; 100]).unwrap();
+            writer.finish().unwrap();
+        }
+        let refused = read_entry_bounded(&zip_path, "big.bin", 10)
+            .expect_err("a 100-byte entry does not fit a 10-byte limit");
+        assert!(refused.contains("larger"), "{refused}");
+        assert_eq!(
+            read_entry_bounded(&zip_path, "big.bin", 100).unwrap().len(),
+            100,
+            "at the limit it reads whole"
+        );
+        std::fs::remove_file(&zip_path).ok();
+
+        let tar_path = temp("bounded.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(100);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "big.bin", &[7u8; 100][..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let refused = read_entry_bounded(&tar_path, "big.bin", 10)
+            .expect_err("a 100-byte tar entry does not fit a 10-byte limit");
+        assert!(refused.contains("larger"), "{refused}");
+        std::fs::remove_file(&tar_path).ok();
+    }
+
+    #[test]
+    fn an_archived_text_preview_is_refused_from_its_listed_size() {
+        let zip_path = temp("preview-helper.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            writer
+                .start_file("notes.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"hello\n").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(
+            matches!(
+                archived_preview_bytes(&zip_path, "notes.txt", PREVIEW_LIMIT + 1),
+                Some(Preview::TooLarge)
+            ),
+            "past the preview limit the listed size alone refuses the entry"
+        );
+        assert!(
+            matches!(
+                archived_preview_bytes(&zip_path, "notes.txt", 6),
+                Some(Preview::Text(text)) if text == "hello\n"
+            ),
+            "within the limit the entry previews as its bytes"
+        );
+        assert!(
+            archived_preview_bytes(&zip_path, "gone.txt", 6).is_none(),
+            "an entry that is no longer there previews nothing"
+        );
+        std::fs::remove_file(&zip_path).ok();
+    }
 }

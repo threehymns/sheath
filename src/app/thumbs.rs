@@ -92,7 +92,7 @@ impl Thumbs {
         // picture itself; `take` lands its pixels once they arrive. Its answer waits on its
         // own queue, so it cannot steal the inspector's.
         #[cfg(target_arch = "wasm32")]
-        if crate::vfs::request_thumbnail(&key.path, key.modified, THUMB_PIXELS) {
+        if crate::vfs::request_thumbnail(&key.path, key.modified, key.size, THUMB_PIXELS) {
             self.waiting.insert(key.clone());
             return;
         }
@@ -103,8 +103,7 @@ impl Thumbs {
         };
         let key = key.clone();
         job.request(key.clone(), move |key| {
-            let (image, error) =
-                decode_at(&key.path, THUMB_PIXELS).into_image(cache.as_deref(), THUMB_PIXELS);
+            let (image, error) = decode_at(&key).into_image(cache.as_deref(), THUMB_PIXELS);
             Finished { key, image, error }
         });
         self.pending.insert(key, job);
@@ -135,7 +134,9 @@ impl Thumbs {
         }
         #[cfg(target_arch = "wasm32")]
         while let Some(decoded) = crate::vfs::take_thumbnail() {
-            let key = Key::file(&decoded.path, decoded.modified, THUMB_PIXELS);
+            // The browser's answer carries the size the row listed when it asked, so the
+            // key is that row's, as on the native paths.
+            let key = Key::file(&decoded.path, decoded.modified, decoded.size, THUMB_PIXELS);
             let image = match (&decoded.error, self.cache.as_ref()) {
                 (None, Some(cache)) => Some(super::preview::settle(cache.rgba(
                     decoded.width,
@@ -166,15 +167,41 @@ impl Thumbs {
     }
 
     /// The kept thumbnail for a picture, ready to draw now.
-    pub(super) fn image(&self, path: &Path, modified: Option<SystemTime>) -> Option<Image> {
-        self.done
-            .get(&Key::file(path, modified, THUMB_PIXELS))
-            .cloned()
+    pub(super) fn image(
+        &self,
+        path: &Path,
+        modified: Option<SystemTime>,
+        size: u64,
+    ) -> Option<Image> {
+        if let Some(image) = self
+            .done
+            .get(&Key::file(path, modified, size, THUMB_PIXELS))
+        {
+            return Some(image.clone());
+        }
+        // The web build's browser answers were stored under the unknown-size sentinel, so
+        // there the path and time are all a lookup can match on.
+        #[cfg(target_arch = "wasm32")]
+        return self
+            .done
+            .iter()
+            .find(|(key, _)| key.path == path && key.modified == modified)
+            .map(|(_, image)| image.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        None
     }
 
-    pub(super) fn has(&self, path: &Path, modified: Option<SystemTime>) -> bool {
-        self.done
-            .contains_key(&Key::file(path, modified, THUMB_PIXELS))
+    pub(super) fn has(&self, path: &Path, modified: Option<SystemTime>, size: u64) -> bool {
+        let exact = self
+            .done
+            .contains_key(&Key::file(path, modified, size, THUMB_PIXELS));
+        #[cfg(target_arch = "wasm32")]
+        let exact = exact
+            || self
+                .done
+                .keys()
+                .any(|key| key.path == path && key.modified == modified);
+        exact
     }
 
     fn store(&mut self, key: Key, image: Option<Image>) {
@@ -254,7 +281,7 @@ impl App {
         let pictures: Vec<Key> = (first..last)
             .filter_map(|i| self.listing.row(i))
             .filter(|entry| entry.is_image || entry.is_apk)
-            .map(|entry| Key::file(&entry.path, entry.modified, THUMB_PIXELS))
+            .map(|entry| Key::file(&entry.path, entry.modified, entry.size, THUMB_PIXELS))
             .collect();
         self.thumbs.queue(&pictures, sig);
     }
@@ -267,22 +294,23 @@ impl App {
 
     /// The row's thumbnail, if one has decoded and is kept.
     pub fn thumbnail(&self, entry: &crate::app::Entry) -> Option<Image> {
-        self.thumbs.image(&entry.path, entry.modified)
+        self.thumbs.image(&entry.path, entry.modified, entry.size)
     }
 
-    /// The thumbnail for a file by its path and edit time, for tests that must not hold a row.
+    /// The thumbnail for a file by its path, edit time and size, for tests that must not hold a row.
     #[cfg(test)]
     pub(crate) fn thumbnail_at(
         &self,
         path: &std::path::Path,
         modified: Option<SystemTime>,
+        size: u64,
     ) -> Option<Image> {
-        self.thumbs.image(path, modified)
+        self.thumbs.image(path, modified, size)
     }
 
     /// Whether the row already has a thumbnail to show.
     pub fn has_thumbnail(&self, entry: &crate::app::Entry) -> bool {
-        self.thumbs.has(&entry.path, entry.modified)
+        self.thumbs.has(&entry.path, entry.modified, entry.size)
     }
 
     /// Wait for the workers, then take their answers. Tests only: a window lands them in
@@ -328,6 +356,7 @@ mod tests {
                 Key::file(
                     &std::env::temp_dir().join(format!("sheath-missing-{i}.png")),
                     None,
+                    i as u64,
                     THUMB_PIXELS,
                 )
             })

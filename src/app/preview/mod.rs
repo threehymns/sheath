@@ -40,47 +40,70 @@ const RECENT: usize = 6;
 // A held arrow key selects faster than this; waiting it out decodes only the row it stops on.
 const DEBOUNCE: Duration = Duration::from_millis(25);
 
-#[derive(Clone)]
+/// Where an archived entry's bytes are read from, on the worker: the archive file on disk and
+/// the entry's name as the archive itself stored it. No bytes travel with the key, so asking
+/// for a preview reads nothing on the frame thread.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ArchiveSource {
+    pub(super) file: PathBuf,
+    pub(super) source: String,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Key {
     pub(super) path: PathBuf,
-    // An edited file has a new key, so an old preview is never shown for it.
+    // An edited file has a new key, so an old preview is never shown for it. Time alone is not
+    // enough — a rewrite stamps the same second often enough — so size is part of the identity
+    // too: a same-time rewrite at a new size re-decodes instead of recalling the old render.
     pub(super) modified: Option<SystemTime>,
+    pub(super) size: u64,
     pub(super) pixels: u32,
-    // An entry inside an archive carries its bytes, since there is no path to read. A key is
-    // the same file when its path, time and size match; the bytes follow from those.
+    // An entry inside an archive has no path a decoder could read; this names where its bytes
+    // are fetched from on the worker.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(super) bytes: Option<Arc<[u8]>>,
+    pub(super) archive: Option<ArchiveSource>,
 }
 
 impl Key {
-    pub(super) fn file(path: &Path, modified: Option<SystemTime>, pixels: u32) -> Key {
+    pub(super) fn file(path: &Path, modified: Option<SystemTime>, size: u64, pixels: u32) -> Key {
         Key {
             path: path.to_path_buf(),
             modified,
+            size,
             pixels,
-            bytes: None,
+            archive: None,
         }
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(super) fn bytes(
+    pub(super) fn archive(
         path: &Path,
         modified: Option<SystemTime>,
+        size: u64,
         pixels: u32,
-        bytes: Arc<[u8]>,
+        file: &Path,
+        source: String,
     ) -> Key {
         Key {
             path: path.to_path_buf(),
             modified,
+            size,
             pixels,
-            bytes: Some(bytes),
+            archive: Some(ArchiveSource {
+                file: file.to_path_buf(),
+                source,
+            }),
         }
     }
 }
 
 impl PartialEq for Key {
     fn eq(&self, other: &Key) -> bool {
-        self.path == other.path && self.modified == other.modified && self.pixels == other.pixels
+        self.path == other.path
+            && self.modified == other.modified
+            && self.size == other.size
+            && self.pixels == other.pixels
+            && self.archive == other.archive
     }
 }
 
@@ -90,7 +113,9 @@ impl Hash for Key {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.path.hash(state);
         self.modified.hash(state);
+        self.size.hash(state);
         self.pixels.hash(state);
+        self.archive.hash(state);
     }
 }
 
@@ -163,9 +188,10 @@ impl Decoded {
 }
 
 /// Decode a file at a chosen longest side, for the thumbnails, which share the preview's
-/// decoders but not its size.
-pub(super) fn decode_at(path: &Path, pixels: u32) -> Decoded {
-    decode(&Key::file(path, None, pixels))
+/// decoders but not its size. The key already carries the file's time and size, so a thumbnail
+/// decode is the same identity the cache keeps it under.
+pub(super) fn decode_at(key: &Key) -> Decoded {
+    decode(key)
 }
 
 pub(super) struct Previewer {
@@ -195,8 +221,13 @@ impl Previewer {
     }
 
     /// A kept render for this file, ready to draw now. Otherwise asks for a new one.
-    pub(super) fn request(&mut self, path: &Path, modified: Option<SystemTime>) -> Option<Image> {
-        let key = Key::file(path, modified, MAX_PIXELS);
+    pub(super) fn request(
+        &mut self,
+        path: &Path,
+        modified: Option<SystemTime>,
+        size: u64,
+    ) -> Option<Image> {
+        let key = Key::file(path, modified, size, MAX_PIXELS);
         if let Some(image) = self.recall(&key) {
             // The kept handle is newer than anything still decoding.
             self.jobs.cancel();
@@ -205,7 +236,7 @@ impl Previewer {
         // A shared folder's bytes only reach the page through the browser, which decodes the
         // picture itself; `take` lands its pixels once they arrive.
         #[cfg(target_arch = "wasm32")]
-        if crate::vfs::request_preview(path, modified, MAX_PIXELS) {
+        if crate::vfs::request_preview(path, modified, size, MAX_PIXELS) {
             self.jobs.cancel();
             return None;
         }
@@ -215,15 +246,21 @@ impl Previewer {
         None
     }
 
-    /// A preview of bytes that came out of an archive, which has no path on disk to read.
+    /// A preview of an entry inside an archive. The key names the archive file and the entry
+    /// inside it, and the worker fetches the bytes there — the frame thread reads nothing, so
+    /// a tar scanned from its start or a large entry decompressed cannot stall a frame. The
+    /// entry's size rides on the key, so the worker can refuse an oversized entry before it
+    /// opens the archive at all.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(super) fn request_bytes(
+    pub(super) fn request_archive(
         &mut self,
         path: &Path,
         modified: Option<SystemTime>,
-        bytes: Arc<[u8]>,
+        size: u64,
+        file: &Path,
+        source: String,
     ) -> Option<Image> {
-        let key = Key::bytes(path, modified, MAX_PIXELS, bytes);
+        let key = Key::archive(path, modified, size, MAX_PIXELS, file, source);
         if let Some(image) = self.recall(&key) {
             self.jobs.cancel();
             return Some(image);
@@ -243,12 +280,15 @@ impl Previewer {
             let crate::vfs::Decoded {
                 path,
                 modified,
+                size,
                 width,
                 height,
                 pixels,
                 error,
             } = decoded;
-            let key = Key::file(&path, modified, MAX_PIXELS);
+            // The browser's answer carries the size the row listed when it asked, so the
+            // key is that row's, as on the native paths.
+            let key = Key::file(&path, modified, size, MAX_PIXELS);
             let image = match (&error, self.cache.as_ref()) {
                 (None, Some(cache)) => Some(settle(cache.rgba(width, height, pixels))),
                 _ => None,
@@ -289,7 +329,7 @@ impl Previewer {
 /// would be handed to Rune's cache.
 #[cfg(test)]
 pub(crate) fn bench_decode(path: &Path, max: u32) -> Result<(u32, u32, Vec<u8>), String> {
-    match decode(&Key::file(path, None, max)) {
+    match decode(&Key::file(path, None, 0, max)) {
         Decoded::Rgba {
             width,
             height,
@@ -317,6 +357,51 @@ pub(super) fn settle(image: Image) -> Image {
     #[cfg(not(target_arch = "wasm32"))]
     let _ = image.wait();
     image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_same_time_size_change_is_a_different_key() {
+        let path = Path::new("photo.png");
+        let at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42));
+        let before = Key::file(path, at, 100, MAX_PIXELS);
+        let same = Key::file(path, at, 100, MAX_PIXELS);
+        let resized = Key::file(path, at, 101, MAX_PIXELS);
+        assert_eq!(before, same);
+        assert_ne!(
+            before, resized,
+            "a rewrite at the same time is a new picture"
+        );
+        let set: HashSet<Key> = [before.clone(), resized.clone()].into_iter().collect();
+        assert_eq!(set.len(), 2, "both keys are kept apart in a cache");
+        assert!(set.contains(&same));
+    }
+
+    #[test]
+    fn an_archived_key_is_known_by_its_source_too() {
+        let path = Path::new("bundle.zip/photo.png");
+        let one = Key::archive(
+            path,
+            None,
+            10,
+            MAX_PIXELS,
+            Path::new("a.zip"),
+            "photo.png".into(),
+        );
+        let other_archive = Key::archive(
+            path,
+            None,
+            10,
+            MAX_PIXELS,
+            Path::new("b.zip"),
+            "photo.png".into(),
+        );
+        assert_ne!(one, other_archive);
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

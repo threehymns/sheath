@@ -31,10 +31,12 @@ struct WebState {
     thumbing: BTreeSet<PathBuf>,
 }
 
-/// A picture from a shared folder, decoded by the browser at preview size.
+/// A picture from a shared folder, decoded by the browser at preview size. `size` is the
+/// file's size as the asking row listed it, so the answer keys as that row's preview does.
 pub struct Decoded {
     pub path: PathBuf,
     pub modified: Option<SystemTime>,
+    pub size: u64,
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
@@ -104,7 +106,7 @@ pub fn take_dirty() -> bool {
 
 /// Asks the browser to decode one shared picture at preview size. The pixels land in
 /// `take_preview`; a second request for the same file while the first is in flight is ignored.
-pub fn request_preview(path: &Path, modified: Option<SystemTime>, max: u32) -> bool {
+pub fn request_preview(path: &Path, modified: Option<SystemTime>, size: u64, max: u32) -> bool {
     let Some((id, rel)) = grant_for(path) else {
         return false;
     };
@@ -124,6 +126,7 @@ pub fn request_preview(path: &Path, modified: Option<SystemTime>, max: u32) -> b
             } => Decoded {
                 path,
                 modified,
+                size,
                 width,
                 height,
                 pixels,
@@ -132,6 +135,7 @@ pub fn request_preview(path: &Path, modified: Option<SystemTime>, max: u32) -> b
             browser::Previewed::Failed(error) => Decoded {
                 path,
                 modified,
+                size,
                 width: 0,
                 height: 0,
                 pixels: Vec::new(),
@@ -156,7 +160,7 @@ pub fn take_preview() -> Option<Decoded> {
 /// Asks the browser to decode one shared picture at thumbnail size. The pixels land in
 /// `take_thumbnail`, a queue of its own, so thumbnails and the inspector never steal each
 /// other's answers; a second request for the same file while the first is in flight is ignored.
-pub fn request_thumbnail(path: &Path, modified: Option<SystemTime>, max: u32) -> bool {
+pub fn request_thumbnail(path: &Path, modified: Option<SystemTime>, size: u64, max: u32) -> bool {
     let Some((id, rel)) = grant_for(path) else {
         return false;
     };
@@ -168,7 +172,7 @@ pub fn request_thumbnail(path: &Path, modified: Option<SystemTime>, max: u32) ->
         return true;
     }
     browser::preview(id, &rel, max, move |result| {
-        let decoded = thumbnail_of(result, path, modified);
+        let decoded = thumbnail_of(result, path, modified, size);
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             state.thumbing.remove(&decoded.path);
@@ -188,6 +192,7 @@ fn thumbnail_of(
     result: browser::Previewed,
     path: PathBuf,
     modified: Option<SystemTime>,
+    size: u64,
 ) -> Decoded {
     match result {
         browser::Previewed::Rgba {
@@ -197,6 +202,7 @@ fn thumbnail_of(
         } => Decoded {
             path,
             modified,
+            size,
             width,
             height,
             pixels,
@@ -205,6 +211,7 @@ fn thumbnail_of(
         browser::Previewed::Failed(error) => Decoded {
             path,
             modified,
+            size,
             width: 0,
             height: 0,
             pixels: Vec::new(),

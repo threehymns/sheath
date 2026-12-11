@@ -19,6 +19,40 @@ fn zip_with(dir: &TempDir, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
     path
 }
 
+fn png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+    use image::codecs::png::PngEncoder;
+    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+    let image = RgbaImage::from_pixel(width, height, Rgba(color));
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
+        .unwrap();
+    bytes
+}
+
+/// An APK package (a ZIP of launcher icons) held in memory, to nest inside an archive.
+fn apk_bytes() -> Vec<u8> {
+    let small = png_bytes(16, 16, [200, 40, 40, 255]);
+    let large = png_bytes(96, 96, [40, 90, 200, 255]);
+    let mut package = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, picture) in [
+        ("res/mipmap-mdpi/ic_launcher.png", &small),
+        ("res/mipmap-xxxhdpi/ic_launcher.png", &large),
+    ] {
+        package.start_file(name, options).unwrap();
+        package.write_all(picture).unwrap();
+    }
+    package.finish().unwrap().into_inner()
+}
+
+fn gzipped(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
 fn tar_gz_with(dir: &TempDir, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
     let path = dir.path().join(name);
     let file = fs::File::create(&path).unwrap();
@@ -245,6 +279,11 @@ fn a_tar_gz_lists_its_folders_and_previews_a_file() {
     assert_eq!(names(&app), ["more", "guide.md"]);
 
     app.select_id("f:guide.md");
+    assert!(
+        matches!(app.preview, Some(Preview::Reading)),
+        "an archived text entry is read on a worker, not on the frame that selected it"
+    );
+    app.settle_read();
     let Some(Preview::Text(body)) = &app.preview else {
         panic!("expected a text preview from the archive");
     };
@@ -275,6 +314,163 @@ fn a_picture_inside_an_archive_previews_from_its_bytes() {
     assert!(app.preview_error.is_none(), "{:?}", app.preview_error);
     let image = app.preview_image.as_ref().expect("the picture decoded");
     assert_eq!(image.size(), Some([64, 48]));
+}
+
+#[test]
+fn a_picture_inside_a_tar_gz_previews_from_its_bytes() {
+    let png = png_bytes(64, 48, [10, 20, 30, 255]);
+    let dir = fixture();
+    let archive = tar_gz_with(&dir, "pictures.tar.gz", &[("photo.png", &png)]);
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.open_archive(archive);
+    app.select_id("f:photo.png");
+
+    assert!(matches!(app.preview, Some(Preview::Image)));
+    app.settle_preview();
+    assert!(app.preview_error.is_none(), "{:?}", app.preview_error);
+    let image = app.preview_image.as_ref().expect("the picture decoded");
+    assert_eq!(image.size(), Some([64, 48]));
+}
+
+#[test]
+fn an_apk_inside_an_archive_previews_as_a_picture() {
+    let apk = apk_bytes();
+    let dir = fixture();
+    let archive = zip_with(&dir, "bundle.zip", &[("app.apk", &apk)]);
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.open_archive(archive);
+    let entry = app
+        .listing
+        .find("f:app.apk")
+        .expect("the package is listed");
+    assert!(entry.is_apk, "the archived entry knows it is an APK");
+
+    app.select_id("f:app.apk");
+    assert!(
+        matches!(app.preview, Some(Preview::Image)),
+        "an archived APK previews as a picture"
+    );
+    app.settle_preview();
+    assert!(app.preview_error.is_none(), "{:?}", app.preview_error);
+    let image = app
+        .preview_image
+        .as_ref()
+        .expect("the launcher icon decoded");
+    assert_eq!(image.size(), Some([96, 96]), "the densest launcher icon");
+}
+
+#[test]
+fn an_svgz_inside_an_archive_previews_as_a_picture() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 48" width="64" height="48"><rect width="64" height="48" fill="#336699"/></svg>"##;
+    let gz = gzipped(svg.as_bytes());
+    assert!(
+        gz.starts_with(&[0x1F, 0x8B]),
+        "the fixture really is gzipped"
+    );
+
+    let dir = fixture();
+    let archive = zip_with(
+        &dir,
+        "drawings.zip",
+        &[("icon.svgz", &gz), ("gzipped.svg", &gz)],
+    );
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.open_archive(archive);
+
+    for name in ["icon.svgz", "gzipped.svg"] {
+        app.select_id(&format!("f:{name}"));
+        assert!(
+            matches!(app.preview, Some(Preview::Image)),
+            "{name} previews as a picture"
+        );
+        app.settle_preview();
+        assert!(
+            app.preview_error.is_none(),
+            "{name}: {:?}",
+            app.preview_error
+        );
+        let image = app
+            .preview_image
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} decoded"));
+        assert!(image.is_ready(), "{name} is ready to draw");
+    }
+}
+
+#[test]
+fn a_utf16le_bom_text_inside_an_archive_previews_as_text() {
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in "héllo preview\n".encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let dir = fixture();
+    let archive = zip_with(&dir, "docs.zip", &[("notes.txt", &bytes)]);
+    let mut app = app(&dir);
+    app.open_archive(archive);
+
+    app.select_id("f:notes.txt");
+    assert!(
+        matches!(app.preview, Some(Preview::Reading)),
+        "the archived entry is read on a worker first"
+    );
+    app.settle_read();
+    assert!(
+        matches!(&app.preview, Some(Preview::Text(text)) if text == "héllo preview\n"),
+        "UTF-16LE with a BOM is text, not binary"
+    );
+}
+
+#[test]
+fn an_archived_entry_past_the_preview_limit_is_too_large_on_the_worker() {
+    let dir = fixture();
+    let big = vec![b'a'; 30_000];
+    let archive = zip_with(&dir, "big.zip", &[("big.txt", &big)]);
+    let mut app = app(&dir);
+    app.open_archive(archive);
+
+    app.select_id("f:big.txt");
+    assert!(matches!(app.preview, Some(Preview::Reading)));
+    app.settle_read();
+    assert!(
+        matches!(app.preview, Some(Preview::TooLarge)),
+        "past the 24 KiB preview limit the entry is refused, as a file on disk is"
+    );
+}
+
+#[test]
+fn the_where_row_of_an_archived_entry_names_the_archive_itself() {
+    let dir = fixture();
+    let archive = zip_with(&dir, "bundle.zip", &[("src/deep/notes.md", b"# deep\n")]);
+    let archive_path = dir.path().join("bundle.zip");
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    app.open_id("f:src");
+    app.open_id("f:deep");
+    app.select_id("f:notes.md");
+    app.settle_read();
+
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == &archive_path.display().to_string()),
+        "the Where row shows the archive file itself: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text == &format!("{}/src/deep", archive_path.display())),
+        "no row shows the fabricated path through the archive: {texts:?}"
+    );
 }
 
 #[test]
