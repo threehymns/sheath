@@ -289,6 +289,27 @@ impl App {
         if let Some(height) = app.session.pane() {
             app.term.set_height(height);
         }
+        if let Some(width) = app.session.sidebar_width() {
+            app.sidebar = app.sidebar.with_width(width);
+        }
+        if let Some(width) = app.session.inspector_width() {
+            app.inspector = app.inspector.with_width(width);
+        }
+        if let Some(open) = app.session.sidebar_open() {
+            app.sidebar.set_open(open);
+        }
+        // Entering the first folder rewrites the session file, which clears the error it
+        // carried and forgets the folder it named: capture both before that, and report the
+        // capture after, so a damaged session or a saved folder that is gone is not silent.
+        let session_problem = app.session.error().map(str::to_owned).or_else(|| {
+            app.session.dropped_folder(&path).map(|folder| {
+                format!(
+                    "The saved folder {} is no longer a folder, so the window opened in \
+                         the default folder.",
+                    folder.display()
+                )
+            })
+        });
         app.views = Views::load();
         app.places = Places::load();
         app.drives = Drives::load();
@@ -823,8 +844,38 @@ impl App {
 
     /// Marks the start of a frame for the stall log. The poll hook runs before the frame's input,
     /// its handlers and its view, so a freeze anywhere in them is timed.
-    pub fn frame_begins(&self) {
+    pub fn frame_begins(&mut self) {
         self.stalls.begin(&self.cwd);
+        self.save_settled_panes();
+    }
+
+    /// Writes the side panes' widths and the sidebar's openness down once they have settled.
+    /// The panes' grips are the kit's, so no handler of ours hears a release: a drag reports
+    /// itself by holding its pane's grip, and the first frame that finds no grip held with
+    /// widths the session does not already say is the settled one. Keyboard steps, double-click
+    /// resets and the sidebar toggle change no grip either, and settle the same way.
+    fn save_settled_panes(&mut self) {
+        if self.sidebar.is_resizing() || self.inspector.is_resizing() {
+            return;
+        }
+        let sidebar = self.sidebar.width();
+        let inspector = self.inspector.width();
+        let open = self.sidebar.is_open();
+        // What the session would restore where it saved nothing: each pane's default width,
+        // and a sidebar shown, as a fresh pane starts. Untouched panes write nothing.
+        let saved = (
+            self.session
+                .sidebar_width()
+                .unwrap_or_else(|| self.sidebar.default_width()),
+            self.session
+                .inspector_width()
+                .unwrap_or_else(|| self.inspector.default_width()),
+            self.session.sidebar_open().unwrap_or(true),
+        );
+        if (sidebar, inspector, open) == saved {
+            return;
+        }
+        self.save_session(|session| session.remember_panes(sidebar, inspector, open));
     }
 
     /// Reports the frame that just built, when it took far longer than a frame should.
