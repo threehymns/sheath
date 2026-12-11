@@ -229,7 +229,12 @@ impl App {
             self.term.follow(path);
         }
         self.visit = Default::default();
-        self.pending_select = select.map(|name| (vec![format!("f:{name}")], false));
+        self.pending_select = select.map(|name| {
+            (
+                vec![format!("f:{}", super::entry::escape_id_component(&name))],
+                false,
+            )
+        });
         self.apply_rules();
         self.reload();
     }

@@ -437,10 +437,24 @@ impl App {
                 ));
             }
         }
+        // Replay the renames as paths: an ancestor folder's rename carries everything
+        // under it, so a descendant's landed id must be built from its post-rename dir,
+        // not the original parent the plan started from.
+        let mut current: Vec<PathBuf> = plan.iter().map(|(path, _)| path.clone()).collect();
+        for &index in &order {
+            let from = current[index].clone();
+            let to = from.with_file_name(&plan[index].1);
+            for cur in &mut current {
+                if let Ok(rest) = cur.strip_prefix(&from) {
+                    *cur = to.join(rest);
+                }
+            }
+        }
         self.pending_select = Some((
             plan.iter()
-                .map(|(path, name)| {
-                    let dir = path
+                .zip(&current)
+                .map(|((_, name), landed)| {
+                    let dir = landed
                         .parent()
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| self.cwd.clone());
@@ -734,7 +748,10 @@ impl App {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.cwd.clone());
             self.navigate(parent);
-            self.pending_select = Some((vec![format!("f:{name}")], true));
+            self.pending_select = Some((
+                vec![format!("f:{}", super::entry::escape_id_component(&name))],
+                true,
+            ));
             return Ok(());
         }
         if !fs::is_dir(&destination) {

@@ -578,6 +578,33 @@ fn renaming_a_folder_and_a_match_inside_it_renames_the_deepest_first() {
 }
 
 #[test]
+fn renaming_a_folder_and_its_match_keeps_both_chosen_when_the_query_still_matches() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("alpha-note.txt"), "inside").unwrap();
+    let mut app = app(&dir);
+    select_alpha_and_its_note(&mut app);
+
+    app.begin_rename();
+    app.sheet.as_mut().unwrap().edit.replace_text("alpha2");
+    app.submit_sheet(&mut Tx::default());
+    app.settle_scan();
+    app.settle_find();
+
+    assert!(app.sheet.is_none(), "the pair renamed: {:?}", app.error);
+    // Both landed rows match the still-open "alpha" search. The descendant's landed id
+    // carries its folder's NEW name; a pending id built from the original parent path
+    // would name the old folder and prune, leaving only the folder chosen.
+    assert!(
+        app.is_selected("f:alpha2 1"),
+        "the renamed folder is chosen again"
+    );
+    assert!(
+        app.is_selected("f:alpha2 1:alpha2 2.txt"),
+        "the match inside it is chosen under its new folder's id"
+    );
+}
+
+#[test]
 fn renaming_trims_the_typed_name() {
     let dir = fixture();
     let mut app = app(&dir);

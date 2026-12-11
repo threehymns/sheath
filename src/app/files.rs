@@ -497,7 +497,10 @@ impl App {
         }
         match fs::write(self.cwd.join(&name), "") {
             Ok(()) => {
-                self.pending_select = Some((vec![format!("f:{name}")], true));
+                self.pending_select = Some((
+                    vec![format!("f:{}", super::entry::escape_id_component(&name))],
+                    true,
+                ));
                 self.reload();
                 self.error = None;
             }
@@ -574,7 +577,10 @@ impl App {
                     return;
                 }
                 if in_cwd {
-                    self.pending_select = Some((vec![format!("f:{name}")], true));
+                    self.pending_select = Some((
+                        vec![format!("f:{}", super::entry::escape_id_component(&name))],
+                        true,
+                    ));
                     self.reload();
                 }
             }
