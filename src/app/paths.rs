@@ -169,7 +169,7 @@ pub(super) fn open_external(path: &Path) -> Result<(), String> {
     command.arg(path);
     let label = path.display().to_string();
     #[cfg(unix)]
-    let launched = spawn_bounded(command, &label, std::time::Duration::from_secs(2));
+    let launched = spawn_bounded(command, &label, std::time::Duration::from_millis(750));
     #[cfg(not(unix))]
     let launched = spawn_reaped(command, &label);
     launched
