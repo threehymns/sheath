@@ -647,7 +647,7 @@ impl App {
                     }
                     stuck.extend(
                         made.iter()
-                            .filter(|target| super::files::remove_entry(target).is_err())
+                            .filter(|target| super::files::remove_copied_entry(target).is_err())
                             .map(|target| {
                                 target
                                     .file_name()
