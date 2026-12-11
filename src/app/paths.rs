@@ -175,6 +175,78 @@ pub(super) fn open_external(path: &Path) -> Result<(), String> {
     launched
 }
 
+/// A `file://` URI for a path, percent-encoded the way the portal's own are (see
+/// `crates/portal`'s `file_uri`): alphanumerics and `-._~/` pass through, every other byte — a
+/// space, a `#`, the `%` of a literal percent, each byte of a non-ASCII name — is escaped, so the
+/// file manager reading the URI sees the name the bytes spell and no separator hides in it.
+#[cfg(target_os = "linux")]
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for byte in path.as_os_str().as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(*byte as char)
+            }
+            byte => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
+/// The URI a Linux file manager is handed for `path`: made absolute first, because a relative
+/// path's URI would be resolved against a folder the file manager does not share with this
+/// process.
+#[cfg(target_os = "linux")]
+fn show_uri(path: &Path) -> String {
+    file_uri(&absolute(path.to_path_buf()))
+}
+
+/// Asks the session bus's file manager to show `path` itself selected, the way macOS' `open -R`
+/// and Windows' `explorer /select` do. The bus interface is `org.freedesktop.FileManager1`'s
+/// `ShowItems`, which only some file managers (Nautilus, Dolphin, Nemo) implement, so every way
+/// it can refuse — no session bus, no provider answering, an error reply — is the `false` the
+/// caller falls back on, silently. The call runs on a spawned helper thread and the caller waits
+/// a bounded while for its answer: a provider that stalls beyond the wait is given up on (its
+/// thread is left to finish or time out against the bus's own reply deadline) and the fallback
+/// opens the folder, rather than the click holding the window hostage.
+#[cfg(target_os = "linux")]
+fn show_in_file_manager(path: &Path) -> bool {
+    let uri = show_uri(path);
+    let (sent, reply) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(show_items_at(None, &uri));
+    });
+    matches!(
+        reply.recv_timeout(std::time::Duration::from_secs(2)),
+        Ok(true)
+    )
+}
+
+/// One `ShowItems` call for `uri`, on the session bus unless `address` names a bus to use
+/// instead — the seam the unreachable-bus test dials. `true` only when the call was answered
+/// without error; everything else, a bus that will not connect included, is `false`.
+#[cfg(target_os = "linux")]
+fn show_items_at(address: Option<&str>, uri: &str) -> bool {
+    let connection = match address {
+        Some(address) => zbus::blocking::connection::Builder::address(address)
+            .and_then(|builder| builder.build()),
+        None => zbus::blocking::Connection::session(),
+    };
+    let Ok(connection) = connection else {
+        return false;
+    };
+    connection
+        .call_method(
+            Some("org.freedesktop.FileManager1"),
+            "/org/freedesktop/FileManager1",
+            Some("org.freedesktop.FileManager1"),
+            "ShowItems",
+            &(vec![uri.to_owned()], ""),
+        )
+        .is_ok()
+}
+
 /// Shows the item in the platform's file manager, with the item itself chosen where the platform
 /// can do that.
 #[cfg(not(target_arch = "wasm32"))]
@@ -193,6 +265,13 @@ pub(super) fn reveal_external(path: &Path) -> Result<(), String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        // A Linux file manager that answers `ShowItems` selects the item itself, as macOS and
+        // Windows do above; one that does not — no session bus, no provider, an error, a stall —
+        // leaves the folder opening below exactly as it was.
+        #[cfg(target_os = "linux")]
+        if show_in_file_manager(path) {
+            return Ok(());
+        }
         // A folder opens directly; a file opens the folder that holds it.
         let target = if vfs::is_dir(path) {
             path.to_path_buf()
@@ -262,6 +341,84 @@ mod tests {
         assert!(
             super::spawn_bounded(slow, "thing", Duration::from_millis(50)).is_ok(),
             "a launcher still running past the wait has handed off and is left detached"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_show_items_uri_escapes_what_a_uri_cannot_say() {
+        use std::path::Path;
+
+        assert_eq!(
+            super::file_uri(Path::new("/tmp/a b.txt")),
+            "file:///tmp/a%20b.txt"
+        );
+        assert_eq!(
+            super::file_uri(Path::new("/tmp/a#b.txt")),
+            "file:///tmp/a%23b.txt",
+            "a `#` ends a URI's path if it is left bare"
+        );
+        assert_eq!(
+            super::file_uri(Path::new("/tmp/100%.txt")),
+            "file:///tmp/100%25.txt",
+            "a literal percent must not read as an escape"
+        );
+        assert_eq!(
+            super::file_uri(Path::new("/tmp/naïve.txt")),
+            "file:///tmp/na%C3%AFve.txt",
+            "a non-ASCII name travels as its UTF-8 bytes, escaped"
+        );
+        assert_eq!(
+            super::file_uri(Path::new("/tmp/dir/")),
+            "file:///tmp/dir/",
+            "a folder's own trailing slash stays a slash"
+        );
+        assert_eq!(
+            super::file_uri(Path::new("/tmp/a+b&c=d.txt")),
+            "file:///tmp/a%2Bb%26c%3Dd.txt"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_relative_path_is_made_absolute_before_it_is_named() {
+        let uri = super::show_uri(std::path::Path::new("a b.txt"));
+
+        assert!(uri.starts_with("file:///"), "an absolute URI: {uri}");
+        assert!(uri.ends_with("/a%20b.txt"), "the name, encoded: {uri}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bus_with_nothing_behind_it_selects_nothing() {
+        assert!(
+            !super::show_items_at(
+                Some("unix:path=/nonexistent/sheath-test-bus"),
+                "file:///tmp"
+            ),
+            "no bus at the address is a caller fallback, not an error to report"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reveal_still_succeeds_when_no_file_manager_selects_the_item() {
+        // `xdg-open` is the fallback's whole substance: with none on PATH there is nothing to
+        // assert, because the spawn itself is what would fail.
+        let on_path = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("xdg-open").is_file()))
+            .unwrap_or(false);
+        if !on_path {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        fs::write(&file, "x").unwrap();
+
+        assert!(
+            super::reveal_external(&file).is_ok(),
+            "whether a file manager selected the file or the folder simply opened, \
+             reveal succeeded"
         );
     }
 }

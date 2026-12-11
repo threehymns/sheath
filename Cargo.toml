@@ -147,6 +147,13 @@ objc2-foundation.workspace = true
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The blocking session-bus client behind Linux "reveal": one `ShowItems` call per click, made on
+# a helper thread so the async connection never has to run on the UI thread. Already in the tree
+# through the portal backend above; `blocking-api` exposes the blocking wrappers and pulls in
+# nothing the lockfile does not already carry.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
