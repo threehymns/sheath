@@ -114,6 +114,10 @@ pub fn require_listed_subtree(path: &Path) -> io::Result<()> {
             .filter(|item| item.is_dir && (item.path == path || item.path.starts_with(path)))
             .map(|item| item.path.clone())
             .collect();
+        // Only granted folders have a browser listing to wait for: the demo tree is
+        // complete in memory and repo mirrors track their own listed set, so gating
+        // those here would WouldBlock a demo/repo copy forever.
+        dirs.retain(|dir| grant_for(dir).is_some());
         dirs.sort_by(|a, b| {
             a.components()
                 .count()
