@@ -260,7 +260,11 @@ fn command_a_selects_every_row() {
     rt.key(select_all);
     rt.frame(0.1);
     assert_eq!(rt.state.selection_len(), 4);
-    assert_eq!(rt.state.phrase_for_count(), "4 of 4 selected · 31 B");
+    assert_eq!(
+        rt.state.phrase_for_count(),
+        "4 of 4 selected",
+        "a folder among them makes the files' bytes a partial total, so no size suffix"
+    );
 }
 
 #[test]

@@ -42,11 +42,18 @@ pub(super) fn inspector(s: &App, k: &'static Kit) -> El {
     } else {
         k.c.icon_muted
     };
-    let parent = entry
-        .path
-        .parent()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+    // An archived entry's own path runs through the archive file (`…/a.zip/inner`) and
+    // names nothing on disk, so the archive itself is where it lives: `copied_path`
+    // stands it in, as Copy Path does below. On disk the Where row is the holding folder.
+    let parent = if s.in_archive() {
+        s.copied_path(&entry.path).display().to_string()
+    } else {
+        entry
+            .path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    };
     let mut panel = col()
         .key("inspector")
         .instant_changes()
@@ -304,6 +311,16 @@ fn actions(s: &App, k: &Kit, entry: &crate::app::Entry) -> El {
         )
 }
 
+/// The slice of a text preview the pane draws: its first 6,000 characters, with a "…"
+/// on its own line when the text runs past them, so the cut reads as a cut.
+fn preview_text(body: &str) -> String {
+    let mut shown: String = body.chars().take(6_000).collect();
+    if body.chars().nth(6_000).is_some() {
+        shown.push_str("\n…");
+    }
+    shown
+}
+
 fn preview_section(s: &App, k: &'static Kit) -> El {
     let mut panel = col()
         .key("preview")
@@ -321,7 +338,7 @@ fn preview_section(s: &App, k: &'static Kit) -> El {
             panel = panel.child(note(k, "Empty file"));
         }
         Some(Preview::Text(body)) => {
-            let body: String = body.chars().take(6_000).collect();
+            let body = preview_text(body);
             panel = panel.child(scroll::area(
                 s,
                 "preview-scroll",
@@ -398,4 +415,55 @@ fn note(k: &Kit, body: impl Into<String>) -> El {
         .color(k.c.text_faint)
         .py(4.0)
         .wrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_selection_with_a_folder_shows_no_partial_size() {
+        assert_eq!(
+            selection_size_label(1, 1, 24),
+            "—",
+            "the files' bytes alone are not the selection's size"
+        );
+        assert_eq!(
+            selection_size_label(1, 0, 0),
+            "—",
+            "folders alone have no shown size, as a single folder does"
+        );
+    }
+
+    #[test]
+    fn a_selection_of_files_shows_their_size() {
+        assert_eq!(selection_size_label(0, 2, 24), "24 B");
+    }
+
+    #[test]
+    fn a_text_preview_past_the_slice_is_marked_as_cut() {
+        assert_eq!(preview_text("short"), "short", "short text is drawn whole");
+        let whole = "a".repeat(6_000);
+        assert_eq!(
+            preview_text(&whole),
+            whole,
+            "text that exactly fills the slice is not cut"
+        );
+        let longer = format!("{whole}b");
+        let shown = preview_text(&longer);
+        assert!(
+            shown.ends_with("\n…"),
+            "past the slice the cut is marked: {:?}…",
+            &shown[..16]
+        );
+        assert_eq!(
+            shown.chars().count(),
+            6_002,
+            "the marker rides on the 6,000 drawn characters"
+        );
+        assert!(
+            shown.starts_with(&whole),
+            "the drawn characters are the text's own first slice"
+        );
+    }
 }

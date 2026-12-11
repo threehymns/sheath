@@ -480,7 +480,7 @@ impl App {
         let chosen = self.selection_len();
         if chosen > 1 {
             let size = self.selection_size();
-            let suffix = if size > 0 {
+            let suffix = if size > 0 && self.selection_folders() == 0 {
                 format!(" · {}", crate::format::size(size))
             } else {
                 String::new()

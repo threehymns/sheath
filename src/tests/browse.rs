@@ -25,6 +25,26 @@ fn hidden_entries_stay_out_until_asked_for() {
 }
 
 #[test]
+fn a_selection_with_a_folder_carries_no_file_only_size_suffix() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_all();
+    assert_eq!(
+        app.phrase_for_count(),
+        "4 of 4 selected",
+        "a folder among them makes the files' bytes a partial total, as in the inspector"
+    );
+    app.clear_selection();
+    app.select_id("f:file2.txt");
+    app.listing.toggle("f:notes.md");
+    assert!(
+        app.phrase_for_count().starts_with("2 of 4 selected · "),
+        "files alone still carry their size: {}",
+        app.phrase_for_count()
+    );
+}
+
+#[test]
 fn searching_filters_the_visible_rows() {
     let dir = fixture();
     let mut app = app(&dir);
