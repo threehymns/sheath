@@ -349,6 +349,109 @@ fn escape_closes_the_panel_before_the_dialog() {
 }
 
 #[test]
+fn a_folder_that_matched_by_case_still_leads_an_exact_file() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("Alpha")).unwrap();
+    fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "alpha");
+    assert_eq!(
+        suggestions(&rt),
+        ["Alpha/", "alpha.txt"],
+        "the folder comes before the file, though only the case it was typed in was ignored"
+    );
+}
+
+#[test]
+fn a_paste_asks_for_the_names_that_fit() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.paste("fil");
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "fil",
+        "the pasted text lands in the field"
+    );
+    assert_eq!(
+        suggestions(&rt),
+        ["file10.txt", "file2.txt"],
+        "a paste asks for the names that fit, as a typed key does"
+    );
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "so the panel shows them"
+    );
+}
+
+#[test]
+fn the_field_names_its_listbox_and_the_row_the_arrows_highlight() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "fil");
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    let tree = rt.accessibility_tree();
+
+    // The field's box names the panel it completes into.
+    let field = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| (node.author_id() == Some("pick-name")).then_some(node))
+        .expect("the field reads to a screen reader");
+    let controls: Vec<&str> = field
+        .controls()
+        .iter()
+        .filter_map(|id| {
+            tree.nodes
+                .iter()
+                .find(|(node_id, _)| node_id == id)
+                .and_then(|(_, node)| node.author_id())
+        })
+        .collect();
+    assert_eq!(
+        controls,
+        ["pick-suggest-content"],
+        "the field says which list it completes into"
+    );
+
+    // The editor that holds the keyboard names the row the arrows filled.
+    let editor = tree
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == tree.focus).then_some(node))
+        .expect("the field holds the keyboard");
+    let active = editor
+        .active_descendant()
+        .expect("the field names the row the arrows are on");
+    let row = tree
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == active).then_some(node.author_id()))
+        .flatten();
+    assert_eq!(
+        row,
+        Some("pick-suggest-0"),
+        "Down filled the first name, so that is the row the field names"
+    );
+}
+
+#[test]
 fn a_pointer_press_takes_the_name_it_lands_on() {
     let dir = fixture();
     let mut app = app(&dir);
