@@ -173,15 +173,28 @@ fn header_cell(
     direction: SortDir,
     index: usize,
 ) -> El {
+    // The sorted column says so in its name, not only in its chevron, and carries the
+    // same state for assistive technology that reads `aria-sort` rather than the name.
+    let sorted = (column == id).then_some(direction == SortDir::Ascending);
+    let label = match sorted {
+        Some(true) => format!("{title}, sorted ascending"),
+        Some(false) => format!("{title}, sorted descending"),
+        None => title.to_owned(),
+    };
     let mut cell = row()
         .role("columnheader")
-        .label(title)
+        .label(label)
+        .sorted(sorted)
         .column_index(index)
         .h_full()
         .px(style.cell_pad)
         .center_y()
         .cursor(Cursor::Pointer)
         .hover(k.c.hover)
+        // A Tab stop like the grid's sort buttons, so the columns can be sorted from
+        // the keyboard: Return (or Space) presses it as a click does.
+        .focusable(true)
+        .press_on_return()
         .on_press(move |s: &mut App| s.sort_by(id))
         .child(sort_label(k, style, id, title, column, direction));
     cell = match align {
@@ -325,6 +338,7 @@ struct RowVersion<'a> {
     drop: bool,
     index: usize,
     selected: bool,
+    focused: bool,
     cut: bool,
     // Whether the picker's filter accepts the row; a row it rejects is drawn faint and is not
     // part of the answer.
@@ -368,6 +382,7 @@ fn row_version<'a>(
         drop: s.drop_row() == Some(i) || s.ext_drop_row.as_deref() == Some(entry.id.as_str()),
         index: i,
         selected: s.is_selected(&entry.id),
+        focused: s.listing.focused() == Some(entry.id.as_str()),
         cut: s.is_cut(&entry.path),
         picked: s.pick_matches(entry),
         name: &entry.name,
@@ -395,6 +410,7 @@ fn file_row_body(
     let mut line = row()
         .key(entry.id.clone())
         .role("row")
+        .focus_selected(s.is_selected(&entry.id))
         .row_index(i + 2)
         .w_full()
         .h(ROW_HEIGHT)
@@ -407,7 +423,8 @@ fn file_row_body(
     if !s.pick_matches(entry) {
         line = line.opacity(0.35);
     }
-    line = if s.drop_row() == Some(i) || s.ext_drop_row.as_deref() == Some(entry.id.as_str()) {
+    let drop = s.drop_row() == Some(i) || s.ext_drop_row.as_deref() == Some(entry.id.as_str());
+    line = if drop {
         line.fill(k.alpha(k.c.text_accent, 0.3))
             .outline(1.0, -1.0, k.c.border_focus)
     } else if s.is_selected(&entry.id) {
@@ -418,6 +435,12 @@ fn file_row_body(
     } else {
         line.hover(style.stripe.mix(style.selected, 0.5))
     };
+    // The focused row is outlined over its fill, as a drop target is, so of the selected
+    // rows the one the keys walk from can be told apart. A drop target already has the
+    // outline; this would only paint it twice.
+    if !drop && s.listing.focused() == Some(entry.id.as_str()) {
+        line = line.outline(1.0, -1.0, k.c.border_focus);
+    }
     let mut column = 1;
     line = line.child(name_cell(s, i, k, style));
     if s.config.show_kind {
@@ -565,7 +588,13 @@ pub(super) fn drag_handle(pic: El, id: &str) -> El {
             s.clear_own_drop_left();
         })
         .on_drag_end(move |s: &mut App, outcome, _| s.finish_external_drag(&ended, outcome))
-        .on_press(move |s: &mut App, tx: &mut Tx| s.click_row_id(&clicked, tx.mods(), tx))
+        // The picture's press is its own, so the viewport's terminal-defocusing press
+        // never reaches it: defocus here as well, or the one part of a row or tile a
+        // reader would click first would leave the shell its keys.
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            s.term.set_focus(false);
+            s.click_row_id(&clicked, tx.mods(), tx);
+        })
         // A modified double press extends or toggles the selection, as it does on the row:
         // only a plain double press opens from the picture.
         .on_double_press(move |s: &mut App, tx: &mut Tx| {
@@ -699,6 +728,9 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
         .focusable(true)
         .no_focus_ring()
         .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
+        // As the list's viewport does: a press in an empty folder takes the keyboard
+        // from the terminal here too, empty space included.
+        .on_press(|s: &mut App| s.term.set_focus(false))
         .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
         .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
         .on_layout_tx(|s: &mut App, rect, tx: &mut Tx| {

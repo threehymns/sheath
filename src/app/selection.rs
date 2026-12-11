@@ -414,6 +414,50 @@ impl App {
         self.select_visible(index, mods, tx);
     }
 
+    /// Rows that fit in the viewport at `row_height`, for PageUp and PageDown: a page is
+    /// what is on screen, not a fixed count. Ten rows when the viewport has not been laid
+    /// out yet (its height is still zero), as those keys behaved before.
+    pub fn page_rows(&self, row_height: f32) -> isize {
+        let height = self.rows_view[3];
+        if height > 0.0 && row_height > 0.0 {
+            ((height / row_height).floor() as isize).max(1)
+        } else {
+            10
+        }
+    }
+
+    /// Moves the focused tile by visual rows and columns in the grid. Left and Right stay
+    /// in their row rather than wrapping to the row above or below; Up and Down — and
+    /// paging, which moves whole rows — keep their column, settling on the nearest tile
+    /// that exists in the row they land in, because the last row may be short and there
+    /// is no tile past its end to clamp straight to.
+    pub fn move_selection_grid(&mut self, drow: isize, dcol: isize, mods: Mods, tx: &mut Tx) {
+        if self.listing.is_empty() {
+            return;
+        }
+        let columns = self.grid_columns().max(1) as isize;
+        let len = self.listing.len() as isize;
+        let Some(index) = self.selected_index() else {
+            // Nothing focused yet: moving down or right lands on the first tile, moving
+            // up or left on the last, as a list's first arrow key does.
+            let index = if drow < 0 || (drow == 0 && dcol < 0) {
+                (len - 1) as usize
+            } else {
+                0
+            };
+            self.select_visible(index, mods, tx);
+            return;
+        };
+        let index = index as isize;
+        let last_row = (len - 1) / columns;
+        let row = (index / columns + drow).clamp(0, last_row);
+        let col = (index % columns + dcol).clamp(0, columns - 1);
+        let start = row * columns;
+        let in_row = columns.min(len - start);
+        let index = (start + col.min(in_row - 1)) as usize;
+        self.select_visible(index, mods, tx);
+    }
+
     pub fn select_edge(&mut self, last: bool, mods: Mods, tx: &mut Tx) {
         if self.listing.is_empty() {
             return;

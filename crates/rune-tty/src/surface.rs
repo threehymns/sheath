@@ -133,6 +133,14 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
 
     let mut view = col()
         .key("terminal-screen")
+        // The grid is a named terminal region and a Tab stop of its own: assistive
+        // technology lands on the terminal itself rather than on its text rows, which
+        // are the pane's output, not its controls. Rune has no "application" role spec
+        // (it falls back to a button for a pressable, focusable box); "terminal" is
+        // the role it maps for a grid like this one.
+        .role("terminal")
+        .label("Terminal")
+        .focusable(true)
         .w_full()
         .grow(1.0)
         .min_h(0.0)

@@ -1,5 +1,7 @@
 use super::helpers::*;
-use crate::app::{App, GRID_TOP_MARGIN, Layout, TILE_GAP, TILE_HEIGHT, TILE_WIDTH};
+use crate::app::{
+    App, GRID_ROW_HEIGHT, GRID_TOP_MARGIN, Layout, TILE_GAP, TILE_HEIGHT, TILE_WIDTH,
+};
 use rune::{Key, KeyEvent, Mods};
 use rune_kit::SortDir;
 use std::fs;
@@ -452,4 +454,286 @@ fn the_grid_choice_is_remembered_for_the_folder() {
 
     let remembered = crate::views::Views::at(dir.path().join("views.kdl")).get(dir.path());
     assert_eq!(remembered.layout, Some(crate::app::Layout::Grid));
+}
+
+#[test]
+fn grid_arrows_clamp_to_the_visual_row_and_column() {
+    let dir = long_folder(24);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.1);
+
+    let columns = rt.state.grid_columns();
+    assert!(columns > 1, "the window fits several tiles across");
+    let len = rt.state.listing.len();
+    let key = |rt: &mut rune::Runtime<App>, key| {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    };
+    let focused = |rt: &rune::Runtime<App>| {
+        rt.state
+            .listing
+            .focused()
+            .map(|id| {
+                id.strip_prefix("f:file")
+                    .unwrap()
+                    .trim_end_matches(".txt")
+                    .to_owned()
+            })
+            .expect("a tile is focused")
+    };
+
+    click(&mut rt, "f:file00.txt");
+    key(&mut rt, Key::Home);
+    for _ in 1..columns {
+        key(&mut rt, Key::Right);
+    }
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", columns - 1),
+        "the row's last tile"
+    );
+    key(&mut rt, Key::Right);
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", columns - 1),
+        "Right at the row's end stays in the row instead of wrapping below"
+    );
+
+    key(&mut rt, Key::Down);
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", 2 * columns - 1),
+        "Down keeps the column"
+    );
+    for _ in 1..columns {
+        key(&mut rt, Key::Left);
+    }
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", columns),
+        "the row's first tile"
+    );
+    key(&mut rt, Key::Left);
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", columns),
+        "Left at the row's start stays in the row instead of wrapping above"
+    );
+
+    // The last row may be short: Down from the row above it, past its final tile's
+    // column, settles on that final tile, and Up keeps the new column.
+    let last = len - 1;
+    let last_row_start = last - last % columns;
+    let key_state = format!("f:file{:02}.txt", last_row_start - 1);
+    click(&mut rt, &key_state);
+    key(&mut rt, Key::Down);
+    assert_eq!(
+        focused(&rt),
+        format!("{last:02}"),
+        "Down into a short last row lands on its nearest tile"
+    );
+    key(&mut rt, Key::Up);
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", last - columns),
+        "Up keeps the column of the tile it came from"
+    );
+}
+
+#[test]
+fn grid_page_keys_move_by_the_rows_on_screen() {
+    let dir = long_folder(120);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.1);
+
+    let columns = rt.state.grid_columns();
+    let height = rt.state.rows_view[3];
+    assert!(height > 0.0, "the viewport has been laid out");
+    let page_rows = (height / GRID_ROW_HEIGHT).floor() as usize;
+    assert!(page_rows >= 1, "at least one row fits");
+    assert_ne!(
+        page_rows, 10,
+        "the fitted page is not the old fixed ten rows"
+    );
+    let key = |rt: &mut rune::Runtime<App>, key| {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    };
+
+    click(&mut rt, "f:file00.txt");
+    key(&mut rt, Key::Home);
+    key(&mut rt, Key::PageDown);
+    let expected = (page_rows * columns).min(rt.state.listing.len() - 1);
+    assert_eq!(
+        rt.state.listing.focused(),
+        Some(format!("f:file{expected:02}.txt").as_str()),
+        "PageDown moves the rows that fit, in the same column"
+    );
+
+    key(&mut rt, Key::PageUp);
+    assert_eq!(
+        rt.state.listing.focused(),
+        Some("f:file00.txt"),
+        "PageUp returns by the same page"
+    );
+}
+
+#[test]
+fn renaming_a_tile_onto_an_off_screen_row_reveals_it_in_the_grid() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.1);
+    assert!(rt.state.is_grid());
+    assert!(
+        rt.find("f:file00.txt").is_some(),
+        "the first tile starts on screen"
+    );
+
+    rt.state.select_id("f:file00.txt");
+    rt.state.begin_rename();
+    rt.state
+        .sheet
+        .as_mut()
+        .unwrap()
+        .edit
+        .replace_text("zzz-renamed.txt");
+    rt.state.submit_sheet(&mut rune::Tx::default());
+    // The read the rename asks for lands on a worker, in a later poll than the submit.
+    for _ in 0..300 {
+        if rt.state.listing.focused() == Some("f:zzz-renamed.txt") {
+            break;
+        }
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert!(dir.path().join("zzz-renamed.txt").exists());
+    assert_eq!(rt.state.listing.focused(), Some("f:zzz-renamed.txt"));
+    assert!(
+        scroll_offset(&rt) > 0.0,
+        "the reveal scrolled the grid: {}",
+        scroll_offset(&rt)
+    );
+    assert!(
+        rt.find("f:zzz-renamed.txt").is_some(),
+        "the renamed tile sits past the last row, so the reveal scrolls its grid row in"
+    );
+}
+
+#[test]
+fn switching_to_the_grid_reveals_the_focused_tile() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.state.select_id("f:file50.txt");
+    rt.frame(0.1);
+    assert!(
+        rt.find("f:file50.txt").is_none(),
+        "the focused row starts below the fold"
+    );
+
+    click(&mut rt, "toggle-layout");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert_eq!(rt.state.layout, Layout::Grid);
+    assert_eq!(rt.state.listing.focused(), Some("f:file50.txt"));
+    assert!(
+        scroll_offset(&rt) > 0.0,
+        "the switch scrolled the grid to the focused tile: {}",
+        scroll_offset(&rt)
+    );
+    assert!(
+        rt.find("f:file50.txt").is_some(),
+        "the switch reveals the focused tile at its grid row, not the old list offset"
+    );
+}
+
+#[test]
+fn clicking_the_grid_takes_the_keyboard_from_the_terminal() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.term.open(dir.path().to_path_buf());
+    assert!(app.term.focus, "the shell starts with the keyboard");
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.1);
+    assert!(
+        rt.state.term.focus,
+        "switching layout leaves the shell its keys"
+    );
+
+    click(&mut rt, "f:notes.md");
+    assert!(
+        !rt.state.term.focus,
+        "a press on a tile defocuses the terminal, as the list's viewport does"
+    );
+    assert_eq!(rt.state.listing.focused(), Some("f:notes.md"));
+
+    rt.state.term.set_focus(true);
+    let (x, y) = rt.find("f:notes.md").expect("the tile is on screen");
+    let gx = x + TILE_WIDTH / 2.0 + TILE_GAP / 2.0;
+    let gy = y + TILE_HEIGHT / 2.0;
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(0.1);
+    assert!(
+        !rt.state.term.focus,
+        "a press in the gaps between tiles defocuses the terminal too"
+    );
+}
+
+#[test]
+fn clicking_an_empty_folder_takes_the_keyboard_from_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(&dir);
+    app.term.open(dir.path().to_path_buf());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    assert!(rt.state.term.focus, "the shell starts with the keyboard");
+    assert!(rt.find("empty").is_some(), "the empty state is on screen");
+
+    click(&mut rt, "empty");
+    assert!(
+        !rt.state.term.focus,
+        "a press on the empty folder defocuses the terminal, in either layout"
+    );
+}
+
+#[test]
+fn a_focused_grid_sort_button_sorts_on_return() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.1);
+
+    click(&mut rt, "grid-sort-size");
+    assert_eq!(rt.state.sort_column(), ("size", SortDir::Ascending));
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.sort_column(),
+        ("size", SortDir::Descending),
+        "Return presses the focused sort button as a click does"
+    );
 }

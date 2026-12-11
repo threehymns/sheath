@@ -1,6 +1,6 @@
 use super::helpers::*;
 use crate::places::Places;
-use rune::accesskit::{Node, Role, Toggled, TreeUpdate};
+use rune::accesskit::{Node, Role, SortDirection, Toggled, TreeUpdate};
 use rune::{Key, KeyEvent, Mods};
 
 fn node<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
@@ -126,7 +126,16 @@ fn the_shell_reads_its_places_controls_and_current_folder() {
         .find(|node| node.author_id() == Some("name"))
         .expect("the Name header belongs to the header row");
     assert_eq!(name.role(), Role::ColumnHeader);
-    assert_eq!(name.label(), Some("Name"));
+    assert_eq!(
+        name.label(),
+        Some("Name, sorted ascending"),
+        "the sorted header says so in its name, not only its chevron"
+    );
+    assert_eq!(
+        name.sort_direction(),
+        Some(SortDirection::Ascending),
+        "and carries the same state as aria-sort"
+    );
     assert_eq!(name.column_index(), Some(0));
 
     let group = owners
@@ -263,4 +272,251 @@ fn a_row_that_moved_reads_its_new_place() {
             entry.name
         );
     }
+}
+
+#[test]
+fn selected_rows_and_tiles_read_as_selected() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    click(&mut rt, "f:file2.txt");
+    click_with(&mut rt, "f:notes.md", shift());
+    rt.frame(0.1);
+    let tree = rt.accessibility_tree();
+    for key in ["f:file2.txt", "f:file10.txt", "f:notes.md"] {
+        assert_eq!(
+            node(&tree, key).is_selected(),
+            Some(true),
+            "{key} is in the selection"
+        );
+    }
+    assert_ne!(
+        node(&tree, "f:alpha").is_selected(),
+        Some(true),
+        "an unselected row does not read as selected"
+    );
+
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.3);
+    let tree = rt.accessibility_tree();
+    for key in ["f:file2.txt", "f:file10.txt", "f:notes.md"] {
+        assert_eq!(
+            node(&tree, key).is_selected(),
+            Some(true),
+            "{key}'s tile is in the selection"
+        );
+    }
+    assert_ne!(
+        node(&tree, "f:alpha").is_selected(),
+        Some(true),
+        "an unselected tile does not read as selected"
+    );
+}
+
+#[test]
+fn sort_controls_name_their_sorted_state() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    click(&mut rt, "size");
+    assert_eq!(rt.state.sort_column().0, "size");
+    rt.frame(0.1);
+    let tree = rt.accessibility_tree();
+    assert_eq!(
+        node(&tree, "size").label(),
+        Some("Size, sorted ascending"),
+        "the sorted header names its direction"
+    );
+    assert_eq!(
+        node(&tree, "size").sort_direction(),
+        Some(SortDirection::Ascending)
+    );
+    assert_eq!(
+        node(&tree, "name").label(),
+        Some("Name"),
+        "an unsorted header is just its title"
+    );
+    assert_eq!(node(&tree, "name").sort_direction(), None);
+
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.3);
+    let tree = rt.accessibility_tree();
+    assert_eq!(
+        node(&tree, "grid-sort-size").label(),
+        Some("Sort by Size, sorted ascending")
+    );
+    assert_eq!(
+        node(&tree, "grid-sort-name").label(),
+        Some("Sort by Name"),
+        "an unsorted grid sort button names only its column"
+    );
+}
+
+#[test]
+fn a_focused_column_header_sorts_on_return() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    click(&mut rt, "size");
+    assert_eq!(
+        rt.state.sort_column(),
+        ("size", rune_kit::SortDir::Ascending),
+        "the click sorts, as it always has"
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.sort_column(),
+        ("size", rune_kit::SortDir::Descending),
+        "Return presses the focused header as a click does"
+    );
+}
+
+#[test]
+fn path_crumbs_are_links_except_the_current_folder() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+
+    let links: Vec<Option<&str>> = tree
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .filter(|node| node.role() == Role::Link)
+        .map(|node| node.label())
+        .collect();
+    let components: Vec<String> = dir
+        .path()
+        .components()
+        .map(|part| match part {
+            std::path::Component::RootDir => "/".to_owned(),
+            other => other.as_os_str().to_string_lossy().into_owned(),
+        })
+        .collect();
+    assert!(
+        links.len() >= 2,
+        "every crumb but the current folder is a link: {links:?}"
+    );
+    for (label, component) in links.iter().zip(&components) {
+        assert_eq!(
+            *label,
+            Some(component.as_str()),
+            "a link carries the full name"
+        );
+    }
+    assert!(
+        !links
+            .iter()
+            .any(|label| label.is_some_and(|label| label.contains("current folder"))),
+        "the current folder is not a link: {links:?}"
+    );
+
+    let last = components.last().expect("a tempdir has a last component");
+    let current = format!("{last} (current folder)");
+    let node = tree
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| node.label() == Some(current.as_str()))
+        .expect("the last crumb names itself the current folder");
+    assert_ne!(node.role(), Role::Link);
+}
+
+#[test]
+fn a_search_tile_names_its_folder_in_the_grid() {
+    let dir = fixture();
+    std::fs::create_dir_all(dir.path().join("alpha/deep")).unwrap();
+    std::fs::write(dir.path().join("alpha/deep/notes-elsewhere.md"), "x").unwrap();
+    let mut app = app(&dir);
+    app.search.text = "notes".into();
+    app.apply_filter();
+    app.settle_find();
+    let elsewhere = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .find(|entry| entry.name == "notes-elsewhere.md")
+        .expect("the search reaches below")
+        .id
+        .clone();
+    let own = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .find(|entry| entry.name == "notes.md")
+        .expect("the folder's own match is listed")
+        .id
+        .clone();
+
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.3);
+    let tree = rt.accessibility_tree();
+    assert_eq!(
+        node(&tree, &elsewhere).label(),
+        Some("notes-elsewhere.md, alpha/deep"),
+        "a tile from below reads its folder as well as its name"
+    );
+    assert_eq!(
+        node(&tree, &own).label(),
+        Some("notes.md"),
+        "the folder's own tile carries no folder to name"
+    );
+}
+
+#[test]
+fn the_terminal_grip_takes_focus_and_resizes_from_the_keyboard() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.term.open(dir.path().to_path_buf());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    assert_eq!(node(&tree, "terminal-screen").role(), Role::Terminal);
+    assert_eq!(node(&tree, "terminal-screen").label(), Some("Terminal"));
+    let grip = node(&tree, "terminal-grip");
+    assert_eq!(
+        grip.role(),
+        Role::Splitter,
+        "a focusable separator is a splitter"
+    );
+    assert_eq!(grip.label(), Some("Resize terminal"));
+
+    let before = rt.state.term.height();
+    click(&mut rt, "terminal-grip");
+    rt.frame(0.1);
+    let tree = rt.accessibility_tree();
+    let grip_id = tree
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (node.author_id() == Some("terminal-grip")).then_some(*id));
+    assert_eq!(grip_id, Some(tree.focus), "a press focuses the grip");
+
+    rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state.term.height() > before + 1.0,
+        "Up grows the pane: {} -> {}",
+        before,
+        rt.state.term.height()
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state.term.height() < before + 1.0,
+        "Down shrinks it back: {} -> {}",
+        before,
+        rt.state.term.height()
+    );
 }

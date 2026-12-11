@@ -235,7 +235,6 @@ impl App {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         self.land_scan();
-        self.pending_reveal = None;
         // A folder switch also opens its watcher on a worker; the tests that count the handles
         // the app holds wait for that too. `settle` leaves the open for the next poll, which
         // owes the read the same way a frame does.
@@ -342,6 +341,7 @@ impl App {
                 self.apply_rules();
                 if self.layout != before {
                     self.stop_scrolling();
+                    self.reveal_focused();
                 }
             }
             Setting::FoldersFirst => {
@@ -378,6 +378,7 @@ impl App {
         };
         self.layout_cut = false;
         self.stop_scrolling();
+        self.reveal_focused();
         if self.rule_presentation().layout.is_some() {
             self.visit.layout = Some(self.layout);
         } else {

@@ -52,6 +52,12 @@ impl scroll::Host for App {
     fn record_area(&mut self, key: &'static str, rect: [f32; 4]) -> bool {
         let sized = key == FILES && self.rows_view != rect;
         if key == FILES {
+            // A new width reflows the grid's columns around the focused tile, so reveal it
+            // again under the new columns instead of leaving the old offset pointing at a
+            // different row. The width before this rect is the stored `rows_view`'s.
+            if self.is_grid() && self.rows_view[2] > 0.0 && rect[2] != self.rows_view[2] {
+                self.reveal_focused();
+            }
             self.rows_view = rect;
         }
         self.areas.set_region(key, rect);
@@ -101,6 +107,27 @@ impl App {
         self.areas.stop();
     }
 
+    /// Asks the next poll to reveal the focused row, through the same `pending_reveal` a
+    /// landed rename or creation uses: a layout switch, or a grid reflowed by a new width,
+    /// moves the row the focused tile sits in, stranding it off screen at the old offset.
+    pub(super) fn reveal_focused(&mut self) {
+        if let Some(id) = self.listing.focused() {
+            self.pending_reveal = Some(id.to_owned());
+        }
+    }
+
+    /// The key a pending reveal scrolls to: the entry's listing index through `scroll_key`,
+    /// which in the grid is the virtual row holding the tile — the tile's own key sits
+    /// inside a row that may not be realized, so scrolling to it reveals nothing — and in
+    /// the list is the entry's own id, exactly what the raw id named. An id no longer
+    /// shown names nothing either way, and falls back to itself.
+    fn reveal_key(&self, id: &str) -> String {
+        (0..self.listing.len())
+            .find(|&index| self.listing.row_id(index) == Some(id))
+            .and_then(|index| self.scroll_key(index))
+            .unwrap_or_else(|| id.to_owned())
+    }
+
     pub(super) fn stop_coasting(&mut self) {
         self.areas.stop_coasting();
     }
@@ -130,6 +157,7 @@ impl App {
     }
 
     pub fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
+        let owed_reveal = self.pending_reveal.clone();
         #[cfg(test)]
         self.settle_scan();
         // Everything this frame does on the main thread is timed from here to the view's end.
@@ -181,8 +209,17 @@ impl App {
         if let Some(wait) = self.drives.next_refresh() {
             tx.wake_after(wait);
         }
-        if let Some(id) = self.pending_reveal.take() {
-            tx.scroll_into_view_in(FILES, id);
+        // Only a reveal owed before this poll began is issued here: it names rows in the tree
+        // already on screen, where a landing this poll may have replaced the listing (and
+        // with it the grid's row keys) under a reveal raised during the poll itself. That
+        // one waits for the next poll, when the tree built from the landed listing is the
+        // one on screen and its row keys are the ones `reveal_key` now computes.
+        if let Some(id) = &owed_reveal
+            && self.pending_reveal.as_deref() == Some(id.as_str())
+        {
+            self.pending_reveal = None;
+            let key = self.reveal_key(id);
+            tx.scroll_into_view_in(FILES, key);
         }
         if self.store.poll() {
             self.apply_config();

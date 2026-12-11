@@ -1,10 +1,14 @@
 use crate::app::App;
 use crate::icons;
-use rune::{Cursor, Drag, El, Key, Phase, Transition, Tx, col, el, row, text};
+use rune::{Cursor, Drag, El, Key, Orientation, Phase, Transition, Tx, col, el, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 use rune_tty::{ProgressKind, Terminal, screen_of, wire};
 
 pub(super) const GRIP_HEIGHT: f32 = 7.0;
+
+/// How far one arrow press on the focused grip moves the pane's edge; Shift takes the
+/// coarse step, as the sidebar grip's keys do.
+const GRIP_STEP: f32 = 16.0;
 
 /// The grid surface with the app's handlers on it: the wheel, the hover, the drag and the
 /// layout. The standalone `avar` window wires its own handlers to the same `screen_of`.
@@ -41,6 +45,40 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
         .pt(GRIP_HEIGHT - 1.0)
         .cursor(Cursor::ResizeRow)
         .hover(k.alpha(k.c.text_accent, 0.25))
+        // A labelled Tab stop, as the sidebar's grip is: the separator between the list
+        // and the pane, resizable from the keyboard. Up grows the pane (its top edge
+        // rises, as a drag up does), Down shrinks it; a collapsed pane opens on Up and
+        // stays put on Down.
+        .role("separator")
+        .label("Resize terminal")
+        .orientation(Orientation::Horizontal)
+        .focusable(true)
+        .on_key(|s: &mut App, event, _| {
+            let step = if event.mods.shift {
+                GRIP_STEP * 4.0
+            } else {
+                GRIP_STEP
+            };
+            match event.key {
+                Key::Up => {
+                    if s.term.is_open() {
+                        s.term.set_height(s.term.height() + step);
+                    } else {
+                        s.term.expand(s.cwd.clone(), s.term.height() + step);
+                    }
+                    s.remember_terminal_height();
+                    true
+                }
+                Key::Down => {
+                    if s.term.is_open() {
+                        s.term.set_height(s.term.height() - step);
+                        s.remember_terminal_height();
+                    }
+                    true
+                }
+                _ => false,
+            }
+        })
         // The grip overlays the list's bottom edge, so it takes that edge's drops itself:
         // files dropped here land in the folder on screen, as they do anywhere below the rows.
         .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))

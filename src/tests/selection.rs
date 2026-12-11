@@ -43,12 +43,30 @@ fn invert_selection_swaps_which_rows_are_selected() {
 }
 
 #[test]
-fn nothing_in_the_file_area_takes_focus_but_its_viewport() {
+fn the_file_area_tab_stops_are_its_viewport_and_its_sort_controls() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
 
-    for layout in ["list", "grid"] {
+    // The rows and tiles themselves never take focus — the viewport walks them — but
+    // the sort controls are Tab stops in either layout, so the columns can be sorted
+    // from the keyboard.
+    for (layout, expected) in [
+        (
+            "list",
+            vec!["files-table", "kind", "modified", "name", "size"],
+        ),
+        (
+            "grid",
+            vec![
+                "files-table",
+                "grid-sort-kind",
+                "grid-sort-modified",
+                "grid-sort-name",
+                "grid-sort-size",
+            ],
+        ),
+    ] {
         if layout == "grid" {
             click(&mut rt, "toggle-layout");
             rt.frame(0.2);
@@ -63,11 +81,52 @@ fn nothing_in_the_file_area_takes_focus_but_its_viewport() {
             .collect();
         focusable.sort();
         assert_eq!(
-            focusable,
-            ["files-table"],
+            focusable, expected,
             "{layout}: the file area's focus targets"
         );
     }
+}
+
+#[test]
+fn page_down_moves_by_the_rows_on_screen_in_the_list() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    click(&mut rt, "f:file00.txt");
+    rt.key(KeyEvent {
+        key: Key::Home,
+        mods: Mods::default(),
+    });
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    let height = rt.state.rows_view[3];
+    assert!(height > 0.0, "the viewport has been laid out");
+    let fitted = (height / crate::app::ROW_HEIGHT).floor() as usize;
+    assert!(fitted >= 1, "at least one row fits");
+    assert_ne!(fitted, 10, "the fitted page is not the old fixed ten rows");
+    rt.key(KeyEvent {
+        key: Key::PageDown,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.listing.focused(),
+        Some(format!("f:file{fitted:02}.txt").as_str()),
+        "PageDown moves the rows that fit"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::PageUp,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.listing.focused(),
+        Some("f:file00.txt"),
+        "PageUp returns by the same page"
+    );
 }
 
 #[test]
