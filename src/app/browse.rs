@@ -409,10 +409,17 @@ impl App {
                 crate::settings::Settings::clear(doc, setting)
             });
         }
+        let before = self.layout;
         self.apply_rules();
         self.sort_entries();
         self.apply_filter();
         if setting == Setting::FoldersFirst {
+            self.reveal_focused();
+        }
+        if self.layout != before {
+            // A layout reset strands the focused tile exactly like a layout toggle does;
+            // reveal it under the new layout (and let the layout count as chosen here).
+            self.layout_cut = false;
             self.reveal_focused();
         }
         self.inspector.set_open(self.config.inspector);
