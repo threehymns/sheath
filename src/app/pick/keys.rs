@@ -172,7 +172,10 @@ impl App {
                     complete = true;
                 }
                 Key::Tab => complete = true,
-                Key::Enter => complete = pick.suggestion_moved,
+                // A plain Return is the dialog's: the panel takes it only once the keyboard
+                // has moved to a row, so a finished path answers at once.
+                Key::Enter if !pick.suggestion_moved => return false,
+                Key::Enter => complete = true,
                 _ => return false,
             }
             if moved {
