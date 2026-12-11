@@ -39,6 +39,9 @@ impl App {
         if let Some(path) = self.save_confirmation(&paths) {
             if let Some(pick) = &mut self.pick {
                 pick.confirm = Some(path);
+                // The question's line sits where the panel floats: a panel left up would
+                // cover the very question it is asking.
+                pick.stop_suggesting();
             }
             return;
         }
