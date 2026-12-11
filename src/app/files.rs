@@ -506,7 +506,7 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
         // The destination is claimed before the source is listed, so the name check a
         // caller made moments ago has the shortest window to be raced in; `create_dir`
         // fails exclusive, and that failure touches nothing that was already there.
-        fs::create_dir(to)?;
+        create_restricted_dir(to)?;
         let copied = (|| {
             let entries: Vec<PathBuf> = fs::read_dir(from)?
                 .map(|entry| entry.map(|entry| entry.path()))
@@ -514,6 +514,13 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
             for entry in &entries {
                 let name = entry.file_name().expect("a listed entry has a name");
                 copy_entry(entry, &to.join(name))?;
+            }
+            // The source folder's own permissions land only now, after its children:
+            // created restrictive (above), it never stands at the umask's looser mode
+            // with copied contents inside and never widens a 0700 folder to 0755 after.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                fs::set_permissions(to, fs::metadata(from)?.permissions())?;
             }
             Ok(())
         })();
@@ -534,6 +541,20 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
         }
         copy_file(from, to)
     }
+}
+
+/// Creates a directory exclusively at restrictive permissions, so a copied folder never
+/// stands at the umask's mode with contents inside; the source's own permissions are
+/// applied after its children land, as the file copy does for files.
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+fn create_restricted_dir(to: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(to)
+}
+
+#[cfg(not(all(not(target_arch = "wasm32"), unix)))]
+fn create_restricted_dir(to: &Path) -> io::Result<()> {
+    fs::create_dir(to)
 }
 
 /// Creates `to` exclusively at restrictive permissions, so no reader can see the source's
