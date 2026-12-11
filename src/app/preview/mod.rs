@@ -24,11 +24,11 @@ mod apk;
 mod decode;
 #[cfg(not(target_arch = "wasm32"))]
 use decode::decode;
-use rune::{Image, ImageCache, Latest, Waker};
-use std::collections::VecDeque;
+use rune::{Image, ImageCache, ImageId, Latest, Waker};
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// The inspector's picture area: 420 pt at 2 device pixels per point.
@@ -143,13 +143,14 @@ pub(super) enum Decoded {
 
 impl Decoded {
     /// Hand a decode to Rune's cache, waiting for its mips on this worker, so the landed image
-    /// is ready to draw. `pixels` is the decode's longest side and sizes an SVG handed over.
+    /// is ready to draw. `key.pixels` is the decode's longest side and sizes an SVG handed over.
     /// Before `setup` there is nowhere to put the pixels, so the answer is empty: the caller
     /// asks again once the cache is attached.
     pub(super) fn into_image(
         self,
         cache: Option<&ImageCache>,
-        pixels: u32,
+        key: &Key,
+        handed: &HandedOffs,
     ) -> (Option<Image>, Option<String>) {
         match self {
             Decoded::Rgba {
@@ -161,21 +162,32 @@ impl Decoded {
                 None => (None, None),
             },
             Decoded::ViaRune(path) => match cache {
-                Some(cache) => (
-                    Some(settle(cache.file(
+                Some(cache) => {
+                    let size_pt = key.pixels as f32 / PREVIEW_SCALE;
+                    // Rune keys `file` by path and pixel size alone, so handing it a rewritten
+                    // file whose identity differs from a hand-off it still holds would recall
+                    // the old picture. That hand-off takes the keyed-bytes route instead.
+                    let stale = handed.lock().unwrap_or_else(|e| e.into_inner()).hand_off(
                         &path,
-                        pixels as f32 / PREVIEW_SCALE,
-                        PREVIEW_SCALE,
-                    ))),
-                    None,
-                ),
+                        key.pixels,
+                        key.size,
+                        key.modified,
+                    );
+                    if stale && let Some(image) = stale_rune_image(cache, &path, key, size_pt) {
+                        return (Some(settle(image)), None);
+                    }
+                    (
+                        Some(settle(cache.file(&path, size_pt, PREVIEW_SCALE))),
+                        None,
+                    )
+                }
                 None => (None, None),
             },
             Decoded::Svg(svg) => match cache {
                 Some(cache) => (
                     Some(settle(cache.svg(
                         svg,
-                        pixels as f32 / PREVIEW_SCALE,
+                        key.pixels as f32 / PREVIEW_SCALE,
                         PREVIEW_SCALE,
                     ))),
                     None,
@@ -185,6 +197,123 @@ impl Decoded {
             Decoded::Failed(error) => (None, Some(error)),
         }
     }
+}
+
+/// The hand-off for a `ViaRune` decode whose file was already handed to Rune's path-keyed
+/// `file` cache at a different size or edit time: the file's bytes under a key derived from
+/// that identity, which Rune has never held. `None` asks again as a file, as before — on the
+/// web the pictures a path names are the page's own, unedited assets.
+#[cfg(not(target_arch = "wasm32"))]
+fn stale_rune_image(cache: &ImageCache, path: &Path, key: &Key, size_pt: f32) -> Option<Image> {
+    decode::keyed_image(
+        cache,
+        path,
+        keyed_id(path, key.size, key.modified),
+        size_pt,
+        PREVIEW_SCALE,
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn stale_rune_image(cache: &ImageCache, path: &Path, key: &Key, size_pt: f32) -> Option<Image> {
+    let _ = (cache, path, key, size_pt);
+    None
+}
+
+/// Identities handed to Rune's path-keyed file cache, by path and pixel size — the two halves
+/// of Rune's own key for a file. Shared with the workers that hand off, which are the ones that
+/// decide: a preview's stale check must see the hand-offs its own earlier decodes made.
+pub(super) type HandedOffs = Arc<Mutex<HandedOff>>;
+
+/// How many handed-off files are remembered. Past this the oldest is forgotten and its next
+/// hand-off goes by path again, which is only wrong if Rune still holds that file's old handle
+/// and the file changed while forgotten.
+const FILE_HANDOFF_LIMIT: usize = 4096;
+
+#[derive(Default)]
+pub(super) struct HandedOff {
+    map: HashMap<(PathBuf, u32), (u64, Option<SystemTime>)>,
+    order: VecDeque<(PathBuf, u32)>,
+}
+
+impl HandedOff {
+    /// Record a hand-off by path, if this path and size were never handed off before, and say
+    /// whether the identity being handed off differs from the one on record. A recorded
+    /// identity is never replaced: Rune may still hold its handle, so a later identity must
+    /// keep taking the keyed route rather than recalling that handle by path.
+    fn hand_off(
+        &mut self,
+        path: &Path,
+        pixels: u32,
+        size: u64,
+        modified: Option<SystemTime>,
+    ) -> bool {
+        let slot = (path.to_path_buf(), pixels);
+        if let Some(kept) = self.map.get(&slot) {
+            return handed_off_is_stale(Some(kept), size, modified);
+        }
+        self.map.insert(slot.clone(), (size, modified));
+        self.order.push_back(slot);
+        while self.map.len() > FILE_HANDOFF_LIMIT
+            && let Some(old) = self.order.pop_front()
+        {
+            self.map.remove(&old);
+        }
+        false
+    }
+}
+
+/// Whether an identity already handed off by path differs from the one now being handed off:
+/// the same picture at the same size and edit time is not stale, and neither is the first
+/// hand-off of a path and size, which Rune has nothing held for.
+fn handed_off_is_stale(
+    handed: Option<&(u64, Option<SystemTime>)>,
+    size: u64,
+    modified: Option<SystemTime>,
+) -> bool {
+    handed
+        .is_some_and(|(kept_size, kept_modified)| *kept_size != size || *kept_modified != modified)
+}
+
+/// A deterministic key for a rewritten file's bytes, derived from its path, size and edit time
+/// — everything that makes the rewrite a different picture here. Rune hashes the key again
+/// under its own domain, so it never collides with a by-content or by-path entry.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn keyed_id(path: &Path, size: u64, modified: Option<SystemTime>) -> ImageId {
+    fn mix(state: u64, chunk: u64) -> u64 {
+        let mut z = state ^ chunk.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    let mut state = 0xcbf2_9ce4_8422_2325u64;
+    let bytes = path.as_os_str().as_encoded_bytes();
+    state = mix(state, bytes.len() as u64);
+    for chunk in bytes.chunks(8) {
+        let mut padded = [0u8; 8];
+        padded[..chunk.len()].copy_from_slice(chunk);
+        state = mix(state, u64::from_le_bytes(padded));
+    }
+    let (secs, nanos, present) = match modified {
+        Some(at) => match at.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(span) => (span.as_secs(), span.subsec_nanos() as u64, 1),
+            Err(err) => (
+                u64::MAX - err.duration().as_secs(),
+                err.duration().subsec_nanos() as u64,
+                1,
+            ),
+        },
+        None => (0, 0, 0),
+    };
+    state = mix(state, size);
+    state = mix(state, secs);
+    state = mix(state, nanos);
+    state = mix(state, present);
+    let mut id = [0u8; 32];
+    for (lane, chunk) in id.chunks_mut(8).enumerate() {
+        chunk.copy_from_slice(&mix(state, lane as u64 ^ 0xa076_1d64_78bd_642f).to_le_bytes());
+    }
+    id
 }
 
 /// Decode a file at a chosen longest side, for the thumbnails, which share the preview's
@@ -199,6 +328,7 @@ pub(super) struct Previewer {
     recent: VecDeque<(Key, Image)>,
     // Shared with the app; the worker hands finished RGBA to it off the UI thread.
     cache: Option<Arc<ImageCache>>,
+    handed: HandedOffs,
 }
 
 impl Default for Previewer {
@@ -207,6 +337,7 @@ impl Default for Previewer {
             jobs: Latest::default().debounce(DEBOUNCE),
             recent: VecDeque::new(),
             cache: None,
+            handed: Arc::new(Mutex::new(HandedOff::default())),
         }
     }
 }
@@ -241,8 +372,9 @@ impl Previewer {
             return None;
         }
         let cache = self.cache.clone();
+        let handed = self.handed.clone();
         self.jobs
-            .request(key, move |key| render(&key, cache.as_deref()));
+            .request(key, move |key| render(&key, cache.as_deref(), &handed));
         None
     }
 
@@ -266,8 +398,9 @@ impl Previewer {
             return Some(image);
         }
         let cache = self.cache.clone();
+        let handed = self.handed.clone();
         self.jobs
-            .request(key, move |key| render(&key, cache.as_deref()));
+            .request(key, move |key| render(&key, cache.as_deref(), &handed));
         None
     }
 
@@ -342,8 +475,8 @@ pub(crate) fn bench_decode(path: &Path, max: u32) -> Result<(u32, u32, Vec<u8>),
 
 /// Decode and hand the result to Rune's cache, waiting for its mips on this worker. The landed
 /// preview is therefore ready to draw, and the UI thread does no image work at all.
-fn render(key: &Key, cache: Option<&ImageCache>) -> Finished {
-    let (image, error) = decode(key).into_image(cache, key.pixels);
+fn render(key: &Key, cache: Option<&ImageCache>, handed: &HandedOffs) -> Finished {
+    let (image, error) = decode(key).into_image(cache, key, handed);
     Finished {
         key: key.clone(),
         image,
@@ -379,6 +512,205 @@ mod tests {
         let set: HashSet<Key> = [before.clone(), resized.clone()].into_iter().collect();
         assert_eq!(set.len(), 2, "both keys are kept apart in a cache");
         assert!(set.contains(&same));
+    }
+
+    #[test]
+    fn only_a_changed_identity_is_stale_for_a_path_hand_off() {
+        let at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42));
+        let later = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(43));
+        assert!(
+            !handed_off_is_stale(None, 100, at),
+            "the first hand-off of a path has nothing held for it"
+        );
+        assert!(
+            !handed_off_is_stale(Some(&(100, at)), 100, at),
+            "the same picture again is not stale"
+        );
+        assert!(
+            handed_off_is_stale(Some(&(100, at)), 101, at),
+            "a same-time rewrite at a new size is stale"
+        );
+        assert!(
+            handed_off_is_stale(Some(&(100, at)), 100, later),
+            "a resized-time rewrite at the same size is stale"
+        );
+        assert!(
+            handed_off_is_stale(Some(&(100, None)), 100, at),
+            "identity against no recorded time is stale"
+        );
+    }
+
+    #[test]
+    fn a_path_hand_off_is_recorded_once_and_never_replaced() {
+        let path = Path::new("photo.png");
+        let at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42));
+        let mut handed = HandedOff::default();
+        assert!(
+            !handed.hand_off(path, 96, 100, at),
+            "the first hand-off is by path"
+        );
+        assert!(!handed.hand_off(path, 96, 100, at), "and so is its repeat");
+        assert!(
+            handed.hand_off(path, 96, 200, at),
+            "a rewrite is stale against the recorded hand-off"
+        );
+        assert!(
+            handed.hand_off(path, 96, 300, at),
+            "a second rewrite is still stale: the recorded hand-off was never replaced, \
+             so the by-path route is never taken for a rewritten file"
+        );
+        assert!(
+            !handed.hand_off(path, 96, 100, at),
+            "the recorded identity itself still goes by path"
+        );
+        assert!(
+            !handed.hand_off(path, 840, 200, at),
+            "another pixel size is another hand-off, as in Rune's own key"
+        );
+    }
+
+    #[test]
+    fn handed_off_paths_are_forgotten_oldest_first() {
+        let at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42));
+        let mut handed = HandedOff::default();
+        let first = PathBuf::from(format!("photo-{}.png", 0));
+        for i in 0..=FILE_HANDOFF_LIMIT {
+            handed.hand_off(&PathBuf::from(format!("photo-{i}.png")), 96, 100, at);
+        }
+        assert_eq!(handed.map.len(), FILE_HANDOFF_LIMIT);
+        assert!(
+            !handed.hand_off(&first, 96, 200, at),
+            "the oldest hand-off was forgotten, so its path is handed off afresh"
+        );
+    }
+
+    #[test]
+    fn a_keyed_id_is_the_same_for_an_identity_and_differs_for_any_other() {
+        let path = Path::new("photo.png");
+        let at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42));
+        let id = keyed_id(path, 100, at);
+        assert_eq!(id, keyed_id(path, 100, at), "an identity keeps its key");
+        assert_ne!(id, keyed_id(path, 101, at), "a new size is a new key");
+        assert_ne!(
+            id,
+            keyed_id(
+                path,
+                100,
+                Some(SystemTime::UNIX_EPOCH + Duration::from_secs(43))
+            ),
+            "a new edit time is a new key"
+        );
+        assert_ne!(id, keyed_id(path, 100, None), "no edit time is its own key");
+        assert_ne!(
+            id,
+            keyed_id(Path::new("other.png"), 100, at),
+            "another path is another key"
+        );
+    }
+
+    /// A small PNG goes to Rune by path (it fits the preview whole). Rewrite it at a new size
+    /// with the same edit time and Rune's path-keyed cache still holds the first picture —
+    /// the second hand-off must come back as the new picture, under a new key, and stay there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_rewritten_png_handed_off_again_is_the_new_picture() {
+        use image::codecs::png::PngEncoder;
+        use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+
+        fn write_png(path: &Path, width: u32, height: u32, pixel: [u8; 4]) {
+            let image = RgbaImage::from_pixel(width, height, Rgba(pixel));
+            let file = std::fs::File::create(path).unwrap();
+            PngEncoder::new(file)
+                .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("sheath-preview-stale-{}-png", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("photo.png");
+        let at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42));
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let handed: HandedOffs = Arc::new(Mutex::new(HandedOff::default()));
+
+        write_png(&path, 64, 48, [200, 40, 40, 255]);
+        let first_size = std::fs::metadata(&path).unwrap().len();
+        let first_key = Key::file(&path, at, first_size, 96);
+        let (first, error) =
+            Decoded::ViaRune(path.clone()).into_image(Some(&cache), &first_key, &handed);
+        assert_eq!(error, None);
+        let first = first.expect("the first picture handed off");
+        assert_eq!(first.size(), Some([64, 48]));
+
+        write_png(&path, 32, 64, [40, 90, 200, 255]);
+        let second_size = std::fs::metadata(&path).unwrap().len();
+        assert_ne!(second_size, first_size, "the rewrite really is a new size");
+        let second_key = Key::file(&path, at, second_size, 96);
+        let (second, error) =
+            Decoded::ViaRune(path.clone()).into_image(Some(&cache), &second_key, &handed);
+        assert_eq!(error, None);
+        let second = second.expect("the rewritten picture handed off");
+        assert_eq!(
+            second.size(),
+            Some([32, 64]),
+            "the rewrite is the new picture, not Rune's held handle for the path"
+        );
+        assert_ne!(second.id(), first.id(), "under a key Rune never held");
+
+        let (again, error) =
+            Decoded::ViaRune(path.clone()).into_image(Some(&cache), &second_key, &handed);
+        assert_eq!(error, None);
+        let again = again.expect("the rewritten picture handed off again");
+        assert_eq!(again.size(), Some([32, 64]));
+        assert_eq!(
+            again.id(),
+            second.id(),
+            "the rewritten identity keeps its keyed hand-off"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A drawing rewritten likewise: the keyed route sizes it for the preview, as the
+    /// by-path route did, rather than at the drawing's own size.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_rewritten_drawing_handed_off_again_is_the_new_picture_at_preview_size() {
+        let dir =
+            std::env::temp_dir().join(format!("sheath-preview-stale-{}-svg", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drawing.svg");
+        let at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42));
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let handed: HandedOffs = Arc::new(Mutex::new(HandedOff::default()));
+
+        let first_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100"><rect width="200" height="100" fill="#c82828"/></svg>"##;
+        std::fs::write(&path, first_svg).unwrap();
+        let first_size = std::fs::metadata(&path).unwrap().len();
+        let first_key = Key::file(&path, at, first_size, 96);
+        let (first, error) =
+            Decoded::ViaRune(path.clone()).into_image(Some(&cache), &first_key, &handed);
+        assert_eq!(error, None);
+        let first = first.expect("the first drawing handed off");
+        assert_eq!(first.size(), Some([96, 48]), "sized for the preview");
+
+        let second_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="200" viewBox="0 0 100 200"><!-- rewritten --><rect width="100" height="200" fill="#285ac8"/></svg>"##;
+        std::fs::write(&path, second_svg).unwrap();
+        let second_size = std::fs::metadata(&path).unwrap().len();
+        assert_ne!(second_size, first_size, "the rewrite really is a new size");
+        let second_key = Key::file(&path, at, second_size, 96);
+        let (second, error) =
+            Decoded::ViaRune(path.clone()).into_image(Some(&cache), &second_key, &handed);
+        assert_eq!(error, None);
+        let second = second.expect("the rewritten drawing handed off");
+        assert_eq!(
+            second.size(),
+            Some([48, 96]),
+            "the rewrite at preview size, not Rune's held handle or the drawing's own"
+        );
+        assert_ne!(second.id(), first.id(), "under a key Rune never held");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

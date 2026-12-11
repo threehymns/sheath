@@ -125,9 +125,10 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive, is_current: bool) -> El {
         row.avatar(busy_indicator(k, &drive.id, action, &drive.name))
             .detail(format!("{}…", action.verb()))
     } else if drive.is_mounted() {
-        // The unmount button takes the row's leading slot, so a mounted drive's row has it on
-        // the left as asked; an unmounted one keeps the drive icon.
-        row.avatar(unmount_button(k, id.clone(), drive.name.clone()))
+        // The unmount button sits in the row's trailing slot, at its end: the kit holds that
+        // slot outside its hidden leading slot, so the button is a Tab stop of its own.
+        row.icon(&crate::icons::DRIVE)
+            .trailing(unmount_button(k, id.clone(), drive.name.clone()))
     } else {
         row.icon(&crate::icons::DRIVE)
     };
@@ -192,10 +193,9 @@ fn unmount_button(k: &'static Kit, id: String, name: String) -> El {
     .role("button")
     .label(tip.clone())
     .help(tip)
-    // Focusable inside the sidebar's focus group, so the button itself can take focus and
-    // activation. (Tab still walks the row first: the kit hides its avatar slot from the
-    // accessible tree, and the row's context menu — reachable with the ContextMenu key —
-    // is the keyboard path to ejecting.)
+    // A Tab stop of its own: the kit's trailing slot is not hidden from the accessible tree
+    // as its avatar slot is, and a control inside a focus-group row is no group item, so Tab
+    // visits the button after its row.
     .focusable(true)
     .on_press(move |s: &mut App| s.unmount_drive(&id))
     .key(key)

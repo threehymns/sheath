@@ -48,8 +48,8 @@ fn the_sidebar_lists_mounted_and_unmounted_drives() {
         .presented("drive-unmount-volume:mounted")
         .expect("the mounted drive has an unmount button");
     assert!(
-        button[0] >= row[0] && button[0] < row[0] + 40.0,
-        "the unmount button sits on the left of the row: {button:?} in {row:?}"
+        button[0] >= row[0] + 40.0 && button[2] <= row[2],
+        "the unmount button sits at the end of the row: {button:?} in {row:?}"
     );
     assert!(
         rt.find("drive-volume:stick").is_some(),

@@ -603,9 +603,10 @@ fn a_focused_drive_row_opens_its_menu_from_the_keyboard() {
     rt.frame(0.0);
 
     // Tab walks into the sidebar's focus group and lands on the drive row. (The row's own
-    // eject button sits in the kit's `a11y_hidden` avatar slot, so Tab passes it by; the
-    // keyboard path to ejecting is this menu, which the ContextMenu key opens on the
-    // focused row exactly as a secondary press does.)
+    // eject button is a Tab stop of its own after the row — see
+    // `tab_reaches_a_mounted_drives_eject_button` — and this menu, which the ContextMenu
+    // key opens on the focused row exactly as a secondary press does, remains the other
+    // keyboard path to ejecting.)
     rt.key(KeyEvent {
         key: Key::Tab,
         mods: Mods::default(),
@@ -632,6 +633,84 @@ fn a_focused_drive_row_opens_its_menu_from_the_keyboard() {
         "the ContextMenu key opens the drive menu on the focused row"
     );
     assert!(rt.find("drive-menu-item3").is_some(), "Eject is offered");
+}
+
+#[test]
+fn tab_reaches_a_mounted_drives_eject_button() {
+    use rune::{Key, KeyEvent, Mods};
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.drives = Drives::fixed(vec![Drive {
+        id: "volume:stick".to_owned(),
+        name: "stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: Some(dir.path().join("alpha")),
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    fn focused_author_id(rt: &rune::Runtime<crate::app::App>) -> Option<String> {
+        let tree = rt.accessibility_tree();
+        tree.nodes
+            .iter()
+            .find_map(|(id, node)| {
+                (*id == tree.focus).then_some(node.author_id().map(str::to_owned))
+            })
+            .flatten()
+    }
+
+    // Tab walks the window's stops in order: the sidebar group lands on this drive's row,
+    // and the row's trailing eject button is a stop of its own after it, not passed by.
+    let mut visited: Vec<Option<String>> = Vec::new();
+    for _ in 0..8 {
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.05);
+        let focused = focused_author_id(&rt);
+        let done = focused.as_deref() == Some("drive-unmount-volume:stick");
+        visited.push(focused);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        visited
+            .iter()
+            .any(|id| id.as_deref() == Some("drive-volume:stick")),
+        "Tab lands on the drive row on the way: {visited:?}"
+    );
+    assert_eq!(
+        visited.last().and_then(|id| id.as_deref()),
+        Some("drive-unmount-volume:stick"),
+        "Tab reaches the eject button after its row: {visited:?}"
+    );
+
+    // It reads as the button it is, with its label, in the accessible tree.
+    let tree = rt.accessibility_tree();
+    let eject = tree
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| node.author_id() == Some("drive-unmount-volume:stick"))
+        .expect("the eject button has an accessibility node");
+    assert_eq!(eject.role(), rune::accesskit::Role::Button);
+    assert_eq!(eject.label(), Some("Unmount \u{201c}stick\u{201d}"));
+
+    // And it presses from the keyboard, unmounting without opening the drive.
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .drives
+            .find("volume:stick")
+            .is_some_and(|drive| !drive.is_mounted()),
+        "Space on the focused eject button unmounts the drive"
+    );
 }
 
 /// An insert index counts the places on screen, volume-aware: a listed but unmounted

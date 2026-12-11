@@ -8,8 +8,10 @@
 use super::{Decoded, Key, apk};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
+use rune::{Image, ImageCache, ImageId};
 use std::borrow::Cow;
 use std::io::{Cursor, Read};
+use std::path::Path;
 
 const MAX_SIDE: u32 = 8_192;
 const MAX_ALLOC: u64 = 256 * 1024 * 1024;
@@ -70,6 +72,73 @@ pub(super) fn decode(key: &Key) -> Decoded {
         // the inspector as before.
         _ => Decoded::ViaRune(key.path.clone()),
     }
+}
+
+/// Hand a rewritten file's bytes to Rune under `id`, the key for the identity that rewrote it,
+/// instead of by path: Rune's path-keyed file cache would recall the picture it still holds
+/// for that path. A raster goes as encoded bytes, which Rune decodes exactly as it decodes a
+/// file's bytes; a drawing goes as bytes sized for the preview, as `file` sizes it, because
+/// encoded bytes alone would rasterize at the drawing's own size. `None` is a file that could
+/// not be read within the decoders' allocation limit, and the caller asks by path as before.
+///
+/// This is the worker's second read of the file — the decode that chose `ViaRune` already
+/// sniffed it — paid only for a rewrite Rune's cache is stale for.
+pub(super) fn keyed_image(
+    cache: &ImageCache,
+    path: &Path,
+    id: ImageId,
+    size_pt: f32,
+    scale: f32,
+) -> Option<Image> {
+    let bytes = read_bounded(path).ok()?;
+    let svg_extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| matches!(e.as_str(), "svg" | "svgz"));
+    if svg_extension || is_svg(&bytes) {
+        // An svgz is the drawing gzipped; plain bytes under an .svgz name go as they are,
+        // as the archive path in `embedded` hands them over.
+        let svg = if bytes.starts_with(&[0x1f, 0x8b]) {
+            gunzip(&bytes).ok()?
+        } else {
+            bytes
+        };
+        Some(cache.svg(svg, size_pt, scale))
+    } else {
+        Some(cache.load_keyed(id, bytes))
+    }
+}
+
+/// Whether the bytes are a drawing, by Rune's own tell: gzip, or markup after an optional BOM
+/// and whitespace. No raster format starts with `<`.
+fn is_svg(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return true;
+    }
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<')
+}
+
+/// Read a regular file up to the decoders' allocation limit, refusing anything else before it
+/// is opened so a special file cannot block or grow without bound on the worker.
+fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.len() > MAX_ALLOC {
+        return Err(format!("{}: file is too large", path.display()));
+    }
+    let mut file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.by_ref()
+        .take(MAX_ALLOC + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() as u64 > MAX_ALLOC {
+        return Err(format!("{}: file is too large", path.display()));
+    }
+    Ok(bytes)
 }
 
 /// Gunzip an svgz, capped at the decoders' own allocation limit so a small gzipped file

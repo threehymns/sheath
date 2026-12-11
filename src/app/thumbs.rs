@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use super::preview::{Finished, Key, decode_at};
+use super::preview::{Finished, HandedOffs, Key, decode_at};
 use super::{App, GRID_ROW_HEIGHT, ROW_HEIGHT};
 
 /// The decode's longest side in device pixels: the grid's tile at twice its point size. The
@@ -52,6 +52,10 @@ pub(super) struct Thumbs {
     retry: bool,
     cache: Option<Arc<ImageCache>>,
     wake: Option<Waker>,
+    // Files already handed to Rune by path, at this size: a rewritten one takes the
+    // keyed-bytes route instead of recalling Rune's held handle. The preview's own record
+    // is separate, at its size — Rune keys files by path and size together.
+    handed: HandedOffs,
 }
 
 impl Thumbs {
@@ -97,13 +101,14 @@ impl Thumbs {
             return;
         }
         let cache = self.cache.clone();
+        let handed = self.handed.clone();
         let job = match &self.wake {
             Some(wake) => Latest::new(wake.clone()),
             None => Latest::default(),
         };
         let key = key.clone();
         job.request(key.clone(), move |key| {
-            let (image, error) = decode_at(&key).into_image(cache.as_deref(), THUMB_PIXELS);
+            let (image, error) = decode_at(&key).into_image(cache.as_deref(), &key, &handed);
             Finished { key, image, error }
         });
         self.pending.insert(key, job);
