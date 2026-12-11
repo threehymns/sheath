@@ -6,7 +6,7 @@
 
 use super::browser;
 use super::grant::{grant_for, push_to_grant};
-use super::read::{invalidate, read};
+use super::read::{invalidate, read, require_listed_subtree};
 use super::state::op_done;
 use super::store;
 use super::tree::Item;
@@ -20,6 +20,20 @@ use std::path::{Path, PathBuf};
 fn invalidate_parent(path: &Path) {
     if let Some(parent) = path.parent() {
         invalidate(parent);
+    }
+}
+
+/// Drops only the parent folder's own listed mark, keeping every tree row. Making a folder
+/// changes nothing in its siblings' listings, and a recursive copy is still inserting into the
+/// folder it just made — and reading source rows beside it — when this runs, so the full
+/// `invalidate_parent` (which drops every row below the parent, the new folder included) would
+/// strand the copy it belongs to. The next listing of the parent still re-asks the browser and
+/// prunes whatever the browser does not report.
+fn unlist_parent(path: &Path) {
+    if let Some(parent) = path.parent() {
+        with(|tree| {
+            tree.listed.remove(parent);
+        });
     }
 }
 
@@ -118,7 +132,7 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
     if let Some((id, rel)) = grant_for(&path) {
         with(|tree| tree.insert(path.clone(), true, Vec::new()))?;
         browser::create_dir(id, &rel, op_done);
-        invalidate_parent(&path);
+        unlist_parent(&path);
         return Ok(());
     }
     with(|tree| tree.insert(path, true, Vec::new()))
@@ -130,6 +144,7 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
     // tree, exactly as `create_dir` does for one folder: a tree-only entry would vanish the
     // next time the folder is listed and pruned.
     let mut granted: Vec<(u32, String)> = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
     let mut created_in_grant = false;
     with(|tree| {
         let mut built = PathBuf::from("/");
@@ -150,6 +165,7 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
                     tree.insert(built.clone(), true, Vec::new())?;
                     if let Some((id, rel)) = grant_for(&built) {
                         granted.push((id, rel));
+                        created.push(built.clone());
                         created_in_grant = true;
                     }
                 }
@@ -161,7 +177,9 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
         browser::create_dir(id, &rel, op_done);
     }
     if created_in_grant {
-        invalidate_parent(&path);
+        for created_path in &created {
+            unlist_parent(created_path);
+        }
     }
     Ok(())
 }
@@ -189,12 +207,17 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
                         .ok_or_else(|| missing(&from))
                 })?;
                 if is_dir {
-                    // `rename_or_copy` would copy such a folder child by child, but a
-                    // shared folder's children are only known once listed, so a move
-                    // that cannot enumerate them must not pretend to cross.
+                    // `rename_or_copy` copies such a folder child by child and then
+                    // removes it — files cross through here (`read` → `browser::write`),
+                    // subfolders through `create_dir` — so `CrossesDevices` is the kind
+                    // it falls back on, exactly as for a file. The gate first: the
+                    // fallback lists the source through `read_dir`, which answers empty
+                    // for a folder the browser has not listed yet, and crossing on that
+                    // would copy an empty folder and delete a full one.
+                    require_listed_subtree(&from)?;
                     return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "a shared folder can only move items inside itself",
+                        io::ErrorKind::CrossesDevices,
+                        "a shared folder moves by a copy followed by a removal",
                     ));
                 }
                 // Files cross between shared folders as a copy followed by a removal:
@@ -218,9 +241,13 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
                     .ok_or_else(|| missing(&from))
             })?;
             if is_dir {
+                // The demo tree has no browser move either: the same copy-then-remove
+                // fallback as a cross-grant move carries it, behind the same listing
+                // gate so the copy is never of a folder whose shape is still unknown.
+                require_listed_subtree(&from)?;
                 return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "a shared folder can’t move into the demo tree; copy its files instead",
+                    io::ErrorKind::CrossesDevices,
+                    "a shared folder moves by a copy followed by a removal",
                 ));
             }
             let content = read(&from)?;
@@ -275,10 +302,80 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
-/// Files only: the app copies a folder by making it and copying each child here.
+/// The copy plan for a folder: every entry at or below `from`, sorted by path so a folder
+/// always precedes its contents in depth-first order, each paired with the destination it
+/// lands at under `to`. Depth-first matters because copying a file into a shared folder
+/// drops the tree rows below that folder from the cache; a folder's whole subtree is
+/// finished before anything beside it is copied, so no row still needed is dropped early.
+fn dir_copy_plan(
+    from: &Path,
+    to: &Path,
+    mut entries: Vec<(PathBuf, bool)>,
+) -> Vec<(PathBuf, PathBuf, bool)> {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+        .into_iter()
+        .map(|(source, is_dir)| {
+            let dest = to.join(source.strip_prefix(from).unwrap_or(Path::new("")));
+            (source, dest, is_dir)
+        })
+        .collect()
+}
+
+/// Copies a folder whole, child by child, for a direct caller of `copy`: the app never
+/// asks this of a folder (it makes the folder and copies each child itself), but no caller
+/// may be handed an error for a copy the per-file paths below already know how to carry.
+/// The entries are snapshotted before the destination is made, a shared source is gated on
+/// its listing as a cross-device rename is, and a failure removes the destination this copy
+/// made — the app's `copy_entry` leaves a failed copy nothing behind, and so does this.
+fn copy_dir(from: &Path, to: &Path) -> io::Result<u64> {
+    if to.starts_with(from) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: cannot copy a folder into itself", from.display()),
+        ));
+    }
+    if grant_for(from).is_some() {
+        require_listed_subtree(from)?;
+    }
+    let snapshot: Vec<(PathBuf, bool)> = with(|tree| {
+        tree.items
+            .iter()
+            .filter(|item| item.path == from || item.path.starts_with(from))
+            .map(|item| (item.path.clone(), item.is_dir))
+            .collect()
+    });
+    let plan = dir_copy_plan(from, to, snapshot);
+    create_dir(to)?;
+    let mut total: u64 = 0;
+    for (source, dest, is_dir) in &plan {
+        if source == from {
+            continue;
+        }
+        let copied = if *is_dir {
+            create_dir(dest).map(|()| 0)
+        } else {
+            copy(source, dest)
+        };
+        match copied {
+            Ok(len) => total += len,
+            Err(err) => {
+                let _ = remove_dir_all(to);
+                return Err(err);
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// The app copies a folder by making it and copying each child here, so this is reached
+/// for files; a folder from any other caller is copied whole by `copy_dir`.
 pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
     let from = normalize(from.as_ref());
     let to = normalize(to.as_ref());
+    if with(|tree| tree.find(&from).is_some_and(|item| item.is_dir)) {
+        return copy_dir(&from, &to);
+    }
     if let Some((id, from_rel)) = grant_for(&from) {
         let (len, content, fetched) = with(|tree| {
             let item = tree.find(&from).ok_or_else(|| missing(&from))?;
@@ -491,4 +588,46 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
             .retain(|item| item.path != path && !item.path.starts_with(&path));
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_copy_plan_maps_entries_under_the_destination_parents_first() {
+        let entries = vec![
+            (PathBuf::from("/granted/a/b.txt"), false),
+            (PathBuf::from("/granted/a"), true),
+            (PathBuf::from("/granted/a/sub/x.txt"), false),
+            (PathBuf::from("/granted/a/sub"), true),
+        ];
+        let plan = dir_copy_plan(Path::new("/granted/a"), Path::new("/granted/b/a"), entries);
+        assert_eq!(
+            plan,
+            vec![
+                (
+                    PathBuf::from("/granted/a"),
+                    PathBuf::from("/granted/b/a"),
+                    true
+                ),
+                (
+                    PathBuf::from("/granted/a/b.txt"),
+                    PathBuf::from("/granted/b/a/b.txt"),
+                    false,
+                ),
+                (
+                    PathBuf::from("/granted/a/sub"),
+                    PathBuf::from("/granted/b/a/sub"),
+                    true,
+                ),
+                (
+                    PathBuf::from("/granted/a/sub/x.txt"),
+                    PathBuf::from("/granted/b/a/sub/x.txt"),
+                    false,
+                ),
+            ],
+            "path order keeps a folder ahead of its contents and maps each relative path whole"
+        );
+    }
 }
