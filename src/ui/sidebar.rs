@@ -127,8 +127,14 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive, is_current: bool) -> El {
     } else if drive.is_mounted() {
         // The unmount button sits in the row's trailing slot, at its end: the kit holds that
         // slot outside its hidden leading slot, so the button is a Tab stop of its own.
-        row.icon(&crate::icons::DRIVE)
-            .trailing(unmount_button(k, id.clone(), drive.name.clone()))
+        let row = row.icon(&crate::icons::DRIVE);
+        // A picker changes nothing: the menus hide eject there, and the row button
+        // (guarded to a no-op under pick) is not offered as a Tab stop either.
+        if s.pick.is_some() {
+            row
+        } else {
+            row.trailing(unmount_button(k, id.clone(), drive.name.clone()))
+        }
     } else {
         row.icon(&crate::icons::DRIVE)
     };
