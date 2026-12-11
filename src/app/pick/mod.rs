@@ -384,6 +384,9 @@ impl Pick {
             && !self.suggestions.is_empty()
             && !self.menu
             && self.choice_menu.is_none()
+            // The replace question takes the line the panel floats on, so the panel goes away
+            // while the question is asked.
+            && self.confirm.is_none()
     }
 
     /// The row the panel fills, once the keyboard has moved through it. No row is filled while
