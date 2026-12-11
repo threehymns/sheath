@@ -5,6 +5,33 @@ use std::time::SystemTime;
 
 pub(crate) const PREVIEW_LIMIT: u64 = 24 * 1024;
 
+/// One id component escaped for a row id: `%`, `:`, `/` and `\` become `%XX`, so a name
+/// carrying a colon (`a:b.txt`) can never collide with a search hit's folder-plus-name
+/// (`a`/`b.txt`), and a literal `%3A` in a name cannot impersonate an escaped colon.
+pub(super) fn escape_id_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            '/' => out.push_str("%2F"),
+            '\\' => out.push_str("%5C"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A relative folder as the folder part of a search row's id: each component escaped, joined
+/// with the `:` separator the id format uses between folder and name.
+pub(super) fn escape_id_relative(relative: &str) -> String {
+    relative
+        .split(['/', '\\'])
+        .map(escape_id_component)
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 pub struct Entry {
     pub id: String,
     // The row's name element key, built once so a scrolling frame need not format it.
@@ -50,8 +77,8 @@ impl Entry {
             // folder it was found in. Without it two `notes.txt` rows would share one id, and
             // every action that resolves a row by id would take the first of them. Slashes
             // become colons, which keeps the id clear of the `/`-separated key paths Rune uses.
-            let folder = relative.replace(['/', '\\'], ":");
-            entry.id = format!("f:{folder}:{}", entry.name);
+            let folder = escape_id_relative(&relative);
+            entry.id = format!("f:{folder}:{}", escape_id_component(&entry.name));
             entry.name_key = format!("name-{}", entry.id);
             entry.relative = Some(relative);
         }
@@ -67,8 +94,9 @@ impl Entry {
         };
         let meta = target_meta.as_ref().unwrap_or(&link_meta);
         let is_dir = meta.is_dir();
-        // A colon keeps the id clear of the `/`-separated key paths Rune uses.
-        let id = format!("f:{name}");
+        // A colon keeps the id clear of the `/`-separated key paths Rune uses; a colon in
+        // the name itself is escaped so it cannot read as that separator.
+        let id = format!("f:{}", escape_id_component(&name));
         let kind = crate::format::kind(&name, is_dir, is_symlink);
         let is_image = !is_dir && is_image(&path);
         // A shared folder's APK is not unzipped by the browser that decodes its pictures.
@@ -113,9 +141,13 @@ impl Entry {
         // name is only unique within its own folder.
         let id = match &relative {
             Some(folder) if !folder.is_empty() => {
-                format!("f:{}:{name}", folder.replace(['/', '\\'], ":"))
+                format!(
+                    "f:{}:{}",
+                    escape_id_relative(folder),
+                    escape_id_component(&name)
+                )
             }
-            _ => format!("f:{name}"),
+            _ => format!("f:{}", escape_id_component(&name)),
         };
         Entry {
             name_key: format!("name-{id}"),
@@ -168,7 +200,7 @@ impl Preview {
 impl Entry {
     /// A row for tests that exercise the Listing without a filesystem.
     pub(crate) fn fixture(name: &str, is_dir: bool) -> Entry {
-        let id = format!("f:{name}");
+        let id = format!("f:{}", escape_id_component(name));
         Entry {
             name_key: format!("name-{id}"),
             id,
@@ -333,6 +365,50 @@ mod tests {
         let mut bytes = utf16("hi", true);
         bytes.push(0x41);
         assert!(matches!(preview_bytes(&bytes), Preview::Text(text) if text == "hi\u{fffd}"));
+    }
+
+    #[test]
+    fn id_components_escape_the_separator_and_the_escape_character() {
+        assert_eq!(escape_id_component("a:b.txt"), "a%3Ab.txt");
+        assert_eq!(escape_id_component("a%3Ab"), "a%253Ab");
+        assert_eq!(escape_id_component("a/b\\c"), "a%2Fb%5Cc");
+        assert_eq!(escape_id_component("plain.txt"), "plain.txt");
+        assert_eq!(escape_id_relative("a:b/c"), "a%3Ab:c");
+        assert_eq!(escape_id_relative("src/deep"), "src:deep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_colon_in_a_root_name_never_collides_with_a_hit_below() {
+        let dir = std::env::temp_dir().join(format!("sheath-colon-{}", std::process::id()));
+        let sub = dir.join("a");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("a:b.txt"), "root").unwrap();
+        std::fs::write(sub.join("b.txt"), "below").unwrap();
+        let root = Entry::at(dir.join("a:b.txt"), None).expect("the root row");
+        let below = Entry::at(sub.join("b.txt"), Some("a".to_owned())).expect("the hit below");
+        // '%' itself escapes, so a name that spells an escape cannot impersonate one either.
+        let percent = Entry::archived(
+            dir.join("a%3Ab.txt"),
+            "a%3Ab.txt".into(),
+            false,
+            1,
+            None,
+            None,
+        );
+        assert_ne!(root.id, below.id, "{} vs {}", root.id, below.id);
+        assert_ne!(percent.id, root.id);
+        assert_ne!(percent.id, below.id);
+        let archived_below = Entry::archived(
+            dir.join("a").join("b.txt"),
+            "b.txt".into(),
+            false,
+            1,
+            None,
+            Some("a".into()),
+        );
+        assert_eq!(archived_below.id, below.id);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

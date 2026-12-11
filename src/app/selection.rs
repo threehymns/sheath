@@ -533,6 +533,17 @@ impl App {
         self.open_id(id);
     }
 
+    /// Where Reveal points: inside an archive a row's path names nothing on disk, so the
+    /// archive file itself is revealed (the path Copy Path carries for the row) instead of
+    /// the fabricated path through it.
+    pub(crate) fn reveal_target(&self, path: &Path) -> PathBuf {
+        if self.in_archive() {
+            self.copied_path(path)
+        } else {
+            path.to_path_buf()
+        }
+    }
+
     pub fn reveal_selected(&mut self) {
         let Some(id) = self.listing.focused().map(str::to_owned) else {
             return;
@@ -540,6 +551,13 @@ impl App {
         let Some((path, _, _)) = self.entry_snapshot(&id) else {
             return;
         };
+        if self.in_archive() {
+            let target = self.reveal_target(&path);
+            if let Err(err) = super::paths::reveal_external(&target) {
+                self.error = Some(err);
+            }
+            return;
+        }
         if let Err(err) = super::paths::reveal_external(&path) {
             self.error = Some(err);
         }

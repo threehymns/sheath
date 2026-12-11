@@ -20,7 +20,7 @@ use crate::vfs as fs;
 use rune::Image;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -83,6 +83,12 @@ struct Item {
     // The name the archive itself uses, which a read looks the entry up by. A synthesized
     // folder has none.
     source: String,
+    // Where a symlink entry points, exactly as stored. Such an entry is extracted as a link,
+    // after every regular file, so no later entry can write through it.
+    symlink_target: Option<String>,
+    // Where a hardlink entry points inside the archive (normalized), materialized on
+    // extraction as a copy of the already-extracted target when there is one.
+    hardlink_target: Option<String>,
 }
 
 impl Archive {
@@ -142,7 +148,12 @@ impl Archive {
     /// Every entry named like `query` in the folder on screen and below it, relative folders
     /// carried as a disk search carries them. The items are already in memory, so an archive
     /// search is a filter, not a walk — and it reaches as deep as the folder search does.
-    pub(super) fn search(&self, query: &str, limit: usize) -> super::scan::Found {
+    pub(super) fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        show_hidden: bool,
+    ) -> super::scan::Found {
         let prefix = if self.inner.is_empty() {
             String::new()
         } else {
@@ -155,6 +166,16 @@ impl Archive {
                 continue;
             };
             if rest.is_empty() || !item.name.to_lowercase().contains(query) {
+                continue;
+            }
+            // A match under a hidden folder is hidden itself, however plain its leaf name
+            // reads — the listing filter only sees the leaf, so the search must skip it
+            // here, as the disk walk never visits a hidden folder when they are off.
+            if !show_hidden
+                && rest
+                    .split('/')
+                    .any(|part| part.starts_with('.') && part != "..")
+            {
                 continue;
             }
             if entries.len() >= limit {
@@ -236,22 +257,62 @@ impl Archive {
 
     /// Writes the entry at `inner` out to `to`: the file itself, or for a folder the folder
     /// and everything below it, relative paths kept. Entry names were normalized when the
-    /// archive was read (no `..` parts), so nothing written escapes `to`.
+    /// archive was read (no `..` parts), so nothing written escapes `to`. Regular content
+    /// lands first, then hardlinks materialize from what landed, then symlinks are created
+    /// last, so nothing writes through a link this extraction made. A write that fails
+    /// halfway removes the tree it made for this entry; links that could not be made are
+    /// reported as one skipped count in the error, with the rest left in place.
     pub(super) fn write_entry(&self, inner: &str, to: &Path) -> Result<(), String> {
+        let existed = fs::lexists(to);
+        match self.write_entry_inner(inner, to) {
+            Ok(0) => Ok(()),
+            Ok(skipped) => Err(format!(
+                "Extracted “{}”, but {skipped} link(s) were skipped.",
+                to.display()
+            )),
+            Err(error) => {
+                if !existed {
+                    remove_created(to);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// [`write_entry`](Self::write_entry)'s work, returning how many links were skipped.
+    fn write_entry_inner(&self, inner: &str, to: &Path) -> Result<usize, String> {
         let item = self
             .items
             .iter()
             .find(|item| item.inner == inner)
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
-        if !item.is_dir {
-            let bytes = self.read(inner)?;
-            fs::write(to, bytes)
-                .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))?;
-            return apply_metadata(to, item.mode, item.modified);
+        if item.symlink_target.is_some() || item.hardlink_target.is_some() || !item.is_dir {
+            if let Some(target) = &item.symlink_target {
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
+                }
+                return Ok(create_symlink(target, to)? as usize);
+            }
+            if item.hardlink_target.is_some() {
+                // Extracting the link alone extracts nothing it could copy from.
+                return Ok(1);
+            }
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
+            }
+            self.stream_entry_to_file(inner, to)?;
+            apply_metadata(to, item.mode, item.modified)?;
+            return Ok(0);
         }
         fs::create_dir_all(to)
             .map_err(|err| format!("Couldn’t create “{}”: {err}", to.display()))?;
+        let mut folders: Vec<(PathBuf, Option<u32>, Option<SystemTime>)> =
+            vec![(to.to_path_buf(), item.mode, item.modified)];
         let prefix = format!("{inner}/");
+        let mut hardlinks: Vec<&Item> = Vec::new();
+        let mut symlinks: Vec<&Item> = Vec::new();
         for sub in &self.items {
             let Some(rel) = sub.inner.strip_prefix(&prefix) else {
                 continue;
@@ -260,29 +321,80 @@ impl Archive {
                 continue;
             }
             let target = to.join(rel);
-            if sub.is_dir {
+            if sub.symlink_target.is_some() {
+                symlinks.push(sub);
+            } else if sub.hardlink_target.is_some() {
+                hardlinks.push(sub);
+            } else if sub.is_dir {
                 fs::create_dir_all(&target)
                     .map_err(|err| format!("Couldn’t create “{}”: {err}", target.display()))?;
+                folders.push((target, sub.mode, sub.modified));
             } else {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)
                         .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
                 }
-                let bytes = self.read(&sub.inner)?;
-                fs::write(&target, bytes)
-                    .map_err(|err| format!("Couldn’t write “{}”: {err}", target.display()))?;
+                self.stream_entry_to_file(&sub.inner, &target)?;
                 apply_metadata(&target, sub.mode, sub.modified)?;
             }
         }
-        Ok(())
+        let mut skipped = 0;
+        for sub in hardlinks {
+            let rel = sub.inner.strip_prefix(&prefix).unwrap_or_default();
+            let dest = to.join(rel);
+            let target_inner = sub.hardlink_target.as_deref().unwrap_or_default();
+            let Some(target_rel) = target_inner.strip_prefix(&prefix) else {
+                skipped += 1;
+                continue;
+            };
+            let source = to.join(target_rel);
+            // Only a regular file this extraction made may be copied from: a link (none
+            // exist yet) or a folder is not its content.
+            if target_rel.is_empty() || !fs::is_file(&source) || fs::is_symlink(&source) {
+                skipped += 1;
+                continue;
+            }
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
+            }
+            fs::copy(&source, &dest)
+                .map_err(|err| format!("Couldn’t write “{}”: {err}", dest.display()))?;
+            apply_metadata(&dest, sub.mode, sub.modified)?;
+        }
+        for sub in &symlinks {
+            let rel = sub.inner.strip_prefix(&prefix).unwrap_or_default();
+            let dest = to.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
+            }
+            if create_symlink(sub.symlink_target.as_deref().unwrap_or_default(), &dest)? {
+                skipped += 1;
+            }
+        }
+        // Folder times and modes land deepest-first, after everything below them: writing
+        // a child would move its folder's time, and a folder mode without write access
+        // would refuse the children it still has to take.
+        folders.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.components().count()));
+        for (path, mode, modified) in &folders {
+            apply_metadata(path, *mode, *modified)?;
+        }
+        Ok(skipped)
     }
 
-    /// One entry's bytes, decompressing just that entry.
-    pub(super) fn read(&self, inner: &str) -> Result<Vec<u8>, String> {
+    /// Streams one entry's bytes to `to` in bounded chunks, however large the entry
+    /// declares itself: the declared size is checked against what arrived, but no total
+    /// cap is imposed, so a large entry extracts without ever being held whole in memory.
+    fn stream_entry_to_file(&self, inner: &str, to: &Path) -> Result<(), String> {
         let source = self
             .source_of(inner)
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
-        read_entry_bounded(&self.file, &source, u64::MAX)
+        match kind(&self.file) {
+            Some(Format::Zip) => stream_zip_entry(&self.file, &source, to),
+            Some(Format::Tar(gz)) => stream_tar_entry(&self.file, gz, &source, to),
+            None => Err("That file is not an archive.".into()),
+        }
     }
 }
 
@@ -320,23 +432,29 @@ impl App {
 
     /// Shows an archive's root as a folder.
     pub(crate) fn open_archive(&mut self, file: PathBuf) {
-        let location = Location::Archive {
+        self.show_archive_location(Location::Archive {
             file,
             inner: String::new(),
-        };
-        if self.location() == location {
-            self.reload();
-            return;
-        }
-        self.push(location.clone());
-        self.show(location, None);
+        });
     }
 
     /// Shows a folder inside an archive.
     pub(super) fn navigate_archive(&mut self, file: PathBuf, inner: String) {
-        let location = Location::Archive { file, inner };
+        self.show_archive_location(Location::Archive { file, inner });
+    }
+
+    /// Shows an archive location only once it opens: the archive is parsed before the
+    /// location is pushed, so a corrupt archive reports its error without entering the
+    /// history (or truncating the forward steps) as if the window had gone there.
+    fn show_archive_location(&mut self, location: Location) {
         if self.location() == location {
             self.reload();
+            return;
+        }
+        if let Location::Archive { file, inner } = &location
+            && let Err(error) = Archive::open(file.clone(), inner.clone())
+        {
+            self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
             return;
         }
         self.push(location.clone());
@@ -404,7 +522,6 @@ impl App {
     pub(super) fn open_archived(&mut self, inner: &str) -> Result<(), String> {
         let archive = self.archive.as_ref().ok_or("No archive is open.")?;
         let file = archive.file.clone();
-        let bytes = archive.read(inner)?;
         let mut target = extracted_dir(&file);
         for part in inner.split('/').filter(|part| !part.is_empty()) {
             target.push(part);
@@ -412,7 +529,10 @@ impl App {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
-        fs::write(&target, &bytes).map_err(|err| err.to_string())?;
+        if let Err(error) = archive.stream_entry_to_file(inner, &target) {
+            remove_created(&target);
+            return Err(error);
+        }
         super::paths::open_external(&target)
     }
 
@@ -420,6 +540,44 @@ impl App {
     pub(super) fn archive_size(&mut self, inner: &str) -> Option<(u64, usize)> {
         self.archive.as_ref().map(|archive| archive.total(inner))
     }
+}
+
+/// Creates the symlink at `to` pointing exactly where the archive stored it, or reports
+/// the link skipped (`true`) where the platform cannot make one.
+#[cfg(unix)]
+fn create_symlink(target: &str, to: &Path) -> Result<bool, String> {
+    std::os::unix::fs::symlink(target, to)
+        .map(|()| false)
+        .map_err(|err| format!("Couldn’t create “{}”: {err}", to.display()))
+}
+
+#[cfg(not(unix))]
+fn create_symlink(_target: &str, _to: &Path) -> Result<bool, String> {
+    Ok(true)
+}
+
+/// Removes the tree an extraction made at `to` after a failed write, best effort: a link
+/// or a file goes by remove_file, a folder with everything below it.
+fn remove_created(to: &Path) {
+    let _ = if fs::is_symlink(to) || !fs::is_dir(to) {
+        fs::remove_file(to)
+    } else {
+        fs::remove_dir_all(to)
+    };
+}
+
+/// Stamps a modified time as the copy code in `files` does: a write-open first, and a
+/// read-open as the fallback a folder (never write-openable) or a read-only file needs.
+fn stamp_modified(to: &Path, modified: SystemTime) -> Result<(), String> {
+    let times = fs::FileTimes::new().set_modified(modified);
+    let file = match fs::OpenOptions::new().write(true).open(to) {
+        Ok(file) => file,
+        Err(_) => {
+            File::open(to).map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))?
+        }
+    };
+    file.set_times(times)
+        .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))
 }
 
 /// Restores an extracted file's unix mode and modified time, the way the archive carried them.
@@ -432,27 +590,28 @@ fn apply_metadata(
 ) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     if let Some(modified) = modified {
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .open(to)
-            .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))?;
-        file.set_times(fs::FileTimes::new().set_modified(modified))
-            .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))?;
+        stamp_modified(to, modified)?;
     }
-    let mode = mode
-        .map(|mode| mode & 0o777)
-        .filter(|mode| *mode != 0)
-        .unwrap_or(0o644);
+    // A folder the archive carried no mode for keeps the one creation gave it; the file
+    // default would strip its execute bit.
+    let is_dir = fs::metadata(to).is_ok_and(|meta| meta.is_dir());
+    let mode = mode.map(|mode| mode & 0o777).filter(|mode| *mode != 0);
+    let Some(mode) = mode.or(if is_dir { None } else { Some(0o644) }) else {
+        return Ok(());
+    };
     fs::set_permissions(to, fs::Permissions::from_mode(mode))
         .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))
 }
 
 #[cfg(not(unix))]
 fn apply_metadata(
-    _to: &Path,
+    to: &Path,
     _mode: Option<u32>,
-    _modified: Option<SystemTime>,
+    modified: Option<SystemTime>,
 ) -> Result<(), String> {
+    if let Some(modified) = modified {
+        stamp_modified(to, modified)?;
+    }
     Ok(())
 }
 
@@ -488,18 +647,37 @@ fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
     }
     let mut items = BTreeMap::new();
     for index in 0..archive.len() {
-        let entry = archive.by_index(index).map_err(|err| err.to_string())?;
+        let mut entry = archive.by_index(index).map_err(|err| err.to_string())?;
         let name = entry.name().map_err(|err| err.to_string())?.into_owned();
         let modified = entry.last_modified().and_then(zip_time);
         let mode = entry.unix_mode();
+        let size = entry.size();
+        let dir_named = entry.is_dir();
+        // A symlink's unix file-type bits mark it, and its target is its content.
+        let symlink_target = if mode.is_some_and(|mode| mode & 0o170000 == 0o120000) {
+            let mut bytes = Vec::new();
+            (&mut entry)
+                .take(1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|err| err.to_string())?;
+            if bytes.len() > 1024 * 1024 {
+                return Err("a symlink target in the archive is implausibly long".into());
+            }
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            None
+        };
         add(
             &mut items,
             &name,
-            &name,
-            entry.is_dir(),
-            entry.size(),
+            dir_named && symlink_target.is_none(),
+            size,
             modified,
             mode,
+            Links {
+                symlink: symlink_target,
+                hardlink: None,
+            },
         )?;
     }
     Ok(items.into_values().collect())
@@ -522,9 +700,37 @@ fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
             .mtime()
             .ok()
             .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
-        add(&mut items, &name, &name, is_dir, size, modified, mode)?;
+        let link_name = header
+            .link_name()
+            .ok()
+            .flatten()
+            .map(|path| path.to_string_lossy().into_owned());
+        let (symlink_target, hardlink_target) = match header.entry_type() {
+            tar::EntryType::Symlink => (Some(link_name.unwrap_or_default()), None),
+            tar::EntryType::Link => (None, Some(normalize(&link_name.unwrap_or_default()))),
+            _ => (None, None),
+        };
+        add(
+            &mut items,
+            &name,
+            is_dir,
+            size,
+            modified,
+            mode,
+            Links {
+                symlink: symlink_target,
+                hardlink: hardlink_target,
+            },
+        )?;
     }
     Ok(items.into_values().collect())
+}
+
+/// Where a link entry points, as its format stored it: a symlink's target verbatim, a
+/// hardlink's target normalized inside the archive.
+struct Links {
+    symlink: Option<String>,
+    hardlink: Option<String>,
 }
 
 /// Files an entry under its normalized name, adding the folders its path passes through. Two
@@ -535,12 +741,16 @@ fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
 fn add(
     items: &mut BTreeMap<String, Item>,
     name: &str,
-    source: &str,
     is_dir: bool,
     size: u64,
     modified: Option<SystemTime>,
     mode: Option<u32>,
+    links: Links,
 ) -> Result<(), String> {
+    let Links {
+        symlink: symlink_target,
+        hardlink: hardlink_target,
+    } = links;
     let inner = normalize(name);
     if inner.is_empty() {
         return Ok(());
@@ -565,6 +775,8 @@ fn add(
             mode: None,
             explicit: false,
             source: String::new(),
+            symlink_target: None,
+            hardlink_target: None,
         });
     }
     if let Some(existing) = items.get(&inner) {
@@ -596,8 +808,10 @@ fn add(
             source: if is_dir {
                 String::new()
             } else {
-                source.to_owned()
+                name.to_owned()
             },
+            symlink_target,
+            hardlink_target,
         },
     );
     Ok(())
@@ -717,6 +931,72 @@ fn read_tar_bounded(file: &Path, gz: bool, name: &str, limit: u64) -> Result<Vec
     Err(format!("“{name}” is no longer in the archive."))
 }
 
+/// Copies `reader` to `out` in bounded chunks, checking the bytes that arrived against the
+/// size the archive declared (`None` where a format declares no comparable size, as a
+/// sparse tar entry's stored size is not the size its data expands to).
+fn copy_entry_chunks<R: Read>(
+    reader: &mut R,
+    out: &mut File,
+    declared: Option<u64>,
+    to: &Path,
+) -> Result<(), String> {
+    let mut written = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                written += read as u64;
+                out.write_all(&buf[..read])
+                    .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))?;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    if let Some(declared) = declared
+        && written != declared
+    {
+        return Err(format!(
+            "“{}” ended early: {written} of {declared} bytes arrived.",
+            to.display()
+        ));
+    }
+    Ok(())
+}
+
+fn stream_zip_entry(file: &Path, name: &str, to: &Path) -> Result<(), String> {
+    let handle = File::open(file).map_err(|err| err.to_string())?;
+    let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
+    let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
+    let declared = entry.size();
+    let mut out =
+        File::create(to).map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))?;
+    copy_entry_chunks(&mut entry, &mut out, Some(declared), to)
+}
+
+fn stream_tar_entry(file: &Path, gz: bool, name: &str, to: &Path) -> Result<(), String> {
+    let reader = open_reader(file, gz)?;
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive.entries().map_err(|err| err.to_string())?;
+    for entry in entries {
+        let mut entry = entry.map_err(|err| err.to_string())?;
+        let path = entry.path().map_err(|err| err.to_string())?;
+        if normalize(&path.to_string_lossy()) != normalize(name) {
+            continue;
+        }
+        let declared = entry.header().size().unwrap_or(0);
+        let declared = if entry.header().entry_type() == tar::EntryType::GNUSparse {
+            None
+        } else {
+            Some(declared)
+        };
+        let mut out =
+            File::create(to).map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))?;
+        return copy_entry_chunks(&mut entry, &mut out, declared, to);
+    }
+    Err(format!("“{name}” is no longer in the archive."))
+}
+
 /// A ZIP's DOS timestamp, read as UTC. The format carries no zone, so this is as close as the
 /// entry gets to an instant.
 fn zip_time(time: zip::DateTime) -> Option<SystemTime> {
@@ -742,7 +1022,6 @@ fn zip_time(time: zip::DateTime) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("sheath-{}-{name}", std::process::id()))

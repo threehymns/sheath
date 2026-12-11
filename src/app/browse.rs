@@ -291,7 +291,7 @@ impl App {
             {
                 self.archive
                     .as_ref()
-                    .map(|archive| archive.search(&query, SEARCH_LIMIT))
+                    .map(|archive| archive.search(&query, SEARCH_LIMIT, self.show_hidden))
             }
             #[cfg(target_arch = "wasm32")]
             {

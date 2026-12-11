@@ -300,6 +300,46 @@ fn shift_arrow_extends_the_selection() {
 }
 
 #[test]
+fn revealing_inside_an_archive_names_the_archive_file() {
+    use std::io::Write as _;
+
+    let dir = fixture();
+    let archive = dir.path().join("bundle.zip");
+    {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        writer
+            .start_file("readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"hello\n").unwrap();
+        writer.finish().unwrap();
+    }
+    let mut archived = app(&dir);
+    archived.open_archive(archive.clone());
+    archived.select_id("f:readme.txt");
+    let inner_path = archived
+        .selected_entry()
+        .expect("the archived row is chosen")
+        .path
+        .clone();
+
+    assert!(archived.in_archive());
+    assert_eq!(
+        archived.reveal_target(&inner_path),
+        archive,
+        "Reveal would show the archive file itself, not the path through it that \
+         names nothing on disk"
+    );
+
+    let plain = app(&dir);
+    let file = dir.path().join("notes.md");
+    assert_eq!(
+        plain.reveal_target(&file),
+        file,
+        "outside an archive Reveal still names the row itself"
+    );
+}
+
+#[test]
 fn a_click_inside_a_selection_narrows_it_to_the_clicked_row() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));

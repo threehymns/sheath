@@ -826,3 +826,59 @@ fn hidden_matches_below_show_when_hidden_rows_are_shown() {
         names(&app)
     );
 }
+
+#[test]
+fn an_archive_search_skips_matches_under_hidden_folders_when_hidden_rows_are_off() {
+    use std::io::Write as _;
+
+    let dir = fixture();
+    let archive = dir.path().join("bundle.zip");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        for (inner, body) in [
+            (".config/notes.txt", &b"hidden\n"[..]),
+            ("visible/notes.txt", &b"seen\n"[..]),
+            ("notes.txt", &b"root\n"[..]),
+        ] {
+            writer
+                .start_file(inner, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(body).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    assert!(!app.show_hidden, "hidden rows start off");
+
+    let matching = |app: &crate::app::App| {
+        (0..app.listing.len())
+            .filter_map(|i| app.listing.row(i))
+            .filter(|entry| entry.name == "notes.txt")
+            .map(|entry| entry.relative.as_ref().map(|relative| relative.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    let found = matching(&app);
+    assert_eq!(
+        found.len(),
+        2,
+        "the hidden-folder match stays out: {found:?}"
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|relative| relative.as_deref() == Some(".config")),
+        "no match comes from under .config: {found:?}"
+    );
+
+    app.toggle_hidden();
+    let found = matching(&app);
+    assert!(
+        found
+            .iter()
+            .any(|relative| relative.as_deref() == Some(".config")),
+        "with hidden rows shown the match under .config appears: {found:?}"
+    );
+}

@@ -171,7 +171,7 @@ fn selection_inspector(s: &App, k: &Kit) -> El {
         )
         .child(rule(k))
         .child(
-            text("Select one item to inspect it. Rename works on one item at a time.")
+            text("Select one item to inspect it.")
                 .font(k.ty.caption())
                 .color(k.c.text_faint)
                 .wrap(),

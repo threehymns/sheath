@@ -140,6 +140,8 @@ impl App {
     /// how Up leaves the archive's own row chosen in the folder around it.
     pub(super) fn show(&mut self, location: Location, select: Option<String>) {
         #[cfg(not(target_arch = "wasm32"))]
+        let shown = self.location();
+        #[cfg(not(target_arch = "wasm32"))]
         let archive = match &location {
             Location::Folder(_) => None,
             Location::Archive { file, inner } => {
@@ -147,6 +149,24 @@ impl App {
                     Ok(archive) => Some(archive),
                     Err(error) => {
                         self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                        // The location failed to open, so it is no step of the window's
+                        // walk: drop it from the history and leave the cursor on the
+                        // location still on screen, wherever that now sits.
+                        if self.history.get(self.at) == Some(&location) {
+                            self.history.remove(self.at);
+                            let nearest = self
+                                .history
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, step)| **step == shown)
+                                .min_by_key(|(index, _)| index.abs_diff(self.at))
+                                .map(|(index, _)| index);
+                            self.at = match nearest {
+                                Some(index) => index,
+                                None if self.history.is_empty() => 0,
+                                None => self.at.min(self.history.len() - 1),
+                            };
+                        }
                         return;
                     }
                 }
