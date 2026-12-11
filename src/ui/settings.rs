@@ -302,9 +302,13 @@ fn setting_label(setting: Setting) -> &'static str {
 
 fn setting_help(setting: Setting) -> Option<&'static str> {
     match setting {
-        Setting::ShowHidden => Some("Also list names that start with a dot."),
+        Setting::ShowHidden => {
+            Some("Also list names that start with a dot, unless a folder rule says otherwise.")
+        }
         Setting::Inspector => Some("The details and preview pane beside the table."),
-        Setting::GridLayout => Some("Show the folder as tiles instead of a table of rows."),
+        Setting::GridLayout => Some(
+            "Show folders as tiles instead of a table of rows, unless a folder rule says otherwise.",
+        ),
         Setting::ZebraStripes => Some("Alternate row backgrounds in the list layout."),
         Setting::ShowThumbnails => {
             Some("Show a small picture for each image, in the list and the grid.")
