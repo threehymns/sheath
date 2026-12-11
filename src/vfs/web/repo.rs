@@ -1,8 +1,9 @@
 //! The demo's Projects folder, mirrored from GitHub.
 //!
 //! Each repository's tree is fetched the first time its folder is opened, and a file's bytes are
-//! fetched when the app reads it. One attempt per page load: a tree that failed leaves the folder
-//! empty rather than asking GitHub again on every frame that lists it.
+//! fetched when the app reads it. A tree that failed is not marked listed, so the next listing
+//! retries the fetch (in-flight duplicates are suppressed by the pending set), as granted
+//! listings behave.
 
 use super::browser;
 use super::state;

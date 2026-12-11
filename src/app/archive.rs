@@ -174,7 +174,7 @@ impl Archive {
             if !show_hidden
                 && rest
                     .split('/')
-                    .any(|part| part.starts_with('.') && part != "..")
+                    .any(|part| part.starts_with('.') && part != "." && part != "..")
             {
                 continue;
             }
