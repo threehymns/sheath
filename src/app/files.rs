@@ -454,7 +454,7 @@ pub(super) fn remove_copied_entry(path: &Path) -> io::Result<()> {
         if fs::is_symlink(path) || !fs::is_dir(path) {
             return;
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
         if let Ok(meta) = fs::metadata(path) {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(
@@ -462,7 +462,7 @@ pub(super) fn remove_copied_entry(path: &Path) -> io::Result<()> {
                 fs::Permissions::from_mode(meta.permissions().mode() | 0o700),
             );
         }
-        #[cfg(not(unix))]
+        #[cfg(all(not(unix), not(target_arch = "wasm32")))]
         if let Ok(meta) = fs::metadata(path) {
             let mut permissions = meta.permissions();
             permissions.set_readonly(false);
