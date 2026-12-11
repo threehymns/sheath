@@ -107,6 +107,19 @@ jobs:
             --target wasm32-unknown-unknown --component rust-src --component rustfmt --component clippy
           rustc --version
 
+      # ghostty-vt-sys (native-only dependency) panics at build time without
+      # Zig 0.17.x on PATH (`zig version` or $ZIG). Only this job compiles
+      # native code, so only this job installs Zig. Pinned + checksum-verified.
+      - name: Install Zig 0.17.1
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig-x86_64-linux-0.17.1.tar.xz" \
+            | sha256sum -c -
+          tar -xf zig-x86_64-linux-0.17.1.tar.xz
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig-x86_64-linux-0.17.1/zig" version
+
       # Ephemeral token: server and client are this same job, so no extra
       # long-lived secret is needed and nothing anonymous is exposed.
       - id: cache-server
