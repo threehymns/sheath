@@ -421,3 +421,129 @@ fn a_row_click_stops_completing_the_name_it_put_there() {
         "a name the rows put in the field opens no completion panel"
     );
 }
+
+#[test]
+fn a_case_folded_folder_sorts_before_an_exact_file() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("ALPHA-dir")).unwrap();
+    fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    fs::write(dir.path().join("ALPHA.md"), "b").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "al");
+    assert_eq!(
+        suggestions(&rt),
+        ["alpha/", "ALPHA-dir/", "alpha.txt", "ALPHA.md"],
+        "a folder that matched only when case is ignored still comes before an exact file, \
+         and an exact file comes before a case-folded one"
+    );
+}
+
+#[test]
+fn return_with_no_row_chosen_still_reaches_the_dialog() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "in").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "alpha/");
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "the names inside the typed folder are on screen"
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.cwd,
+        dir.path().join("alpha"),
+        "Return with no row chosen answered the dialog and entered the folder"
+    );
+    assert!(rt.state.pick.is_some(), "the picker stays open");
+}
+
+#[test]
+fn a_paste_asks_for_completions_as_a_typed_key_does() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.paste("fil");
+    rt.frame(0.1);
+    assert_eq!(
+        suggestions(&rt),
+        ["file10.txt", "file2.txt"],
+        "the pasted prefix asks for the names that fit it"
+    );
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "so the panel appears, as it does for a typed key"
+    );
+}
+
+fn a11y<'a>(
+    tree: &'a rune::accesskit::TreeUpdate,
+    key: &str,
+) -> (rune::accesskit::NodeId, &'a rune::accesskit::Node) {
+    tree.nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some(key))
+        .map(|(id, node)| (*id, node))
+        .unwrap_or_else(|| panic!("no accessibility node keyed {key:?}"))
+}
+
+fn a11y_field(tree: &rune::accesskit::TreeUpdate) -> &rune::accesskit::Node {
+    tree.nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| node.label() == Some("Name or path"))
+        .expect("the field is a text input")
+}
+
+#[test]
+fn the_field_names_the_listbox_and_the_row_the_arrows_are_on() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "fil");
+    let tree = rt.accessibility_tree();
+    let (list_id, list) = a11y(&tree, "pick-suggest-content");
+    assert_eq!(list.role(), rune::accesskit::Role::ListBox);
+    let field = a11y_field(&tree);
+    assert_eq!(
+        field.controls(),
+        &[list_id],
+        "the field names the listbox it completes into"
+    );
+    assert_eq!(
+        field.active_descendant(),
+        None,
+        "no row is named until an arrow highlights one"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    let tree = rt.accessibility_tree();
+    let (row_id, _) = a11y(&tree, "pick-suggest-0");
+    assert_eq!(
+        a11y_field(&tree).active_descendant(),
+        Some(row_id),
+        "the field names the row the arrows are on, so a reader can follow it"
+    );
+}
