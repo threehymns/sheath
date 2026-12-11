@@ -72,7 +72,7 @@ impl App {
             self.pending_select = Some((
                 vec![format!(
                     "f:{}",
-                    super::super::entry::escape_id_component(&name)
+                    super::super::entry::escape_id_component(name)
                 )],
                 true,
             ));
