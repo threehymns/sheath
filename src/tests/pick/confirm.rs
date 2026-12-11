@@ -5,6 +5,7 @@ use super::support::request;
 use crate::app::pick::{Mode, Pick};
 use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode};
+use std::fs;
 
 #[test]
 fn a_save_over_a_file_already_there_asks_before_it_answers() {
@@ -209,5 +210,96 @@ fn escape_closes_the_replace_question_before_the_dialog() {
             .pick
             .as_ref()
             .is_some_and(|pick| pick.confirm.is_none())
+    );
+}
+
+#[test]
+fn a_plain_return_over_the_completion_panel_asks_the_replace_question() {
+    let dir = fixture();
+    // A name beside the file being saved keeps the panel open over a name that is there, so the
+    // Return that answers the dialog is a Return the panel also sees.
+    fs::write(dir.path().join("notes.md.bak"), "old").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.key(KeyEvent {
+        key: Key::Text("notes.md".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.suggestions_open()),
+        "the panel is up beside the name that is being saved"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    // A key is handled in the frame's input pass, so the accept lands in the next poll.
+    rt.frame(0.1);
+    assert!(
+        rt.state.pick.as_ref().is_some_and(
+            |pick| pick.confirm.as_deref() == Some(dir.path().join("notes.md").as_path())
+        ),
+        "the panel did not swallow Return: the dialog asks about the file that is there"
+    );
+}
+
+#[test]
+fn the_replace_question_takes_the_completion_panel_away() {
+    let dir = fixture();
+    fs::write(dir.path().join("notes.md.bak"), "old").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.key(KeyEvent {
+        key: Key::Text("notes.md".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "the panel is on screen while the name is typed"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.is_some()),
+        "the dialog asks its question"
+    );
+    // The question is set in the poll, so the frame that draws it is the next one; the panel's
+    // own closing frames come after that.
+    for _ in 0..6 {
+        rt.frame(0.1);
+    }
+    assert!(
+        rt.presented("pick-confirm").is_some(),
+        "the question has the line where the panel floated"
+    );
+    assert!(
+        rt.presented("pick-suggest-content").is_none(),
+        "and the completion panel is gone"
+    );
+    assert!(
+        !rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.suggestions_open()),
+        "the panel is closed, not merely undrawn"
     );
 }
