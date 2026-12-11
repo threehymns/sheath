@@ -115,6 +115,7 @@ fn status(outcome: Result<(), String>) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::argv_lossy;
 
     #[cfg(unix)]

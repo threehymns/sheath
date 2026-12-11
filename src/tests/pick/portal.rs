@@ -1,8 +1,7 @@
 //! The portal's request objects, as the picker reads them back: the command line a
 //! `FileChooser` request becomes, and the bytes a name that is not UTF-8 keeps.
 
-use crate::app::pick::{self, Mode, Pick};
-use std::path::PathBuf;
+use crate::app::pick::{self, Mode};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -103,6 +102,7 @@ fn a_name_that_is_not_utf8_round_trips_through_the_portal_arguments() {
     use portal_backend::spec;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
 
     let name = OsString::from_vec(b"caf\xe9.txt".to_vec());
     let request = spec::Request {
@@ -137,6 +137,7 @@ fn a_name_that_is_not_utf8_round_trips_through_the_portal_arguments() {
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 #[test]
 fn a_non_utf8_current_file_reaches_the_save_answer() {
+    use crate::app::pick::Pick;
     use crate::tests::helpers::*;
     use portal_backend::spec;
     use std::os::unix::ffi::OsStrExt;
