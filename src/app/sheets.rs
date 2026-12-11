@@ -565,12 +565,18 @@ impl App {
             }
             // A folder and something inside it chosen together (a search can select both)
             // extract once, under the folder: the descendant's own copy would stray to the
-            // destination's top level.
-            let inners: Vec<String> = plan.iter().map(|(inner, _, _)| inner.clone()).collect();
+            // destination's top level. Only a selected directory suppresses its
+            // descendants — a selected file that merely shares a prefix (`match` beside
+            // `match/match.txt`) leaves the descendant to extract on its own.
+            let dirs: Vec<String> = plan
+                .iter()
+                .filter(|(_, _, is_dir)| *is_dir)
+                .map(|(inner, _, _)| inner.clone())
+                .collect();
             plan.retain(|(inner, _, _)| {
-                !inners
+                !dirs
                     .iter()
-                    .any(|other| other != inner && inner.starts_with(&format!("{other}/")))
+                    .any(|dir| dir != inner && inner.starts_with(&format!("{dir}/")))
             });
             let archive = self
                 .archive
@@ -601,6 +607,12 @@ impl App {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.cwd.clone());
+            // Same-folder navigation only reloads, so an active search would survive and
+            // filter the revealed file out of its own results: clear it first (a
+            // different folder's show() clears it anyway).
+            if parent == self.cwd {
+                self.search.clear();
+            }
             self.navigate(parent);
             self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
             return Ok(());
