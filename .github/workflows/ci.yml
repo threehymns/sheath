@@ -270,6 +270,10 @@ jobs:
             busctl --user list 2>&1 | grep -i FileManager || true
             echo "--- FileManager1 introspect ---"
             gdbus introspect --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1 2>&1 | head -n 60 || true
+            # Fresh target dir: the mbx-restored shared target is not
+            # writeable by plain cargo (libz-sys rmeta), which killed
+            # this invocation before the test ever ran.
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/fm-target"
             SHEATH_TEST_FILEMANAGER=1 cargo test --lib show_items_answers_through_a_real_file_manager -- --ignored --nocapture
           '
 
