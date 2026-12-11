@@ -243,12 +243,43 @@ jobs:
         name: mbx test crates (cargo test -p actions -p actions-ui -p avar -p rune-tty -p portal -p scroll -p actions-kdl)
         run: mbx test -p actions -p actions-ui -p avar -p rune-tty -p portal -p scroll -p actions-kdl
 
+      # FileManager1 residual proof: the `#[ignore]`d
+      # show_items_answers_through_a_real_file_manager test asserts Linux
+      # reveal's ShowItems call is answered Ok by a real provider. Run it
+      # under Xvfb on a private session bus with Nautilus providing
+      # org.freedesktop.FileManager1. Diagnostics are printed before the
+      # test so a registration failure is legible in the log, not silent.
+      - id: filemanager-proof
+        if: always()
+        name: Real FileManager1 provider proof (Nautilus)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nautilus dbus dbus-x11 xvfb
+          command -v nautilus dbus-run-session xvfb-run
+          xvfb-run -a dbus-run-session -- bash -c '
+            export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-runner}"
+            mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+            echo "DISPLAY=$DISPLAY"
+            echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
+            nautilus >"$RUNNER_TEMP/nautilus.log" 2>&1 &
+            echo "nautilus pid $!"
+            sleep 5
+            echo "--- nautilus.log ---"; cat "$RUNNER_TEMP/nautilus.log" || true
+            echo "--- nautilus process ---"; ps aux | grep -i nautilus | grep -v grep || true
+            echo "--- FileManager1 on the bus ---"
+            busctl --user list 2>&1 | grep -i FileManager || true
+            echo "--- FileManager1 introspect ---"
+            gdbus introspect --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1 2>&1 | head -n 60 || true
+            SHEATH_TEST_FILEMANAGER=1 cargo test --lib show_items_answers_through_a_real_file_manager -- --ignored --nocapture
+          '
+
       - if: always()
         name: Write outcome summary
         run: |
           {
             echo "job=check"
             echo "job_status=${{ job.status }}"
+            echo "filemanager_proof=${{ steps.filemanager-proof.outcome }}"
             echo "backend=${{ steps.resolve.outputs.backend }}"
             echo "tunnel_enabled=${{ steps.gate.outputs.enabled }}"
             echo "tunnel_outcome=${{ steps.tunnel.outcome }}"
