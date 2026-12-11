@@ -183,6 +183,11 @@ impl App {
         if complete {
             return self.complete_pick_suggestion(None);
         }
+        // Return with no row chosen is the dialog's: a Save asks its replace question and an
+        // Open answers, as they do with the panel closed.
+        if event.key == Key::Enter {
+            return false;
+        }
         // The panel scrolls, so a highlight past its edge is brought into view.
         tx.scroll_into_view_in("pick-suggest-scroll", format!("pick-suggest-{at}"));
         true
