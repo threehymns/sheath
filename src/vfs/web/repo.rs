@@ -29,10 +29,13 @@ pub(super) fn repo_for(path: &Path) -> Option<(&'static str, &'static str, &'sta
 }
 
 /// Asks GitHub for one mirrored repository. The tree lands on the next frame; a failure leaves
-/// the folder empty and shows in the app once.
+/// the folder empty, shows once, and marks the root failed (see `Repo::failed`) so listing
+/// reads do not retry it in a loop — explicit Refresh clears the mark and retries.
 pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'static str) {
     let root = PathBuf::from(dir);
-    with(|tree| tree.repo.pending.insert(root.clone()));
+    if !with(|tree| tree.repo.pending.insert(root.clone())) {
+        return;
+    }
     let listed = root.clone();
     browser::tree(repo, branch, move |result| {
         let error = match result {
@@ -77,12 +80,21 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
             Err(error) => Some(error),
         };
         // A tree that failed is NOT marked listed: the listing gate must keep blocking
-        // destructive copies of its seeded shell, and the next read retries the fetch
-        // (pending above stops duplicates while one is in flight), as granted listings do.
-        with(|tree| {
+        // destructive copies of its seeded shell. It is marked failed instead, so listing
+        // reads do not retry it in a loop (fetch → fail → touched → reload) — only an
+        // explicit Refresh (invalidate) clears the mark and retries, granted parity.
+        // A late failure landing after a duplicate fetch already listed the tree (possible
+        // when invalidate dropped the pending mark mid-flight) must not fail or unlist it.
+        let already_listed = with(|tree| {
             tree.repo.pending.remove(&listed);
+            if error.is_some() && !tree.repo.listed.contains(&listed) {
+                tree.repo.failed.insert(listed.clone());
+            }
+            tree.repo.listed.contains(&listed)
         });
-        if let Some(error) = error {
+        if let Some(error) = error
+            && !already_listed
+        {
             state::fail(error);
         }
         state::touched();

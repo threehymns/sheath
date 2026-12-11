@@ -459,19 +459,19 @@ impl scroll::Host for Window {
 }
 
 fn main() {
-    // Standalone `--version`, as every launcher answers it: print and leave, no window.
-    if std::env::args_os().count() == 2
-        && std::env::args_os()
-            .nth(1)
-            .is_some_and(|arg| arg == "--version")
-    {
-        println!("avar {}", env!("CARGO_PKG_VERSION"));
-        return;
-    }
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--version")
-    {
+    // `--version`, as every launcher answers it: standalone it prints and leaves, no
+    // window; anywhere else before `--` (after a folder, say) it is a usage error
+    // rather than a flag silently ignored on the way into the GUI.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let before_dd: Vec<&std::ffi::OsString> = argv
+        .iter()
+        .take_while(|arg| arg.as_os_str() != "--")
+        .collect();
+    if before_dd.iter().any(|arg| arg.as_os_str() == "--version") {
+        if argv.len() == 1 {
+            println!("avar {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
         eprintln!("usage: avar [FOLDER|FILE]");
         std::process::exit(2);
     }

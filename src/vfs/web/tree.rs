@@ -45,6 +45,11 @@ pub(super) struct Repo {
     pub(super) listed: BTreeSet<PathBuf>,
     /// Tree requests in flight, so a frame never asks twice.
     pub(super) pending: BTreeSet<PathBuf>,
+    /// Roots whose fetch failed: not listed (the gate keeps blocking on them) and not
+    /// retried per listing read — a fast-failing fetch would otherwise loop
+    /// fetch → fail → touched → reload forever, burning quota. Explicit Refresh
+    /// (invalidate) clears the mark so the user can retry deliberately.
+    pub(super) failed: BTreeSet<PathBuf>,
     /// Files whose bytes the browser is fetching.
     pub(super) fetching: BTreeSet<PathBuf>,
 }
