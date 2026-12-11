@@ -1,8 +1,8 @@
 //! The Save dialog's replace question: when it is asked, when it is forgotten, and the keys
 //! that answer or dismiss it.
 
-use super::support::request;
-use crate::app::pick::{Mode, Pick};
+use super::support::{documents, request};
+use crate::app::pick::{Mode, Pick, Request};
 use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode};
 
@@ -38,6 +38,53 @@ fn a_save_over_a_file_already_there_asks_before_it_answers() {
         "the dialog stays up until the question is answered"
     );
     assert!(rt.presented("pick-confirm").is_some(), "the footer asks");
+}
+
+#[test]
+fn a_plain_return_asks_the_replace_question_and_takes_the_panel_with_it() {
+    let dir = fixture();
+    std::fs::write(dir.path().join("notes.pdf"), "pdf").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        filters: vec![documents()],
+        ..request(Mode::Save, false)
+    }));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.key(KeyEvent {
+        key: Key::Text("notes".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "typing shows the names that fit"
+    );
+
+    // No arrow moved the keyboard to a row, so Return is the dialog's.
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick.as_ref().and_then(|pick| pick.confirm.clone()),
+        Some(dir.path().join("notes.pdf")),
+        "Return asked about the file the filter's extension names"
+    );
+    assert!(rt.state.pick.is_some(), "the dialog waits for the answer");
+    assert!(
+        rt.presented("pick-confirm").is_some(),
+        "the question has its line in the footer"
+    );
+    // The panel fades out after it closes, so the question's line needs a frame to be clear.
+    rt.frame(0.3);
+    rt.frame(0.3);
+    assert!(
+        rt.presented("pick-suggest-content").is_none(),
+        "the question sits where the panel floated, so the panel is gone"
+    );
 }
 
 #[test]
