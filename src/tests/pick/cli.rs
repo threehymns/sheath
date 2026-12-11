@@ -192,11 +192,17 @@ fn a_trailer_command_takes_exactly_its_words() {
         classify_trailer(&words(&["--portal"])),
         Some(Ok(Trailer::Serve))
     );
+    assert_eq!(
+        classify_trailer(&words(&["--version"])),
+        Some(Ok(Trailer::Version)),
+        "standalone --version is answered before any window"
+    );
     for args in [
         words(&["portal"]),
         words(&["portal", "install", "extra"]),
         words(&["portal", "bogus"]),
         words(&["--portal", "extra"]),
+        words(&["--version", "extra"]),
     ] {
         assert_eq!(
             classify_trailer(&args),

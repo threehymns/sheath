@@ -251,7 +251,13 @@ impl App {
         let command_line = start_location();
         let mut app = match &request {
             Some(request) => {
-                let start = request.start.clone().unwrap_or_else(default_location);
+                // No `--in` of its own: a folder named on the command line is the start, as it
+                // is for the browser below, rather than the default folder.
+                let start = request
+                    .start
+                    .clone()
+                    .or_else(|| command_line.as_ref().map(|(dir, _)| dir.clone()))
+                    .unwrap_or_else(default_location);
                 App::open_in(start, session, Some(pick::Pick::new(request)))
             }
             None => {

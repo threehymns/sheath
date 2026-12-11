@@ -547,6 +547,32 @@ fn a_start_folder_that_is_not_utf8_travels_as_its_bytes() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_report_path_that_is_not_utf8_travels_as_its_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut request = request(Method::OpenFile, &open(), "", "");
+    request.filter_out = Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+        b"/tmp/\xff-report",
+    )));
+    let args = child_args(&request);
+    assert!(
+        args.contains(&"--filter-out-encoded=/tmp/%FF-report".to_owned()),
+        "the picker is given the report path's bytes, not a replacement: {args:?}"
+    );
+    assert!(
+        !args.iter().any(|arg| arg.starts_with("--filter-out=")),
+        "and no lossy --filter-out travels beside it"
+    );
+
+    request.filter_out = Some(PathBuf::from("/tmp/report"));
+    assert!(
+        child_args(&request).contains(&"--filter-out=/tmp/report".to_owned()),
+        "a UTF-8 report path keeps travelling as --filter-out, unchanged"
+    );
+}
+
 #[test]
 fn cancelling_and_failing_are_different_responses() {
     assert_eq!(

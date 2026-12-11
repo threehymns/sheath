@@ -167,7 +167,19 @@ impl Places {
         };
         let parsed = match places.state.read() {
             Some(text) => match parse(&text) {
-                Ok(parsed) => parsed,
+                Ok(parsed) => {
+                    // Entries of the wrong type are skipped, not silently reinterpreted
+                    // (`hidden=123` showing the place): say so where a syntax error is said.
+                    if parsed.skipped > 0 {
+                        places.state.fail(&format!(
+                            "{} skipped place entries had a value of the wrong type (an id, \
+                             path or name that is not text, or a hidden that is not true or \
+                             false). The rest of the sidebar’s places still show.",
+                            parsed.skipped
+                        ));
+                    }
+                    parsed
+                }
                 Err(err) => {
                     places
                         .state
@@ -353,6 +365,7 @@ impl Places {
             mut favourites,
             mut locations,
             extra,
+            skipped: _,
         } = parsed;
         self.extra = extra;
         for section in Section::ALL {
@@ -417,6 +430,8 @@ struct Parsed {
     favourites: Vec<Stored>,
     locations: Vec<Stored>,
     extra: Vec<KdlNode>,
+    /// `place` entries dropped for a value of the wrong type, counted for `open` to report.
+    skipped: usize,
 }
 
 fn parse(text: &str) -> Result<Parsed, String> {
@@ -424,44 +439,78 @@ fn parse(text: &str) -> Result<Parsed, String> {
     let mut parsed = Parsed::default();
     for node in doc.nodes() {
         match node.name().value() {
-            "favourites" => parsed.favourites = stored(node),
-            "locations" => parsed.locations = stored(node),
+            // A second block of the same kind merges into the first rather than replacing
+            // it: hand-edits and merges duplicate blocks, and only the last block's places
+            // showing is corruption wearing a plan.
+            "favourites" => {
+                let (stored_places, skipped) = stored(node);
+                parsed.favourites.extend(stored_places);
+                parsed.skipped += skipped;
+            }
+            "locations" => {
+                let (stored_places, skipped) = stored(node);
+                parsed.locations.extend(stored_places);
+                parsed.skipped += skipped;
+            }
             _ => parsed.extra.push(node.clone()),
         }
     }
     Ok(parsed)
 }
 
-fn stored(node: &KdlNode) -> Vec<Stored> {
-    node.children()
+/// The places a `favourites`/`locations` block names, with how many `place` entries were
+/// dropped instead: an entry whose id, path or name is not text, or whose `hidden` is not a
+/// boolean, is skipped whole rather than read as absent/`false` (which would show a place
+/// the file hid, under a name the file never gave).
+fn stored(node: &KdlNode) -> (Vec<Stored>, usize) {
+    let mut places = Vec::new();
+    let mut skipped = 0;
+    for child in node
+        .children()
         .into_iter()
         .flat_map(|kids| kids.nodes())
         .filter(|child| child.name().value() == "place")
-        .filter_map(|child| {
-            let id = child.get(0).and_then(|entry| entry.as_string())?;
-            let mut path = None;
-            let mut name = None;
-            let mut hidden = false;
-            for entry in child.entries() {
-                let Some(key) = entry.name().map(|name| name.value()) else {
-                    continue;
-                };
-                let value = entry.value().as_string().map(str::to_owned);
-                match key {
-                    "path" => path = value.map(PathBuf::from),
-                    "name" => name = value,
-                    "hidden" => hidden = entry.value().as_bool().unwrap_or(false),
-                    _ => {}
-                }
+    {
+        let Some(id) = child.get(0).and_then(|entry| entry.as_string()) else {
+            skipped += 1;
+            continue;
+        };
+        let mut path = None;
+        let mut name = None;
+        let mut hidden = false;
+        let mut wrong_type = false;
+        for entry in child.entries() {
+            let Some(key) = entry.name().map(|name| name.value()) else {
+                continue;
+            };
+            match key {
+                "path" => match entry.value().as_string() {
+                    Some(value) => path = Some(PathBuf::from(value)),
+                    None => wrong_type = true,
+                },
+                "name" => match entry.value().as_string() {
+                    Some(value) => name = Some(value.to_owned()),
+                    None => wrong_type = true,
+                },
+                "hidden" => match entry.value().as_bool() {
+                    Some(value) => hidden = value,
+                    None => wrong_type = true,
+                },
+                _ => {}
             }
-            Some(Stored {
-                id: id.to_owned(),
-                path,
-                name,
-                hidden,
-            })
-        })
-        .collect()
+        }
+        if wrong_type {
+            skipped += 1;
+            continue;
+        }
+        places.push(Stored {
+            id: id.to_owned(),
+            path,
+            name,
+            hidden,
+        });
+    }
+    (places, skipped)
 }
 
 fn render(places: &Places) -> String {
@@ -516,4 +565,48 @@ fn place_node(place: &Place) -> KdlNode {
         node.push(KdlEntry::new_prop("hidden", true));
     }
     node
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_blocks_merge_and_wrong_typed_entries_are_reported_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            "favourites {\n    place \"folder:/tmp/alpha\" path=\"/tmp/alpha\"\n}\n\
+             favourites {\n    place \"folder:/tmp/beta\" path=\"/tmp/beta\"\n}\n\
+             locations {\n    place \"folder:/tmp/gamma\" path=\"/tmp/gamma\"\n    \
+             place \"folder:/tmp/bad-path\" path=123\n    \
+             place \"folder:/tmp/bad-hidden\" path=\"/tmp/bad-hidden\" hidden=123\n}\n",
+        )
+        .unwrap();
+
+        let places = Places::at(path);
+        assert!(
+            places.get("folder:/tmp/alpha").is_some(),
+            "the first favourites block still shows"
+        );
+        assert!(
+            places.get("folder:/tmp/beta").is_some(),
+            "the second favourites block merged instead of replacing the first"
+        );
+        assert!(places.get("folder:/tmp/gamma").is_some());
+        assert!(
+            places.get("folder:/tmp/bad-path").is_none(),
+            "a numeric path is skipped, not read as no path"
+        );
+        assert!(
+            places.get("folder:/tmp/bad-hidden").is_none(),
+            "a numeric hidden is skipped, not read as visible"
+        );
+        let error = places.error().expect("the skipped entries are reported");
+        assert!(
+            error.contains("2 skipped place entries"),
+            "the report counts and names the skipped entries: {error}"
+        );
+    }
 }

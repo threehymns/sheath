@@ -1,5 +1,5 @@
 use crate::vfs;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
 use rune_tty::spawn_detached as spawn_reaped;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
@@ -7,7 +7,7 @@ use std::process::Command;
 
 // The folder and file named on the command line, or nothing when it names no place to open.
 pub(super) fn start_location() -> Option<(PathBuf, Option<String>)> {
-    let arg = rune::extra_args().iter().find(|a| !a.starts_with('-'))?;
+    let arg = start_arg(rune::extra_args())?;
     let path = absolute(PathBuf::from(arg));
     if vfs::is_file(&path) {
         let parent = path
@@ -24,6 +24,18 @@ pub(super) fn start_location() -> Option<(PathBuf, Option<String>)> {
         return Some((path, None));
     }
     None
+}
+
+/// The word on the command line that names the place to open: the first word after a `--`
+/// terminator, even one spelled like a flag (a folder can be named `-notes`), else the
+/// first word that is not a flag at all.
+fn start_arg(args: &[String]) -> Option<&str> {
+    if let Some(separator) = args.iter().position(|arg| arg == "--") {
+        return args.get(separator + 1).map(|s| s.as_str());
+    }
+    args.iter()
+        .find(|arg| !arg.starts_with('-'))
+        .map(|s| s.as_str())
 }
 
 pub(super) fn default_location() -> PathBuf {
@@ -255,7 +267,8 @@ pub(super) fn reveal_external(path: &Path) -> Result<(), String> {
     {
         let mut command = Command::new("open");
         command.arg("-R").arg(path);
-        return spawn_reaped(command, &path.display().to_string());
+        let label = path.display().to_string();
+        return spawn_bounded(command, &label, std::time::Duration::from_millis(750));
     }
     #[cfg(target_os = "windows")]
     {
@@ -282,7 +295,8 @@ pub(super) fn reveal_external(path: &Path) -> Result<(), String> {
         };
         let mut command = Command::new("xdg-open");
         command.arg(&target);
-        spawn_reaped(command, &target.display().to_string())
+        let label = target.display().to_string();
+        spawn_bounded(command, &label, std::time::Duration::from_millis(750))
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {
@@ -295,6 +309,37 @@ pub(super) fn reveal_external(path: &Path) -> Result<(), String> {
 mod tests {
     use super::nearest_folder;
     use std::fs;
+
+    #[test]
+    fn the_word_after_a_double_dash_is_the_place_even_when_it_looks_like_a_flag() {
+        let words = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            super::start_arg(&words(&["--", "-notes"])),
+            Some("-notes"),
+            "after `--` a dash-led word is the folder it names"
+        );
+        assert_eq!(
+            super::start_arg(&words(&["--snap", "x.png", "--", "/tmp"])),
+            Some("/tmp"),
+            "words before the terminator are skipped as flags and their values"
+        );
+        assert_eq!(
+            super::start_arg(&words(&["--snap"])),
+            None,
+            "no terminator and no bare word names no place"
+        );
+        assert_eq!(super::start_arg(&words(&["--"])), None);
+        assert_eq!(
+            super::start_arg(&words(&["/tmp"])),
+            Some("/tmp"),
+            "without a terminator the first bare word still wins"
+        );
+    }
 
     #[test]
     fn a_folder_that_has_gone_opens_the_nearest_one_that_has_not() {
@@ -415,10 +460,16 @@ mod tests {
         let file = dir.path().join("notes.md");
         fs::write(&file, "x").unwrap();
 
-        assert!(
-            super::reveal_external(&file).is_ok(),
-            "whether a file manager selected the file or the folder simply opened, \
-             reveal succeeded"
-        );
+        // The fallback launcher is bounded now, as `open_external` always was: where a
+        // file manager or handler takes the folder the reveal succeeds, and where
+        // `xdg-open` exits badly at once (a headless box with nothing registered) that
+        // failure is reported instead of a detached spawn pretending it worked.
+        match super::reveal_external(&file) {
+            Ok(()) => {}
+            Err(error) => assert!(
+                error.contains("Couldn’t open"),
+                "a promptly-failing launcher is the bounded error: {error}"
+            ),
+        }
     }
 }

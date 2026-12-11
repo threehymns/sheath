@@ -176,7 +176,12 @@ impl Store {
             .unwrap_or_default();
         let temporary = self.path.with_extension("kdl.tmp");
         fs::write(&temporary, text).map_err(|error| error.to_string())?;
-        fs::rename(&temporary, &self.path).map_err(|error| error.to_string())
+        // A failed rename leaves no temporary behind, as Sheath's atomic write does: the
+        // config folder is the user's, not a litter tray for half-written settings.
+        fs::rename(&temporary, &self.path).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            error.to_string()
+        })
     }
 }
 
@@ -268,6 +273,36 @@ mod tests {
         assert_eq!(choice_in(&doc, TAB_TRANSITION), None);
         assert_eq!(choice_in(&doc, TAB_TIMING).as_deref(), Some("spring"));
         assert!(doc.to_string().contains("pane-headers #true"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rename_takes_its_temporary_file_with_it() {
+        let dir =
+            std::env::temp_dir().join(format!("avar-config-test-{}-rename", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Renaming a file over a directory fails, which is the rename error under test.
+        let path = dir.join("settings.kdl");
+        fs::create_dir(&path).unwrap();
+        let store = Store {
+            path: path.clone(),
+            doc: Some(
+                "settings {\n    horizontal-tabs #true\n}\n"
+                    .parse()
+                    .unwrap(),
+            ),
+            error: None,
+        };
+
+        assert!(store.write().is_err());
+        let temporary = path.with_extension("kdl.tmp");
+        assert!(
+            !temporary.exists(),
+            "no half-written temporary litters the config folder: {}",
+            temporary.display()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

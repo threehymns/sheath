@@ -100,7 +100,7 @@ pub trait PaletteHost<A: Action>: Sized {
             return true;
         }
         let opens = self.palette_action();
-        if self.keybinds().matches(opens, event) {
+        if self.keybinds().matches(opens, event) && !tx.key_repeat() {
             self.palette_close();
             return true;
         }

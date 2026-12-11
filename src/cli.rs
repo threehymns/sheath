@@ -11,12 +11,13 @@ usage: sheath [FOLDER|FILE]
                      [--title TITLE] [--parent-window HANDLE]
        sheath portal install
        sheath portal uninstall
-       sheath --portal";
+       sheath --portal
+       sheath --version";
 
 /// Handles the command lines this binary answers without a window, and returns the status to
 /// exit with. `None` means the browser should open.
 pub fn run() -> Option<i32> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = argv_lossy(std::env::args_os().skip(1));
     if let Some(command) = trailer(&args) {
         return Some(command);
     }
@@ -44,12 +45,24 @@ pub fn run() -> Option<i32> {
     }
 }
 
+/// The process arguments as lossy text, the way Rune's own `decode_argv` reads them: a flag
+/// never needs bytes past UTF-8 to be recognised, and a path value spelled with bytes that are
+/// not UTF-8 is mangled (replacement characters) rather than panicking the way `args()` would.
+/// The exact path still travels the portal's way (`--in-encoded` and friends), which this
+/// reading never touches.
+pub(crate) fn argv_lossy(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
+    args.into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// A command that replaces the window entirely.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Trailer {
     Install,
     Uninstall,
     Serve,
+    Version,
 }
 
 /// Which trailer command `args` spells, exactly: `portal install|uninstall` is two words and
@@ -65,6 +78,10 @@ pub(crate) fn classify_trailer(args: &[String]) -> Option<Result<Trailer, ()>> {
         "portal" => Some(Err(())),
         "--portal" if args.len() == 1 => Some(Ok(Trailer::Serve)),
         "--portal" => Some(Err(())),
+        // Standalone only: `--version` after `--pick` stays Rune's pass-through in the
+        // picker's classification, so a picker launched with it still opens its dialog.
+        "--version" if args.len() == 1 => Some(Ok(Trailer::Version)),
+        "--version" => Some(Err(())),
         _ => None,
     }
 }
@@ -75,6 +92,10 @@ fn trailer(args: &[String]) -> Option<i32> {
         Ok(Trailer::Install) => status(crate::portal::install::install()),
         Ok(Trailer::Uninstall) => status(crate::portal::install::uninstall()),
         Ok(Trailer::Serve) => status(portal_backend::serve()),
+        Ok(Trailer::Version) => {
+            println!("sheath {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
         Err(()) => {
             eprintln!("{USAGE}");
             crate::app::pick::FAILED
@@ -89,5 +110,27 @@ fn status(outcome: Result<(), String>) -> i32 {
             eprintln!("sheath: {error}");
             crate::app::pick::FAILED
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::argv_lossy;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_argument_is_lossy_text_not_a_panic() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let decoded = argv_lossy([
+            std::ffi::OsString::from("--pick"),
+            std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec()),
+        ]);
+        assert_eq!(decoded[0], "--pick", "flags survive untouched");
+        assert!(
+            decoded[1].starts_with("/tmp/") && decoded[1].contains('\u{fffd}'),
+            "the bytes that are not UTF-8 become replacement characters: {:?}",
+            decoded[1]
+        );
     }
 }

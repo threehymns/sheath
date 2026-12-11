@@ -26,7 +26,15 @@ fn reading() -> &'static Reading {
     ARGUMENTS.get_or_init(|| {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            classify(&std::env::args().skip(1).collect::<Vec<String>>())
+            // Lossy, as Rune's `decode_argv` reads the process line: `args()` would panic on
+            // a non-UTF-8 word. Flags need no bytes past UTF-8; a path value so spelled is
+            // mangled rather than fatal, and the exact bytes still arrive encoded
+            // (`--in-encoded`, `--filter-out-encoded`) where a caller needs them.
+            let argv: Vec<String> = std::env::args_os()
+                .skip(1)
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            classify(&argv)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -175,6 +183,7 @@ fn picker_value(name: &str) -> bool {
             | "--choice-encoded"
             | "--filter-current"
             | "--filter-out"
+            | "--filter-out-encoded"
             | "--accept-label"
             | "--title"
             | "--parent-window"

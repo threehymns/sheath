@@ -71,10 +71,16 @@ pub fn child_args(request: &Request) -> Vec<String> {
     if let Some(label) = &request.accept_label {
         args.push(format!("--accept-label={label}"));
     }
-    if let Some(path) = &request.filter_out
-        && let Some(path) = path.to_str()
-    {
-        args.push(format!("--filter-out={path}"));
+    if let Some(path) = &request.filter_out {
+        // As the start folder below: a report path that is not UTF-8 (a non-UTF-8
+        // `TMPDIR`) travels as its bytes, so the picker can still write the report there.
+        match path.to_str() {
+            Some(text) => args.push(format!("--filter-out={text}")),
+            None => args.push(format!(
+                "--filter-out-encoded={}",
+                encode_bytes(&path_bytes(path))
+            )),
+        }
     }
     if let Some(start) = &request.start {
         // A folder the portal decoded from bytes need not be UTF-8; that one travels as its

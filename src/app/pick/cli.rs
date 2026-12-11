@@ -117,6 +117,12 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
                     &mut index,
                 )?));
             }
+            // The portal's form of the report file when its path is not UTF-8: the bytes
+            // come back here, where the answer writes the report (`finish_pick`).
+            "--filter-out-encoded" => {
+                let path = value(flag.as_str(), inline, args, &mut index)?;
+                request.filter_out = Some(decode_path(&path));
+            }
             "--accept-label" => {
                 request.accept_label = named(value(flag.as_str(), inline, args, &mut index)?)
                     .map(|label| without_mnemonic(&label))
@@ -500,6 +506,27 @@ mod tests {
         assert!(
             request.name_bytes.is_none(),
             "the plain name is the one the field and the answer spell"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_filter_out_encoded_report_path_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let request = parse(&[
+            "--pick".to_owned(),
+            "--filter-out-encoded".to_owned(),
+            "/tmp/rep%FFort".to_owned(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            request.filter_out,
+            Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+                b"/tmp/rep\xffort"
+            ))),
+            "the report file is the exact path the portal named"
         );
     }
 

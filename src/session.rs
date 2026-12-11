@@ -205,26 +205,30 @@ struct Parsed {
 
 fn parse(text: &str) -> Result<Parsed, String> {
     let doc: KdlDocument = text.parse().map_err(|err: kdl::KdlError| err.to_string())?;
+    // The first node of each kind that is typed as the kind expects: a duplicate written
+    // over the good one with the wrong type (`folder 123` above `folder "/tmp"`) skips to
+    // the valid entry instead of reading as unset.
     let number = |name: &str| {
         doc.nodes()
             .iter()
-            .find(|node| node.name().value() == name)
-            .and_then(|node| node.get(0))
-            .and_then(|entry| entry.as_float())
-            .map(|value| value as f32)
+            .filter(|node| node.name().value() == name)
+            .find_map(|node| {
+                node.get(0)
+                    .and_then(|entry| entry.as_float())
+                    .map(|value| value as f32)
+            })
     };
     let folder = doc
         .nodes()
         .iter()
-        .find(|node| node.name().value() == "folder")
-        .and_then(|node| node.get(0))
-        .and_then(|entry| entry.as_string())
+        .filter(|node| node.name().value() == "folder")
+        .find_map(|node| node.get(0).and_then(|entry| entry.as_string()))
         .map(PathBuf::from);
     let columns = doc
         .nodes()
         .iter()
-        .find(|node| node.name().value() == "columns")
-        .and_then(|node| {
+        .filter(|node| node.name().value() == "columns")
+        .find_map(|node| {
             let read = |name: &str| node.get(name).and_then(|entry| entry.as_float());
             Some([
                 read("kind")? as f32,
@@ -235,9 +239,8 @@ fn parse(text: &str) -> Result<Parsed, String> {
     let sidebar_open = doc
         .nodes()
         .iter()
-        .find(|node| node.name().value() == "sidebar-open")
-        .and_then(|node| node.get(0))
-        .and_then(|entry| entry.as_bool());
+        .filter(|node| node.name().value() == "sidebar-open")
+        .find_map(|node| node.get(0).and_then(|entry| entry.as_bool()));
     Ok(Parsed {
         folder,
         columns,
@@ -318,6 +321,34 @@ mod tests {
         );
         assert_eq!(loaded.inspector_width(), None);
         assert_eq!(loaded.sidebar_open(), None);
+    }
+
+    #[test]
+    fn a_wrong_typed_duplicate_skips_to_the_valid_folder_and_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            format!(
+                "folder 123\nfolder \"{}\"\n\
+                 columns kind=\"wide\" size=92.0 date=158.0\n\
+                 columns kind=150.0 size=92.0 date=158.0\n\
+                 pane \"tall\"\npane 200.0\n\
+                 sidebar-open \"yes\"\nsidebar-open #true\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+
+        let loaded = Session::at(path);
+        assert_eq!(
+            loaded.folder(),
+            Some(dir.path()),
+            "the numeric folder is passed over for the valid one"
+        );
+        assert_eq!(loaded.columns(), Some([150.0, 92.0, 158.0]));
+        assert_eq!(loaded.pane(), Some(200.0));
+        assert_eq!(loaded.sidebar_open(), Some(true));
     }
 
     #[test]

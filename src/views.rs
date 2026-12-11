@@ -146,7 +146,48 @@ fn parse(text: &str) -> Result<Vec<(PathBuf, Resolved)>, String> {
                 _ => {}
             }
         }
-        entries.push((PathBuf::from(path), state));
+        // A folder named twice keeps its last entry, as `set` keeps the newest: `get`
+        // reads the first match, so a stale duplicate ahead of the current one would win.
+        let path = PathBuf::from(path);
+        entries.retain(|(remembered, _)| remembered != &path);
+        entries.push((path, state));
+    }
+    // The cap `set` enforces one push at a time, enforced whole here: a file that grew past
+    // it (hand-edited, merged) loads only its newest `LIMIT` folders.
+    while entries.len() > LIMIT {
+        entries.remove(0);
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_duplicate_folder_keeps_its_last_entry_and_parse_trims_to_the_limit() {
+        let parsed = parse(
+            "folder \"/tmp\" {\n    layout \"grid\"\n}\n\
+             folder \"/tmp\" {\n    layout \"list\"\n}\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 1, "one entry per folder");
+        assert_eq!(
+            parsed[0].1.layout,
+            Some(Layout::List),
+            "the last word for the folder wins"
+        );
+
+        let mut text = String::new();
+        for index in 0..(LIMIT + 5) {
+            text.push_str(&format!("folder \"/tmp/{index}\"\n"));
+        }
+        let parsed = parse(&text).unwrap();
+        assert_eq!(parsed.len(), LIMIT, "trimmed to the cap on load");
+        assert_eq!(
+            parsed.first().map(|(path, _)| path.as_path()),
+            Some(Path::new("/tmp/5")),
+            "the oldest five fell off, as set() drops the oldest"
+        );
+    }
 }

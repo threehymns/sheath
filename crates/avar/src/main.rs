@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use action::{Action, routed_action};
-use actions::{Keybinds, Outcome, Recorder};
+use actions::{Keybinds, Outcome, Recorder, default_shortcut};
 use actions_ui::{KeybindHost, Palette, PaletteHost};
 use motion::{TabDirection, TabTiming, TabTransition};
 use rune::{El, Key, KeyEvent, PhysicalInput, Shortcut, ShortcutError, Tx, Waker, col};
@@ -187,6 +187,13 @@ impl Window {
         self.top_bar
     }
 
+    /// The settings file's last problem, for the appearance page to show as the shortcuts
+    /// page shows the keybinds file's: a settings file that will not parse or will not
+    /// write must not fail silently while the switches look saved.
+    pub(crate) fn prefs_error(&self) -> Option<String> {
+        self.prefs.error().map(str::to_owned)
+    }
+
     /// Shows the top bar, or takes it away, and writes the choice down so the next window opens
     /// the same way.
     #[cfg(target_os = "macos")]
@@ -231,9 +238,19 @@ impl Window {
 
     fn reset_binding(&mut self, action: Action) {
         self.keybinds.reset(action);
-        self.store
-            .edit(|doc| actions_kdl::keybinds::set(doc, &self.keybinds, action));
-        self.recorders.insert(action, Recorder::default());
+        // Resetting refuses when another action holds the default chord now: the binding
+        // stays custom and is not written, and the recorder says why instead of the undo
+        // quietly doing nothing every time it is clicked (Sheath's `reset_binding`).
+        let refused = self.keybinds.is_custom(action);
+        if !refused {
+            self.store
+                .edit(|doc| actions_kdl::keybinds::set(doc, &self.keybinds, action));
+        }
+        let recorder = self.recorders.entry(action).or_default();
+        *recorder = Recorder::default();
+        if refused {
+            recorder.finish(default_shortcut(action), Err(ShortcutError::Conflict));
+        }
     }
 }
 
@@ -442,6 +459,15 @@ impl scroll::Host for Window {
 }
 
 fn main() {
+    // Standalone `--version`, as every launcher answers it: print and leave, no window.
+    if std::env::args_os().count() == 2
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--version")
+    {
+        println!("avar {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     rune::set_app_id("dev.sheath.Avar");
     let (fonts, families) = rune_tty::fonts::spec();
     rune::run(rune::AppSpec {

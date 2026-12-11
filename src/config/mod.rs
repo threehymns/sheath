@@ -1,7 +1,7 @@
 mod disk;
 
 use crate::vfs as fs;
-use disk::{Readback, Stamp, stamp_of};
+use disk::{Readback, Stamp, stamp_of, text_hash};
 use kdl::KdlDocument;
 #[cfg(not(target_arch = "wasm32"))]
 use notify::Watcher;
@@ -422,7 +422,12 @@ impl Store {
         self.writes += 1;
         if let Some(file) = self.files.get_mut(name) {
             file.doc = Some(doc);
-            file.stamp = stamp_of(&path);
+            // Stamped with the text just written, so the watcher read that follows this
+            // write compares hash-to-hash and is skipped as unchanged.
+            file.stamp = stamp_of(&path).map(|mut stamp| {
+                stamp.hash = Some(text_hash(&text));
+                stamp
+            });
             file.problem = None;
         }
         Ok(())
@@ -494,6 +499,8 @@ impl Store {
     }
 
     /// Installs what a worker read, skipping a file that is unchanged since the last read.
+    /// Unchanged means the whole stamp matches — mtime, size and content hash — so a rewrite
+    /// that keeps the first two inside one mtime tick still lands.
     fn land(&mut self, reads: Vec<Readback>) -> bool {
         let mut changed = false;
         for back in reads {
@@ -629,6 +636,41 @@ mod tests {
         assert_eq!(
             store.write_error.as_deref(),
             Some("Couldn’t write somewhere: no")
+        );
+    }
+
+    /// Size and mtime can both survive a same-length rewrite inside one mtime tick; the
+    /// content hash in the stamp is what still tells the new text from the old.
+    #[test]
+    fn same_size_and_mtime_with_different_text_still_lands() {
+        let back = |text: &str| Readback {
+            name: CONFIG,
+            path: PathBuf::from(CONFIG),
+            stamp: Some(Stamp {
+                modified: Some(std::time::SystemTime::UNIX_EPOCH),
+                len: 9,
+                hash: Some(text_hash(text)),
+            }),
+            text: Ok(text.to_owned()),
+        };
+        let mut store = Store::none();
+
+        assert!(
+            store.land(vec![back("a \"11111\"\n")]),
+            "the first read lands"
+        );
+        assert!(
+            !store.land(vec![back("a \"11111\"\n")]),
+            "the same text under the same stamp is unchanged and skipped"
+        );
+        assert!(
+            store.land(vec![back("a \"22222\"\n")]),
+            "same size, same mtime, different text: the hash differs, so it lands"
+        );
+        let doc = store.doc(CONFIG).expect("the landed document");
+        assert!(
+            doc.to_string().contains("22222"),
+            "the new text is the one installed: {doc}"
         );
     }
 }
