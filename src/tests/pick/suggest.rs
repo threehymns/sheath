@@ -204,6 +204,120 @@ fn a_folder_picker_completes_only_folders() {
 }
 
 #[test]
+fn a_folder_that_matched_without_case_still_comes_first() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("Readme")).unwrap();
+    fs::write(dir.path().join("report.txt"), "r").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "re");
+    assert_eq!(
+        suggestions(&rt),
+        ["Readme/", "report.txt"],
+        "the folder fits only without case, and still sorts before the file that fits exactly"
+    );
+}
+
+#[test]
+fn a_name_that_matched_the_typed_case_comes_before_one_that_did_not() {
+    let dir = fixture();
+    fs::write(dir.path().join("Notes.txt"), "n").unwrap();
+    fs::write(dir.path().join("NOTE.txt"), "n").unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "Note");
+    assert_eq!(
+        suggestions(&rt),
+        ["Notes.txt", "NOTE.txt", "notes.md"],
+        "among names of one kind, the one that matched the typed case goes first, then the rest by name without case"
+    );
+}
+
+#[test]
+fn a_paste_asks_for_the_names_that_fit() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.paste("fil");
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.pick_name().text,
+        "fil",
+        "the pasted text is the field's own"
+    );
+    assert_eq!(
+        suggestions(&rt),
+        ["file10.txt", "file2.txt"],
+        "a paste asks for completions as a typed key does"
+    );
+    assert!(
+        rt.presented("pick-suggest-content").is_some(),
+        "and the panel shows for the pasted name"
+    );
+}
+
+#[test]
+fn the_field_names_the_panel_and_the_row_the_arrows_are_on() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // The node with the field's key, wherever it sits in the tree; the JSON type is Rune's, so
+    // the walk stays untyped.
+    macro_rules! field_node {
+        ($tree:expr) => {{
+            let mut stack = vec![&$tree];
+            let mut found = None;
+            while let Some(node) = stack.pop() {
+                if node.get("key").and_then(|key| key.as_str()) == Some("pick-name") {
+                    found = Some(node);
+                    break;
+                }
+                if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
+                    stack.extend(children);
+                }
+            }
+            found
+        }};
+    }
+
+    type_text(&mut rt, "fil");
+    let tree = rt.accessibility_json();
+    let field = field_node!(tree).expect("the field draws a node of its own");
+    assert_eq!(
+        field["controls"][0], "pick-suggest-content",
+        "the field names the listbox it completes into"
+    );
+    assert!(
+        field.get("activeDescendant").is_none(),
+        "no row is highlighted yet, so the field names none"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    let tree = rt.accessibility_json();
+    let field = field_node!(tree).expect("the field is still in the tree");
+    assert_eq!(
+        field["activeDescendant"], "pick-suggest-0",
+        "the field names the row the arrows moved to"
+    );
+}
+
+#[test]
 fn a_plain_return_answers_while_a_chosen_name_is_taken() {
     let dir = fixture();
     let mut app = app(&dir);
