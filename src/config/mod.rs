@@ -447,17 +447,30 @@ impl Store {
                         wake();
                     }
                 });
-            let Ok(mut watcher) = watcher else {
-                return;
+            let mut watcher = match watcher {
+                Ok(watcher) => watcher,
+                Err(err) => {
+                    self.watch_failed(&err.to_string());
+                    return;
+                }
             };
-            if watcher
-                .watch(&dir, notify::RecursiveMode::NonRecursive)
-                .is_err()
-            {
+            if let Err(err) = watcher.watch(&dir, notify::RecursiveMode::NonRecursive) {
+                self.watch_failed(&err.to_string());
                 return;
             }
             self.changes = Some(rx);
             self._watcher = Some(watcher);
+        }
+    }
+
+    /// Records a watcher failure where the settings and rules surfaces already show write
+    /// problems, once per failure: a store whose `write_error` already says something keeps
+    /// that word, and a later successful edit clears this one like any other.
+    fn watch_failed(&mut self, problem: &str) {
+        if self.write_error.is_none() {
+            self.write_error = Some(format!(
+                "Couldn’t watch config files for changes: {problem}"
+            ));
         }
     }
 
@@ -557,11 +570,59 @@ impl Store {
         }
         if lost {
             self.changes = None;
+            // The sender hung up: no watcher will ever report a change again, which is a
+            // failure to surface once, not a quiet end to watching.
+            self.watch_failed("the watcher stopped");
         }
         if fired {
             // The read lands in a later poll, woken by its answer; this one reports no change.
             self.ask();
         }
         changed
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    /// A watcher that hung up is recorded in `write_error` — where settings and rules already
+    /// show write problems — once, and polling again does not replace or repeat it.
+    #[test]
+    fn a_lost_watcher_is_reported_once() {
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let mut store = Store::none();
+        store.changes = Some(rx);
+
+        assert!(!store.poll());
+        let reported = store
+            .write_error
+            .clone()
+            .expect("the lost watcher is recorded");
+        assert!(
+            reported.starts_with("Couldn’t watch config files for changes"),
+            "{reported}"
+        );
+
+        assert!(!store.poll());
+        assert_eq!(
+            store.write_error.as_deref(),
+            Some(reported.as_str()),
+            "a second poll neither repeats nor replaces the report"
+        );
+    }
+
+    /// A failure never overwrites a write problem already on record: one clear message at a
+    /// time, and a successful edit is what clears it.
+    #[test]
+    fn a_watcher_failure_never_overwrites_an_existing_write_error() {
+        let mut store = Store::none();
+        store.write_error = Some("Couldn’t write somewhere: no".to_owned());
+        store.watch_failed("the watcher stopped");
+        assert_eq!(
+            store.write_error.as_deref(),
+            Some("Couldn’t write somewhere: no")
+        );
     }
 }

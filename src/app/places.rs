@@ -44,10 +44,12 @@ impl App {
 
     /// Opens a folder the browser let the user share, adding it to the sidebar.
     pub fn accept_granted_folder(&mut self, path: PathBuf) {
-        if self
-            .places
-            .insert(Section::Favourites, 0, std::slice::from_ref(&path))
-        {
+        if self.places.insert(
+            Section::Favourites,
+            0,
+            std::slice::from_ref(&path),
+            &self.drives,
+        ) {
             self.save_places();
         }
         self.navigate(path);
@@ -67,7 +69,7 @@ impl App {
             .filter_map(|id| self.listing.find(id))
             .map(|entry| entry.path.clone())
             .collect();
-        if self.places.insert(section, index, &paths) {
+        if self.places.insert(section, index, &paths, &self.drives) {
             self.save_places();
         }
     }
@@ -75,7 +77,10 @@ impl App {
     /// Puts the folder on screen at the top of the sidebar's favourites.
     pub fn add_current_place(&mut self) {
         let path = self.cwd.clone();
-        if self.places.insert(Section::Favourites, 0, &[path]) {
+        if self
+            .places
+            .insert(Section::Favourites, 0, &[path], &self.drives)
+        {
             self.save_places();
         }
     }
@@ -124,6 +129,12 @@ impl App {
                 .find(id)
                 .is_some_and(|drive| !drive.is_mounted())
         {
+            // A picker never mounts: pressing an unmounted volume's place there does
+            // nothing, where `open_drive` would start the mount. (`open_drive` guards
+            // the same case for a drive row press; a mounted volume still opens.)
+            if self.pick.is_some() {
+                return;
+            }
             self.open_drive(id);
             return;
         }
@@ -265,7 +276,10 @@ impl App {
             return Ok(());
         }
         let new_path = folder.join(&new_name);
-        if crate::vfs::exists(&new_path) {
+        // `lexists`, not `exists`: a dangling link already holds the name, and renaming
+        // onto it would replace the link rather than fail. The canonical-same allowance
+        // below still passes the place's own folder spelled another way.
+        if crate::vfs::lexists(&new_path) {
             let same = crate::vfs::canonicalize(&new_path)
                 .ok()
                 .zip(crate::vfs::canonicalize(&old_path).ok())

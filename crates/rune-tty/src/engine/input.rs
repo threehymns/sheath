@@ -48,11 +48,16 @@ impl Engine {
         {
             self.keybuf.clear();
         }
-        if !self.keybuf.is_empty()
-            && let Some(writer) = self.writer.as_mut()
-        {
-            let _ = writer.write_all(&self.keybuf);
-            let _ = writer.flush();
+        if !self.keybuf.is_empty() {
+            // A key typed at the prompt is input since it began, as much as bytes written
+            // through `write` are: Enter, arrows and control keys encode non-empty too, and
+            // counting them declines a follow-up `cd` until the next prompt cycle — the safe
+            // direction, since the screen's input cells only catch what echoes back marked.
+            self.input_since_prompt = true;
+            if let Some(writer) = self.writer.as_mut() {
+                let _ = writer.write_all(&self.keybuf);
+                let _ = writer.flush();
+            }
         }
         true
     }

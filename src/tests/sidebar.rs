@@ -633,3 +633,150 @@ fn a_focused_drive_row_opens_its_menu_from_the_keyboard() {
     );
     assert!(rt.find("drive-menu-item3").is_some(), "Eject is offered");
 }
+
+/// An insert index counts the places on screen, volume-aware: a listed but unmounted
+/// volume holds a visible slot (its stored path is gone), so inserting at the second
+/// visible place lands between the volume and the next folder place, not at the end.
+#[test]
+fn inserting_at_a_visible_index_counts_a_listed_volume() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let second = dir.path().join("second");
+    fs::create_dir(&second).unwrap();
+    let alpha_id = format!("folder:{}", alpha.display());
+    let file = state.path().join("places.kdl");
+    fs::write(
+        &file,
+        format!(
+            "favourites {{\n    place \"volume:stick\" name=\"Stick\" path=\"/nonexistent/old-stick\"\n    place {} name=\"alpha\" path={}\n}}\n",
+            crate::rules::quote(&alpha_id),
+            crate::rules::quote(&alpha.display().to_string()),
+        ),
+    )
+    .unwrap();
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    app.drives = Drives::fixed(vec![Drive {
+        id: "volume:stick".to_owned(),
+        name: "stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: None,
+    }]);
+
+    assert!(app.places.insert(
+        Section::Favourites,
+        1,
+        std::slice::from_ref(&second),
+        &app.drives,
+    ));
+
+    let ids: Vec<&str> = app
+        .places
+        .places(Section::Favourites)
+        .iter()
+        .map(|place| place.id.as_str())
+        .collect();
+    let at = |id: &str| {
+        ids.iter()
+            .position(|held| *held == id)
+            .expect("place listed")
+    };
+    let second_id = format!("folder:{}", second.display());
+    assert_eq!(
+        at(&second_id),
+        at("volume:stick") + 1,
+        "inserted at the second visible place, right after the volume: {ids:?}"
+    );
+    assert!(
+        at(&second_id) < at(&alpha_id),
+        "and before the folder place that was second: {ids:?}"
+    );
+}
+
+/// A picker reads drives but never mounts or unmounts one: a row press on an unmounted
+/// drive or volume place does nothing, eject does nothing, and a mounted drive or volume
+/// still opens its folder for reading.
+#[test]
+fn a_picker_never_mounts_or_unmounts_a_drive() {
+    use crate::app::pick::{Mode, Pick, Request};
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let file = state.path().join("places.kdl");
+    fs::write(
+        &file,
+        "favourites {\n    place \"volume:stick\" name=\"Stick\" path=\"/nonexistent/old-stick\"\n    place \"volume:mounted\" name=\"Mounted\" path=\"/nonexistent/old-mounted\"\n}\n",
+    )
+    .unwrap();
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    app.drives = Drives::fixed(vec![
+        Drive {
+            id: "volume:stick".to_owned(),
+            name: "stick".to_owned(),
+            device: "/dev/stick".to_owned(),
+            mountpoint: None,
+        },
+        Drive {
+            id: "volume:mounted".to_owned(),
+            name: "mounted".to_owned(),
+            device: "/dev/mounted".to_owned(),
+            mountpoint: Some(alpha.clone()),
+        },
+    ]);
+    app.pick = Some(Pick::new(&Request {
+        mode: Mode::Open,
+        multiple: false,
+        modal: true,
+        print0: false,
+        name: String::new(),
+        name_bytes: None,
+        filters: Vec::new(),
+        filter_current: None,
+        filter_out: None,
+        accept_label: None,
+        start: None,
+        title: None,
+        parent_window: None,
+        choices: Vec::new(),
+    }));
+
+    app.open_drive("volume:stick");
+    assert!(
+        app.drives
+            .find("volume:stick")
+            .is_some_and(|drive| !drive.is_mounted()),
+        "pressing an unmounted drive row in a picker does not mount it"
+    );
+    app.open_place_by_id("volume:stick");
+    assert!(
+        app.drives
+            .find("volume:stick")
+            .is_some_and(|drive| !drive.is_mounted()),
+        "pressing an unmounted volume place in a picker does not mount it either"
+    );
+    assert_eq!(app.cwd, dir.path(), "and the window went nowhere");
+
+    app.unmount_drive("volume:mounted");
+    assert!(
+        app.drives
+            .find("volume:mounted")
+            .is_some_and(Drive::is_mounted),
+        "a picker never unmounts, by button or menu"
+    );
+
+    app.open_drive("volume:mounted");
+    assert_eq!(
+        app.cwd, alpha,
+        "a mounted drive still opens in a picker, for reading"
+    );
+    app.navigate(dir.path().to_path_buf());
+    app.open_place_by_id("volume:mounted");
+    assert_eq!(
+        app.cwd, alpha,
+        "and a mounted volume place opens at its mountpoint"
+    );
+}

@@ -88,6 +88,7 @@ impl Engine {
             Event::PwdChanged(report) => {
                 if let Some(dir) = directory(&report) {
                     self.pwd = Some(dir);
+                    self.reported = true;
                 }
             }
             // Mode 2026: the program is assembling a frame and has asked the screen not to

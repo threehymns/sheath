@@ -5,7 +5,7 @@
 use actions::Keybinds;
 use rune::{Color, Cursor, Drag, El, Phase, Spring, Tx, col, el, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
-use rune_tty::{screen_of, wire};
+use rune_tty::{ProgressKind, screen_of, wire};
 
 use super::{Block, GAP, HEADER, Node, Panes, Side};
 use crate::Window;
@@ -281,14 +281,14 @@ fn header(
         .on_press(move |s: &mut Window| s.tabs.close_block(tab, id))
         .build(k)
         .key(format!("block-{id}-close"));
-    let bar = row()
+    let mut bar = row()
         .key(format!("block-{id}-header"))
         .w_full()
         .h(HEADER)
         .px(8.0)
         .gap(2.0)
         .center_y();
-    bar.child(
+    bar = bar.child(
         text(name.to_owned())
             .key(format!("block-{id}-name"))
             .font(k.ty.small)
@@ -299,11 +299,39 @@ fn header(
             })
             .grow(1.0)
             .truncate(),
-    )
-    .child(split_right)
-    .child(split_down)
-    .child(zoom)
-    .child(close)
+    );
+    // OSC 9;4 progress, as a word in the header, as Sheath's pane header shows it: a program
+    // reporting none takes no room.
+    if let Some(report) = block.term.progress() {
+        let color = match report.kind {
+            ProgressKind::Pause => k.c.text_muted,
+            ProgressKind::Error => k.c.danger.fg,
+            ProgressKind::Set | ProgressKind::Indeterminate => k.c.text_accent,
+        };
+        bar = bar.child(
+            text(progress_label(report))
+                .key(format!("block-{id}-progress"))
+                .font(k.ty.small)
+                .color(color)
+                .truncate(),
+        );
+    }
+    bar.child(split_right)
+        .child(split_down)
+        .child(zoom)
+        .child(close)
+}
+
+/// What a header says for an OSC 9;4 report: its percent when it has one, else the state.
+pub(super) fn progress_label(report: rune_tty::Progress) -> String {
+    match report.kind {
+        ProgressKind::Set => report
+            .percent
+            .map_or_else(|| "Working…".to_owned(), |percent| format!("{percent}%")),
+        ProgressKind::Indeterminate => "Working…".to_owned(),
+        ProgressKind::Pause => "Paused".to_owned(),
+        ProgressKind::Error => "Failed".to_owned(),
+    }
 }
 
 /// One block's grid, with its wheel, pointer, drag and layout wired to that block's shell.
@@ -324,7 +352,69 @@ fn grid(block: &Block, tab: u64, scale: f32, k: &'static Kit) -> El {
         // reflows the shell once and the pane's rect reveals the new width, rather than the
         // columns chasing the animation at every frame.
         .motion(Spring::NONE)
+        // A drop on a pane types into its shell, as in Sheath's pane: text pastes itself, and
+        // files paste as their quoted paths, with the pane taking the keyboard first — the
+        // drop is aimed at this shell, not whichever one had it.
+        .accepts_drag(|_: &Window, _| true)
+        .on_drop_text(move |s: &mut Window, text, _| {
+            s.tabs.focus_block(tab, id);
+            if let Some(term) = s.tabs.block_mut(tab, id) {
+                term.paste(text);
+            }
+        })
+        .on_drop_files(move |s: &mut Window, files, _| {
+            let text = quoted_paths(files);
+            s.tabs.focus_block(tab, id);
+            if let Some(term) = s.tabs.block_mut(tab, id) {
+                term.paste(&text);
+            }
+        })
         .child(screen)
+}
+
+/// `files` as one typed line: each path quoted for a POSIX shell, joined by spaces with a
+/// trailing one, as a drop on a terminal has always typed them — the command they belong to
+/// is the user's to finish.
+pub(super) fn quoted_paths(files: &[std::path::PathBuf]) -> String {
+    let mut text = files
+        .iter()
+        .map(|path| shell_quote(&path.display().to_string()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !text.is_empty() {
+        text.push(' ');
+    }
+    text
+}
+
+/// A path quoted for a POSIX shell: plain paths stay plain, anything else is single-quoted
+/// with embedded quotes escaped the POSIX way. The pane does not expose its shell's quoting
+/// family, so this is POSIX quoting for every shell — a fish pane reading a path with a
+/// backslash before a quote gets the POSIX form fish unbalances, the known cost of guessing
+/// at nothing.
+pub(super) fn shell_quote(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-' | b'~'
+                )
+        });
+    if plain {
+        return path.to_owned();
+    }
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('\'');
+    for ch in path.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// Whether `node` is, or holds, block `id`.

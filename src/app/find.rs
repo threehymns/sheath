@@ -99,7 +99,18 @@ impl Finder {
     pub(super) fn land(&mut self) -> Option<PathBuf> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let index = self.jobs.take()?;
+            let Some(index) = self.jobs.take() else {
+                // Nothing to land. A build still running is simply not ready yet, but a
+                // build whose worker vanished (a panic on the pool takes its answer with
+                // it) is neither pending nor landable: clear it and mark the served index
+                // stale, so the next `find` rebuilds instead of waiting on a walk that
+                // will never land. Any old index stays served meanwhile.
+                if !self.jobs.is_pending() && self.building.is_some() {
+                    self.building = None;
+                    self.stale = true;
+                }
+                return None;
+            };
             self.building = None;
             let root = index.root.clone();
             self.index = Some(index);
@@ -272,9 +283,34 @@ fn merge_found(primary: Found, supplement: Found, limit: usize) -> Found {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{Found, merge_found};
+    use super::{Finder, Found, merge_found};
     use crate::app::Entry;
     use std::path::PathBuf;
+
+    /// A build whose worker vanished (a panic on the pool drops its answer) is neither
+    /// pending nor landable. `land` clears the stuck `building` and marks the served
+    /// index stale, so the next search rebuilds instead of waiting on that root forever —
+    /// and a build still running is untouched.
+    #[test]
+    fn land_clears_a_building_whose_worker_vanished() {
+        let root = PathBuf::from("/some/root");
+        let mut finder = Finder {
+            building: Some(root.clone()),
+            ..Finder::default()
+        };
+        assert_eq!(finder.land(), None, "nothing landed");
+        assert_eq!(
+            finder.building, None,
+            "the stuck build no longer blocks the root"
+        );
+        assert!(finder.stale, "the next find rebuilds behind the old index");
+        assert!(!finder.is_building());
+
+        // And a land with nothing in flight clears nothing and marks nothing.
+        let mut idle = Finder::default();
+        assert_eq!(idle.land(), None);
+        assert!(!idle.stale);
+    }
 
     fn at(path: &str) -> Entry {
         let mut entry = Entry::fixture(path.rsplit('/').next().unwrap(), false);

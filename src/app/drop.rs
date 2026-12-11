@@ -823,7 +823,7 @@ impl App {
         if self.pick.is_some() {
             return;
         }
-        if self.places.insert(section, index, paths) {
+        if self.places.insert(section, index, paths, &self.drives) {
             self.places.save();
             let error = self.places.error().map(str::to_owned);
             self.report_state(crate::places::FILE, error);

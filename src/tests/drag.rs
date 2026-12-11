@@ -587,7 +587,7 @@ fn dropping_a_row_on_a_file_place_lands_in_its_folder() {
     let mut app = app(&dir);
     assert!(
         app.places
-            .insert(crate::places::Section::Favourites, 0, &[inner])
+            .insert(crate::places::Section::Favourites, 0, &[inner], &app.drives)
     );
     let mut rt = runtime(app);
     rt.frame(0.0);
@@ -979,7 +979,8 @@ fn an_own_drag_dropped_on_a_places_edge_adds_the_place_and_keeps_the_file() {
     assert!(app.places.insert(
         crate::places::Section::Favourites,
         0,
-        &[dir.path().join("alpha")]
+        &[dir.path().join("alpha")],
+        &app.drives
     ));
     let mut rt = runtime(app);
     rt.frame(0.0);
@@ -1087,7 +1088,8 @@ fn an_own_drag_from_another_window_dropped_on_a_places_edge_adds_the_place_and_k
     assert!(app.places.insert(
         crate::places::Section::Favourites,
         0,
-        &[dir.path().join("alpha")]
+        &[dir.path().join("alpha")],
+        &app.drives
     ));
     app.navigate(dir.path().join("alpha"));
     app.settle_scan();

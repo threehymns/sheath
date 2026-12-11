@@ -10,6 +10,17 @@ impl App {
     /// the path is a folder: a drive that has gone to sleep can sit for seconds over that answer,
     /// and the window must not wait for it.
     pub fn open_drive(&mut self, id: &str) {
+        // A picker reads drives but never mounts or unmounts one: its row press on an
+        // unmounted drive does nothing (the menus hide the mount/eject items there, and
+        // this closes the row-press bypass). A mounted drive still opens, as reading it.
+        if self.pick.is_some()
+            && self
+                .drives
+                .find(id)
+                .is_some_and(|drive| !drive.is_mounted())
+        {
+            return;
+        }
         match self.drives.mount(id) {
             Ok(Some(path)) => {
                 self.error = None;
@@ -28,6 +39,10 @@ impl App {
     /// Unmounts a drive. A folder on the drive leaves it first, so the window never shows a
     /// path that has just gone away.
     pub fn unmount_drive(&mut self, id: &str) {
+        // As in `open_drive`: a picker never unmounts, whatever presses its row or button.
+        if self.pick.is_some() {
+            return;
+        }
         match self.drives.unmount(id) {
             Ok(Some(mounted)) => {
                 self.error = None;

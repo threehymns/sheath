@@ -77,6 +77,9 @@ pub struct Place {
 }
 
 impl Place {
+    // The volume-aware [`is_available_on`](Place::is_available_on) is what the sidebar,
+    // `reorder` and `insert` read; this plainer form remains for callers with no drive list.
+    #[allow(dead_code)]
     pub fn is_available(&self) -> bool {
         !self.hidden && crate::vfs::exists(&self.path)
     }
@@ -248,7 +251,13 @@ impl Places {
         moved
     }
 
-    pub fn insert(&mut self, section: Section, index: usize, paths: &[PathBuf]) -> bool {
+    pub fn insert(
+        &mut self,
+        section: Section,
+        index: usize,
+        paths: &[PathBuf],
+        drives: &Drives,
+    ) -> bool {
         let mut fresh = Vec::new();
         for path in paths {
             if !crate::vfs::exists(path) || fresh.iter().any(|place: &Place| place.path == *path) {
@@ -277,10 +286,13 @@ impl Places {
             return false;
         }
         let at = {
+            // The index counts the places on screen, which is the volume-aware set `reorder`
+            // and the sidebar both read (`is_available_on`): a listed but unmounted volume
+            // holds a visible slot its stored path alone would not.
             let list = section.list(self);
             list.iter()
                 .enumerate()
-                .filter(|(_, place)| place.is_available())
+                .filter(|(_, place)| place.is_available_on(drives))
                 .map(|(at, _)| at)
                 .nth(index)
                 .unwrap_or(list.len())

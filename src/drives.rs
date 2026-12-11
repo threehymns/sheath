@@ -179,9 +179,12 @@ pub struct Drives {
     active: bool,
     // Mount and unmount commands in flight, by drive id. One at a time per drive.
     jobs: HashMap<String, Job>,
-    // At most one probe runs at a time, and none runs while a command is in flight. On
-    // `Latest`, so no frame waits for `lsblk` or `diskutil`, and a probe still queued when a
-    // command starts is dropped instead of landing the old list after it.
+    // At most one probe runs at a time. It does run while a command is in flight — a drive
+    // plugged in or pulled out mid-mount must still land for the drives no command owns —
+    // but a landing probe never overwrites a busy drive's row: that drive's own job result is
+    // the newest word on it (`start` cancels any probe queued before the command started, and
+    // `poll` exempts ids with a job in flight from a later probe's list). On `Latest`, so no
+    // frame waits for `lsblk` or `diskutil`.
     probe: Latest<Result<Vec<Drive>, String>>,
     // The last probe's failure, until a probe works again. Kept so a repeated failure is
     // reported once.
@@ -266,9 +269,43 @@ impl Drives {
             match result {
                 Ok(found) => {
                     poll.cleared = self.error.take().is_some();
-                    if found != self.drives {
-                        poll.gone_mounts = gone_mounts(&self.drives, &found);
-                        self.drives = found;
+                    // A drive with a mount or unmount in flight keeps the row the command
+                    // started from: the probe may have read the machine before the command
+                    // changed it, and the job landing just below patches that drive itself.
+                    // Every other drive lands as probed, gone mounts included, so a drive
+                    // pulled out while another mounts is still reported this frame.
+                    let busy: std::collections::HashSet<&str> =
+                        self.jobs.keys().map(String::as_str).collect();
+                    #[cfg(test)]
+                    let busy: std::collections::HashSet<&str> = busy
+                        .union(&self.busy.keys().map(String::as_str).collect())
+                        .copied()
+                        .collect();
+                    let mut landed_list: Vec<Drive> = found
+                        .into_iter()
+                        .map(|drive| {
+                            if busy.contains(drive.id.as_str())
+                                && let Some(current) =
+                                    self.drives.iter().find(|held| held.id == drive.id)
+                            {
+                                current.clone()
+                            } else {
+                                drive
+                            }
+                        })
+                        .collect();
+                    // A busy drive the probe no longer lists at all keeps its row too,
+                    // until its own job lands and the next probe drops it for real.
+                    for held in &self.drives {
+                        if busy.contains(held.id.as_str())
+                            && !landed_list.iter().any(|drive| drive.id == held.id)
+                        {
+                            landed_list.push(held.clone());
+                        }
+                    }
+                    if landed_list != self.drives {
+                        poll.gone_mounts = gone_mounts(&self.drives, &landed_list);
+                        self.drives = landed_list;
                         poll.changed = true;
                     }
                 }
@@ -302,6 +339,11 @@ impl Drives {
             // paints the result either way.
             poll.changed = true;
             self.checked = Some(Instant::now());
+            // A probe started while this command ran may have read the machine before the
+            // command changed it. The job's own answer (patched below) is newer than that
+            // reading, so the probe is dropped rather than landing over the patch in a
+            // later poll, now that its drive is no longer exempt as busy.
+            self.probe.cancel();
             let result = answer.unwrap_or_else(|| {
                 Err(format!(
                     "Could not {} “{}”: the command stopped unexpectedly.",
@@ -347,14 +389,18 @@ impl Drives {
         let due = self
             .checked
             .is_none_or(|checked| checked.elapsed() >= REFRESH_EVERY);
-        if due && !self.probe.is_pending() && self.jobs.is_empty() {
+        // A probe is due on its own cadence, jobs or no: landing one exempts the busy ids
+        // (above), so a long mount no longer stalls discovery of every other drive.
+        if due && !self.probe.is_pending() {
             self.start_probe();
         }
         poll
     }
 
     /// How long until the next probe should run, or `None` when this list never probes or a
-    /// worker in flight will wake the window itself.
+    /// probe in flight will wake the window itself. A mount or unmount in flight does not
+    /// stall the cadence: its own waker wakes the window when it lands, and the probe timer
+    /// still fires for every other drive meanwhile.
     ///
     /// A resting window paints nothing, so nothing would call `poll` when a refresh comes due.
     /// The poll hook passes this to `Tx::wake_after`, and the frame it asks for starts the probe.
@@ -363,7 +409,7 @@ impl Drives {
         if self.fixed {
             return None;
         }
-        if !self.active || self.probe.is_pending() || !self.jobs.is_empty() {
+        if !self.active || self.probe.is_pending() {
             return None;
         }
         Some(self.checked.map_or(Duration::ZERO, |checked| {

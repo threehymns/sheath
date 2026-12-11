@@ -162,7 +162,11 @@ impl Terminal {
     /// nothing is typed at it; a shell that never reported its folder — or never marked a
     /// prompt (OSC 133), still has a half-typed line, or runs a command, or quotes paths in a
     /// syntax this pane does not know — is left where it is rather than guessed at. Says
-    /// whether the shell is in `dir` afterwards: already there counts, declined does not.
+    /// whether the shell is in `dir` afterwards: already there counts, declined does not. The
+    /// already-there shortcut needs an actual report: the spawn folder seeds `pwd`, and a
+    /// shell that never reports OSC 7 keeps that seed after a manual `cd`, so an unreported
+    /// match falls through to the prompt and quoting gates — a decline there is what makes
+    /// `open_here` replace the shell instead of trusting the seed.
     #[cfg(not(target_arch = "wasm32"))]
     fn follow_to(&mut self, dir: &std::path::Path) -> bool {
         let Some(engine) = self.engine.as_mut() else {
@@ -177,7 +181,7 @@ impl Terminal {
         let Some(pwd) = engine.pwd() else {
             return false;
         };
-        if pwd == dir {
+        if pwd == dir && engine.pwd_reported() {
             return true;
         }
         if !engine.at_prompt() {
@@ -357,5 +361,77 @@ mod tests {
         // A backslash before a quote must not end the string early either.
         assert_eq!(shell_quote_fish("/tmp/a\\'b"), "'/tmp/a\\\\\\'b'");
         assert_eq!(shell_quote_fish("/tmp/a\\b"), "'/tmp/a\\\\b'");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod follow_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use rune::Waker;
+
+    use super::Terminal;
+    use crate::engine::Engine;
+
+    /// A pane with a spawned shell seeded in `dir` and nothing fed to it: no OSC 7, no prompt
+    /// mark — the state of an OSC 7-less shell that has not been touched since it started.
+    fn seeded(dir: &Path) -> Terminal {
+        let wake: Waker = Arc::new(|| {});
+        let engine = Engine::spawn(dir, 40, 10, (8.0, 16.0), 2.0, crate::theme(true), wake)
+            .expect("a shell on a pty");
+        let mut term = Terminal::new();
+        term.open(dir.to_path_buf());
+        term.engine = Some(engine);
+        term
+    }
+
+    /// The seeded spawn folder equalling the target is not "already there": unreported, the
+    /// equality falls through to the prompt gate, declines, and `open_here` replaces the
+    /// shell with a fresh one in the target instead of keeping a shell a manual `cd` may
+    /// have moved elsewhere.
+    #[test]
+    fn an_unreported_seed_declines_and_open_here_replaces_the_shell() {
+        let dir = std::env::temp_dir();
+        let mut term = seeded(&dir);
+        assert!(
+            term.engine
+                .as_ref()
+                .is_some_and(|engine| !engine.pwd_reported()),
+            "nothing has reported a directory yet"
+        );
+        assert!(
+            !term.follow(&dir),
+            "the seed matching the target must not shortcut the gates"
+        );
+
+        term.open_here(dir.clone());
+        assert!(
+            !term.has_session(),
+            "the declined shell was replaced, to start fresh in the target"
+        );
+        assert!(term.is_open(), "and the pane still opened");
+    }
+
+    /// Once the shell has reported the target folder itself, already-there counts again —
+    /// no prompt mark needed, because the report is the shell saying where it is.
+    #[test]
+    fn a_reported_match_shortcuts_the_gates() {
+        let dir = std::env::temp_dir();
+        let mut term = seeded(&dir);
+        term.engine
+            .as_mut()
+            .expect("the seeded shell")
+            .feed(format!("\x1b]7;file://{}\x07", dir.display()).as_bytes());
+        assert!(
+            term.engine.as_ref().is_some_and(Engine::pwd_reported),
+            "the fed OSC 7 is the report"
+        );
+        assert!(
+            term.follow(&dir),
+            "reported as already in the target, the shell stays"
+        );
+        assert!(term.has_session(), "the same shell is kept");
+        term.close();
     }
 }
