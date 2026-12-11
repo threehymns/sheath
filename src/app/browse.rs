@@ -412,6 +412,9 @@ impl App {
         self.apply_rules();
         self.sort_entries();
         self.apply_filter();
+        if setting == Setting::FoldersFirst {
+            self.reveal_focused();
+        }
         self.inspector.set_open(self.config.inspector);
         if !self.config.scroll_inertia {
             self.stop_coasting();

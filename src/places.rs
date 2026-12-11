@@ -374,12 +374,13 @@ impl Places {
                 Section::Locations => &mut locations,
             };
             let mut seen = BTreeSet::new();
-            let mut list = Vec::new();
+            let mut list: Vec<Place> = Vec::new();
             for entry in stored.drain(..) {
-                if !seen.insert(entry.id.clone()) {
-                    continue;
-                }
                 if let Some(place) = entry.resolve() {
+                    // A later block wins over an earlier one with the same id, as views
+                    // keep-last does: the hand edit closest to the end is the intent.
+                    seen.insert(place.id.clone());
+                    list.retain(|existing| existing.id != place.id);
                     list.push(place);
                 }
             }

@@ -75,11 +75,11 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
             }
             Err(error) => Some(error),
         };
-        // One attempt per page load: a tree that failed leaves the folder empty rather than
-        // asking GitHub again on every frame that lists it.
+        // A tree that failed is NOT marked listed: the listing gate must keep blocking
+        // destructive copies of its seeded shell, and the next read retries the fetch
+        // (pending above stops duplicates while one is in flight), as granted listings do.
         with(|tree| {
             tree.repo.pending.remove(&listed);
-            tree.repo.listed.insert(listed);
         });
         if let Some(error) = error {
             state::fail(error);

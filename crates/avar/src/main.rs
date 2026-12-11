@@ -468,6 +468,13 @@ fn main() {
         println!("avar {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version")
+    {
+        eprintln!("usage: avar [FOLDER|FILE]");
+        std::process::exit(2);
+    }
     rune::set_app_id("dev.sheath.Avar");
     let (fonts, families) = rune_tty::fonts::spec();
     rune::run(rune::AppSpec {

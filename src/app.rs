@@ -249,6 +249,15 @@ impl App {
         // A picker starts where its request says, even when the browser would reopen the folder
         // it was left in.
         let command_line = start_location();
+        // A file named on the command line selects its row in the picker too, when no
+        // `--in` overrode the start: the browser does this, and the dialog should start
+        // on the file the caller named rather than merely beside it.
+        let pick_file = match &request {
+            Some(request) if request.start.is_none() => {
+                command_line.as_ref().and_then(|(_, name)| name.clone())
+            }
+            _ => None,
+        };
         let mut app = match &request {
             Some(request) => {
                 // No `--in` of its own: a folder named on the command line is the start, as it
@@ -273,9 +282,11 @@ impl App {
                 App::open_in(start, session, None)
             }
         };
-        if request.is_none()
-            && let Some((_, Some(name))) = command_line
-        {
+        let selected_file = match &request {
+            None => command_line.as_ref().and_then(|(_, name)| name.clone()),
+            Some(_) => pick_file,
+        };
+        if let Some(name) = selected_file {
             app.pending_select = Some((
                 vec![format!("f:{}", entry::escape_id_component(&name))],
                 false,

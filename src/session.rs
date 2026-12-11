@@ -334,6 +334,8 @@ mod tests {
                  columns kind=\"wide\" size=92.0 date=158.0\n\
                  columns kind=150.0 size=92.0 date=158.0\n\
                  pane \"tall\"\npane 200.0\n\
+                 sidebar-width \"wide\"\nsidebar-width 300.0\n\
+                 inspector-width #true\ninspector-width 240.0\n\
                  sidebar-open \"yes\"\nsidebar-open #true\n",
                 dir.path().display()
             ),
@@ -348,6 +350,8 @@ mod tests {
         );
         assert_eq!(loaded.columns(), Some([150.0, 92.0, 158.0]));
         assert_eq!(loaded.pane(), Some(200.0));
+        assert_eq!(loaded.sidebar_width(), Some(300.0));
+        assert_eq!(loaded.inspector_width(), Some(240.0));
         assert_eq!(loaded.sidebar_open(), Some(true));
     }
 

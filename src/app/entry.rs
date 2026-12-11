@@ -176,7 +176,7 @@ impl Entry {
             || self.relative.as_deref().is_some_and(|relative| {
                 relative
                     .split(['/', '\\'])
-                    .any(|part| part.starts_with('.'))
+                    .any(|part| part.starts_with('.') && part != "." && part != "..")
             })
     }
 

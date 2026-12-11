@@ -335,6 +335,7 @@ fn function_key(n: u8) -> Option<PhysicalKeyCode> {
         22 => Code::F22,
         23 => Code::F23,
         24 => Code::F24,
+        25 => Code::F25,
         _ => return None,
     })
 }

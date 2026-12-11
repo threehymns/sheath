@@ -175,7 +175,10 @@ impl Store {
             .map(ToString::to_string)
             .unwrap_or_default();
         let temporary = self.path.with_extension("kdl.tmp");
-        fs::write(&temporary, text).map_err(|error| error.to_string())?;
+        fs::write(&temporary, text).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            error.to_string()
+        })?;
         // A failed rename leaves no temporary behind, as Sheath's atomic write does: the
         // config folder is the user's, not a litter tray for half-written settings.
         fs::rename(&temporary, &self.path).map_err(|error| {
