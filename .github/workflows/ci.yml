@@ -319,8 +319,103 @@ jobs:
           path: ci-wasm-outcome.txt
           if-no-files-found: warn
 
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      # x86_64-pc-windows-msvc is the windows-latest default; install it
+      # explicitly anyway, same minimal + components style as the linux jobs.
+      - name: Install the Rust toolchain
+        shell: bash
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update \
+            --target x86_64-pc-windows-msvc --component rustfmt --component clippy
+          rustc --version
+          cargo --version
+
+      # ghostty-vt-sys panics at build time without Zig 0.17.x on PATH, exactly
+      # as on linux. Pinned + checksum-verified the same way (Get-FileHash is
+      # PowerShell's sha256sum); shasum from ziglang.org/download/index.json
+      # for the 0.17.1 x86_64-windows archive.
+      - name: Install Zig 0.17.1
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\zig-x86_64-windows-0.17.1.zip"
+          Invoke-WebRequest -Uri https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($hash -ne "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e") {
+            throw "Zig SHA256 mismatch: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP -Force
+          "$env:RUNNER_TEMP\zig-x86_64-windows-0.17.1" >> $env:GITHUB_PATH
+          & "$env:RUNNER_TEMP\zig-x86_64-windows-0.17.1\zig.exe" version
+
+      # rav1d (via the root crate's image stack) shells out to `nasm` on
+      # linux; windows-latest may or may not ship it, so install via choco
+      # when absent. Non-fatal here: if this cannot be installed the
+      # cargo check below reports the build script's own error.
+      - name: Install nasm
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          if (Get-Command nasm -ErrorAction SilentlyContinue) {
+            nasm -v
+            exit 0
+          }
+          choco install nasm -y --no-progress
+          nasm -v
+
+      # Same actions/cache pattern as the wasm job, keyed to this target.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-windows-msvc-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-windows-msvc-
+
+      - name: cargo check --target x86_64-pc-windows-msvc
+        shell: bash
+        run: cargo check --target x86_64-pc-windows-msvc
+
+      - if: always()
+        name: cargo check --all-targets --target x86_64-pc-windows-msvc
+        shell: bash
+        run: cargo check --all-targets --target x86_64-pc-windows-msvc
+
+      - if: always()
+        name: cargo clippy --all-targets --target x86_64-pc-windows-msvc
+        shell: bash
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc
+
+      - if: always()
+        name: Write outcome summary
+        shell: bash
+        run: |
+          {
+            echo "job=windows"
+            echo "job_status=${{ job.status }}"
+            echo "ref=${{ github.ref }}"
+            echo "sha=${{ github.sha }}"
+          } | tee ci-windows-outcome.txt
+          cat ci-windows-outcome.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - if: always()
+        name: Upload outcome artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-windows-outcome
+          path: ci-windows-outcome.txt
+          if-no-files-found: warn
+
   summary:
-    needs: [fmt, check, wasm]
+    needs: [fmt, check, wasm, windows]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -337,12 +432,14 @@ jobs:
           FMT_RESULT: ${{ needs.fmt.result }}
           CHECK_RESULT: ${{ needs.check.result }}
           WASM_RESULT: ${{ needs.wasm.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
         run: |
           {
             echo "# CI residual summary"
             echo "fmt: $FMT_RESULT"
             echo "check: $CHECK_RESULT"
             echo "wasm: $WASM_RESULT"
+            echo "windows: $WINDOWS_RESULT"
             echo "ref: ${{ github.ref }}"
             echo "sha: ${{ github.sha }}"
             echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
