@@ -342,6 +342,62 @@ fn perf_coast() {
     print(&reports);
 }
 
+// Directory listing scan: re-reading a folder stats every entry, and a symlink
+// historically cost a second stat for its target. This times the real scan
+// entry point (`reload` + `settle_scan`, the worker `Scan::read` behind them)
+// over a folder built once outside the timed region: 10,000 plain files plus
+// 10,000 symlinks to them (symlinks only where the platform makes them).
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_listing_scan -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_listing_scan() {
+    let dir = TempDir::new().unwrap();
+    for i in 0..10_000 {
+        std::fs::write(dir.path().join(format!("file{i:05}.txt")), "x").unwrap();
+    }
+    #[cfg(unix)]
+    for i in 0..10_000 {
+        std::os::unix::fs::symlink(
+            dir.path().join(format!("file{i:05}.txt")),
+            dir.path().join(format!("link{i:05}.txt")),
+        )
+        .unwrap();
+    }
+    let mut app = app(&dir);
+    let rows = app.listing.folder_len();
+    let expected_rows = if cfg!(unix) { 20_000 } else { 10_000 };
+    let contents = if cfg!(unix) {
+        "10000 files + 10000 symlinks"
+    } else {
+        "10000 files"
+    };
+    for _ in 0..20 {
+        app.reload();
+        app.settle_scan();
+    }
+    let mut samples = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let at = Instant::now();
+        app.reload();
+        app.settle_scan();
+        assert_eq!(app.listing.folder_len(), expected_rows);
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+    eprintln!(
+        "perf_listing_scan {rows} rows ({contents}): \
+         median {:.3} ms, p95 {:.3} ms per scan",
+        median, p95
+    );
+}
+
 // Typeahead: the letters of a name, matched against every row of the folder in the frame that
 // takes the key. `rt.key` queues the event, so the frame after it is the one that pays. A match
 // also selects the row and reads its preview, which is why the whole frame is timed.
