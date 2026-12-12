@@ -313,6 +313,57 @@ fn recording_a_chord_in_the_settings_binds_and_saves_it() {
 }
 
 #[test]
+fn a_taken_chord_lands_on_both_rows_without_an_error() {
+    let dir = fixture();
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "open-settings");
+    click(&mut rt, "settings-tab-keybinds");
+    click(&mut rt, "record-rename-field");
+
+    let mods = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+    rt.physical_input(PhysicalInput::Modifiers(mods));
+    for pressed in [true, false] {
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyC,
+            mods,
+            pressed,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.1);
+    }
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(0.1);
+
+    let error = rt.state.recorders[&Action::Rename].error().cloned();
+    assert!(error.is_none(), "the field shows no error: {error:?}");
+
+    let ctrl_c: rune::Shortcut = "ctrl+c".parse().unwrap();
+    let f2: rune::Shortcut = "f2".parse().unwrap();
+    let saved = saved_keybinds(&dir);
+    assert_eq!(saved.chord(Action::Rename), Some(&ctrl_c));
+    assert_eq!(saved.chord(Action::Copy), Some(&f2));
+
+    let elements = rt.elements();
+    for action in [Action::Rename, Action::Copy] {
+        let caps = rt.state.keybinds.keycaps(action);
+        let drawn = elements.iter().any(|e| {
+            e.path.contains(&format!("/record-{}-field/", action.id()))
+                && e.path.ends_with("/keycap0/cap/face/label")
+                && e.text.as_deref() == Some(caps[0].as_str())
+        });
+        assert!(drawn, "{} draws its new chord {caps:?}", action.id());
+    }
+}
+
+#[test]
 fn the_recorder_shows_the_bound_chord_as_a_keycap() {
     let dir = fixture();
     let (app, _path) = app_in_config_dir(&dir);
