@@ -1484,4 +1484,76 @@ mod tests {
         let path = Path::new("/somewhere/else/notes.md");
         assert_eq!(copy_path(path), path.display().to_string());
     }
+
+    /// Manual benchmark: copying a tree with `copy_entry`. Times only the copy
+    /// of three fixtures built once outside the timed region (a flat folder of
+    /// 2000 empty files, a nested folder of ~1100 folders, and a 60-deep
+    /// chain), each into a fresh destination that is removed after its sample
+    /// is taken, so per-node path checks in the recursion are what the samples
+    /// measure.
+    ///
+    /// ```sh
+    /// cargo test --release --lib perf_copy_tree -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_copy_tree() {
+        fn bench_copy(label: &str, src: &Path) {
+            let root = tempfile::tempdir().unwrap();
+            let dest = root.path().join("warmup");
+            copy_entry(src, &dest).unwrap();
+            std::hint::black_box(&dest);
+            fs::remove_dir_all(&dest).unwrap();
+            let mut samples = Vec::new();
+            for rep in 0..7 {
+                let dest = root.path().join(format!("copy{rep}"));
+                let at = std::time::Instant::now();
+                copy_entry(src, &dest).unwrap();
+                let elapsed = at.elapsed().as_secs_f64() * 1e3;
+                std::hint::black_box(&dest);
+                samples.push(elapsed);
+                fs::remove_dir_all(&dest).unwrap();
+            }
+            samples.sort_by(f64::total_cmp);
+            let median = samples[samples.len() / 2];
+            eprintln!(
+                "perf_copy_tree {label}: median {median:.3} ms \
+                 (samples: {samples:.3?} ms)"
+            );
+            std::hint::black_box(median);
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path();
+
+        let flat = base.join("flat-src");
+        fs::create_dir(&flat).unwrap();
+        for i in 0..2000 {
+            fs::write(flat.join(format!("f{i:04}.txt")), b"").unwrap();
+        }
+        bench_copy("flat 2000 files", &flat);
+
+        let nested = base.join("nested-src");
+        fs::create_dir(&nested).unwrap();
+        for a in 0..33 {
+            let mid = nested.join(format!("a{a:02}"));
+            fs::create_dir(&mid).unwrap();
+            for b in 0..33 {
+                let leaf = mid.join(format!("b{b:02}"));
+                fs::create_dir(&leaf).unwrap();
+                fs::write(leaf.join("leaf.txt"), b"").unwrap();
+            }
+        }
+        bench_copy("nested ~1100 dirs", &nested);
+
+        let deep = base.join("deep-src");
+        fs::create_dir(&deep).unwrap();
+        let mut cur = deep.clone();
+        for i in 0..60 {
+            cur = cur.join(format!("d{i:02}"));
+            fs::create_dir(&cur).unwrap();
+        }
+        fs::write(cur.join("bottom.txt"), b"").unwrap();
+        bench_copy("60-deep chain", &deep);
+    }
 }
