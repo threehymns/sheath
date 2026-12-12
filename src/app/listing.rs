@@ -5,7 +5,8 @@
 //! search parks the folder's rows here while its matches are shown.
 
 use super::Entry;
-use super::scan::{Found, contains_folded, sort_rows};
+pub(crate) use super::scan::sort_rows;
+use super::scan::{Found, contains_folded};
 use crate::rules::{EntryRef, Rules};
 use rune_kit::SortDir;
 use std::collections::{BTreeSet, HashSet};

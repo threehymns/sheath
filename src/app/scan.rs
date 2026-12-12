@@ -44,7 +44,7 @@ pub(super) struct Scan {
     pub(super) folders_first: bool,
 }
 
-pub(super) fn sort_rows(
+pub(crate) fn sort_rows(
     entries: &mut [Entry],
     column: &str,
     direction: SortDir,
