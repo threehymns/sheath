@@ -81,6 +81,42 @@ fn a_chord_taken_by_another_action_is_a_conflict() {
 }
 
 #[test]
+fn moving_a_chord_takes_it_from_the_action_that_held_it() {
+    let mut binds = Keybinds::<Test>::defaults();
+    let moved = binds.move_chord(Test::Unbound, Some(&chord("f2")));
+    assert_eq!(moved, Some(Test::Rename));
+    assert_eq!(binds.chord(Test::Unbound), Some(&chord("f2")));
+    assert_eq!(
+        binds.chord(Test::Rename),
+        None,
+        "the action without a chord of its own loses the taken one"
+    );
+}
+
+#[test]
+fn moving_a_chord_swaps_the_two_actions() {
+    let mut binds = Keybinds::<Test>::defaults();
+    binds
+        .set(Test::Copy, Some(&chord("f3")))
+        .expect("F3 is free");
+
+    let moved = binds.move_chord(Test::Copy, Some(&chord("f2")));
+
+    assert_eq!(moved, Some(Test::Rename));
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("f2")));
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("f3")));
+}
+
+#[test]
+fn moving_onto_a_free_chord_changes_only_the_edited_action() {
+    let mut binds = Keybinds::<Test>::defaults();
+    let moved = binds.move_chord(Test::Rename, Some(&chord("f5")));
+    assert_eq!(moved, None);
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("f5")));
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("ctrl+c")));
+}
+
+#[test]
 fn reset_restores_the_default_and_clearing_unbinds() {
     let mut binds = Keybinds::<Test>::defaults();
     binds
