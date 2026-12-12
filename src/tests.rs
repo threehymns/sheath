@@ -17,6 +17,7 @@ mod perf_preview;
 mod perf_startup;
 mod pick;
 mod place_menu;
+mod polls;
 mod ruled_settings;
 mod rules;
 mod rules_actions;

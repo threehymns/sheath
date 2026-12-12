@@ -160,7 +160,15 @@ impl App {
         true
     }
 
+    /// Counts this poll, so a test can say how many polls one frame took.
+    #[cfg(test)]
+    fn count_poll(&mut self) {
+        self.polls += 1;
+    }
+
     pub fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
+        #[cfg(test)]
+        self.count_poll();
         let owed_reveal = self.pending_reveal.clone();
         #[cfg(test)]
         self.settle_scan();
