@@ -72,7 +72,7 @@ pub fn launch() {
             .and_then(rune::TransientParent::parse_foreign)
         {
             Some(parent) => app
-                .configured_options(
+                .window_options(
                     rune::WindowOptions::default()
                         .transient_for(parent)
                         // A frontend can ask for a dialog that keeps its place beside the window

@@ -198,7 +198,7 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
         if enabled {
             line = line
                 .cursor(Cursor::Pointer)
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| {
+                .on_press(move |s: &mut H, tx: &mut Tx| {
                     s.palette_close();
                     s.palette_run(action, tx);
                 });

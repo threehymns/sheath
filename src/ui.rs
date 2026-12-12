@@ -320,7 +320,7 @@ fn toolbar(s: &App, k: &'static Kit) -> Toolbar {
         .help("New Folder")
         .shortcut(s.keybinds.accelerator(Action::NewFolder))
         .disabled(!s.action_enabled(Action::NewFolder))
-        .on_press_tx(|s: &mut App, tx| s.new_folder(tx))
+        .on_press(|s: &mut App, tx: &mut Tx| s.new_folder(tx))
         .build(k)
         .key("new-folder");
 

@@ -46,7 +46,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
         Button::new("New Folder")
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Regular)
-            .on_press_tx(|s: &mut App, tx: &mut rune::Tx| s.new_folder(tx))
+            .on_press(|s: &mut App, tx: &mut rune::Tx| s.new_folder(tx))
             .build(k)
             .key("pick-new-folder")
             .label("New Folder"),
