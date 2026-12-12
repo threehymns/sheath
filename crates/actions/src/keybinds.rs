@@ -68,15 +68,18 @@ impl<A: Action> Keybinds<A> {
             .is_some_and(|chord| matches(chord, event, action.ignores_shift()))
     }
 
-    pub fn set(&mut self, action: A, shortcut: Option<&Shortcut>) -> Result<(), ShortcutError> {
-        if let Some(chord) = shortcut
-            && self
-                .chords
+    /// Binds `action` to `shortcut`, and moves the chord it held to whichever action held the new
+    /// one: the two shortcuts trade places, and an action that held no chord loses its shortcut
+    /// when it is the one being taken from. Returns the action whose chord moved with it, or
+    /// `None` when the shortcut was free.
+    pub fn swap(&mut self, action: A, shortcut: Option<&Shortcut>) -> Option<A> {
+        let held = self.chords.get(&action).cloned();
+        let displaced = shortcut.and_then(|chord| {
+            self.chords
                 .iter()
-                .any(|(other, bound)| *other != action && bound == chord)
-        {
-            return Err(ShortcutError::Conflict);
-        }
+                .find(|(other, bound)| **other != action && *bound == chord)
+                .map(|(other, _)| *other)
+        });
         match shortcut {
             Some(chord) => {
                 self.chords.insert(action, chord.clone());
@@ -85,6 +88,24 @@ impl<A: Action> Keybinds<A> {
                 self.chords.remove(&action);
             }
         }
+        if let Some(other) = displaced {
+            match held {
+                Some(chord) => {
+                    self.chords.insert(other, chord);
+                }
+                None => {
+                    self.chords.remove(&other);
+                }
+            }
+        }
+        displaced
+    }
+
+    /// Binds `action` to `shortcut` without reporting what moved. A chord another action holds is
+    /// not refused: the two swap, as [`Keybinds::swap`] does. A host that saves the file writes
+    /// the action `swap` returns with it.
+    pub fn set(&mut self, action: A, shortcut: Option<&Shortcut>) -> Result<(), ShortcutError> {
+        let _ = self.swap(action, shortcut);
         Ok(())
     }
 
