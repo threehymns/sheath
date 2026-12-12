@@ -133,6 +133,11 @@ fn cached_home() -> Option<HomeCache> {
     Some(entry)
 }
 
+/// The home folder `cached_home` resolved, without re-statting it per call.
+pub fn cached_home_path() -> Option<PathBuf> {
+    cached_home().and_then(|cached| cached.home)
+}
+
 /// Whether `path` is home, spelled however it came: an equivalent spelling counts, but a
 /// link alias stays renameable; a symlinked `HOME` protects its real directory below.
 pub fn is_home_path(path: &Path) -> bool {

@@ -6,7 +6,7 @@ use std::path::Path;
 mod pattern;
 mod prop;
 
-pub use pattern::{glob, path_match, quote};
+pub use pattern::{PreparedPath, glob, path_match, quote};
 pub use prop::{Prop, PropId, Props};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,15 +82,32 @@ impl SortKey {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Matcher {
     pub path: Option<String>,
+    // `path` expanded (`~` resolved) at parse time, beside the string `to_kdl` writes back:
+    // matching a row then expands and stats nothing. Derived from `path`, so equality below
+    // ignores it and a hand-built matcher (`..Matcher::default()`) matches via `path` instead.
+    pub(crate) prepared_path: Option<PreparedPath>,
     pub name: Option<String>,
     pub kind: Option<EntryKind>,
     pub extension: Option<String>,
     pub min_items: Option<usize>,
     pub max_items: Option<usize>,
 }
+
+impl PartialEq for Matcher {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.name == other.name
+            && self.kind == other.kind
+            && self.extension == other.extension
+            && self.min_items == other.min_items
+            && self.max_items == other.max_items
+    }
+}
+
+impl Eq for Matcher {}
 
 pub struct EntryRef<'a> {
     pub path: &'a str,
@@ -108,29 +125,42 @@ impl EntryRef<'_> {
 }
 
 impl Matcher {
+    /// Refresh the prepared pattern from `path`: after a parse, and after an editor draft
+    /// rewrites its path, so neither matching nor the written form reads a stale expansion.
+    pub(crate) fn prepare(&mut self) {
+        self.prepared_path = self.path.as_deref().map(pattern::prepare_path);
+    }
+
+    fn path_matches(&self, path: &str) -> bool {
+        match (&self.path, &self.prepared_path) {
+            (None, _) => true,
+            (Some(_), Some(prepared)) => prepared.matches(path),
+            (Some(pattern), None) => path_match(pattern, path),
+        }
+    }
+
     fn matches_folder(&self, path: &str, count: usize) -> bool {
-        self.path
-            .as_ref()
-            .is_none_or(|pattern| path_match(pattern, path))
-            && self.min_items.is_none_or(|min| count >= min)
+        // The counts are the cheap checks and the path glob the dearest, so they go first;
+        // every key in one matcher ANDs, so the order changes only the short-circuit.
+        self.min_items.is_none_or(|min| count >= min)
             && self.max_items.is_none_or(|max| count <= max)
+            && self.path_matches(path)
     }
 
     fn matches_entry(&self, entry: &EntryRef<'_>) -> bool {
-        self.path
-            .as_ref()
-            .is_none_or(|pattern| path_match(pattern, entry.path))
-            && self
-                .name
-                .as_ref()
-                .is_none_or(|pattern| glob(pattern, entry.name))
+        // Kind, extension and name read a row's own fields; the path glob reads its whole
+        // path, so it runs last and only for rows the cheap keys let through.
+        self.kind
+            .is_none_or(|kind| (kind == EntryKind::Folder) == entry.is_dir)
             && self
                 .extension
                 .as_ref()
                 .is_none_or(|pattern| glob(pattern, entry.extension()))
             && self
-                .kind
-                .is_none_or(|kind| (kind == EntryKind::Folder) == entry.is_dir)
+                .name
+                .as_ref()
+                .is_none_or(|pattern| glob(pattern, entry.name))
+            && self.path_matches(entry.path)
     }
 
     pub fn summary(&self) -> String {
@@ -510,6 +540,7 @@ fn parse_matcher(node: &KdlNode, kind: Kind) -> Result<Matcher, String> {
                 .to_owned(),
         );
     }
+    matcher.prepare();
     Ok(matcher)
 }
 
