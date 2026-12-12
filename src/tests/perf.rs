@@ -613,6 +613,61 @@ fn perf_pick_completion() {
     );
 }
 
+// The picker's per-row filter check over a folder nothing matches: a `*.txt` folder under the
+// portal's fourteen-glob `image/*` filter, so every row pays every glob. `pick_matches` is the
+// call each realized row makes for its memo version (and again in its body on a rebuild), so
+// this isolates what view builds pay before memoization can help. Run with:
+// `cargo test --release perf_pick_glob -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn perf_pick_glob_matches() {
+    let dir = long_folder(20_000);
+    let mut app = app(&dir);
+    let request = crate::app::pick::parse(&[
+        "--pick".to_owned(),
+        "--filter".to_owned(),
+        "Images:*.png,*.jpg,*.jpeg,*.gif,*.webp,*.svg,*.bmp,*.tif,*.tiff,*.avif,*.heic,*.ico,*.xcf,*.psd"
+            .to_owned(),
+    ])
+    .unwrap()
+    .expect("a picker request");
+    assert_eq!(request.filters[0].globs.len(), 14);
+    app.pick = Some(crate::app::pick::Pick::new(&request));
+    assert_eq!(
+        app.listing.len(),
+        20_000,
+        "the whole folder is realized as rows"
+    );
+    let mut matched = 0usize;
+    let mut seen = 0usize;
+    // One warm pass so first-touch costs are not in the sample.
+    for i in 0..app.listing.len() {
+        if let Some(entry) = app.listing.row(i) {
+            seen += 1;
+            matched += usize::from(app.pick_matches(entry));
+        }
+    }
+    assert_eq!(seen, 20_000, "the warm pass saw every row");
+    let at = Instant::now();
+    for _ in 0..100 {
+        seen = 0;
+        for i in 0..app.listing.len() {
+            if let Some(entry) = app.listing.row(i) {
+                seen += 1;
+                matched += usize::from(black_box(app.pick_matches(entry)));
+            }
+        }
+        assert_eq!(seen, 20_000, "every timed pass saw every row");
+    }
+    let elapsed = at.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "pick_matches 20000 *.txt rows x14 image globs x100: {:.2} ms total, {:.3} ms per pass, matched {matched}",
+        elapsed,
+        elapsed / 100.0
+    );
+    assert_eq!(matched, 0, "no .txt row matches an image filter");
+}
+
 // A watcher event storm: a build or a formatter writing file after file into the watched
 // folder, one frame between writes so each landing is its own frame. Without a debounce
 // every frame that hears of a change relists the whole folder (and drops the search index);
