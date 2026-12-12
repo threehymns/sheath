@@ -76,6 +76,18 @@ pub(super) struct Archive {
     fresh: bool,
 }
 
+/// One extraction batch, owned outright: the archive file, the in-memory items the
+/// batch reads (the chosen entries and, for a folder, everything below it), and
+/// where each chosen entry lands. Built on the frame that took the sheet submit —
+/// cloning the planned items is the only archive work left there — and run on the
+/// extraction worker, where a reconstructed archive writes exactly what
+/// [`Archive::write_entry`] wrote inline before.
+pub(super) struct OwnedExtraction {
+    pub(super) file: PathBuf,
+    items: Vec<Item>,
+    pub(super) entries: Vec<(String, PathBuf)>,
+}
+
 #[derive(Default)]
 struct DirStat {
     children: usize,
@@ -130,6 +142,7 @@ fn debug_assert_sorted(items: &[Item]) {
     );
 }
 
+#[derive(Clone)]
 struct Item {
     // The entry's path inside the archive, with `/` separators and no `./` or `..` parts.
     inner: String,
@@ -178,6 +191,46 @@ impl Archive {
             stats,
             fresh: true,
         })
+    }
+
+    /// The owned batch for writing `entries` out: each entry's own item and, for a
+    /// folder, every item below it, cloned from the entries already in memory and
+    /// kept sorted by inner path as `write_entry`'s lookups require. Nothing is
+    /// read from the archive file here.
+    pub(super) fn owned_extraction(&self, entries: &[(String, PathBuf)]) -> OwnedExtraction {
+        let mut items: Vec<Item> = Vec::new();
+        for (inner, _) in entries {
+            if let Some(item) = self.item(inner) {
+                items.push(item.clone());
+            }
+            if self.item(inner).is_some_and(|item| item.is_dir) {
+                let prefix = format!("{inner}/");
+                items.extend(self.prefix_range(&prefix).iter().cloned());
+            }
+        }
+        items.sort_by(|a, b| a.inner.cmp(&b.inner));
+        items.dedup_by(|a, b| a.inner == b.inner);
+        OwnedExtraction {
+            file: self.file.clone(),
+            items,
+            entries: entries.to_vec(),
+        }
+    }
+
+    /// The archive a worker extraction writes from, with the batch's destinations:
+    /// the owned items become its whole listing, which is all `write_entry` reads.
+    pub(super) fn from_owned_extraction(
+        owned: OwnedExtraction,
+    ) -> (Archive, Vec<(String, PathBuf)>) {
+        let stats = dir_stats(&owned.items);
+        let archive = Archive {
+            file: owned.file,
+            inner: String::new(),
+            items: owned.items,
+            stats,
+            fresh: false,
+        };
+        (archive, owned.entries)
     }
 
     /// Whether this is the archive `location` names, its folder normalized the way
@@ -431,8 +484,7 @@ impl Archive {
                 fs::create_dir_all(parent)
                     .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
             }
-            self.stream_entry_to_file_exclusive(inner, to)?;
-            apply_metadata(to, item.mode, item.modified)?;
+            self.stream_entry_to_file_exclusive(inner, to, item.mode, item.modified)?;
             return Ok(0);
         }
         // The folder's members first, every relative path checked before anything is
@@ -505,12 +557,19 @@ impl Archive {
             Some(Format::Zip) => {
                 let mut targets: Vec<(usize, String, PathBuf, Option<u32>, Option<SystemTime>)> =
                     Vec::new();
+                // Members arrive sorted by inner path, so a run of files in one
+                // folder names the same parent back to back: create it once for
+                // the run instead of statting the whole path per tiny file.
+                let mut last_parent: Option<PathBuf> = None;
                 for (sub, rel) in &regulars {
                     let target = to.join(rel);
-                    if let Some(parent) = target.parent() {
+                    if let Some(parent) = target.parent()
+                        && last_parent.as_deref() != Some(parent)
+                    {
                         fs::create_dir_all(parent).map_err(|err| {
                             format!("Couldn’t create “{}”: {err}", parent.display())
                         })?;
+                        last_parent = Some(parent.to_path_buf());
                     }
                     let Some(index) = sub.zip_index else {
                         return Err(format!("“{}” is no longer in the archive.", sub.inner));
@@ -548,7 +607,7 @@ impl Archive {
             }
             fs::copy(&source, &dest)
                 .map_err(|err| format!("Couldn’t write “{}”: {err}", dest.display()))?;
-            apply_metadata(&dest, sub.mode, sub.modified)?;
+            apply_metadata(&dest, sub.mode, sub.modified, false)?;
         }
         for sub in &symlinks {
             let rel = sub.inner.strip_prefix(&prefix).unwrap_or_default();
@@ -569,7 +628,7 @@ impl Archive {
         // would refuse the children it still has to take.
         folders.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.components().count()));
         for (path, mode, modified) in &folders {
-            apply_metadata(path, *mode, *modified)?;
+            apply_metadata(path, *mode, *modified, true)?;
         }
         Ok(skipped)
     }
@@ -577,17 +636,17 @@ impl Archive {
     /// Streams one entry's bytes to `to` in bounded chunks, however large the entry
     /// declares itself: the declared size is checked against what arrived, but no total
     /// cap is imposed, so a large entry extracts without ever being held whole in memory.
-    /// An existing file at `to` is replaced — this is the cache path `open_archived`
-    /// writes, where the same entry is opened again and again.
-    fn stream_entry_to_file(&self, inner: &str, to: &Path) -> Result<(), String> {
-        self.stream_entry_to_file_inner(inner, to, false)
-    }
-
-    /// [`stream_entry_to_file`](Self::stream_entry_to_file) as an extraction writes it:
-    /// the destination is claimed exclusively, so a name taken since it was chosen is a
-    /// collision to report, never a file to replace underneath its owner.
-    fn stream_entry_to_file_exclusive(&self, inner: &str, to: &Path) -> Result<(), String> {
-        self.stream_entry_to_file_inner(inner, to, true)
+    /// The destination is claimed exclusively, so a name taken since it was chosen is a
+    /// collision to report, never a file to replace underneath its owner. The entry's
+    /// mode and time land on the still-open file before it closes.
+    fn stream_entry_to_file_exclusive(
+        &self,
+        inner: &str,
+        to: &Path,
+        mode: Option<u32>,
+        modified: Option<SystemTime>,
+    ) -> Result<(), String> {
+        self.stream_entry_to_file_inner(inner, to, true, Some((mode, modified)))
     }
 
     fn stream_entry_to_file_inner(
@@ -595,13 +654,16 @@ impl Archive {
         inner: &str,
         to: &Path,
         exclusive: bool,
+        metadata: Option<(Option<u32>, Option<SystemTime>)>,
     ) -> Result<(), String> {
         let source = self
             .source_of(inner)
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
         match kind(&self.file) {
-            Some(Format::Zip) => stream_zip_entry(&self.file, &source, to, exclusive),
-            Some(Format::Tar(gz)) => stream_tar_entry(&self.file, gz, &source, to, exclusive),
+            Some(Format::Zip) => stream_zip_entry(&self.file, &source, to, exclusive, metadata),
+            Some(Format::Tar(gz)) => {
+                stream_tar_entry(&self.file, gz, &source, to, exclusive, metadata)
+            }
             None => Err("That file is not an archive.".into()),
         }
     }
@@ -729,23 +791,27 @@ impl App {
             .request_archive(path, modified, size, &file, source))
     }
 
-    /// Extracts one entry to the cache folder and hands it to the desktop, the way a file
-    /// manager opens a file that lives inside an archive.
+    /// Hands one entry to the desktop, the way a file manager opens a file that lives
+    /// inside an archive: the entry streams to the cache folder on the extraction
+    /// worker, and the landing poll opens the cached file once it stands there, so
+    /// the frame that took the open never waits on the decompress.
     pub(super) fn open_archived(&mut self, inner: &str) -> Result<(), String> {
         let archive = self.archive.as_ref().ok_or("No archive is open.")?;
+        let Some(source) = archive.source_of(inner) else {
+            return Err(format!("“{inner}” is no longer in the archive."));
+        };
         let file = archive.file.clone();
         let mut target = extracted_dir(&file);
         for part in inner.split('/').filter(|part| !part.is_empty()) {
             target.push(part);
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-        }
-        if let Err(error) = archive.stream_entry_to_file(inner, &target) {
-            remove_created(&target);
-            return Err(error);
-        }
-        super::paths::open_external(&target)
+        self.extractor.request_open(super::extract::OpenPlan {
+            origin_cwd: self.cwd.clone(),
+            file,
+            source,
+            target,
+        });
+        Ok(())
     }
 
     /// A folder's size inside the archive, read from the entries already in memory.
@@ -770,7 +836,7 @@ fn create_symlink(_target: &str, _to: &Path) -> Result<bool, String> {
 
 /// Removes the tree an extraction made at `to` after a failed write, best effort: a link
 /// or a file goes by remove_file, a folder with everything below it.
-fn remove_created(to: &Path) {
+pub(super) fn remove_created(to: &Path) {
     let _ = if fs::is_symlink(to) || !fs::is_dir(to) {
         fs::remove_file(to)
     } else {
@@ -792,6 +858,24 @@ fn stamp_modified(to: &Path, modified: SystemTime) -> Result<(), String> {
         .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))
 }
 
+/// Stamps a modified time on a file that is still open for writing, before any
+/// read-only mode lands on it: no reopen by path, which for a folder of tiny
+/// entries was a second open (and stat) per member beside the create itself.
+fn stamp_modified_file(file: &File, to: &Path, modified: SystemTime) -> Result<(), String> {
+    let times = fs::FileTimes::new().set_modified(modified);
+    file.set_times(times)
+        .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))
+}
+
+/// The mode a streamed file takes: the archive's own bits, or the usual file
+/// default where it carried none. A folder keeps the mode creation gave it —
+/// the file default would strip its execute bit. `is_dir` is the caller's own
+/// word for what it wrote, so landing metadata never stats the tree back.
+fn landed_mode(mode: Option<u32>, is_dir: bool) -> Option<u32> {
+    let mode = mode.map(|mode| mode & 0o777).filter(|mode| *mode != 0);
+    mode.or(if is_dir { None } else { Some(0o644) })
+}
+
 /// Restores an extracted file's unix mode and modified time, the way the archive carried them.
 /// The time is set while the file is still writable, before a read-only mode lands on it.
 #[cfg(unix)]
@@ -799,16 +883,13 @@ fn apply_metadata(
     to: &Path,
     mode: Option<u32>,
     modified: Option<SystemTime>,
+    is_dir: bool,
 ) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     if let Some(modified) = modified {
         stamp_modified(to, modified)?;
     }
-    // A folder the archive carried no mode for keeps the one creation gave it; the file
-    // default would strip its execute bit.
-    let is_dir = fs::metadata(to).is_ok_and(|meta| meta.is_dir());
-    let mode = mode.map(|mode| mode & 0o777).filter(|mode| *mode != 0);
-    let Some(mode) = mode.or(if is_dir { None } else { Some(0o644) }) else {
+    let Some(mode) = landed_mode(mode, is_dir) else {
         return Ok(());
     };
     fs::set_permissions(to, fs::Permissions::from_mode(mode))
@@ -820,9 +901,45 @@ fn apply_metadata(
     to: &Path,
     _mode: Option<u32>,
     modified: Option<SystemTime>,
+    _is_dir: bool,
 ) -> Result<(), String> {
     if let Some(modified) = modified {
         stamp_modified(to, modified)?;
+    }
+    Ok(())
+}
+
+/// [`apply_metadata`] on a still-open file: the time and mode land through the
+/// handle the entry streamed into, while it is still writable.
+#[cfg(unix)]
+fn apply_metadata_file(
+    file: &File,
+    to: &Path,
+    mode: Option<u32>,
+    modified: Option<SystemTime>,
+    is_dir: bool,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(modified) = modified {
+        stamp_modified_file(file, to, modified)?;
+    }
+    let Some(mode) = landed_mode(mode, is_dir) else {
+        return Ok(());
+    };
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()))
+}
+
+#[cfg(not(unix))]
+fn apply_metadata_file(
+    file: &File,
+    to: &Path,
+    _mode: Option<u32>,
+    modified: Option<SystemTime>,
+    _is_dir: bool,
+) -> Result<(), String> {
+    if let Some(modified) = modified {
+        stamp_modified_file(file, to, modified)?;
     }
     Ok(())
 }
@@ -1269,8 +1386,7 @@ fn stream_tar_matches(
         };
         let mut out = create_out(target, true)?;
         copy_entry_chunks(&mut entry, &mut out, declared, target)?;
-        drop(out);
-        apply_metadata(target, *mode, *modified)?;
+        apply_metadata_file(&out, target, *mode, *modified, false)?;
         done.insert(name);
     }
     if let Some(missing) = targets.keys().find(|name| !done.contains(*name)) {
@@ -1335,19 +1451,38 @@ fn stream_zip_matches(
         let declared = entry.size();
         let mut out = create_out(target, true)?;
         copy_entry_chunks(&mut entry, &mut out, Some(declared), target)?;
-        drop(out);
-        apply_metadata(target, *mode, *modified)?;
+        apply_metadata_file(&out, target, *mode, *modified, false)?;
     }
     Ok(())
 }
 
-fn stream_zip_entry(file: &Path, name: &str, to: &Path, exclusive: bool) -> Result<(), String> {
+/// Streams one cached entry for `App::open_archived`,
+/// where the cache file is replaced on every open and carries no archive metadata.
+pub(super) fn stream_cached_entry(file: &Path, source: &str, to: &Path) -> Result<(), String> {
+    match kind(file) {
+        Some(Format::Zip) => stream_zip_entry(file, source, to, false, None),
+        Some(Format::Tar(gz)) => stream_tar_entry(file, gz, source, to, false, None),
+        None => Err("That file is not an archive.".into()),
+    }
+}
+
+fn stream_zip_entry(
+    file: &Path,
+    name: &str,
+    to: &Path,
+    exclusive: bool,
+    metadata: Option<(Option<u32>, Option<SystemTime>)>,
+) -> Result<(), String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
     let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
     let declared = entry.size();
     let mut out = create_out(to, exclusive)?;
-    copy_entry_chunks(&mut entry, &mut out, Some(declared), to)
+    copy_entry_chunks(&mut entry, &mut out, Some(declared), to)?;
+    if let Some((mode, modified)) = metadata {
+        apply_metadata_file(&out, to, mode, modified, false)?;
+    }
+    Ok(())
 }
 
 fn stream_tar_entry(
@@ -1356,6 +1491,7 @@ fn stream_tar_entry(
     name: &str,
     to: &Path,
     exclusive: bool,
+    metadata: Option<(Option<u32>, Option<SystemTime>)>,
 ) -> Result<(), String> {
     let reader = open_reader(file, gz)?;
     let mut archive = tar::Archive::new(reader);
@@ -1373,7 +1509,11 @@ fn stream_tar_entry(
             Some(declared)
         };
         let mut out = create_out(to, exclusive)?;
-        return copy_entry_chunks(&mut entry, &mut out, declared, to);
+        copy_entry_chunks(&mut entry, &mut out, declared, to)?;
+        if let Some((mode, modified)) = metadata {
+            apply_metadata_file(&out, to, mode, modified, false)?;
+        }
+        return Ok(());
     }
     Err(format!("“{name}” is no longer in the archive."))
 }

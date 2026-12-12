@@ -6,6 +6,8 @@ mod drag;
 mod drives;
 mod drop;
 mod entry;
+#[cfg(not(target_arch = "wasm32"))]
+mod extract;
 mod files;
 mod find;
 mod grid;
@@ -134,6 +136,10 @@ pub struct App {
     // Reads the selected row: a folder's entry count or a file's text. On a worker, because a
     // sleeping drive does not answer a read on the frame.
     reads: reading::Reader,
+    // Archive extractions and cached opens, run on a worker so the sheet submit
+    // never waits out a decompress-and-write on this frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    extractor: extract::Extractor,
     // The recursive search below the folder on screen, and the index behind it.
     finder: find::Finder,
     pub sidebar: PaneState,
@@ -431,6 +437,8 @@ impl App {
             folder_size: None,
             sizer: size::Sizer::default(),
             reads: reading::Reader::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            extractor: extract::Extractor::default(),
             finder: find::Finder::default(),
             sidebar: PaneState::new(212.0).range(176.0, 330.0),
             inspector,
@@ -1104,6 +1112,8 @@ pub fn setup(s: &mut App, wake: Waker) {
     crate::vfs::set_waker(wake.clone());
     s.sizer.set_waker(wake.clone());
     s.reads.set_waker(wake.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    s.extractor.set_waker(wake.clone());
     s.previews.set_waker(wake.clone());
     let cache = std::sync::Arc::new(rune::ImageCache::new(wake.clone()));
     s.previews.attach(cache.clone());
