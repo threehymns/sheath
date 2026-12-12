@@ -403,19 +403,25 @@ fn perf_pick_glob_matches() {
         "the whole folder is realized as rows"
     );
     let mut matched = 0usize;
+    let mut seen = 0usize;
     // One warm pass so first-touch costs are not in the sample.
     for i in 0..app.listing.len() {
         if let Some(entry) = app.listing.row(i) {
+            seen += 1;
             matched += usize::from(app.pick_matches(entry));
         }
     }
+    assert_eq!(seen, 20_000, "the warm pass saw every row");
     let at = Instant::now();
     for _ in 0..100 {
+        seen = 0;
         for i in 0..app.listing.len() {
             if let Some(entry) = app.listing.row(i) {
+                seen += 1;
                 matched += usize::from(black_box(app.pick_matches(entry)));
             }
         }
+        assert_eq!(seen, 20_000, "every timed pass saw every row");
     }
     let elapsed = at.elapsed().as_secs_f64() * 1e3;
     println!(
