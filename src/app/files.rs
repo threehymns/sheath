@@ -1646,4 +1646,40 @@ mod tests {
         fs::write(cur.join("bottom.txt"), b"").unwrap();
         bench_copy("60-deep chain", &deep);
     }
+
+    /// Manual benchmark: `uri_list` and `clipboard_offer` over 20,000 paths with spaces and
+    /// non-ASCII names, built once outside the timed region (7 samples, median printed).
+    ///
+    /// ```sh
+    /// cargo test --release --lib perf_uri_list_large -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_uri_list_large() {
+        fn median(label: &str, mut run: impl FnMut() -> usize) {
+            std::hint::black_box(run());
+            let mut samples = Vec::new();
+            for _ in 0..7 {
+                let at = std::time::Instant::now();
+                let len = run();
+                samples.push(at.elapsed().as_secs_f64() * 1e3);
+                std::hint::black_box(len);
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!(
+                "perf_uri_list_large {label}: median {:.3} ms (samples: {samples:.3?} ms)",
+                samples[samples.len() / 2]
+            );
+        }
+        let base = crate::app::home_dir().unwrap_or_else(|| PathBuf::from("/home/you"));
+        let paths: Vec<PathBuf> = (0..20_000)
+            .map(|i| base.join(format!("some file {i} café.txt")))
+            .collect();
+        median("uri_list 20000 paths", || uri_list(&paths).len());
+        median("clipboard_offer 20000 paths", || {
+            let offer = clipboard_offer(&paths, false);
+            std::hint::black_box(&offer);
+            paths.len()
+        });
+    }
 }
