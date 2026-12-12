@@ -470,6 +470,129 @@ fn perf_pty_throughput() {
     );
 }
 
+/// What a navigation pays to ask whether the shell sits at an empty prompt: the pair
+/// `follow_to` asks (`shell_input_ready` and `at_prompt`), and each on its own, on two
+/// fixtures — a single empty marked prompt on the last row, and a screen of finished
+/// prompts (each with typed input) above an empty last prompt, the shape a long-lived
+/// shell actually presents. Nothing is written inside the timed loops, so each fixture
+/// reads the same on every iteration.
+#[test]
+#[ignore]
+fn perf_prompt_probe() {
+    fn measure(engine: &mut Engine, ask: fn(&mut Engine) -> bool) -> (f64, f64) {
+        let mut samples = Vec::new();
+        for _ in 0..1_000 {
+            let at = Instant::now();
+            std::hint::black_box(ask(engine));
+            samples.push(at.elapsed().as_secs_f64() * 1e6);
+        }
+        stats(samples)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    let (cols, rows) = (80u16, 24u16);
+    let mut engine = Engine::spawn(
+        dir.path(),
+        cols,
+        rows,
+        (8.0, 16.0),
+        2.0,
+        rune_tty::theme(true),
+        wake,
+    )
+    .unwrap();
+    let mut single = "\r\n".repeat((rows - 1) as usize);
+    single.push_str("\x1b]133;A\x07$ \x1b]133;B\x07");
+    let mut multi = String::new();
+    for i in 0..rows - 1 {
+        multi.push_str(&format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07cmd{i}\x1b]133;C\x07out\x1b]133;D;0\x07\r\n"
+        ));
+    }
+    multi.push_str("\x1b]133;A\x07$ \x1b]133;B\x07");
+    for (label, fixture) in [
+        ("empty marked prompt on the last row", single),
+        ("many prior prompts, empty last prompt", multi),
+    ] {
+        engine.feed(fixture.as_bytes());
+        assert!(
+            engine.shell_input_ready() && engine.at_prompt(),
+            "the fixture is an empty marked prompt on the last row: {label}"
+        );
+        let (pair_median, pair_p95) =
+            measure(&mut engine, |e| e.shell_input_ready() && e.at_prompt());
+        let (shell_median, shell_p95) = measure(&mut engine, Engine::shell_input_ready);
+        let (prompt_median, prompt_p95) = measure(&mut engine, Engine::at_prompt);
+        println!(
+            "prompt pair shell_input_ready+at_prompt ({cols}x{rows}, {label}): \
+             median {pair_median:.1} us, p95 {pair_p95:.1} us"
+        );
+        println!(
+            "prompt shell_input_ready alone ({label}): \
+             median {shell_median:.1} us, p95 {shell_p95:.1} us"
+        );
+        println!(
+            "prompt at_prompt alone ({label}): median {prompt_median:.1} us, \
+             p95 {prompt_p95:.1} us"
+        );
+    }
+    engine.kill();
+}
+
+/// Crossing a long OSC 8 link cell by cell: the span walk a hover asks for on every new
+/// cell, timed against the same walk over a plain row.
+#[test]
+#[ignore]
+fn perf_hyperlink_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    let (cols, rows) = (200u16, 10u16);
+    let mut engine = Engine::spawn(
+        dir.path(),
+        cols,
+        rows,
+        (8.0, 16.0),
+        2.0,
+        rune_tty::theme(true),
+        wake,
+    )
+    .unwrap();
+    let link_text = "x".repeat(190);
+    let fixture = format!(
+        "\x1b[2J\x1b[H\x1b]8;;https://example.com/long-link\x1b\\{link_text}\x1b]8;;\x1b\\\r\nplain row"
+    );
+    // The fixture is fed again before every rep, outside the timed region, so a shell
+    // prompt landing mid-bench cannot quietly turn the linked row plain.
+    engine.feed(fixture.as_bytes());
+    assert_eq!(engine.hyperlink_span((0, 0)), Some((0, 189)));
+    let mut linked = Vec::new();
+    for _ in 0..30 {
+        engine.feed(fixture.as_bytes());
+        let at = Instant::now();
+        for col in 0..cols {
+            std::hint::black_box(engine.hyperlink_span((col, 0)));
+        }
+        linked.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let mut plain = Vec::new();
+    for _ in 0..30 {
+        let at = Instant::now();
+        for col in 0..cols {
+            std::hint::black_box(engine.hyperlink_span((col, 1)));
+        }
+        plain.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let (lm, lp) = stats(linked);
+    let (pm, pp) = stats(plain);
+    println!(
+        "hyperlink span crossing a 190-cell link row {cols}x{rows}: median {lm:.3} ms, p95 {lp:.3} ms"
+    );
+    println!(
+        "hyperlink span crossing a plain row {cols}x{rows}: median {pm:.3} ms, p95 {pp:.3} ms"
+    );
+}
+
 /// A grip drag at display rate: every move lays the screen out at a new size and the frame
 /// loop polls and repaints, alternating 140x14 with a fullscreen 274x72 so each move crosses
 /// cells. A coalesced drag would apply the resize and its repaint at most a few times in

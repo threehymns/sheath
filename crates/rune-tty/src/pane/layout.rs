@@ -223,10 +223,11 @@ impl Terminal {
         if engine.mouse_tracking() {
             return false;
         }
-        // Both readiness readings must agree: the engine's (primary screen, OSC 133
-        // prompt, nothing typed on its line) and the pane's (the same mark tracked
-        // across queued input, so a follow-up `cd` never extends a half-typed line).
-        if !engine.shell_input_ready() || !engine.at_prompt() {
+        // One probe carries both readiness readings: the engine's (primary screen, OSC 133
+        // prompt, nothing typed on its line) and the pane's (the same mark tracked across
+        // queued input, so a follow-up `cd` never extends a half-typed line).
+        let probe = engine.prompt_probe();
+        if !probe.ready || probe.input_since_prompt || probe.cursor_input {
             return false;
         }
         let kind = engine.shell_kind();

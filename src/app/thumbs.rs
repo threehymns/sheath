@@ -297,9 +297,14 @@ impl App {
         self.thumbs.take()
     }
 
-    /// The row's thumbnail, if one has decoded and is kept.
+    /// The row's thumbnail, if one has decoded and is kept. Only images and APKs are ever
+    /// queued one (see `request_thumbs`), so any other row answers `None` without probing.
     pub fn thumbnail(&self, entry: &crate::app::Entry) -> Option<Image> {
-        self.thumbs.image(&entry.path, entry.modified, entry.size)
+        if entry.is_image || entry.is_apk {
+            self.thumbs.image(&entry.path, entry.modified, entry.size)
+        } else {
+            None
+        }
     }
 
     /// The thumbnail for a file by its path, edit time and size, for tests that must not hold a row.
@@ -313,9 +318,15 @@ impl App {
         self.thumbs.image(path, modified, size)
     }
 
-    /// Whether the row already has a thumbnail to show.
+    /// Whether the row already has a thumbnail to show. Only images and APKs are ever queued
+    /// one, so any other row answers `false` without probing: the probe builds a key (a path
+    /// allocation and a hash) that can only miss.
     pub fn has_thumbnail(&self, entry: &crate::app::Entry) -> bool {
-        self.thumbs.has(&entry.path, entry.modified, entry.size)
+        if entry.is_image || entry.is_apk {
+            self.thumbs.has(&entry.path, entry.modified, entry.size)
+        } else {
+            false
+        }
     }
 
     /// Wait for the workers, then take their answers. Tests only: a window lands them in

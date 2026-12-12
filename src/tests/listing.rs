@@ -34,6 +34,11 @@ fn found(names: &[&str], truncated: bool) -> Found {
     }
 }
 
+fn rules(text: &str) -> Rules {
+    let doc: kdl::KdlDocument = text.parse().expect("the test's KDL parses");
+    Rules::parse(&doc).expect("the test's rules parse")
+}
+
 #[test]
 fn a_name_filter_keeps_matching_rows_and_the_folder_count() {
     let mut listing = listing(&["alpha", "file2.txt", "file10.txt", "notes.md"]);
@@ -296,6 +301,120 @@ fn sorting_while_searching_sorts_the_rows_the_clear_will_show() {
     listing.apply("", None, &rules, false);
 
     assert_eq!(names(&listing), ["file2.txt", "file10.txt"]);
+}
+
+#[test]
+fn a_worker_permutation_reorders_the_rows_it_was_computed_for() {
+    // The permutation a worker sort lands: new order as indices into the old rows.
+    let mut listed = listing(&["file10.txt", "alpha", "file2.txt"]);
+    assert!(listed.reorder_rows(&[1, 2, 0]));
+    filter(&mut listed, "", false);
+    assert_eq!(names(&listed), ["alpha", "file2.txt", "file10.txt"]);
+
+    // The same permutation against changed rows is the caller's fingerprint guard to
+    // catch; the listing's own guard is that a malformed permutation moves nothing.
+    for bad in [
+        &[0, 1][..],
+        &[1, 2, 0, 0][..],
+        &[1, 1, 0][..],
+        &[1, 2, 9][..],
+    ] {
+        let mut listed = listing(&["file10.txt", "alpha", "file2.txt"]);
+        assert!(!listed.reorder_rows(bad), "permutation {bad:?}");
+        filter(&mut listed, "", false);
+        assert_eq!(
+            names(&listed),
+            ["file10.txt", "alpha", "file2.txt"],
+            "a rejected permutation leaves every row where it was"
+        );
+    }
+}
+
+#[test]
+fn the_fingerprint_names_the_rows_a_permutation_was_computed_for() {
+    let base = rows(&["alpha", "file2.txt"]);
+    let same = rows(&["alpha", "file2.txt"]);
+    let reordered = rows(&["file2.txt", "alpha"]);
+    let resized = {
+        let mut changed = rows(&["alpha", "file2.txt"]);
+        changed[1].size = 99;
+        changed
+    };
+    assert_eq!(Listing::fingerprint(&base), Listing::fingerprint(&same));
+    assert_ne!(
+        Listing::fingerprint(&base),
+        Listing::fingerprint(&reordered),
+        "a permutation computed for one order must not land on another"
+    );
+    assert_ne!(
+        Listing::fingerprint(&base),
+        Listing::fingerprint(&resized),
+        "the compared fields are part of the identity"
+    );
+}
+
+#[test]
+fn a_name_only_rule_hides_rows_without_a_path_pattern() {
+    // No matcher reads the path, so apply passes the empty-path sentinel and the name
+    // matcher alone decides: *.log rows hide, the rest show and count.
+    let rules = rules("entry-rule \"logs\" {\n    match name=\"*.log\"\n    hidden #true\n}\n");
+    let mut listing = listing(&["notes.md", "debug.log", "trace.log", "alpha.txt"]);
+
+    listing.apply("", None, &rules, false);
+
+    assert_eq!(names(&listing), ["notes.md", "alpha.txt"]);
+    assert_eq!(listing.total(), 2);
+}
+
+#[test]
+fn an_exclude_path_only_rule_spares_the_row_its_path_names() {
+    // The only path pattern sits on the exclude, so needs_path must notice excludes too:
+    // with the empty-path sentinel the exclude could never spare alpha and the rule
+    // would hide every row.
+    let rules =
+        rules("entry-rule \"hide-rest\" {\n    exclude path=\"alpha\"\n    hidden #true\n}\n");
+    let mut listing = listing(&["alpha", "bravo"]);
+
+    listing.apply("", None, &rules, false);
+
+    assert_eq!(names(&listing), ["alpha"]);
+    assert_eq!(listing.total(), 1);
+}
+
+#[test]
+fn an_empty_path_pattern_matches_no_row() {
+    // path="" is a real pattern (needs_path stays set), not an absent matcher: it matches
+    // no path, so even the name-matching row in the same matcher stays shown.
+    let rules =
+        rules("entry-rule \"empty\" {\n    match path=\"\" name=\"alpha\"\n    hidden #true\n}\n");
+    let mut listing = listing(&["alpha", "bravo"]);
+
+    listing.apply("", None, &rules, false);
+
+    assert_eq!(names(&listing), ["alpha", "bravo"]);
+    assert_eq!(listing.total(), 2);
+}
+
+#[test]
+fn a_search_counts_the_parked_folder_under_a_path_rule() {
+    // While searching, total recounts the parked folder with the same hoisted flags:
+    // bravo hides by its path there even though the search rows never see it hidden.
+    let rules = rules("entry-rule \"no-bravo\" {\n    match path=\"bravo\"\n    hidden #true\n}\n");
+    let mut listing = listing(&["alpha", "bravo", "notes.md"]);
+
+    listing.apply("notes", Some(found(&["notes.md"], false)), &rules, false);
+    assert_eq!(names(&listing), ["notes.md"]);
+    assert_eq!(
+        listing.total(),
+        2,
+        "the parked folder counts alpha and notes.md, not the path-hidden bravo"
+    );
+    assert!(listing.is_searching());
+
+    listing.apply("", None, &rules, false);
+    assert_eq!(names(&listing), ["alpha", "notes.md"]);
+    assert_eq!(listing.total(), 2);
+    assert!(!listing.is_searching());
 }
 
 #[test]

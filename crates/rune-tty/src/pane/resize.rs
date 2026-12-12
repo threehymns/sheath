@@ -1,7 +1,7 @@
-//! How often a resize drag may reflow the grid, and the frame pieces the pane's scroll
-//! shares with it. A grip or divider move at display rate used to reach the engine on every
-//! move: a vty reflow, a PTY resize signal, a full readback and a full repaint per cell
-//! crossed, most of them superseded before they were ever seen. While a resize drag is in
+//! How often a resize drag may reflow the grid. A grip or divider move at display rate
+//! used to reach the engine on every move: a vty reflow, a PTY resize signal, a full
+//! readback and a full repaint per cell crossed, most of them superseded before they
+//! were ever seen. While a resize drag is in
 //! flight the poll therefore applies the size it lays out at to the engine at
 //! most once per [`RESIZE_COALESCE`] — the first move of a drag at once, then the latest
 //! size once the interval passes, and always the final size on the poll after the drag
@@ -16,47 +16,6 @@ use std::time::{Duration, Instant};
 /// handful of moves a second reflow instead of a hundred, short enough that the grid keeps
 /// up with a hand still moving: the drag paints the previous frame stretched in between.
 pub(crate) const RESIZE_COALESCE: Duration = Duration::from_millis(100);
-
-/// A row's place in the scroll: whole rows back from the bottom, and the fraction of a row the
-/// content is shifted by. Keeping the fraction out of libghostty's viewport is what makes a
-/// trackpad's small deltas move pixels without re-wrapping the screen.
-pub fn split(scroll: f32) -> (usize, f32) {
-    let scroll = scroll.max(0.0);
-    let whole = scroll.floor();
-    (whole as usize, scroll - whole)
-}
-
-/// Everything one frame's `Terminal::drain` produced. The app turns the copies into clipboard
-/// writes and the notifications into toasts; the standalone window closes a block whose shell
-/// ended. Copies and notifications are empty on the web build.
-#[derive(Default)]
-pub struct Drain {
-    /// Whether the rows the view draws changed, so the frame is worth rebuilding.
-    pub redraw: bool,
-    /// Clipboard writes the shell asked for (OSC 52).
-    pub copies: Vec<String>,
-    /// Desktop notifications the shell sent (OSC 9, OSC 777).
-    pub notifications: Vec<(String, String)>,
-    /// Whether the shell behind the pane ended, so its caller can close it.
-    pub exited: bool,
-    /// How long until the cursor's next half, when it blinks.
-    pub blink: Option<Duration>,
-}
-
-impl Drain {
-    /// Folds another pane's poll into this one, keeping the soonest blink: a tab polls every
-    /// block it holds and reports once.
-    pub fn merge(&mut self, other: Drain) {
-        self.redraw |= other.redraw;
-        self.copies.extend(other.copies);
-        self.notifications.extend(other.notifications);
-        self.exited |= other.exited;
-        self.blink = match (self.blink, other.blink) {
-            (Some(soonest), Some(wait)) => Some(soonest.min(wait)),
-            (soonest, wait) => soonest.or(wait),
-        };
-    }
-}
 
 /// Whether a new grid size may be applied now: always outside a resize drag, and inside
 /// one only once the interval since the last application has passed (or none has happened
