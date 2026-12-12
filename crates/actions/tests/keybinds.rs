@@ -80,6 +80,77 @@ fn a_chord_taken_by_another_action_is_a_conflict() {
     assert!(binds.is_custom(Test::Rename));
 }
 
+/// The event a chord's keys arrive as, modifiers read back from the chord the way the app does.
+fn press_chord(key: Key, text: &str) -> KeyEvent {
+    KeyEvent {
+        key,
+        mods: chord(text).modifiers(),
+    }
+}
+
+#[test]
+fn a_taken_chord_moves_to_the_action_that_takes_it() {
+    let mut binds = Keybinds::<Test>::defaults();
+    assert_eq!(
+        binds.swap(Test::Rename, Some(&chord("ctrl+c"))),
+        Some(Test::Copy),
+        "the swap names the action that traded places"
+    );
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+c")));
+    assert_eq!(
+        binds.chord(Test::Copy),
+        Some(&chord("f2")),
+        "Copy takes the chord Rename had"
+    );
+    let ctrl_c = press_chord(Key::Command('c'), "ctrl+c");
+    assert!(binds.matches(Test::Rename, &ctrl_c));
+    assert!(!binds.matches(Test::Copy, &ctrl_c));
+    assert!(binds.matches(Test::Copy, &press(Key::Function(2))));
+    assert!(!binds.matches(Test::Rename, &press(Key::Function(2))));
+}
+
+#[test]
+fn an_unbound_action_takes_the_chord_and_the_other_loses_it() {
+    let mut binds = Keybinds::<Test>::defaults();
+    assert_eq!(
+        binds.swap(Test::Unbound, Some(&chord("f2"))),
+        Some(Test::Rename)
+    );
+    assert_eq!(binds.chord(Test::Unbound), Some(&chord("f2")));
+    assert_eq!(
+        binds.chord(Test::Rename),
+        None,
+        "Rename had nothing to trade, so it is unbound"
+    );
+    assert!(!binds.matches(Test::Rename, &press(Key::Function(2))));
+}
+
+#[test]
+fn swapping_back_leaves_both_on_their_defaults() {
+    let mut binds = Keybinds::<Test>::defaults();
+    binds.swap(Test::Rename, Some(&chord("ctrl+c")));
+    assert_eq!(
+        binds.swap(Test::Rename, Some(&chord("f2"))),
+        Some(Test::Copy)
+    );
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("f2")));
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("ctrl+c")));
+    assert!(!binds.is_custom(Test::Rename));
+    assert!(!binds.is_custom(Test::Copy));
+}
+
+#[test]
+fn a_free_chord_moves_no_other_action() {
+    let mut binds = Keybinds::<Test>::defaults();
+    assert_eq!(binds.swap(Test::Rename, Some(&chord("f3"))), None);
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("f3")));
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("ctrl+c")));
+
+    assert_eq!(binds.swap(Test::Rename, None), None);
+    assert_eq!(binds.chord(Test::Rename), None);
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("ctrl+c")));
+}
+
 #[test]
 fn reset_restores_the_default_and_clearing_unbinds() {
     let mut binds = Keybinds::<Test>::defaults();
