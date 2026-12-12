@@ -1881,3 +1881,93 @@ fn perf_copy_selection_large() {
         samples[samples.len() / 2]
     );
 }
+
+// Copy Names and Copy Path with every row selected: cloning every selected id
+// and resolving each one with a linear find over the listing made both
+// quadratic in the row count.
+//
+// Run with:
+// cargo test --release perf_copy_names -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_copy_names() {
+    let (_dir, mut rt) = list_runtime(20_000);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.state.listing.select_all();
+    assert_eq!(rt.state.listing.len(), 20_000);
+    assert_eq!(rt.state.listing.selection_len(), 20_000);
+    // The old semantics, spelled out: selected ids in view order, each resolved
+    // back to its row, names and paths joined with "\n".
+    let expected_names = rt
+        .state
+        .selected_ids()
+        .iter()
+        .filter_map(|id| rt.state.entry_name(id).map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let expected_paths = rt
+        .state
+        .selected_ids()
+        .iter()
+        .filter_map(|id| rt.state.listing.find(id))
+        .map(|entry| {
+            let path = rt.state.copied_path(&entry.path);
+            #[cfg(not(target_os = "windows"))]
+            let text = App::short_path(&path);
+            #[cfg(target_os = "windows")]
+            let text = path.display().to_string();
+            text
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(expected_names.lines().count(), 20_000);
+    assert_eq!(expected_paths.lines().count(), 20_000);
+    rt.update(|app, tx| app.copy_names(tx));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    assert_eq!(
+        clipboard.text().map(|t| t.to_string()),
+        Some(expected_names),
+        "copy-names carries every selected name in view order"
+    );
+    rt.update(|app, tx| app.copy_paths(tx));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    assert_eq!(
+        clipboard.text().map(|t| t.to_string()),
+        Some(expected_paths),
+        "copy-paths carries every selected path in view order"
+    );
+    let mut tx = rune::Tx::default();
+    for _ in 0..2 {
+        rt.state.copy_names(&mut tx);
+        rt.state.copy_paths(&mut tx);
+    }
+    let mut samples = Vec::with_capacity(9);
+    for _ in 0..9 {
+        let at = Instant::now();
+        rt.state.copy_names(&mut tx);
+        black_box(&tx);
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "perf_copy_names copy_names 20000 selected: {:.3} ms (median of 9)",
+        samples[samples.len() / 2]
+    );
+    let mut samples = Vec::with_capacity(9);
+    for _ in 0..9 {
+        let at = Instant::now();
+        rt.state.copy_paths(&mut tx);
+        black_box(&tx);
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "perf_copy_names copy_paths 20000 selected: {:.3} ms (median of 9)",
+        samples[samples.len() / 2]
+    );
+}
