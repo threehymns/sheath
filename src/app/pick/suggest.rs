@@ -183,13 +183,7 @@ fn mode_takes(mode: Mode, filter: Option<&Filter>, name: &str, is_dir: bool) -> 
     match mode {
         Mode::Folder => false,
         Mode::Save => true,
-        Mode::Open => filter.is_none_or(|filter| {
-            filter.globs.is_empty()
-                || filter
-                    .globs
-                    .iter()
-                    .any(|glob| super::glob_matches(glob, name))
-        }),
+        Mode::Open => filter.is_none_or(|filter| filter.matches_name(name)),
     }
 }
 

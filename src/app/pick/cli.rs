@@ -178,19 +178,19 @@ fn parse_filter(spec: &str) -> Filter {
         Some((label, globs)) => (label.trim().to_owned(), globs),
         None => (String::new(), spec),
     };
-    Filter {
-        label: if label.is_empty() {
+    Filter::new(
+        if label.is_empty() {
             "Files".to_owned()
         } else {
             label
         },
-        globs: globs
+        globs
             .split(',')
             .map(str::trim)
             .filter(|glob| !glob.is_empty())
             .map(str::to_owned)
             .collect(),
-    }
+    )
 }
 
 /// An encoded filter. Each field decodes on its own, so a literal colon or comma inside a label
@@ -201,18 +201,18 @@ fn parse_filter_encoded(spec: &str) -> Filter {
         Some((label, globs)) => (decode_text(label), globs),
         None => (String::new(), spec),
     };
-    Filter {
-        label: if label.is_empty() {
+    Filter::new(
+        if label.is_empty() {
             "Files".to_owned()
         } else {
             label
         },
-        globs: globs
+        globs
             .split(',')
             .map(decode_text)
             .filter(|glob| !glob.is_empty())
             .collect(),
-    }
+    )
 }
 
 /// An encoded choice: `ID:LABEL:SELECTED`, then one `VALUE-ID:VALUE-LABEL` pair per combo value.
@@ -331,6 +331,7 @@ pub(super) fn expand(raw: &str) -> PathBuf {
 }
 
 /// One piece of a filter's glob: a literal character, `?`, `*`, or a bracket class.
+#[derive(Clone, Debug)]
 enum Token {
     Char(char),
     Any,
@@ -355,18 +356,68 @@ impl Token {
             }
         }
     }
+
+    fn is_ascii(&self) -> bool {
+        match self {
+            Token::Char(character) => character.is_ascii(),
+            Token::Any | Token::Star => true,
+            Token::Class { ranges, .. } => ranges
+                .iter()
+                .all(|(low, high)| low.is_ascii() && high.is_ascii()),
+        }
+    }
 }
 
-/// Whether a name matches a filter's glob, ignoring case. `*` is any run of characters, `?` is
-/// one, and `[abc]`, `[a-z]` and `[!abc]` are the bracket classes the FileChooser contract
-/// allows its filters to use.
-pub fn glob_matches(pattern: &str, name: &str) -> bool {
-    let tokens = tokens(pattern);
-    let name: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+/// A glob compiled once: its lowercased tokens, ready to match any number of names. Compiling
+/// at parse keeps a view build from re-tokenising (and re-lowering the pattern and the name)
+/// for every row and every glob.
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledGlob {
+    tokens: Vec<Token>,
+    /// Every literal and class bound is ASCII, so an ASCII name can be matched byte-wise:
+    /// ASCII lowercasing is one byte to one byte, which is the same sequence the fallback's
+    /// `char::to_lowercase` produces for ASCII, so the two paths cannot disagree there.
+    ascii: bool,
+}
+
+impl CompiledGlob {
+    pub(crate) fn compile(pattern: &str) -> Self {
+        let tokens = tokens(pattern);
+        let ascii = tokens.iter().all(Token::is_ascii);
+        Self { tokens, ascii }
+    }
+
+    pub(crate) fn is_ascii(&self) -> bool {
+        self.ascii
+    }
+
+    /// Whether `name` matches, ignoring case.
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        if self.ascii && name.is_ascii() {
+            let bytes = name.as_bytes();
+            scan(&self.tokens, bytes.len(), |n| {
+                bytes[n].to_ascii_lowercase() as char
+            })
+        } else {
+            let lowered: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+            self.matches_lowered(&lowered)
+        }
+    }
+
+    /// Whether the already-lowered `name` matches: the fallback for a non-ASCII name or glob,
+    /// where lowering can expand (one char to several), so the lowered chars are the units.
+    pub(crate) fn matches_lowered(&self, name: &[char]) -> bool {
+        scan(&self.tokens, name.len(), |n| name[n])
+    }
+}
+
+/// The glob walk over `name_len` units read through `char_at`: greedy `*` with one remembered
+/// retry point, then any trailing stars must close the pattern.
+fn scan(tokens: &[Token], name_len: usize, char_at: impl Fn(usize) -> char) -> bool {
     let (mut p, mut n) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
-    while n < name.len() {
-        if p < tokens.len() && tokens[p].matches(name[n]) {
+    while n < name_len {
+        if p < tokens.len() && tokens[p].matches(char_at(n)) {
             p += 1;
             n += 1;
         } else if p < tokens.len() && matches!(tokens[p], Token::Star) {
@@ -384,6 +435,13 @@ pub fn glob_matches(pattern: &str, name: &str) -> bool {
         p += 1;
     }
     p == tokens.len()
+}
+
+/// Whether a name matches a filter's glob, ignoring case. `*` is any run of characters, `?` is
+/// one, and `[abc]`, `[a-z]` and `[!abc]` are the bracket classes the FileChooser contract
+/// allows its filters to use.
+pub fn glob_matches(pattern: &str, name: &str) -> bool {
+    CompiledGlob::compile(pattern).matches(name)
 }
 
 fn tokens(pattern: &str) -> Vec<Token> {
