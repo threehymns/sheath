@@ -1480,6 +1480,40 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "perf bench: cargo test --release --lib perf_paste_name_collisions -- --ignored --nocapture"]
+    fn perf_paste_name_collisions() {
+        for (copies, batch) in [(10usize, 100usize), (10, 1000), (100, 1000), (1000, 1000)] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
+            std::fs::write(dir.path().join("notes copy.txt"), b"").unwrap();
+            for n in 2..copies {
+                std::fs::write(dir.path().join(format!("notes copy {n}.txt")), b"").unwrap();
+            }
+            let reps = if batch >= 1000 { 3 } else { 5 };
+            let mut times = Vec::new();
+            for _ in 0..reps {
+                let mut claimed: HashSet<String> = HashSet::new();
+                let started = std::time::Instant::now();
+                let mut names = Vec::with_capacity(batch);
+                for _ in 0..batch {
+                    let name = paste_name_claimed(dir.path(), "notes.txt", false, &claimed);
+                    claimed.insert(folded_name(&name));
+                    names.push(name);
+                }
+                times.push(started.elapsed());
+                assert_eq!(names.iter().collect::<HashSet<_>>().len(), batch);
+                std::hint::black_box(&names);
+            }
+            times.sort();
+            let median = times[times.len() / 2];
+            eprintln!(
+                "perf_paste_name_collisions K={copies} M={batch} median_ms={:.3}",
+                median.as_secs_f64() * 1000.0
+            );
+        }
+    }
+
+    #[test]
     fn a_path_outside_home_is_copied_whole() {
         let path = Path::new("/somewhere/else/notes.md");
         assert_eq!(copy_path(path), path.display().to_string());
