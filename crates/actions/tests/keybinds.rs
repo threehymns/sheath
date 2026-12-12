@@ -308,3 +308,39 @@ fn keycaps_and_menu_labels_come_from_the_chord() {
     assert!(binds.keycaps(Test::Unbound).is_empty());
     assert_eq!(binds.menu_label(Test::Unbound), "");
 }
+
+#[test]
+#[ignore = "perf bench: run with --release --ignored --nocapture"]
+fn perf_keybinds_render() {
+    let binds = Keybinds::<Test>::defaults();
+    let work = |binds: &Keybinds<Test>| -> usize {
+        let mut total = 0usize;
+        for action in Test::ALL {
+            total += usize::from(binds.is_custom(*action));
+            total += binds
+                .keycaps(*action)
+                .iter()
+                .map(std::hint::black_box)
+                .map(String::len)
+                .sum::<usize>();
+            total += std::hint::black_box(binds.menu_label(*action)).len();
+            total += std::hint::black_box(binds.accelerator(*action)).len();
+        }
+        total
+    };
+    std::hint::black_box(work(&binds));
+    let mut samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = std::time::Instant::now();
+        for _ in 0..10_000 {
+            std::hint::black_box(work(&binds));
+        }
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "perf_keybinds_render median_ms_per_10k={:.3} samples={}",
+        samples[samples.len() / 2],
+        samples.len()
+    );
+}
