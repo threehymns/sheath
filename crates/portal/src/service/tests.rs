@@ -168,7 +168,8 @@ fn the_compositor_socket_in_the_runtime_folder_is_named() {
 // `WAYLAND_DISPLAY`, the spawn rescans the whole runtime folder, sorts every `wayland-*` name
 // in it, and connects to each in turn until one is listening. This times 2,000 resolutions
 // over a folder holding 40 assorted service files, a lock file, 49 stale `wayland-*` files
-// from dead compositors, and one listening compositor socket sorting last, through the
+// (`wayland-1`..`wayland-49`) from dead compositors, and one listening compositor socket
+// (`wayland-99`, the lexical last of the 50 `wayland-*` names), through the
 // `cached_display` seam every spawn resolves its display through.
 //
 // Run with:
@@ -189,14 +190,14 @@ fn perf_portal_display_resolution() {
     for i in 1..50 {
         std::fs::write(dir.path().join(format!("wayland-{i}")), b"").unwrap();
     }
-    let listener = UnixListener::bind(dir.path().join("wayland-50")).unwrap();
+    let listener = UnixListener::bind(dir.path().join("wayland-99")).unwrap();
     // Draining accepted connections keeps the listen backlog from filling over 2,000 probes.
     std::thread::spawn(move || while listener.accept().is_ok() {});
     let cache: DisplayCache = Mutex::new(None);
     let resolve = |cache: &DisplayCache| cached_display(dir.path(), cache);
     assert_eq!(
         resolve(&cache),
-        Some(OsString::from("wayland-50")),
+        Some(OsString::from("wayland-99")),
         "the listening compositor behind the stale sockets is the display"
     );
     let probe = |cache: &DisplayCache| {
@@ -224,7 +225,7 @@ fn perf_portal_display_resolution() {
     }
     samples.sort_by(f64::total_cmp);
     println!(
-        "portal display resolution, 2,000 calls over 50 stale wayland-* sockets: median {:.3} ms, p95 {:.3} ms",
+        "portal display resolution, 2,000 calls over 49 stale + 1 listening wayland-* sockets: median {:.3} ms, p95 {:.3} ms",
         samples[samples.len() / 2],
         samples[(samples.len() as f64 * 0.95) as usize]
     );
