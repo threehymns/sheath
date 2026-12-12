@@ -86,6 +86,10 @@ pub struct Window {
     pick: Option<Pick>,
     /// The scroll areas the palette and the editor build, and the physics for them.
     areas: scroll::Areas,
+    /// Whether `AVAR_TERM_STATS` was set when the window started, read once there: checking
+    /// the environment on every poll would cost more than the idle frames it gates, and a
+    /// diagnostic variable set mid-session taking effect is not worth that.
+    stats_on: bool,
     /// Frames drawn since the last report, the bytes parsed by then, and when that report was
     /// due. `AVAR_TERM_STATS=1` prints them once a second: the frame rate the window really
     /// drew, how far behind the shell it is, and how much is still queued.
@@ -151,6 +155,7 @@ impl Window {
             settings: None,
             pick: None,
             areas: scroll::Areas::default(),
+            stats_on: std::env::var_os("AVAR_TERM_STATS").is_some(),
             frames: 0,
             parsed: 0,
             parse: Duration::ZERO,
@@ -288,32 +293,33 @@ pub fn poll(s: &mut Window, t: f64, tx: &mut Tx) -> bool {
         let limits = s.scroll_limits(key);
         redraw |= s.areas.step_key(key, limits, 0.0, tx).redraw;
     }
-    s.frames += 1;
-    let elapsed = s.logged.elapsed();
-    if elapsed >= Duration::from_secs(1)
-        && std::env::var_os("AVAR_TERM_STATS").is_some()
-        && let Some(stats) = s.tabs.focused().and_then(|term| term.stats())
-    {
-        let frames = std::mem::take(&mut s.frames).max(1);
-        let per_frame = |time: Duration| time.as_secs_f64() * 1000.0 / frames as f64;
-        let frame = elapsed.as_secs_f64() * 1000.0 / frames as f64;
-        let parse = per_frame(stats.parse - s.parse);
-        let readback = per_frame(stats.readback - s.readback);
-        let built = per_frame(s.built.take());
-        // What is left of the frame once parsing, readback and the view build are taken out:
-        // Rune's layout, paint encoding, the GPU pass and any idle wait.
-        let rest = (frame - parse - readback - built).max(0.0);
-        let rate = (stats.parsed - s.parsed) as f64 / elapsed.as_secs_f64() / (1024.0 * 1024.0);
-        eprintln!(
-            "term: {frames} fps ({frame:.0} ms): parse {parse:.1}, readback {readback:.1}, \
-             view {built:.1}, rest {rest:.1} ms | {rate:.1} MiB/s, queue {} KiB, lag {} ms",
-            stats.queued / 1024,
-            stats.lag.as_millis()
-        );
-        s.parsed = stats.parsed;
-        s.parse = stats.parse;
-        s.readback = stats.readback;
-        s.logged = Instant::now();
+    if s.stats_on {
+        s.frames += 1;
+        let elapsed = s.logged.elapsed();
+        if elapsed >= Duration::from_secs(1)
+            && let Some(stats) = s.tabs.focused().and_then(|term| term.stats())
+        {
+            let frames = std::mem::take(&mut s.frames).max(1);
+            let per_frame = |time: Duration| time.as_secs_f64() * 1000.0 / frames as f64;
+            let frame = elapsed.as_secs_f64() * 1000.0 / frames as f64;
+            let parse = per_frame(stats.parse - s.parse);
+            let readback = per_frame(stats.readback - s.readback);
+            let built = per_frame(s.built.take());
+            // What is left of the frame once parsing, readback and the view build are taken
+            // out: Rune's layout, paint encoding, the GPU pass and any idle wait.
+            let rest = (frame - parse - readback - built).max(0.0);
+            let rate = (stats.parsed - s.parsed) as f64 / elapsed.as_secs_f64() / (1024.0 * 1024.0);
+            eprintln!(
+                "term: {frames} fps ({frame:.0} ms): parse {parse:.1}, readback {readback:.1}, \
+                 view {built:.1}, rest {rest:.1} ms | {rate:.1} MiB/s, queue {} KiB, lag {} ms",
+                stats.queued / 1024,
+                stats.lag.as_millis()
+            );
+            s.parsed = stats.parsed;
+            s.parse = stats.parse;
+            s.readback = stats.readback;
+            s.logged = Instant::now();
+        }
     }
     redraw
 }
