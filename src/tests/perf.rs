@@ -344,6 +344,39 @@ fn perf_coast() {
 // Typeahead: the letters of a name, matched against every row of the folder in the frame that
 // takes the key. `rt.key` queues the event, so the frame after it is the one that pays. A match
 // also selects the row and reads its preview, which is why the whole frame is timed.
+#[test]
+#[ignore]
+fn perf_typeahead() {
+    let (_dir, mut rt) = list_runtime(20_000);
+    rt.frame(0.0);
+    for letter in ["m", "f"] {
+        for _ in 0..10 {
+            rt.key(KeyEvent {
+                key: Key::Text(letter.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            rt.state.clear_typeahead();
+        }
+        let mut samples = Vec::new();
+        for _ in 0..40 {
+            rt.key(KeyEvent {
+                key: Key::Text(letter.into()),
+                mods: Mods::default(),
+            });
+            rt.state.clear_typeahead();
+            let at = Instant::now();
+            rt.frame(1.0 / 60.0);
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "typeahead `{letter}` 20000: {:.2} ms for the frame that takes the key",
+            samples[samples.len() / 2]
+        );
+    }
+}
+
 // Native proxy for the redundant scan an OPFS save completion used to trigger on the web
 // build: `opfs_done` marked the browser state dirty, the next poll saw `take_dirty()` and
 // called `reload()`, which runs a full `Scan::read` and applies it — even though navigation
@@ -376,39 +409,6 @@ fn perf_opfs_second_scan() {
         println!(
             "perf_opfs_second_scan count={count} rows={rows} scans=1_per_iter iterations={iterations} entries_scanned={} median_ms={median:.3} mean_ms={mean:.3} redundant_scans_per_opfs_save_before=1 after=0",
             rows * iterations
-        );
-    }
-}
-
-#[test]
-#[ignore]
-fn perf_typeahead() {
-    let (_dir, mut rt) = list_runtime(20_000);
-    rt.frame(0.0);
-    for letter in ["m", "f"] {
-        for _ in 0..10 {
-            rt.key(KeyEvent {
-                key: Key::Text(letter.into()),
-                mods: Mods::default(),
-            });
-            rt.frame(1.0 / 60.0);
-            rt.state.clear_typeahead();
-        }
-        let mut samples = Vec::new();
-        for _ in 0..40 {
-            rt.key(KeyEvent {
-                key: Key::Text(letter.into()),
-                mods: Mods::default(),
-            });
-            rt.state.clear_typeahead();
-            let at = Instant::now();
-            rt.frame(1.0 / 60.0);
-            samples.push(at.elapsed().as_secs_f64() * 1e3);
-        }
-        samples.sort_by(f64::total_cmp);
-        println!(
-            "typeahead `{letter}` 20000: {:.2} ms for the frame that takes the key",
-            samples[samples.len() / 2]
         );
     }
 }
