@@ -24,6 +24,7 @@ mod scrolling;
 mod selection;
 mod sheets;
 mod size;
+mod sort;
 mod terminal;
 mod thumbs;
 mod watch;
@@ -232,6 +233,8 @@ pub struct App {
     pub size_width: f32,
     pub date_width: f32,
     scan: Latest<Scan>,
+    // Big name/kind header sorts, computed on a worker and landed in poll like a scan.
+    sorter: sort::Sorter,
     watch: Watch,
     // A watcher that opened while a search parked the rows or an archive owned the list: the
     // one read it asks for still waits for a frame that shows the folder itself.
@@ -472,6 +475,7 @@ impl App {
             size_width: 92.0,
             date_width: 158.0,
             scan: Latest::default(),
+            sorter: sort::Sorter::default(),
             watch: Watch::default(),
             reconcile_owed: false,
             stalls: Stalls::default(),
@@ -1080,6 +1084,7 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.thumbs.attach(cache.clone());
     s.system_icons.attach(cache);
     s.scan.set_waker(wake.clone());
+    s.sorter.set_waker(wake.clone());
     s.finder.set_waker(wake.clone());
     s.drives.set_waker(wake.clone());
     s.store.watch(wake.clone());
