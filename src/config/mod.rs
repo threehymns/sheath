@@ -301,6 +301,12 @@ struct Loaded {
     doc: Option<KdlDocument>,
     problem: Option<Problem>,
     stamp: Option<Stamp>,
+    /// The text `doc` was last read from or written as, kept so an edit that
+    /// never reaches the disk can put the stored document back exactly as it
+    /// was: `Store::edit` takes the document instead of cloning it, so the
+    /// pristine text is the only untouched copy left. Set and cleared together
+    /// with `doc` by every install and every successful edit.
+    text: Option<String>,
 }
 
 pub struct Store {
@@ -334,6 +340,7 @@ impl Store {
                     doc: None,
                     problem: None,
                     stamp: None,
+                    text: None,
                 },
             );
         }
@@ -401,7 +408,14 @@ impl Store {
             self.write_error = Some(error.clone());
             return Err(error);
         }
-        let Some(doc) = self.files.get(name).and_then(|file| file.doc.clone()) else {
+        // Take the stored document and edit it in place, instead of deep-cloning
+        // the whole document per edit: cloning a 1,000-rule config costs thousands
+        // of allocations on the UI thread for every toggle. The pristine text
+        // stays cached in the file's `text`, so a failed write or a panicking
+        // closure restores the stored document exactly as it was — the file on
+        // disk is untouched either way (the closure runs before any write, and
+        // `write_atomic` leaves the old file whole on failure).
+        let Some(mut doc) = self.files.get_mut(name).and_then(|file| file.doc.take()) else {
             let error = format!(
                 "{} has not been read, so nothing is written to it",
                 path.display()
@@ -409,12 +423,16 @@ impl Store {
             self.write_error = Some(error.clone());
             return Err(error);
         };
-        // The edit lands on a copy, so a failed write leaves the stored document as it was.
-        let mut doc = doc;
-        edit(&mut doc);
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| edit(&mut doc)))
+        {
+            self.restore_taken(name, doc);
+            std::panic::resume_unwind(payload);
+        }
         let text = doc.to_string();
         if let Err(err) = write_atomic(&path, &text) {
             self.write_error = Some(err.clone());
+            self.restore_taken(name, doc);
             return Err(err);
         }
         self.write_error = None;
@@ -428,9 +446,27 @@ impl Store {
                 stamp.hash = Some(text_hash(&text));
                 stamp
             });
+            file.text = Some(text);
             file.problem = None;
         }
         Ok(())
+    }
+
+    /// Puts a taken document back after its edit never reached the disk — a
+    /// failed write, or a closure that panicked — so the stored document is
+    /// never left taken (`None`) and never shows an edit the file does not
+    /// have: the document is re-parsed from the cached pristine text, falling
+    /// back to the taken document itself only if no text was cached (which a
+    /// stored document always has) or it no longer parses.
+    fn restore_taken(&mut self, name: &'static str, taken: KdlDocument) {
+        let pristine = self
+            .files
+            .get(name)
+            .and_then(|file| file.text.as_deref())
+            .and_then(|text| text.parse::<KdlDocument>().ok());
+        if let Some(file) = self.files.get_mut(name) {
+            file.doc = Some(pristine.unwrap_or(taken));
+        }
     }
 
     /// Re-reads a file when it changes; the watcher reports which file changed, not what changed.
@@ -531,22 +567,24 @@ impl Store {
             stamp,
             text,
         } = back;
-        let (doc, problem) = match text {
+        let (doc, problem, text) = match text {
             Ok(text) => match text.parse::<KdlDocument>() {
-                Ok(doc) => (Some(doc), None),
-                // Keep the last document that parsed; writing it back would discard the user's
-                // edits in progress.
+                Ok(doc) => (Some(doc), None, Some(text)),
+                // Keep the last document that parsed, with its text; writing it back would
+                // discard the user's edits in progress.
                 Err(err) => (
                     self.files.get(name).and_then(|file| file.doc.clone()),
                     Some(syntax_problem(name, &path, &err)),
+                    self.files.get(name).and_then(|file| file.text.clone()),
                 ),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                (Some(KdlDocument::new()), None)
+                (Some(KdlDocument::new()), None, Some(String::new()))
             }
             Err(err) => (
                 self.files.get(name).and_then(|file| file.doc.clone()),
                 Some(read_problem(name, &path, &err)),
+                self.files.get(name).and_then(|file| file.text.clone()),
             ),
         };
         self.files.insert(
@@ -555,6 +593,7 @@ impl Store {
                 doc,
                 problem,
                 stamp,
+                text,
             },
         );
     }
@@ -671,6 +710,70 @@ mod tests {
         assert!(
             doc.to_string().contains("22222"),
             "the new text is the one installed: {doc}"
+        );
+    }
+
+    /// `edit` takes the stored document instead of cloning it, so a panicking
+    /// closure must put it back: the panic propagates, the document on record
+    /// is as it was, and the store stays writable — never left with `None`.
+    #[test]
+    fn a_panicking_edit_restores_the_stored_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = "settings {\n    show-hidden #false\n}\n";
+        std::fs::write(dir.path().join(CONFIG), original).unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = store.edit(CONFIG, |doc| {
+                doc.nodes_mut().clear();
+                panic!("the edit blows up");
+            });
+        }));
+        assert!(panicked.is_err(), "the closure's panic propagates");
+        assert!(
+            store.writable(CONFIG),
+            "the store is not left without a document"
+        );
+        assert_eq!(
+            store
+                .doc(CONFIG)
+                .expect("the restored document")
+                .to_string(),
+            original,
+            "the stored document is as it was, not half-edited"
+        );
+        store
+            .edit(CONFIG, |_| {})
+            .expect("a later edit still writes");
+    }
+
+    /// A failed write restores the stored document as it was: callers re-derive
+    /// their in-memory state from `doc`, so an edit that never reached the file
+    /// must not show there either. A folder standing at the target path refuses
+    /// the atomic rename, which is the failure under test.
+    #[test]
+    fn a_failed_write_restores_the_stored_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = "settings {\n    show-hidden #false\n}\n";
+        let path = dir.path().join(CONFIG);
+        std::fs::write(&path, original).unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        assert!(
+            store.edit(CONFIG, |doc| doc.nodes_mut().clear()).is_err(),
+            "the rename over a folder fails"
+        );
+        assert!(store.write_error.is_some(), "and the failure is recorded");
+        assert!(store.writable(CONFIG), "the store keeps its document");
+        assert_eq!(
+            store
+                .doc(CONFIG)
+                .expect("the restored document")
+                .to_string(),
+            original,
+            "the stored document is as it was, not the unwritten edit"
         );
     }
 
