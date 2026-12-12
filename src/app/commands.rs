@@ -111,6 +111,21 @@ impl App {
         Ok(())
     }
 
+    /// Gives `action` the shortcut. When another command holds it, that command takes the chord
+    /// `action` had, and both lines go into the file in one edit, so it never holds half of the
+    /// move.
+    pub fn take_binding(&mut self, action: Action, shortcut: Option<&Shortcut>) {
+        if self.set_binding(action, shortcut).is_ok() {
+            return;
+        }
+        let changed = self.keybinds.take(action, shortcut);
+        let _ = self.store.edit(crate::config::KEYBINDS, |doc| {
+            for changed in &changed {
+                actions_kdl::keybinds::set(doc, &self.keybinds, *changed);
+            }
+        });
+    }
+
     pub fn record_key(&mut self, action: Action, event: &PhysicalInput) -> bool {
         let Some(recorder) = self.recorders.get_mut(&action) else {
             return false;
@@ -120,15 +135,13 @@ impl App {
             Outcome::Consumed => true,
             Outcome::Change(next) => {
                 let same = next.as_ref() == self.keybinds.chord(action);
-                let result = if same {
-                    Ok(())
-                } else {
-                    self.set_binding(action, next.as_ref())
-                };
+                if !same {
+                    self.take_binding(action, next.as_ref());
+                }
                 self.recorders
                     .get_mut(&action)
                     .expect("every action has a recorder")
-                    .finish(next, result);
+                    .finish(next, Ok(()));
                 true
             }
         }

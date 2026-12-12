@@ -81,6 +81,39 @@ fn a_chord_taken_by_another_action_is_a_conflict() {
 }
 
 #[test]
+fn taking_a_held_chord_moves_its_holder_onto_the_old_chord() {
+    let mut binds = Keybinds::<Test>::defaults();
+    binds
+        .set(Test::Rename, Some(&chord("f3")))
+        .expect("F3 is free");
+
+    let changed = binds.take(Test::Rename, Some(&chord("ctrl+c")));
+    assert_eq!(changed, vec![Test::Rename, Test::Copy]);
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+c")));
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("f3")));
+}
+
+#[test]
+fn taking_a_held_chord_with_nothing_to_give_clears_the_holder() {
+    let mut binds = Keybinds::<Test>::defaults();
+    assert_eq!(binds.chord(Test::Unbound), None);
+
+    let changed = binds.take(Test::Unbound, Some(&chord("f2")));
+    assert_eq!(changed, vec![Test::Unbound, Test::Rename]);
+    assert_eq!(binds.chord(Test::Unbound), Some(&chord("f2")));
+    assert_eq!(binds.chord(Test::Rename), None);
+}
+
+#[test]
+fn taking_a_free_chord_moves_only_the_edited_action() {
+    let mut binds = Keybinds::<Test>::defaults();
+    let changed = binds.take(Test::Rename, Some(&chord("ctrl+r")));
+    assert_eq!(changed, vec![Test::Rename]);
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+r")));
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("ctrl+c")));
+}
+
+#[test]
 fn reset_restores_the_default_and_clearing_unbinds() {
     let mut binds = Keybinds::<Test>::defaults();
     binds
