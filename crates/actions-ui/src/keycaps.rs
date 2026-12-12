@@ -84,7 +84,7 @@ impl Material {
 
 pub fn tray(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl Into<String> + rune::IntoMemoKey,
     parts: &[String],
     surface: Color,
     size: KeySize,
