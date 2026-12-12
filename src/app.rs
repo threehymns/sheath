@@ -29,6 +29,8 @@ mod thumbs;
 mod watch;
 
 #[cfg(test)]
+pub(crate) use files::without_descendants;
+#[cfg(test)]
 pub(crate) use scrolling::gone_target;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use watch::{changed, gone_event};
