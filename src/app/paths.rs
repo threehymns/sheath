@@ -561,4 +561,32 @@ mod tests {
             ),
         }
     }
+
+    #[test]
+    #[ignore]
+    fn perf_is_home_path() {
+        let home = tempfile::tempdir().unwrap();
+        let nested = home.path().join("a").join("b").join("c");
+        fs::create_dir_all(&nested).unwrap();
+        // SAFETY: the bench runs alone (`--test-threads=1`); HOME is restored below.
+        let previous = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let started = std::time::Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..100_000 {
+            hits += usize::from(super::is_home_path(&nested));
+        }
+        let elapsed = started.elapsed();
+        unsafe {
+            match &previous {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        println!(
+            "perf_is_home_path: 100000 calls in {elapsed:?} ({:.1} ns/call, hits={hits})",
+            elapsed.as_nanos() as f64 / 100_000.0
+        );
+        assert_eq!(hits, 0, "a folder nested under home is not home itself");
+    }
 }
