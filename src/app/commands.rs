@@ -97,6 +97,10 @@ impl App {
         }
     }
 
+    /// Binds `action` to `shortcut`, refusing a chord another command holds. The shortcut
+    /// editor does not use this path: it moves the pair with `swap_binding`. The tests pin the
+    /// refusal the kernel still reports.
+    #[cfg(test)]
     pub fn set_binding(
         &mut self,
         action: Action,
@@ -111,6 +115,22 @@ impl App {
         Ok(())
     }
 
+    /// Binds `action` to `shortcut` in the shortcut editor. When another command holds the
+    /// chord, that command takes the shortcut `action` had instead of the edit being refused.
+    pub fn swap_binding(&mut self, action: Action, shortcut: Option<&Shortcut>) {
+        let moved = self.keybinds.swap(action, shortcut);
+        if let Some(other) = moved {
+            self.recorders.insert(other, Recorder::default());
+        }
+        // Both lines land in one write, so the file never holds half of the move.
+        let _ = self.store.edit(crate::config::KEYBINDS, |doc| {
+            actions_kdl::keybinds::set(doc, &self.keybinds, action);
+            if let Some(other) = moved {
+                actions_kdl::keybinds::set(doc, &self.keybinds, other);
+            }
+        });
+    }
+
     pub fn record_key(&mut self, action: Action, event: &PhysicalInput) -> bool {
         let Some(recorder) = self.recorders.get_mut(&action) else {
             return false;
@@ -119,16 +139,15 @@ impl App {
             Outcome::Pass => false,
             Outcome::Consumed => true,
             Outcome::Change(next) => {
-                let same = next.as_ref() == self.keybinds.chord(action);
-                let result = if same {
-                    Ok(())
-                } else {
-                    self.set_binding(action, next.as_ref())
-                };
+                // The field never refuses a chord another command holds: the pair moves, so the
+                // row the user is on keeps the keys they just pressed.
+                if next.as_ref() != self.keybinds.chord(action) {
+                    self.swap_binding(action, next.as_ref());
+                }
                 self.recorders
                     .get_mut(&action)
                     .expect("every action has a recorder")
-                    .finish(next, result);
+                    .finish(next, Ok(()));
                 true
             }
         }
