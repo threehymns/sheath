@@ -51,8 +51,8 @@ fn recursive_changes_reach_below_but_the_folders_own_events_are_still_gone() {
 
     let dir = Path::new("/tmp/photos/album");
     let deep = dir.join("sub").join("deep").join("notes.md");
-    let written = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
-        .add_path(deep.clone());
+    let written =
+        Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(deep.clone());
     assert!(
         changed_in(&written, dir, true),
         "in recursive mode a change two folders down reaches the search"
