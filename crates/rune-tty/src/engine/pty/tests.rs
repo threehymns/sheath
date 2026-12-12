@@ -236,3 +236,115 @@ fn the_queue_gives_one_budget_at_a_time_and_keeps_the_rest() {
     assert!(incoming.lag() > Duration::ZERO, "a queued byte is late");
     incoming.close();
 }
+
+/// The reader's wake pattern, against a counting stand-in for the window waker: queue the
+/// bytes, then ask for a frame only when none is pending.
+#[cfg(not(target_arch = "wasm32"))]
+fn reader_push(
+    incoming: &Incoming,
+    pending: &AtomicBool,
+    wakes: &std::sync::atomic::AtomicUsize,
+    bytes: &[u8],
+) {
+    incoming.push(bytes);
+    if !pending.swap(true, Ordering::AcqRel) {
+        wakes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A push that lands after a drain cleared `pending` at entry but before the drain's parse
+/// loop empties the queue is consumed by that same drain: the parse loop's next take finds
+/// nothing and breaks, the queue reads empty at the drain's end, and no frame is re-asked
+/// for. The drain must still clear `pending` there, or the push's `false->true` swap stays
+/// set and the next push swaps `true->true` and never wakes, stalling output until an
+/// unrelated event.
+///
+/// The interleaving is forced, not timed: a pusher thread holds the queue lock, so the
+/// drain's parse cannot take anything until it lets go, and it pushes only once the
+/// drain's entry clear is visible. The push therefore always lands mid-drain, after the
+/// clear and before the take that empties the queue.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pty_pending_push_during_drain_does_not_lose_next_wake() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    use crate::engine::Engine;
+
+    // The reader thread the spawn starts holds the original queue, flag and no-op waker.
+    // Replacing all three on the engine leaves this test staging every push itself.
+    let noop: Waker = Arc::new(|| {});
+    let mut engine = Engine::spawn(
+        &std::env::temp_dir(),
+        40,
+        10,
+        (8.0, 16.0),
+        2.0,
+        crate::theme(true),
+        noop,
+    )
+    .expect("a shell on a pty");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&wakes);
+    let wake: Waker = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    engine.incoming = Arc::new(Incoming::new());
+    engine.pending = Arc::new(AtomicBool::new(false));
+    engine.wake = wake;
+
+    reader_push(&engine.incoming, &engine.pending, &wakes, b"first");
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "the first push asks for a frame"
+    );
+
+    let locked = Arc::new(AtomicBool::new(false));
+    let pusher = std::thread::spawn({
+        let (incoming, pending, wakes, locked) = (
+            Arc::clone(&engine.incoming),
+            Arc::clone(&engine.pending),
+            Arc::clone(&wakes),
+            Arc::clone(&locked),
+        );
+        move || {
+            let mut queue = incoming.queue.lock().expect("the queue is not poisoned");
+            locked.store(true, Ordering::Release);
+            // The drain's parse is blocked on this lock, so this push lands after the
+            // drain's entry clear and before the take that would empty the queue.
+            while pending.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            // Still holding the lock the parse loop waits on, so extend in place (push
+            // would re-lock): the reader's order, bytes first, then the swap.
+            queue.extend(b"second");
+            drop(queue);
+            if !pending.swap(true, Ordering::AcqRel) {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    while !locked.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+
+    engine.drain();
+    pusher.join().expect("the pusher finishes");
+
+    assert_eq!(
+        engine.incoming.len(),
+        0,
+        "the drain consumed the push that landed during it"
+    );
+    assert!(
+        !engine.pending.load(Ordering::Acquire),
+        "a drain that consumed a mid-drain push leaves nothing pending"
+    );
+    reader_push(&engine.incoming, &engine.pending, &wakes, b"third");
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        3,
+        "the next push after a consumed mid-drain push wakes again"
+    );
+    engine.kill();
+}
