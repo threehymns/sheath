@@ -97,6 +97,20 @@ pub const PLACE_ROW_HEIGHT: f32 = rune_kit::shell::ROW_HEIGHT;
 /// The paths one own drag-out exported, each with the file identity it had at the start.
 pub(super) type DragExport = Vec<(PathBuf, Option<(u64, u64)>)>;
 
+/// How long one sidebar place probe's answer is reused before its live path is statted
+/// again: at most one stat per place per second, however many frames the sidebar builds
+/// in between (a sleeping or network place otherwise blocks every frame on its timeout).
+pub(crate) const PLACE_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// One cached place probe, keyed by the place's live path in [`App::place_probes`]: whether
+/// the path existed when statted, and the folder it then opened (itself as a folder, else
+/// the folder holding it). `until` is when the answer expires and the next build re-stats.
+pub(crate) struct CachedPlaceProbe {
+    pub exists: bool,
+    pub folder: PathBuf,
+    pub until: std::time::Instant,
+}
+
 pub struct App {
     pub cwd: PathBuf,
     // The open archive, when the rows come from one instead of a folder. Only the desktop build
@@ -174,6 +188,10 @@ pub struct App {
     pub views: Views,
     pub places: Places,
     pub drives: Drives,
+    // Sidebar place probes cached by live path, so a frame builds rows from memory and
+    // only an expired entry stats again — see [`CachedPlaceProbe`]. Interior mutability
+    // because the view build holds `&App`; cleared when the places or the drives change.
+    pub(crate) place_probes: std::cell::RefCell<BTreeMap<PathBuf, CachedPlaceProbe>>,
     pub favourites_drag: Reorder,
     pub locations_drag: Reorder,
     pub notices: Notices,
@@ -464,6 +482,7 @@ impl App {
             views: Views::default(),
             places: Places::default(),
             drives: Drives::default(),
+            place_probes: std::cell::RefCell::new(BTreeMap::new()),
             favourites_drag: Reorder::new().gap(PLACE_ROW_GAP),
             locations_drag: Reorder::new().gap(PLACE_ROW_GAP),
             notices: Notices::default(),

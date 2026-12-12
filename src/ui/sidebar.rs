@@ -19,12 +19,19 @@ struct PlaceProbe {
     folder: PathBuf,
 }
 
-/// Probes one place once: the one `metadata` of its live path answers both questions the
+/// Probes one place: the one `metadata` of its live path answers both questions the
 /// build asks of every row — [`Place::is_available_on`]'s stored-path existence (the live
 /// path is the stored path whenever that fallback applies: a listed volume is visible
 /// whatever the stat says, and an unlisted or unmounted one opens where it is stored) and
-/// the folder a file place opens. Nothing is kept past this build, so a folder recreated
-/// while the app runs brings its builtin's row back on the next frame, as it always has.
+/// the folder a file place opens.
+///
+/// The stat's answer is cached in the app by live path for
+/// [`PLACE_PROBE_TTL`](crate::app::PLACE_PROBE_TTL) (~1s), so the frames a search
+/// keystroke, a drag or a terminal chunk asks for in between stat nothing: a sleeping or
+/// network place otherwise blocks the UI thread on its timeout every frame. A folder
+/// recreated while the app runs brings its builtin's row back within the TTL rather than
+/// on the next frame, and a places or drives change clears the cache at once (see
+/// `App::save_places` and the drives poll), so an edit or a remount never waits it out.
 fn probe_place(s: &App, place: &Place) -> PlaceProbe {
     let live = s.place_live_path(place);
     if place.hidden {
@@ -36,15 +43,45 @@ fn probe_place(s: &App, place: &Place) -> PlaceProbe {
             folder: live,
         };
     }
-    let meta = crate::vfs::metadata(&live);
-    let folder = match &meta {
-        Ok(meta) if meta.is_dir() => live.clone(),
-        _ => live
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| live.clone()),
+    let now = std::time::Instant::now();
+    let cached = s
+        .place_probes
+        .borrow()
+        .get(&live)
+        .filter(|entry| entry.until > now)
+        .map(|entry| (entry.exists, entry.folder.clone()));
+    let (exists, folder) = match cached {
+        Some(hit) => hit,
+        None => {
+            let meta = crate::vfs::metadata(&live);
+            let folder = match &meta {
+                Ok(meta) if meta.is_dir() => live.clone(),
+                _ => live
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| live.clone()),
+            };
+            let exists = meta.is_ok();
+            let mut cache = s.place_probes.borrow_mut();
+            let now = std::time::Instant::now();
+            // Expired entries for places no longer drawn leave with the next miss, so the
+            // cache holds at most the places probed within one TTL.
+            cache.retain(|_, entry| entry.until > now);
+            cache.insert(
+                live.clone(),
+                crate::app::CachedPlaceProbe {
+                    exists,
+                    folder: folder.clone(),
+                    until: now + crate::app::PLACE_PROBE_TTL,
+                },
+            );
+            (exists, folder)
+        }
     };
-    let visible = (place.is_volume() && s.drives.find(&place.id).is_some()) || meta.is_ok();
+    // A listed volume's place row shows whatever the stat said, so that half of visibility
+    // is read from the drive list every build — it needs no stat and no cache invalidation
+    // of its own (a drives change still clears the cache, above).
+    let visible = (place.is_volume() && s.drives.find(&place.id).is_some()) || exists;
     PlaceProbe {
         visible,
         live,

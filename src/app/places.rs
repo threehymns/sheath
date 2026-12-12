@@ -29,9 +29,21 @@ pub fn place_rename_edit(s: &mut App) -> &mut TextEdit {
 }
 
 impl App {
+    /// Drops every cached sidebar place probe, so the next build stats each place again:
+    /// a places or drives change is answered at once, not when a probe's TTL runs out.
+    pub(crate) fn invalidate_place_probes(&self) {
+        if let Ok(mut cache) = self.place_probes.try_borrow_mut() {
+            cache.clear();
+        }
+    }
+
     /// Writes the sidebar and reports a failed write, so a reorder the next launch will not see
     /// is not lost silently.
     fn save_places(&mut self) {
+        // Every caller reaches here only after a places change landed in memory (a picker
+        // writes no file but still changed its rows), so the probes behind the old rows
+        // must not answer for the new ones.
+        self.invalidate_place_probes();
         // A picker changes nothing on disk, the sidebar file included: a place taken out of the
         // dialog's sidebar, or added to it, is not a change for the browser's next launch.
         if self.pick.is_some() {
