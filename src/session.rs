@@ -476,4 +476,49 @@ mod tests {
             "a session that saved no folder drops none"
         );
     }
+
+    /// Perf bench (print-only): the wall time 500 distinct-value `remember_columns`
+    /// calls take — a held keyboard grip's repeats, each changing the value so the
+    /// same-value guard cannot fire. Before the debounce every call rendered and
+    /// rewrote the file; after it, the calls only record, and the one navigation
+    /// `remember` after the loop (untimed) lands the last value on both. Run with:
+    /// `cargo test --release perf_session_repeat -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "perf bench: cargo test --release perf_session_repeat -- --ignored --nocapture --test-threads=1"]
+    fn perf_session_repeat() {
+        use std::time::Instant;
+
+        const CALLS: usize = 500;
+        const SAMPLES: usize = 9;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut session = Session::at(path.clone());
+        let mut last = [0.0f32; 3];
+        let mut run = |s: &mut Session, base: f32| {
+            for i in 0..CALLS {
+                last = [base + i as f32, 92.0, 158.0];
+                s.remember_columns(last);
+            }
+        };
+        run(&mut session, 0.0);
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for sample in 0..SAMPLES {
+            let at = Instant::now();
+            run(&mut session, (sample + 1) as f32 * 10_000.0);
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[SAMPLES / 2];
+        session.remember(dir.path());
+        assert_eq!(
+            Session::at(path).columns(),
+            Some(last),
+            "the last value lands once the session is flushed"
+        );
+        eprintln!(
+            "perf_session_repeat median_ms={median:.3} per_call_ns={:.0} \
+             calls={CALLS} samples={SAMPLES}",
+            median * 1e6 / CALLS as f64
+        );
+    }
 }
