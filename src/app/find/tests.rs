@@ -1,0 +1,207 @@
+use super::{Finder, Hit, Supplement, merge_hits};
+use crate::app::Entry;
+use std::fs;
+use std::path::PathBuf;
+
+/// A build whose worker vanished (a panic on the pool drops its answer) is neither
+/// pending nor landable. `land` clears the stuck `building` and marks the served
+/// index stale, so the next search rebuilds instead of waiting on that root forever —
+/// and a build still running is untouched.
+#[test]
+fn land_clears_a_building_whose_worker_vanished() {
+    let root = PathBuf::from("/some/root");
+    let mut finder = Finder {
+        building: Some(root.clone()),
+        ..Finder::default()
+    };
+    assert_eq!(finder.land(), None, "nothing landed");
+    assert_eq!(
+        finder.building, None,
+        "the stuck build no longer blocks the root"
+    );
+    assert!(finder.stale, "the next find rebuilds behind the old index");
+    assert!(!finder.is_building());
+
+    // And a land with nothing in flight clears nothing and marks nothing.
+    let mut idle = Finder::default();
+    assert_eq!(idle.land(), None);
+    assert!(!idle.stale);
+}
+
+fn hit(path: &str) -> Hit {
+    Hit {
+        path: PathBuf::from(path),
+        name: path.rsplit('/').next().unwrap().to_owned(),
+        relative: None,
+    }
+}
+
+#[test]
+fn supplement_adds_only_the_paths_the_ranked_search_missed() {
+    let ranked = vec![hit("/r/notes.md"), hit("/r/alpha/notes-old.md")];
+    let extra = vec![
+        hit("/r/notes.md"),
+        hit("/r/.hidden-notes.md"),
+        hit("/r/ignored.log"),
+    ];
+    let (merged, truncated) = merge_hits(ranked, false, extra, false, 10, true);
+    let paths: Vec<String> = merged
+        .iter()
+        .map(|hit| hit.path.display().to_string())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/r/notes.md",
+            "/r/alpha/notes-old.md",
+            "/r/.hidden-notes.md",
+            "/r/ignored.log"
+        ],
+        "ranked matches lead, the missed ones follow, and no path repeats"
+    );
+    assert!(!truncated);
+}
+
+#[test]
+fn supplement_truncates_to_the_limit_and_says_so() {
+    let ranked = vec![hit("/r/a-notes.md")];
+    let extra = vec![hit("/r/.b-notes.md"), hit("/r/.c-notes.md")];
+    let (merged, truncated) = merge_hits(ranked, false, extra, false, 2, true);
+    assert_eq!(merged.len(), 2);
+    assert!(truncated, "the cut drops matches, so the count is a floor");
+}
+
+#[test]
+fn hidden_paths_are_dropped_before_any_row_when_hidden_rows_are_off() {
+    let ranked = vec![
+        hit("/r/notes.md"),
+        hit("/r/.notes-hidden.md"),
+        Hit {
+            path: PathBuf::from("/r/.secret/notes.md"),
+            name: "notes.md".to_owned(),
+            relative: Some(".secret".to_owned()),
+        },
+    ];
+    let (merged, _) = merge_hits(ranked, false, Vec::new(), false, 10, false);
+    let names: Vec<&str> = merged.iter().map(|hit| hit.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["notes.md"],
+        "only the visible hit survives: {names:?}"
+    );
+
+    let (shown, _) = merge_hits(
+        vec![
+            hit("/r/notes.md"),
+            Hit {
+                path: PathBuf::from("/r/.secret/notes.md"),
+                name: "notes.md".to_owned(),
+                relative: Some(".secret".to_owned()),
+            },
+        ],
+        false,
+        Vec::new(),
+        false,
+        10,
+        true,
+    );
+    assert_eq!(shown.len(), 2, "shown hidden rows keep every hit");
+}
+
+#[test]
+fn cached_hit_rows_are_dropped_when_the_index_is_invalidated() {
+    let root = PathBuf::from("/some/root");
+    let mut finder = Finder {
+        building: Some(root.clone()),
+        hits: std::collections::HashMap::from([(
+            PathBuf::from("/some/root/notes.md"),
+            Entry::fixture("notes.md", false),
+        )]),
+        ..Finder::default()
+    };
+
+    finder.invalidate(&root);
+    assert!(
+        finder.hits.is_empty(),
+        "the same folder drops the cached rows with the invalidation"
+    );
+
+    finder.hits.insert(
+        PathBuf::from("/some/root/notes.md"),
+        Entry::fixture("notes.md", false),
+    );
+    finder.invalidate(&PathBuf::from("/elsewhere"));
+    assert!(
+        finder.hits.is_empty(),
+        "a different folder drops them with the index"
+    );
+}
+
+#[test]
+fn supplement_matches_its_cached_candidates_without_rewalking() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("alpha")).unwrap();
+    fs::write(dir.path().join("alpha/.notes-hidden.md"), "x").unwrap();
+    fs::write(dir.path().join("alpha/ignored-notes.log"), "x").unwrap();
+    fs::write(dir.path().join("other.txt"), "x").unwrap();
+    let supplement = Supplement::read(dir.path());
+
+    // A file arriving after enumeration is not a candidate until the next generation
+    // enumerates again: a query matches the cache, it never walks the tree.
+    fs::write(dir.path().join("late-notes.md"), "x").unwrap();
+    let (found, truncated) = supplement.matching("notes", 10);
+    let names: Vec<&str> = found.iter().map(|hit| hit.name.as_str()).collect();
+    assert!(
+        names.contains(&".notes-hidden.md"),
+        "a hidden candidate matches: {names:?}"
+    );
+    assert!(
+        names.contains(&"ignored-notes.log"),
+        "an ignored candidate matches: {names:?}"
+    );
+    assert!(
+        !names.contains(&"late-notes.md"),
+        "the cached set is matched, not re-walked: {names:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .all(|hit| hit.relative.as_deref() == Some("alpha")),
+        "matches below carry the folder they were found in"
+    );
+    assert!(!truncated);
+
+    let (capped, capped_truncated) = supplement.matching("notes", 1);
+    assert_eq!(capped.len(), 1);
+    assert!(
+        capped_truncated,
+        "the cut drops matches, so the count is a floor"
+    );
+}
+
+#[test]
+fn a_supplement_is_dropped_with_its_index_and_kept_while_it_is_stale() {
+    let root = PathBuf::from("/some/root");
+    let supplement = Supplement {
+        root: root.clone(),
+        candidates: Vec::new(),
+        truncated: false,
+    };
+    let mut finder = Finder {
+        building: Some(root.clone()),
+        supplement: Some(supplement),
+        ..Finder::default()
+    };
+
+    finder.invalidate(&root);
+    assert!(
+        finder.supplement.is_some(),
+        "the same folder keeps serving it stale, like the index beside it"
+    );
+
+    finder.invalidate(&PathBuf::from("/elsewhere"));
+    assert!(
+        finder.supplement.is_none(),
+        "a different folder drops it with the index"
+    );
+}

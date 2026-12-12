@@ -8,7 +8,7 @@
 //! demo keeps the plain walk over its in-memory tree.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::scan::Found;
@@ -56,6 +56,12 @@ pub(super) struct Finder {
     // clean clears it so the next search re-enumerates beside the new generation.
     #[cfg(not(target_arch = "wasm32"))]
     supplement: Option<Supplement>,
+    // Rows built for hits of the served index, by path: a keystroke that re-finds a path
+    // clones its row instead of paying `Entry::at`'s stat and rebuild for it again. It
+    // follows the index's lifecycle like the supplement — cleared when the index is
+    // invalidated or replaced, so a reload (the watcher's path here) re-reads the hits.
+    #[cfg(not(target_arch = "wasm32"))]
+    hits: HashMap<PathBuf, Entry>,
 }
 
 impl Finder {
@@ -79,12 +85,16 @@ impl Finder {
                 self.stale = false;
                 self.dirty = false;
                 self.supplement = None;
+                self.hits.clear();
                 self.jobs.cancel();
                 return;
             }
             // The supplement is kept with the index it was enumerated beside and cleared when
             // the rebuild lands clean, so stale matches never mix generations.
             self.stale = true;
+            // The cached hit rows are the index generation being replaced: drop them with
+            // the invalidation, so the next search re-reads rather than cloning stale rows.
+            self.hits.clear();
             if self.building.as_deref() == Some(root) {
                 self.dirty = true;
             }
@@ -124,6 +134,7 @@ impl Finder {
             self.building = None;
             let root = index.root.clone();
             self.index = Some(index);
+            self.hits.clear();
             self.stale = false;
             if self.dirty {
                 // Invalidated mid-build: the index just swapped in is already behind the
@@ -175,6 +186,7 @@ impl Finder {
                 self.stale = false;
                 self.dirty = false;
                 self.supplement = None;
+                self.hits.clear();
                 if self.building.as_deref() != Some(root) {
                     self.building = None;
                     self.jobs.cancel();
@@ -188,14 +200,31 @@ impl Finder {
             let Some(index) = &self.index else {
                 return Found::default();
             };
-            let found = index.search(query, fetch);
+            let (primary, primary_truncated) = index.search(query, fetch);
             // fff's walker skips hidden and ignored names, so the supplement adds the ones it
-            // never visited — unconditionally: the listing filters hidden rows out of what this
-            // returns when hidden rows are off, exactly as it filters a plain listing, so an
-            // ignored (but not hidden) name surfaces either way and a hidden one only when shown.
-            let _ = show_hidden;
-            let extra = self.supplement_matches(root, query, fetch);
-            merge_found(found, extra, fetch)
+            // never visited. Both sides yield paths first: deduplication (and the hidden
+            // filter, when hidden rows are off) runs on paths, so `Entry::at` — the stat —
+            // is paid only for rows that survive into the result, once per index generation
+            // (see `Finder::hits`). An ignored (but not hidden) name surfaces either way.
+            let (extra, extra_truncated) = self.supplement_matches(root, query, fetch);
+            let (hits, truncated) = merge_hits(
+                primary,
+                primary_truncated,
+                extra,
+                extra_truncated,
+                fetch,
+                show_hidden,
+            );
+            let mut entries = Vec::with_capacity(hits.len());
+            for hit in hits {
+                if let Some(entry) = self.hits.get(&hit.path) {
+                    entries.push(entry.clone());
+                } else if let Some(entry) = Entry::at(hit.path.clone(), hit.relative.clone()) {
+                    self.hits.insert(hit.path.clone(), entry.clone());
+                    entries.push(entry);
+                }
+            }
+            Found { entries, truncated }
         }
     }
 
@@ -215,14 +244,14 @@ impl Finder {
     /// enumerated beside it keeps being served; a missing one is enumerated only for a current
     /// index, never ahead of it.
     #[cfg(not(target_arch = "wasm32"))]
-    fn supplement_matches(&mut self, root: &Path, query: &str, limit: usize) -> Found {
+    fn supplement_matches(&mut self, root: &Path, query: &str, limit: usize) -> (Vec<Hit>, bool) {
         let cached = matches!(&self.supplement, Some(supplement) if supplement.root == root);
         if !cached && !self.stale {
             self.supplement = Some(Supplement::read(root));
         }
         match &self.supplement {
             Some(supplement) if supplement.root == root => supplement.matching(query, limit),
-            _ => Found::default(),
+            _ => (Vec::new(), false),
         }
     }
 }
@@ -255,9 +284,9 @@ impl Index {
         Index { root, picker }
     }
 
-    fn search(&self, query: &str, limit: usize) -> Found {
+    fn search(&self, query: &str, limit: usize) -> (Vec<Hit>, bool) {
         let Some(picker) = &self.picker else {
-            return Found::default();
+            return (Vec::new(), false);
         };
         let parsed = QueryParser::new(FileSearchConfig).parse(query);
         let found = picker.fuzzy_search_mixed(
@@ -270,7 +299,7 @@ impl Index {
             },
         );
         let truncated = found.total_matched > found.items.len();
-        let mut entries = Vec::with_capacity(found.items.len());
+        let mut hits = Vec::with_capacity(found.items.len());
         for item in found.items {
             let relative = match item {
                 MixedItemRef::File(file) => file.relative_path(picker),
@@ -278,20 +307,37 @@ impl Index {
             };
             // A folder comes with the separator that marks a search for folders only.
             let relative = relative.trim_end_matches(['/', '\\']).to_owned();
+            let name = relative
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&relative)
+                .to_owned();
             let folder = Path::new(&relative)
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .map(|parent| parent.to_string_lossy().into_owned());
-            if let Some(entry) = Entry::at(self.root.join(&relative), folder) {
-                entries.push(entry);
-            }
+            hits.push(Hit {
+                path: self.root.join(&relative),
+                name,
+                relative: folder,
+            });
         }
-        Found { entries, truncated }
+        (hits, truncated)
     }
 }
 
+/// One path a search found, with the name and folder it was found under, before any row is
+/// built for it: merging and filtering run on these, and only a surviving path pays for
+/// `Entry::at` (or its cached clone in `Finder::hits`).
+#[cfg(not(target_arch = "wasm32"))]
+struct Hit {
+    path: PathBuf,
+    name: String,
+    relative: Option<String>,
+}
+
 /// One path the supplement enumerated below a folder, with the name and folder it was found
-/// under, so a query matches it in memory and only a match is read back into a row.
+/// under, so a query matches it in memory and only a match becomes a candidate for a row.
 #[cfg(not(target_arch = "wasm32"))]
 struct Candidate {
     path: PathBuf,
@@ -328,210 +374,72 @@ impl Supplement {
         }
     }
 
-    /// The candidates named like `query`, up to `limit` rows, in enumeration order.
-    fn matching(&self, query: &str, limit: usize) -> Found {
-        let mut entries = Vec::new();
+    /// The candidates named like `query`, up to `limit` paths, in enumeration order.
+    fn matching(&self, query: &str, limit: usize) -> (Vec<Hit>, bool) {
+        let mut hits = Vec::new();
         let mut truncated = self.truncated;
         for candidate in &self.candidates {
             if !super::scan::contains_folded(&candidate.name, query) {
                 continue;
             }
-            if entries.len() >= limit {
+            if hits.len() >= limit {
                 truncated = true;
                 break;
             }
-            // A path the folder lost since enumeration has no row to give.
-            if let Some(entry) = Entry::at(candidate.path.clone(), candidate.relative.clone()) {
-                entries.push(entry);
-            }
+            hits.push(Hit {
+                path: candidate.path.clone(),
+                name: candidate.name.clone(),
+                relative: candidate.relative.clone(),
+            });
         }
-        Found { entries, truncated }
+        (hits, truncated)
     }
 }
 
-/// Adds the supplement's entries to the ranked search, by path: the ranked order leads and the
-/// supplement only contributes the paths the ranked search never visited, cut to `limit`.
+/// Whether a hit is hidden by its name or by a folder it was found under — the same rule
+/// `Entry::hidden` applies to a built row, run on the path's strings so a hidden hit costs
+/// no row at all when hidden rows are off.
 #[cfg(not(target_arch = "wasm32"))]
-fn merge_found(primary: Found, supplement: Found, limit: usize) -> Found {
-    let mut seen: HashSet<PathBuf> = primary
-        .entries
-        .iter()
-        .map(|entry| entry.path.clone())
-        .collect();
-    let mut entries = primary.entries;
-    let mut truncated = primary.truncated || supplement.truncated;
-    for entry in supplement.entries {
-        if seen.insert(entry.path.clone()) {
-            entries.push(entry);
+fn hit_hidden(name: &str, relative: Option<&str>) -> bool {
+    name.starts_with('.')
+        || relative.is_some_and(|relative| {
+            relative
+                .split(['/', '\\'])
+                .any(|part| part.starts_with('.') && part != "." && part != "..")
+        })
+}
+
+/// Adds the supplement's paths to the ranked search, by path: the ranked order leads and the
+/// supplement only contributes the paths the ranked search never visited. Duplicates and
+/// (when hidden rows are off) hidden paths are dropped here, before any row is built for
+/// them, and the survivors are cut to `limit`.
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_hits(
+    primary: Vec<Hit>,
+    primary_truncated: bool,
+    supplement: Vec<Hit>,
+    supplement_truncated: bool,
+    limit: usize,
+    show_hidden: bool,
+) -> (Vec<Hit>, bool) {
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(primary.len());
+    let mut hits: Vec<Hit> = Vec::with_capacity(primary.len() + supplement.len());
+    let mut truncated = primary_truncated || supplement_truncated;
+    for hit in primary.into_iter().chain(supplement) {
+        if !seen.insert(hit.path.clone()) {
+            continue;
         }
+        if !show_hidden && hit_hidden(&hit.name, hit.relative.as_deref()) {
+            continue;
+        }
+        hits.push(hit);
     }
-    if entries.len() > limit {
+    if hits.len() > limit {
         truncated = true;
-        entries.truncate(limit);
+        hits.truncate(limit);
     }
-    Found { entries, truncated }
+    (hits, truncated)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::{Finder, Found, Supplement, merge_found};
-    use crate::app::Entry;
-    use std::fs;
-    use std::path::PathBuf;
-
-    /// A build whose worker vanished (a panic on the pool drops its answer) is neither
-    /// pending nor landable. `land` clears the stuck `building` and marks the served
-    /// index stale, so the next search rebuilds instead of waiting on that root forever —
-    /// and a build still running is untouched.
-    #[test]
-    fn land_clears_a_building_whose_worker_vanished() {
-        let root = PathBuf::from("/some/root");
-        let mut finder = Finder {
-            building: Some(root.clone()),
-            ..Finder::default()
-        };
-        assert_eq!(finder.land(), None, "nothing landed");
-        assert_eq!(
-            finder.building, None,
-            "the stuck build no longer blocks the root"
-        );
-        assert!(finder.stale, "the next find rebuilds behind the old index");
-        assert!(!finder.is_building());
-
-        // And a land with nothing in flight clears nothing and marks nothing.
-        let mut idle = Finder::default();
-        assert_eq!(idle.land(), None);
-        assert!(!idle.stale);
-    }
-
-    fn at(path: &str) -> Entry {
-        let mut entry = Entry::fixture(path.rsplit('/').next().unwrap(), false);
-        entry.path = PathBuf::from(path);
-        entry
-    }
-
-    #[test]
-    fn supplement_adds_only_the_paths_the_ranked_search_missed() {
-        let ranked = Found {
-            entries: vec![at("/r/notes.md"), at("/r/alpha/notes-old.md")],
-            truncated: false,
-        };
-        let extra = Found {
-            entries: vec![
-                at("/r/notes.md"),
-                at("/r/.hidden-notes.md"),
-                at("/r/ignored.log"),
-            ],
-            truncated: false,
-        };
-        let merged = merge_found(ranked, extra, 10);
-        let paths: Vec<String> = merged
-            .entries
-            .iter()
-            .map(|entry| entry.path.display().to_string())
-            .collect();
-        assert_eq!(
-            paths,
-            [
-                "/r/notes.md",
-                "/r/alpha/notes-old.md",
-                "/r/.hidden-notes.md",
-                "/r/ignored.log"
-            ],
-            "ranked matches lead, the missed ones follow, and no path repeats"
-        );
-        assert!(!merged.truncated);
-    }
-
-    #[test]
-    fn supplement_truncates_to_the_limit_and_says_so() {
-        let ranked = Found {
-            entries: vec![at("/r/a-notes.md")],
-            truncated: false,
-        };
-        let extra = Found {
-            entries: vec![at("/r/.b-notes.md"), at("/r/.c-notes.md")],
-            truncated: false,
-        };
-        let merged = merge_found(ranked, extra, 2);
-        assert_eq!(merged.entries.len(), 2);
-        assert!(
-            merged.truncated,
-            "the cut drops matches, so the count is a floor"
-        );
-    }
-
-    #[test]
-    fn supplement_matches_its_cached_candidates_without_rewalking() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("alpha")).unwrap();
-        fs::write(dir.path().join("alpha/.notes-hidden.md"), "x").unwrap();
-        fs::write(dir.path().join("alpha/ignored-notes.log"), "x").unwrap();
-        fs::write(dir.path().join("other.txt"), "x").unwrap();
-        let supplement = Supplement::read(dir.path());
-
-        // A file arriving after enumeration is not a candidate until the next generation
-        // enumerates again: a query matches the cache, it never walks the tree.
-        fs::write(dir.path().join("late-notes.md"), "x").unwrap();
-        let found = supplement.matching("notes", 10);
-        let names: Vec<&str> = found
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        assert!(
-            names.contains(&".notes-hidden.md"),
-            "a hidden candidate matches: {names:?}"
-        );
-        assert!(
-            names.contains(&"ignored-notes.log"),
-            "an ignored candidate matches: {names:?}"
-        );
-        assert!(
-            !names.contains(&"late-notes.md"),
-            "the cached set is matched, not re-walked: {names:?}"
-        );
-        assert!(
-            found
-                .entries
-                .iter()
-                .all(|entry| entry.relative.as_deref() == Some("alpha")),
-            "matches below carry the folder they were found in"
-        );
-        assert!(!found.truncated);
-
-        let capped = supplement.matching("notes", 1);
-        assert_eq!(capped.entries.len(), 1);
-        assert!(
-            capped.truncated,
-            "the cut drops matches, so the count is a floor"
-        );
-    }
-
-    #[test]
-    fn a_supplement_is_dropped_with_its_index_and_kept_while_it_is_stale() {
-        let root = PathBuf::from("/some/root");
-        let supplement = Supplement {
-            root: root.clone(),
-            candidates: Vec::new(),
-            truncated: false,
-        };
-        let mut finder = Finder {
-            building: Some(root.clone()),
-            supplement: Some(supplement),
-            ..Finder::default()
-        };
-
-        finder.invalidate(&root);
-        assert!(
-            finder.supplement.is_some(),
-            "the same folder keeps serving it stale, like the index beside it"
-        );
-
-        finder.invalidate(&PathBuf::from("/elsewhere"));
-        assert!(
-            finder.supplement.is_none(),
-            "a different folder drops it with the index"
-        );
-    }
-}
+mod tests;
