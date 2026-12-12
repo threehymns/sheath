@@ -173,6 +173,142 @@ fn extending_selects_the_range_from_the_anchor() {
 }
 
 #[test]
+fn extending_step_by_step_grows_shrinks_and_crosses_the_anchor() {
+    let mut listing = listing(&["alpha", "bravo", "charlie", "delta", "echo"]);
+    listing.select_only("f:bravo");
+
+    listing.click(2, SelectMode::Extend);
+    assert_eq!(listing.selected_ids(), ["f:bravo", "f:charlie"]);
+    listing.click(3, SelectMode::Extend);
+    assert_eq!(listing.selected_ids(), ["f:bravo", "f:charlie", "f:delta"]);
+    listing.click(2, SelectMode::Extend);
+    assert_eq!(
+        listing.selected_ids(),
+        ["f:bravo", "f:charlie"],
+        "stepping back removes only the row the range no longer reaches"
+    );
+    listing.click(0, SelectMode::Extend);
+    assert_eq!(
+        listing.selected_ids(),
+        ["f:alpha", "f:bravo"],
+        "crossing the anchor keeps it and takes the rows on the other side"
+    );
+    listing.click(4, SelectMode::Extend);
+    assert_eq!(
+        listing.selected_ids(),
+        ["f:bravo", "f:charlie", "f:delta", "f:echo"]
+    );
+    listing.click(1, SelectMode::Extend);
+    assert_eq!(listing.selected_ids(), ["f:bravo"]);
+    assert_eq!(listing.focused(), Some("f:bravo"));
+}
+
+#[test]
+fn a_first_extend_click_starts_its_range_at_the_click() {
+    let mut listing = listing(&["alpha", "bravo", "charlie", "delta"]);
+
+    listing.click(1, SelectMode::Extend);
+
+    assert_eq!(listing.selected_ids(), ["f:bravo"]);
+    listing.click(3, SelectMode::Extend);
+    assert_eq!(listing.selected_ids(), ["f:bravo", "f:charlie", "f:delta"]);
+}
+
+#[test]
+fn extend_toggle_never_removes_and_a_plain_extend_after_it_rebuilds() {
+    let mut listing = listing(&["alpha", "bravo", "charlie", "delta", "echo"]);
+    listing.select_only("f:alpha");
+
+    listing.click(2, SelectMode::ExtendToggle);
+    listing.click(3, SelectMode::ExtendToggle);
+    assert_eq!(listing.selection_len(), 4);
+    listing.click(1, SelectMode::ExtendToggle);
+    assert_eq!(
+        listing.selection_len(),
+        4,
+        "stepping a toggle range back removes nothing"
+    );
+    listing.click(4, SelectMode::ExtendToggle);
+    assert_eq!(listing.selection_len(), 5);
+
+    listing.click(2, SelectMode::Extend);
+    assert_eq!(
+        listing.selected_ids(),
+        ["f:alpha", "f:bravo", "f:charlie"],
+        "a plain extend after a toggle chain is exactly the range, not a superset"
+    );
+    listing.click(1, SelectMode::Extend);
+    assert_eq!(listing.selected_ids(), ["f:alpha", "f:bravo"]);
+}
+
+#[test]
+fn extending_after_a_toggle_or_a_sweep_rebuilds_the_range() {
+    let mut listing = listing(&["alpha", "bravo", "charlie", "delta"]);
+    listing.select_only("f:alpha");
+    listing.click(2, SelectMode::Extend);
+    listing.click(1, SelectMode::Toggle);
+    assert_eq!(listing.selected_ids(), ["f:alpha", "f:charlie"]);
+
+    listing.click(3, SelectMode::Extend);
+    assert_eq!(
+        listing.selected_ids(),
+        ["f:bravo", "f:charlie", "f:delta"],
+        "the toggle moved the anchor to bravo, so the range starts there"
+    );
+
+    listing.click(0, SelectMode::Extend);
+    assert_eq!(listing.selection_len(), 4);
+    let swept: BTreeSet<String> = ["f:delta"].iter().map(|id| (*id).to_owned()).collect();
+    listing.set_selection(swept);
+    listing.click(3, SelectMode::Extend);
+    assert_eq!(
+        listing.selected_ids(),
+        ["f:bravo", "f:charlie", "f:delta"],
+        "a sweep kept the anchor (bravo) but replaced the selection: the range rebuilds"
+    );
+}
+
+#[test]
+fn extending_after_the_anchor_is_pruned_starts_at_the_click() {
+    let mut listing = listing(&["alpha", "bravo", "charlie", "delta"]);
+    listing.select_only("f:alpha");
+    listing.click(2, SelectMode::Extend);
+
+    filter(&mut listing, "charlie", false);
+    assert_eq!(listing.anchor_index(), None);
+
+    listing.click(0, SelectMode::Extend);
+    assert_eq!(listing.selected_ids(), ["f:charlie"]);
+
+    filter(&mut listing, "", false);
+    listing.click(3, SelectMode::Extend);
+    assert_eq!(
+        listing.selected_ids(),
+        ["f:charlie", "f:delta"],
+        "the new anchor survives the filter clearing, at its restored position"
+    );
+}
+
+#[test]
+fn extending_after_an_adopt_moves_the_anchor_resolves_it_afresh() {
+    let mut listing = listing(&["alpha", "bravo", "charlie"]);
+    listing.select_only("f:alpha");
+    listing.click(1, SelectMode::Extend);
+    assert_eq!(listing.anchor_index(), Some(0));
+
+    listing.adopt(rows(&["charlie", "bravo", "alpha"]));
+
+    listing.click(0, SelectMode::Extend);
+    assert_eq!(
+        listing.selected_ids(),
+        ["f:charlie", "f:bravo", "f:alpha"],
+        "alpha is the last row now: the range to the first row is every row"
+    );
+    listing.click(1, SelectMode::Extend);
+    assert_eq!(listing.selected_ids(), ["f:bravo", "f:alpha"]);
+}
+
+#[test]
 fn removing_the_focused_row_focuses_the_nearest_selected_row() {
     let mut listing = listing(&["alpha", "bravo", "charlie"]);
     listing.select_only("f:alpha");

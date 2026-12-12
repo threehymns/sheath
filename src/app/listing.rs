@@ -40,6 +40,11 @@ pub(crate) struct Listing {
     selection: BTreeSet<String>,
     focused: Option<String>,
     anchor: Option<String>,
+    // The anchor's last resolved position, rechecked against the anchor id on use.
+    anchor_at: Option<usize>,
+    // The last extend step: (anchor position, focus position, listing version, selection is
+    // exactly the anchor-to-focus range). Any other selection or row change drops it.
+    extend: Option<(usize, usize, u64, bool)>,
 }
 
 impl Listing {
@@ -122,8 +127,16 @@ impl Listing {
         self.position(self.focused.as_deref()?)
     }
 
-    pub(crate) fn anchor_index(&self) -> Option<usize> {
-        self.position(self.anchor.as_deref()?)
+    pub(crate) fn anchor_index(&mut self) -> Option<usize> {
+        let anchor = self.anchor.as_deref()?;
+        if let Some(at) = self.anchor_at {
+            if self.row_id(at) == Some(anchor) {
+                return Some(at);
+            }
+        }
+        let at = self.position(anchor);
+        self.anchor_at = at;
+        at
     }
 
     fn position(&self, id: &str) -> Option<usize> {
@@ -147,6 +160,7 @@ impl Listing {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.extend = None;
         self.rows.clear();
         self.order.clear();
         self.parked = None;
@@ -218,6 +232,7 @@ impl Listing {
     // search shows, the rows are its ranked results and the next `apply` replaces them outright,
     // so only the parked rows sort: clearing the query then shows the order the window asks for.
     pub(crate) fn sort(&mut self, sort: &(String, SortDir), folders_first: bool) {
+        self.extend = None;
         if let Some(parked) = &mut self.parked {
             sort_rows(parked, &sort.0, sort.1, folders_first);
         } else {
@@ -250,18 +265,27 @@ impl Listing {
     /// length, an index out of range, or an index twice — so a stale or corrupt answer can
     /// never half-shuffle the listing; the caller sorts synchronously instead.
     pub(crate) fn reorder_rows(&mut self, permutation: &[usize]) -> bool {
-        permute(&mut self.rows, permutation)
+        let moved = permute(&mut self.rows, permutation);
+        if moved {
+            self.extend = None;
+        }
+        moved
     }
 
     /// `reorder_rows` for the parked folder rows.
     pub(crate) fn reorder_parked(&mut self, permutation: &[usize]) -> bool {
-        match &mut self.parked {
+        let moved = match &mut self.parked {
             Some(parked) => permute(parked, permutation),
             None => false,
+        };
+        if moved {
+            self.extend = None;
         }
+        moved
     }
 
     pub(crate) fn toggle(&mut self, id: &str) {
+        self.extend = None;
         if !self.selection.remove(id) {
             self.selection.insert(id.to_owned());
         }
@@ -270,6 +294,7 @@ impl Listing {
     }
 
     pub(crate) fn select_only(&mut self, id: &str) {
+        self.extend = None;
         self.selection.clear();
         self.selection.insert(id.to_owned());
         self.anchor = Some(id.to_owned());
@@ -277,20 +302,24 @@ impl Listing {
     }
 
     pub(crate) fn focus(&mut self, id: &str) {
+        self.extend = None;
         self.focused = Some(id.to_owned());
     }
 
     pub(crate) fn set_anchor(&mut self, id: &str) {
+        self.extend = None;
         self.anchor = Some(id.to_owned());
     }
 
     pub(crate) fn clear_selection(&mut self) {
+        self.extend = None;
         self.selection.clear();
         self.anchor = None;
         self.focused = None;
     }
 
     pub(crate) fn collapse(&mut self) {
+        self.extend = None;
         let Some(id) = self.focused.clone() else {
             return;
         };
@@ -302,6 +331,7 @@ impl Listing {
     }
 
     pub(crate) fn select_all(&mut self) {
+        self.extend = None;
         self.selection = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -316,6 +346,7 @@ impl Listing {
     }
 
     pub(crate) fn invert(&mut self) {
+        self.extend = None;
         let shown: Vec<String> = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -337,6 +368,7 @@ impl Listing {
     }
 
     pub(crate) fn replace_selection(&mut self, ids: BTreeSet<String>) {
+        self.extend = None;
         let shown: BTreeSet<String> = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -354,6 +386,7 @@ impl Listing {
     // A box sweep gathers its ids from the shown rows and keeps the focus it had when that row
     // is still swept. The anchor is where a shift range starts, not part of the sweep.
     pub(crate) fn set_selection(&mut self, ids: BTreeSet<String>) {
+        self.extend = None;
         self.selection = ids;
         if self.selection.is_empty() {
             self.focused = None;
@@ -377,21 +410,18 @@ impl Listing {
         };
         match mode {
             SelectMode::Replace => {
+                self.extend = None;
                 self.selection.clear();
                 self.selection.insert(id.clone());
                 self.anchor = Some(id.clone());
             }
             SelectMode::Toggle => self.toggle(&id),
-            SelectMode::Extend => {
+            SelectMode::Extend | SelectMode::ExtendToggle => {
                 // A first Shift-click is where the range starts, not a one-row range that the
                 // next Shift-click cannot extend.
                 self.anchor.get_or_insert_with(|| id.clone());
-                self.selection = self.range_to(index);
-            }
-            SelectMode::ExtendToggle => {
-                self.anchor.get_or_insert_with(|| id.clone());
-                let range = self.range_to(index);
-                self.selection.extend(range);
+                let toggle = matches!(mode, SelectMode::ExtendToggle);
+                self.extend_to(index, toggle);
             }
         }
         self.focused = Some(id.clone());
@@ -402,7 +432,57 @@ impl Listing {
         }
     }
 
-    fn range_to(&self, index: usize) -> BTreeSet<String> {
+    // One Extend/ExtendToggle step to `index`. A chained step (same anchor and listing version,
+    // focus still at the last step's row, and the selection exactly that range for Extend)
+    // inserts or removes only the rows whose range membership flips between the old and new
+    // focus; any break rebuilds the range once and chains from there.
+    fn extend_to(&mut self, index: usize, toggle: bool) {
+        let anchor = self.anchor_index().unwrap_or(index);
+        let chained = self.extend.filter(|&(at, prev, version, exact)| {
+            version == self.version
+                && at == anchor
+                && (exact || toggle)
+                && self.row_id(prev) == self.focused.as_deref()
+        });
+        match chained {
+            Some((_, prev, _, _)) => {
+                let between =
+                    |end: usize, at: usize| (anchor.min(end)..=anchor.max(end)).contains(&at);
+                for at in prev.min(index)..=prev.max(index) {
+                    if at == anchor {
+                        continue;
+                    }
+                    let (was, now) = (between(prev, at), between(index, at));
+                    match (was, now) {
+                        (false, true) => {
+                            if let Some(row) = self.row_id(at) {
+                                let row = row.to_owned();
+                                self.selection.insert(row);
+                            }
+                        }
+                        (true, false) if !toggle => {
+                            if let Some(row) = self.row_id(at) {
+                                let row = row.to_owned();
+                                self.selection.remove(&row);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None => {
+                let range = self.range_to(index);
+                if toggle {
+                    self.selection.extend(range);
+                } else {
+                    self.selection = range;
+                }
+            }
+        }
+        self.extend = Some((anchor, index, self.version, !toggle));
+    }
+
+    fn range_to(&mut self, index: usize) -> BTreeSet<String> {
         let from = self.anchor_index().unwrap_or(index);
         let (a, b) = (from.min(index), from.max(index));
         (a..=b)
@@ -420,6 +500,8 @@ impl Listing {
     }
 
     fn prune(&mut self) {
+        // `adopt`/`apply` rebuilt the shown rows: no extend step chains across them.
+        self.extend = None;
         if self.selection.is_empty() && self.anchor.is_none() && self.focused.is_none() {
             return;
         }
@@ -444,4 +526,3 @@ impl Listing {
         }
     }
 }
-
