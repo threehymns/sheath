@@ -1,9 +1,10 @@
 use crate::app::Entry;
 use crate::vfs as fs;
+use rune::time::Instant;
 use rune_kit::SortDir;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 use super::entry::compare_time;
 

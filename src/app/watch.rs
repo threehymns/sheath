@@ -1,5 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 use notify::Watcher;
+use rune::time::Instant;
 use rune::Waker;
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
@@ -10,8 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
 
 /// What a frame's watch poll found.
 #[derive(Default)]
@@ -23,7 +22,7 @@ pub(super) struct WatchPoll {
     pub(super) installed: bool,
     /// When a just-installed watcher registered itself, reported with `installed`: a scan
     /// whose read began at or after this instant already covers the opening gap.
-    pub(super) opened_at: Option<std::time::Instant>,
+    pub(super) opened_at: Option<Instant>,
     /// The folder was removed/moved, or its watcher ended while still wanted: the frame
     /// must check whether it is still there.
     pub(super) gone: bool,
