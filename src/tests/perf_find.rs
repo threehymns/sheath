@@ -148,7 +148,6 @@ fn notes_tree(dir: &Path) {
         "x",
     )
     .unwrap();
-    fs::write(dir.join("other.txt"), "x").unwrap();
 }
 
 /// Ranking is the fuzzy score's alone: the same tree ranks the same way with no repo, in a
