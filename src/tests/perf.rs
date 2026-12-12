@@ -419,14 +419,14 @@ fn perf_sort() {
         let sort = (column.to_owned(), SortDir::Ascending);
         let mut warm = searching();
         warm.sort(&sort, true);
-        black_box(warm.folder_len());
+        black_box(&warm);
         let mut samples = Vec::with_capacity(21);
         for _ in 0..21 {
             let mut listing = searching();
             let at = Instant::now();
             listing.sort(&sort, true);
             samples.push(at.elapsed().as_secs_f64() * 1e3);
-            black_box(listing.folder_len());
+            black_box(&listing);
         }
         samples.sort_by(f64::total_cmp);
         println!(
