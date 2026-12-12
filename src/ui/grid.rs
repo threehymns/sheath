@@ -199,8 +199,9 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
         dark: s.dark.get(),
         column,
     };
+    let picked = version.picked;
     memo(entry.id.clone(), version, || {
-        grid_tile_body(s, index, column, k)
+        grid_tile_body(s, index, column, k, picked)
     })
 }
 
@@ -225,7 +226,7 @@ struct TileVersion<'a> {
     column: usize,
 }
 
-fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
+fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit, picked: bool) -> El {
     let Some(entry) = s.listing.row(index) else {
         return row().key(format!("grid-tile-{index}"));
     };
@@ -304,7 +305,7 @@ fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
     if s.is_cut(&entry.path) {
         tile = tile.opacity(0.45);
     }
-    if !s.pick_matches(entry) {
+    if !picked {
         tile = tile.opacity(0.35);
     }
     let drop = s.drop_row() == Some(index) || s.ext_drop_row.as_deref() == Some(entry.id.as_str());

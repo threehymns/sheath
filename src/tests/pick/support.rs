@@ -23,17 +23,11 @@ pub(super) fn request(mode: Mode, multiple: bool) -> Request {
 }
 
 pub(super) fn documents() -> Filter {
-    Filter {
-        label: "Documents".to_owned(),
-        globs: vec!["*.pdf".to_owned()],
-    }
+    Filter::new("Documents", vec!["*.pdf".to_owned()])
 }
 
 pub(super) fn markdown() -> Filter {
-    Filter {
-        label: "Markdown".to_owned(),
-        globs: vec!["*.md".to_owned()],
-    }
+    Filter::new("Markdown", vec!["*.md".to_owned()])
 }
 
 /// A combo choice, started on its second value.

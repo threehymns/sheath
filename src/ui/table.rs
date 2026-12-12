@@ -345,8 +345,9 @@ fn file_row(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime
         return row().key(format!("row-{i}"));
     };
     let version = row_version(s, entry, i, &style, now);
+    let picked = version.picked;
     memo(entry.id.clone(), version, || {
-        file_row_body(s, i, k, style, now)
+        file_row_body(s, i, k, style, now, picked)
     })
 }
 
@@ -436,6 +437,7 @@ fn file_row_body(
     k: &'static Kit,
     style: TableStyle,
     now: DateTime<Local>,
+    picked: bool,
 ) -> El {
     let Some(entry) = s.listing.row(i) else {
         return row().key(format!("row-{i}"));
@@ -453,7 +455,7 @@ fn file_row_body(
     if s.is_cut(&entry.path) {
         line = line.opacity(0.45);
     }
-    if !s.pick_matches(entry) {
+    if !picked {
         line = line.opacity(0.35);
     }
     let drop = s.drop_row() == Some(i) || s.ext_drop_row.as_deref() == Some(entry.id.as_str());
