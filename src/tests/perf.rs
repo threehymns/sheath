@@ -1553,10 +1553,11 @@ fn perf_watcher_storm() {
 }
 
 // The batch-planning cost of a multi-item paste: `without_descendants` decides which
-// clipboard paths sit under another path in the batch, and the paste caller asks it with
-// `is_dir && !is_symlink`, a pair of stats per check. The fixture is built once, outside
-// the timed region: `count` flat files (the worst case — no ancestor short-circuits the
-// scan) plus ten folders with a file inside each, held together with their folder.
+// clipboard paths sit under another path in the batch, and the paste caller asks it
+// from the one `symlink_metadata` per source it already took. The fixture is built
+// once, outside the timed region: `count` flat files (no ancestor in the batch
+// short-circuits anything) plus ten folders with a file inside each, held together
+// with their folder.
 //
 // Run with:
 //
@@ -1595,7 +1596,10 @@ fn perf_paste_plan_without_descendants() {
             black_box(crate::app::without_descendants(
                 &items,
                 |path| path.as_path(),
-                |path| crate::vfs::is_dir(path) && !crate::vfs::is_symlink(path),
+                |path| {
+                    crate::vfs::symlink_metadata(path)
+                        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+                },
             ))
         };
         assert_eq!(
@@ -1603,8 +1607,8 @@ fn perf_paste_plan_without_descendants() {
             kept,
             "a folder and its inner file land once, under the folder"
         );
-        // Fewer repetitions at 10k: on the pairwise rule one run is already
-        // seconds there, and three samples still pin its median.
+        // Fewer repetitions at 10k, where the pairwise rule this replaced took
+        // seconds per run; three samples still pin a median.
         let (warmups, sample_count) = if count >= 10_000 { (1, 3) } else { (2, 5) };
         for _ in 0..warmups {
             black_box(run());
@@ -1654,23 +1658,37 @@ fn perf_paste_plan_cut() {
         })
         .collect();
     let plan_once = || {
-        let sources = crate::app::without_descendants(
-            &items,
-            |path| path.as_path(),
-            |path| crate::vfs::is_dir(path) && !crate::vfs::is_symlink(path),
+        let canon_destination = crate::vfs::canonicalize(&destination).ok();
+        let metas: Vec<Option<crate::vfs::Metadata>> = items
+            .iter()
+            .map(|path| crate::vfs::symlink_metadata(path).ok())
+            .collect();
+        let indexed: Vec<(PathBuf, usize)> = items
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, path)| (path, index))
+            .collect();
+        let kept = crate::app::without_descendants(
+            &indexed,
+            |(path, _)| path.as_path(),
+            |(_, index)| {
+                metas[*index]
+                    .as_ref()
+                    .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            },
         );
         let mut claimed: HashSet<String> = HashSet::new();
         let mut blocked = 0usize;
-        let mut plan: Vec<(PathBuf, String)> = Vec::with_capacity(sources.len());
-        for path in &sources {
-            if !crate::vfs::lexists(path) {
+        let mut plan: Vec<(PathBuf, String)> = Vec::with_capacity(kept.len());
+        for (path, index) in &kept {
+            let Some(meta) = metas[*index].as_ref() else {
                 blocked += 1;
                 continue;
-            }
-            if path
-                .parent()
-                .is_some_and(|parent| crate::app::same_folder(parent, &destination))
-            {
+            };
+            if path.parent().is_some_and(|parent| {
+                crate::app::same_folder_canon(parent, &destination, canon_destination.as_deref())
+            }) {
                 blocked += 1;
                 continue;
             }
@@ -1678,7 +1696,8 @@ fn perf_paste_plan_cut() {
                 blocked += 1;
                 continue;
             };
-            if crate::app::into_itself(path, &destination) {
+            if crate::app::into_itself_canon(path, &destination, canon_destination.as_deref(), meta)
+            {
                 blocked += 1;
                 continue;
             }
