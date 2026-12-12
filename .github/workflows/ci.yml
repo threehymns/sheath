@@ -1,0 +1,535 @@
+# Throwaway residual verification on ci/** branches (and manual dispatch).
+#
+# Native job: jdx/mr-boxington-action. Install the toolchain BEFORE it (its
+# cache key hashes the rustc on PATH), then run builds through `mbx`, the
+# Cargo wrapper the action sets up; plain cargo would bypass the cache the
+# action restores. The `mbx ...` commands below are the cargo ones in the
+# step names.
+#
+# Cache modes:
+# - OPENTUNNEL_API_KEY secret present: start an mbx-cache server (ephemeral
+#   per-run bearer token, deny-by-default) on loopback, expose it with an
+#   opentunnel tunnel to a public https URL, and use mr-boxington
+#   `backend: remote` against that URL. NOTE: the current opentunnel CLI
+#   has no API-key env/header -- its tunnel identity is generated locally
+#   on first `route add` (~/.local/share/opentunnel/<profile>/). The secret
+#   is therefore used here only as the opt-in gate for this path, never
+#   passed to opentunnel and never hardcoded.
+# - Secret absent (or tunnel setup fails -- warning, not silent): fall back
+#   to mr-boxington's default `github` backend, which is itself backed by
+#   GitHub Actions cache (target + registry payload). Stacking plain
+#   actions/cache on top would restore the same target/registry twice.
+#
+# The wasm job uses plain actions/cache exactly like web.yml: that pattern
+# is proven for the wasm target, and mr-boxington's target payload pruning
+# is oriented to the native tree.
+name: CI residual
+
+on:
+  push:
+    branches: ["ci/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      # Mirrors web.yml, plus rustfmt/clippy components (the minimal profile
+      # omits them and these jobs invoke them).
+      - name: Install the Rust toolchain
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update \
+            --target wasm32-unknown-unknown --component rust-src --component rustfmt --component clippy
+          rustc --version
+          cargo fmt --version
+
+      - name: cargo fmt --all --check
+        run: cargo fmt --all --check
+
+      - if: always()
+        name: Write outcome summary
+        run: |
+          {
+            echo "job=fmt"
+            echo "job_status=${{ job.status }}"
+            echo "ref=${{ github.ref }}"
+            echo "sha=${{ github.sha }}"
+          } | tee ci-fmt-outcome.txt
+          cat ci-fmt-outcome.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - if: always()
+        name: Upload outcome artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-fmt-outcome
+          path: ci-fmt-outcome.txt
+          if-no-files-found: warn
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: gate
+        name: Decide cache backend (opentunnel secret present?)
+        env:
+          OPENTUNNEL_API_KEY: ${{ secrets.OPENTUNNEL_API_KEY }}
+        run: |
+          if [ -n "$OPENTUNNEL_API_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "OPENTUNNEL_API_KEY present: tunnel cache-server path will be attempted."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "OPENTUNNEL_API_KEY absent: using mr-boxington GitHub Actions cache backend."
+          fi
+
+      # One install, before the cache action, mirroring web.yml (+ components).
+      - name: Install the Rust toolchain
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update \
+            --target wasm32-unknown-unknown --component rust-src --component rustfmt --component clippy
+          rustc --version
+
+      # rav1d (via the root crate's image stack) shells out to `nasm`, which
+      # the hosted runner image does not ship.
+      - name: Install nasm
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nasm
+          nasm --version
+
+      # ghostty-vt-sys (native-only dependency) panics at build time without
+      # Zig 0.17.x on PATH (`zig version` or $ZIG). Only this job compiles
+      # native code, so only this job installs Zig. Pinned + checksum-verified.
+      - name: Install Zig 0.17.1
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig-x86_64-linux-0.17.1.tar.xz" \
+            | sha256sum -c -
+          tar -xf zig-x86_64-linux-0.17.1.tar.xz
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig-x86_64-linux-0.17.1/zig" version
+
+      # Ephemeral token: server and client are this same job, so no extra
+      # long-lived secret is needed and nothing anonymous is exposed.
+      - id: cache-server
+        if: steps.gate.outputs.enabled == 'true'
+        continue-on-error: true
+        name: Start mbx-cache server on loopback (tunnel path only)
+        run: |
+          set -o pipefail
+          token="$(openssl rand -hex 32)"
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+          grants="$(jq -nc --arg t "$token" \
+            '[{token: $t, read: ["threehymns/sheath"], write: ["threehymns/sheath"]}]')"
+          docker run -d --name mbx-cache \
+            -p 127.0.0.1:8080:8080 \
+            -e "MBX_CACHE_TOKENS_JSON=$grants" \
+            -e MBX_CACHE_DATA_DIR=/tmp/mbx-cache \
+            -e MBX_CACHE_LISTEN=0.0.0.0:8080 \
+            ghcr.io/jdx/mbx-cache:main
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/v1/status >/dev/null; then
+              echo "mbx-cache reachable on loopback"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs mbx-cache || true
+          exit 1
+
+      - id: tunnel
+        if: >-
+          steps.gate.outputs.enabled == 'true' &&
+          steps.cache-server.outcome == 'success'
+        continue-on-error: true
+        name: Expose cache server via opentunnel (tunnel path only)
+        run: |
+          set -o pipefail
+          curl -fsSL https://opentunnel.xyz/install | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          opentunnel route add 127.0.0.1:8080 --name mbxcache \
+            2>&1 | tee "$RUNNER_TEMP/opentunnel.log"
+          url="$(grep -Eo 'https://[^[:space:]]+\.opentunnel\.xyz' \
+            "$RUNNER_TEMP/opentunnel.log" | head -n 1 || true)"
+          if [ -z "$url" ]; then
+            echo "no opentunnel URL in route-add output" >&2
+            opentunnel status || true
+            exit 1
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Tunnel URL: $url"
+          for i in $(seq 1 60); do
+            if curl -fsS "$url/v1/status" >/dev/null; then
+              echo "tunneled mbx-cache reachable"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "tunneled cache server did not become reachable" >&2
+          opentunnel status || true
+          exit 1
+
+      - id: resolve
+        name: Resolve cache backend
+        run: |
+          if [ "${{ steps.gate.outputs.enabled }}" = "true" ] \
+            && [ "${{ steps.tunnel.outcome }}" = "success" ] \
+            && [ -n "${{ steps.tunnel.outputs.url }}" ]; then
+            echo "backend=remote" >> "$GITHUB_OUTPUT"
+            echo "backend=remote (opentunnel tunnel to in-job mbx-cache)"
+          else
+            if [ "${{ steps.gate.outputs.enabled }}" = "true" ]; then
+              echo "::warning::OPENTUNNEL_API_KEY is set but tunnel/cache-server setup did not succeed; falling back to GitHub Actions cache backend."
+            fi
+            echo "backend=github" >> "$GITHUB_OUTPUT"
+            echo "backend=github (GitHub Actions cache via mr-boxington-action)"
+          fi
+
+      - id: mbx-remote
+        if: steps.resolve.outputs.backend == 'remote'
+        name: Set up mr-boxington (remote/tunnel backend)
+        uses: jdx/mr-boxington-action@v1
+        with:
+          backend: remote
+          remote-url: ${{ steps.tunnel.outputs.url }}
+          namespace: threehymns/sheath
+          token: ${{ steps.cache-server.outputs.token }}
+
+      # Pushes to ci/** are restore-only by the action's rules; dispatches
+      # save so a manually seeded cache is usable by later runs.
+      - id: mbx-github
+        if: steps.resolve.outputs.backend == 'github'
+        name: Set up mr-boxington (GitHub cache backend)
+        uses: jdx/mr-boxington-action@v1
+        with:
+          backend: github
+          cache-key-suffix: native
+          save-on-workflow-dispatch: true
+
+      # always() so one run reports every failing stage, not just the first.
+      - if: always()
+        name: mbx check (cargo check)
+        run: mbx check
+
+      - if: always()
+        name: mbx clippy --all-targets (cargo clippy --all-targets)
+        run: mbx clippy --all-targets
+
+      - if: always()
+        name: mbx test --lib (cargo test --lib)
+        run: mbx test --lib
+
+      - if: always()
+        name: mbx test crates (cargo test -p actions -p actions-ui -p avar -p rune-tty -p portal -p scroll -p actions-kdl)
+        run: mbx test -p actions -p actions-ui -p avar -p rune-tty -p portal -p scroll -p actions-kdl
+
+      # Clipboard-offer bench (throwaway measurement): the `#[ignore]`d
+      # perf_uri_list_large bench times uri_list/clipboard_offer over 20,000
+      # paths with spaces and non-ASCII names and prints median ms. Fresh
+      # target dir for plain cargo, as in the FileManager1 step below.
+      - if: always()
+        name: perf_uri_list_large bench
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/perf-clipboard-target"
+          cargo test --release --lib perf_uri_list_large -- --ignored --nocapture --test-threads=1
+
+      # FileManager1 residual proof: the `#[ignore]`d
+      # show_items_answers_through_a_real_file_manager test asserts Linux
+      # reveal's ShowItems call is answered Ok by a real provider. Run it
+      # under Xvfb on a private session bus with Nautilus providing
+      # org.freedesktop.FileManager1. Diagnostics are printed before the
+      # test so a registration failure is legible in the log, not silent.
+      - id: filemanager-proof
+        if: always()
+        name: Real FileManager1 provider proof (Nautilus)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nautilus dbus dbus-x11 xvfb
+          command -v nautilus dbus-run-session xvfb-run
+          xvfb-run -a dbus-run-session -- bash -c '
+            export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-runner}"
+            mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+            echo "DISPLAY=$DISPLAY"
+            echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
+            nautilus >"$RUNNER_TEMP/nautilus.log" 2>&1 &
+            echo "nautilus pid $!"
+            sleep 5
+            echo "--- nautilus.log ---"; cat "$RUNNER_TEMP/nautilus.log" || true
+            echo "--- nautilus process ---"; ps aux | grep -i nautilus | grep -v grep || true
+            echo "--- FileManager1 on the bus ---"
+            busctl --user list 2>&1 | grep -i FileManager || true
+            echo "--- FileManager1 introspect ---"
+            gdbus introspect --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1 2>&1 | head -n 60 || true
+            # Fresh target dir: the mbx-restored shared target is not
+            # writeable by plain cargo (libz-sys rmeta), which killed
+            # this invocation before the test ever ran.
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/fm-target"
+            SHEATH_TEST_FILEMANAGER=1 cargo test --lib show_items_answers_through_a_real_file_manager -- --ignored --nocapture
+          '
+
+      - if: always()
+        name: Write outcome summary
+        run: |
+          {
+            echo "job=check"
+            echo "job_status=${{ job.status }}"
+            echo "filemanager_proof=${{ steps.filemanager-proof.outcome }}"
+            echo "backend=${{ steps.resolve.outputs.backend }}"
+            echo "tunnel_enabled=${{ steps.gate.outputs.enabled }}"
+            echo "tunnel_outcome=${{ steps.tunnel.outcome }}"
+            echo "cache_server_outcome=${{ steps.cache-server.outcome }}"
+            echo "mbx_github_cache_hit=${{ steps.mbx-github.outputs.cache-hit }}"
+            echo "mbx_remote_cache_hit=${{ steps.mbx-remote.outputs.cache-hit }}"
+            echo "mbx_save_eligible=${{ steps.mbx-github.outputs.cache-save-eligible }}"
+            echo "mbx_save_reason=${{ steps.mbx-github.outputs.cache-save-reason }}"
+            echo "mbx_version=${{ steps.mbx-github.outputs.mbx-version }}${{ steps.mbx-remote.outputs.mbx-version }}"
+            echo "ref=${{ github.ref }}"
+            echo "sha=${{ github.sha }}"
+          } | tee ci-check-outcome.txt
+          cat ci-check-outcome.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - if: always()
+        name: Upload outcome artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-check-outcome
+          path: ci-check-outcome.txt
+          if-no-files-found: warn
+
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      # Plain actions/cache like web.yml, keyed apart from the native job.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-wasm-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-wasm-
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update \
+            --target wasm32-unknown-unknown --component rust-src --component rustfmt --component clippy
+          rustc --version
+
+      - name: cargo check --target wasm32-unknown-unknown
+        run: cargo check --target wasm32-unknown-unknown
+
+      - if: always()
+        name: Write outcome summary
+        run: |
+          {
+            echo "job=wasm"
+            echo "job_status=${{ job.status }}"
+            echo "cache=actions/cache (web.yml style)"
+            echo "ref=${{ github.ref }}"
+            echo "sha=${{ github.sha }}"
+          } | tee ci-wasm-outcome.txt
+          cat ci-wasm-outcome.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - if: always()
+        name: Upload outcome artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-wasm-outcome
+          path: ci-wasm-outcome.txt
+          if-no-files-found: warn
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      # x86_64-pc-windows-msvc is the windows-latest default; install it
+      # explicitly anyway, same minimal + components style as the linux jobs.
+      - name: Install the Rust toolchain
+        shell: bash
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update \
+            --target x86_64-pc-windows-msvc --component rustfmt --component clippy
+          rustc --version
+          cargo --version
+
+      # ghostty-vt-sys panics at build time without Zig 0.17.x on PATH, exactly
+      # as on linux. Pinned + checksum-verified the same way (Get-FileHash is
+      # PowerShell's sha256sum); shasum from ziglang.org/download/index.json
+      # for the 0.17.1 x86_64-windows archive.
+      - name: Install Zig 0.17.1
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\zig-x86_64-windows-0.17.1.zip"
+          Invoke-WebRequest -Uri https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($hash -ne "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e") {
+            throw "Zig SHA256 mismatch: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP -Force
+          "$env:RUNNER_TEMP\zig-x86_64-windows-0.17.1" >> $env:GITHUB_PATH
+          & "$env:RUNNER_TEMP\zig-x86_64-windows-0.17.1\zig.exe" version
+
+      # ghostty-vt-sys's build script downloads its pinned source tarball
+      # itself; on windows that downloader (native-tls/schannel via ureq)
+      # fails with "unable to find any user-specified roots in the final
+      # cert chain", while the same download on linux (rustls) works. Seed
+      # the build script's documented GHOSTTY_SOURCE_DIR instead of letting
+      # it download: fetch the GHOSTTY.lock-pinned tarball here with curl,
+      # verify its sha256, extract it, and point the env var at the tree.
+      # No dependency is patched; zig then builds the tree for
+      # x86_64-windows-msvc exactly as the linux job builds it natively.
+      - name: Seed Ghostty source for ghostty-vt-sys
+        shell: pwsh
+        run: |
+          $tarball = "$env:RUNNER_TEMP\libghostty-vt-source.tar.gz"
+          curl.exe -fsSL -o $tarball https://tip.files.ghostty.org/83fb95624b0439ee660c2679b43b38c8b63769cd/libghostty-vt-source.tar.gz
+          $hash = (Get-FileHash -Algorithm SHA256 $tarball).Hash.ToLower()
+          if ($hash -ne "ed57ae9b95581c88f2614e976c1d3f146c02d443a3c26139200eb9de6e645eb4") {
+            throw "Ghostty tarball SHA256 mismatch: $hash"
+          }
+          $dest = "$env:RUNNER_TEMP\ghostty-src"
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          tar -xzf $tarball -C $dest
+          $src = "$dest\libghostty-vt-1.4.0-main+83fb956"
+          if (-not (Test-Path "$src\build.zig")) {
+            throw "Extracted Ghostty source has no build.zig at $src"
+          }
+          "GHOSTTY_SOURCE_DIR=$src" >> $env:GITHUB_ENV
+          Get-ChildItem $src | Select-Object -First 5 Name
+
+      # rav1d (via the root crate's image stack) shells out to `nasm` on
+      # linux; windows-latest may or may not ship it, so install via choco
+      # when absent. Non-fatal here: if this cannot be installed the
+      # cargo check below reports the build script's own error.
+      - name: Install nasm
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          if (Get-Command nasm -ErrorAction SilentlyContinue) {
+            nasm -v
+            exit 0
+          }
+          choco install nasm -y --no-progress
+          nasm -v
+
+      # Same actions/cache pattern as the wasm job, keyed to this target.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-windows-msvc-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-windows-msvc-
+
+      - name: cargo check --target x86_64-pc-windows-msvc
+        shell: bash
+        run: cargo check --target x86_64-pc-windows-msvc
+
+      - if: always()
+        name: cargo check --all-targets --target x86_64-pc-windows-msvc
+        shell: bash
+        run: cargo check --all-targets --target x86_64-pc-windows-msvc
+
+      - if: always()
+        name: cargo clippy --all-targets --target x86_64-pc-windows-msvc
+        shell: bash
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc
+
+      - if: always()
+        name: Write outcome summary
+        shell: bash
+        run: |
+          {
+            echo "job=windows"
+            echo "job_status=${{ job.status }}"
+            echo "ref=${{ github.ref }}"
+            echo "sha=${{ github.sha }}"
+          } | tee ci-windows-outcome.txt
+          cat ci-windows-outcome.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - if: always()
+        name: Upload outcome artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-windows-outcome
+          path: ci-windows-outcome.txt
+          if-no-files-found: warn
+
+  summary:
+    needs: [fmt, check, wasm, windows]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - if: always()
+        name: Write combined summary
+        env:
+          FMT_RESULT: ${{ needs.fmt.result }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          WASM_RESULT: ${{ needs.wasm.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+        run: |
+          {
+            echo "# CI residual summary"
+            echo "fmt: $FMT_RESULT"
+            echo "check: $CHECK_RESULT"
+            echo "wasm: $WASM_RESULT"
+            echo "windows: $WINDOWS_RESULT"
+            echo "ref: ${{ github.ref }}"
+            echo "sha: ${{ github.sha }}"
+            echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "## Per-job outcome artifacts"
+            for f in artifacts/*.txt; do
+              if [ -f "$f" ]; then
+                echo "### $f"
+                cat "$f"
+              fi
+            done
+          } | tee ci-summary.txt
+          cat ci-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - if: always()
+        name: Upload combined summary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-summary
+          path: ci-summary.txt
+          if-no-files-found: warn
