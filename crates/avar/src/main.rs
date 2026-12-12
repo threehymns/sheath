@@ -86,6 +86,8 @@ pub struct Window {
     pick: Option<Pick>,
     /// The scroll areas the palette and the editor build, and the physics for them.
     areas: scroll::Areas,
+    /// Scratch for the areas one poll steps, refilled in place instead of allocated per poll.
+    known_areas: Vec<&'static str>,
     /// Whether `AVAR_TERM_STATS` was set when the window started, read once there: checking
     /// the environment on every poll would cost more than the idle frames it gates, and a
     /// diagnostic variable set mid-session taking effect is not worth that.
@@ -155,6 +157,7 @@ impl Window {
             settings: None,
             pick: None,
             areas: scroll::Areas::default(),
+            known_areas: Vec::new(),
             stats_on: std::env::var_os("AVAR_TERM_STATS").is_some(),
             frames: 0,
             parsed: 0,
@@ -288,7 +291,9 @@ pub fn poll(s: &mut Window, t: f64, tx: &mut Tx) -> bool {
     }
     // The palette's and the editor's wheels: the same physics the app's list shares, with no
     // drag push, because nothing here is a draggable list.
-    for key in s.areas.known() {
+    s.areas.known_into(&mut s.known_areas);
+    for index in 0..s.known_areas.len() {
+        let key = s.known_areas[index];
         s.areas.begin_frame(key, t);
         let limits = s.scroll_limits(key);
         redraw |= s.areas.step_key(key, limits, 0.0, tx).redraw;
