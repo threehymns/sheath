@@ -1484,6 +1484,7 @@ mod tests {
     //
     // cargo test --release perf_archive_children_20k \
     //   perf_archive_search_nomatch_100k perf_archive_lookup_tail_100k \
+    //   perf_archive_preview_tail \
     //   -- --ignored --nocapture --test-threads=1
 
     fn bench_zip(name: &str, names: impl Iterator<Item = String>) -> PathBuf {
@@ -1563,6 +1564,74 @@ mod tests {
                 + archive.size_of(tail).map_or(0, |size| size as usize)
         });
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Manual benchmark: fetching one entry's bytes for a preview, first versus
+    /// last, in a 100k-entry ZIP and a 20k-entry tar.gz. A ZIP fetch that
+    /// re-parses the central directory pays for every entry on every
+    /// selection; a tar fetch scans (and for .gz, inflates) from the start to
+    /// the entry it wants.
+    ///
+    /// ```sh
+    /// cargo test --release perf_archive_preview_tail -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore]
+    fn perf_archive_preview_tail() {
+        let zip_path = bench_zip(
+            "bench-preview-tail.zip",
+            (0..100_000).map(|index| format!("f{index:06}.txt")),
+        );
+        assert_eq!(
+            read_entry_bounded(&zip_path, "f000000.txt", 16).unwrap(),
+            vec![b'x']
+        );
+        assert_eq!(
+            read_entry_bounded(&zip_path, "f099999.txt", 16).unwrap(),
+            vec![b'x']
+        );
+        bench_median("preview first of 100k zip", 20, 7, || {
+            read_entry_bounded(&zip_path, "f000000.txt", 16).map_or(0, |bytes| bytes.len())
+        });
+        bench_median("preview tail of 100k zip", 20, 7, || {
+            read_entry_bounded(&zip_path, "f099999.txt", 16).map_or(0, |bytes| bytes.len())
+        });
+        std::fs::remove_file(&zip_path).ok();
+
+        let tar_path = temp("bench-preview-tail.tar.gz");
+        {
+            let encoder = flate2::write::GzEncoder::new(
+                File::create(&tar_path).unwrap(),
+                flate2::Compression::default(),
+            );
+            let mut builder = tar::Builder::new(encoder);
+            for i in 0..20_000 {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(1);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("f{i:05}.txt"), &b"x"[..])
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(
+            read_entry_bounded(&tar_path, "f00000.txt", 16).unwrap(),
+            vec![b'x']
+        );
+        assert_eq!(
+            read_entry_bounded(&tar_path, "f19999.txt", 16).unwrap(),
+            vec![b'x']
+        );
+        bench_median("preview first of 20k tar.gz", 5, 7, || {
+            read_entry_bounded(&tar_path, "f00000.txt", 16).map_or(0, |bytes| bytes.len())
+        });
+        bench_median("preview tail of 20k tar.gz", 5, 7, || {
+            read_entry_bounded(&tar_path, "f19999.txt", 16).map_or(0, |bytes| bytes.len())
+        });
+        std::fs::remove_file(&tar_path).ok();
     }
 
     /// Times `write_entry` for one folder of 20,000 tiny entries in the archive
