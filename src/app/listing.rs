@@ -33,6 +33,8 @@ pub(crate) struct Listing {
     version: u64,
     // The folder's own rows while a recursive search below it replaces the shown set.
     parked: Option<Vec<Entry>>,
+    // The parked count under its `(show_hidden, rules)` stamp; see `parked_unhidden`.
+    parked_total: Option<(bool, u64, usize)>,
     // The ids the window has chosen, the row the inspector shows, and the range's start.
     selection: BTreeSet<String>,
     focused: Option<String>,
@@ -133,6 +135,7 @@ impl Listing {
             // A read for the folder around a search refreshes the copy the query will restore,
             // not the matches on screen.
             self.parked = Some(rows);
+            self.parked_total = None;
             return;
         }
         self.rows = rows;
@@ -147,6 +150,7 @@ impl Listing {
         self.rows.clear();
         self.order.clear();
         self.parked = None;
+        self.parked_total = None;
         self.total = 0;
         self.truncated = false;
         self.selection.clear();
@@ -169,6 +173,7 @@ impl Listing {
             if let Some(parked) = self.parked.take() {
                 self.rows = parked;
             }
+            self.parked_total = None;
             self.truncated = false;
         } else if let Some(found) = found {
             if self.parked.is_none() {
@@ -197,13 +202,7 @@ impl Listing {
         }
         self.order = order;
         self.total = if searching {
-            Self::count_unhidden_rows(
-                self.parked.as_deref().unwrap_or(&[]),
-                rules,
-                show_hidden,
-                has_entries,
-                needs_path,
-            )
+            self.parked_unhidden(rules, show_hidden)
         } else {
             unhidden
         };
@@ -221,6 +220,27 @@ impl Listing {
         rows.iter()
             .filter(|entry| !Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path))
             .count()
+    }
+
+    // The parked count, recounted only when the stamp misses.
+    fn parked_unhidden(&mut self, rules: &Rules, show_hidden: bool) -> usize {
+        let stamp = rules.hidden_fingerprint();
+        if let Some((cached_show, cached_stamp, count)) = self.parked_total
+            && cached_show == show_hidden
+            && cached_stamp == stamp
+        {
+            return count;
+        }
+        let (has_entries, needs_path) = rules.entry_flags();
+        let count = Self::count_unhidden_rows(
+            self.parked.as_deref().unwrap_or(&[]),
+            rules,
+            show_hidden,
+            has_entries,
+            needs_path,
+        );
+        self.parked_total = Some((show_hidden, stamp, count));
+        count
     }
 
     // A sort reorders every row; the caller's next `apply` rebuilds the shown order. While a

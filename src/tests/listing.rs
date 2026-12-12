@@ -418,6 +418,50 @@ fn a_search_counts_the_parked_folder_under_a_path_rule() {
 }
 
 #[test]
+fn a_search_count_follows_rules_show_hidden_and_the_parked_refresh() {
+    // The cached parked count is keyed by the rules and `show_hidden` and dropped when
+    // a folder read refreshes the parked rows: each change recounts, the search between
+    // keystrokes (same stamp) does not have to.
+    let hiding =
+        rules("entry-rule \"no-bravo\" {\n    match path=\"bravo\"\n    hidden #true\n}\n");
+    let none = Rules::default();
+    let mut listing = listing(&["alpha", "bravo", ".secret"]);
+
+    listing.apply("alpha", Some(found(&["alpha"], false)), &hiding, false);
+    assert_eq!(listing.total(), 1, "bravo is ruled out, .secret is dot-hidden");
+
+    listing.apply("alpha", Some(found(&["alpha"], false)), &none, false);
+    assert_eq!(listing.total(), 2, "the reloaded rules let bravo count again");
+
+    listing.apply("alpha", Some(found(&["alpha"], false)), &none, true);
+    assert_eq!(listing.total(), 3, "showing hidden counts .secret too");
+
+    listing.adopt(rows(&["alpha", "bravo", ".secret", "later.txt"]));
+    listing.apply("alpha", Some(found(&["alpha"], false)), &none, true);
+    assert_eq!(listing.total(), 4, "the refreshed parked rows recount");
+
+    listing.apply("", None, &none, true);
+    assert_eq!(names(&listing), ["alpha", "bravo", ".secret", "later.txt"]);
+}
+
+#[test]
+fn an_unset_entry_rule_decides_nothing_and_inherit_undoes() {
+    // The middle rule matches *.log but sets no hidden word, so it cannot outvote the
+    // first rule's hide; the last rule's `inherit` clears that hide for debug.log only.
+    let rules = rules(
+        "entry-rule \"logs\" {\n    match name=\"*.log\"\n    hidden #true\n}\n\
+         entry-rule \"noop\" {\n    match name=\"*.log\"\n}\n\
+         entry-rule \"debug\" {\n    match name=\"debug.log\"\n    hidden inherit\n}\n",
+    );
+    let mut listing = listing(&["debug.log", "trace.log", "notes.md"]);
+
+    listing.apply("", None, &rules, false);
+
+    assert_eq!(names(&listing), ["debug.log", "notes.md"]);
+    assert_eq!(listing.total(), 2);
+}
+
+#[test]
 fn the_version_changes_with_the_rows_not_the_selection() {
     let mut listing = listing(&["alpha", "bravo"]);
     let before = listing.version();
