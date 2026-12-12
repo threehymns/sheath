@@ -97,7 +97,11 @@ fn perf_wake_keys() {
     app.drives.set_waker(wake);
     for _ in 0..2_000 {
         app.drives.poll();
-        if app.drives.next_refresh().is_some_and(|wait| !wait.is_zero()) {
+        if app
+            .drives
+            .next_refresh()
+            .is_some_and(|wait| !wait.is_zero())
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
