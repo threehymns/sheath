@@ -22,8 +22,7 @@ mod write;
 pub use grant::is_granted;
 pub use meta::{DirEntry, Metadata};
 pub use read::{
-    invalidate, metadata, metadata as symlink_metadata, read, read_dir, read_to_string,
-    require_listed_subtree,
+    invalidate, metadata, read, read_dir, read_to_string, require_listed_subtree, symlink_metadata,
 };
 pub use state::{
     Decoded, pick_folder, request_preview, request_thumbnail, set_waker, take_dirty, take_error,

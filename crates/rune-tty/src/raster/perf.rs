@@ -356,3 +356,113 @@ fn perf_small_placement_change() {
     median("same Arc control", &mut control);
     median("fresh Arc each frame", &mut fresh);
 }
+
+/// Cold multi-codepoint clusters: every frame carries clusters no frame before it had
+/// (a letter with two combining marks, every eighth a skin-tone ZWJ emoji sequence), so
+/// each one shapes from scratch; the warm loop then toggles one cached ASCII cell to
+/// repaint a single band whose other clusters all hit the caches. Run with
+/// `cargo test --release perf_atlas_cold_clusters -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_atlas_cold_clusters() {
+    use super::atlas_cache_sizes_for_test;
+
+    const EMOJI: [&str; 12] = [
+        "👍", "👋", "🙏", "💪", "👌", "👏", "🙌", "🤏", "🫶", "🤲", "👐", "🖖",
+    ];
+    // One distinct cluster per index: combining marks U+0300..=U+036F over a letter, or a
+    // skin-tone ZWJ emoji sequence every eighth index.
+    let cluster = |n: usize| -> String {
+        if n % 8 == 7 {
+            let m = n / 8;
+            let tone = |slot: usize| char::from_u32(0x1f3fb + (slot % 5) as u32).unwrap();
+            format!(
+                "{}{}\u{200d}{}{}",
+                EMOJI[m % EMOJI.len()],
+                tone(m / EMOJI.len()),
+                EMOJI[(m / (EMOJI.len() * 5)) % EMOJI.len()],
+                tone(m / (EMOJI.len() * 5 * EMOJI.len())),
+            )
+        } else {
+            let mark = |slot: usize| char::from_u32(0x300 + (slot % 0x70) as u32).unwrap();
+            format!(
+                "{}{}{}",
+                char::from_u32(u32::from(b'a') + (n % 26) as u32).unwrap(),
+                mark(n / 26),
+                mark(n / (26 * 0x70)),
+            )
+        }
+    };
+    let (cols, rows) = (72u16, 12u16);
+    let per_frame = usize::from(cols) * usize::from(rows);
+    let build = |seed: usize| {
+        let mut frame = Frame {
+            cols,
+            rows,
+            ..Frame::default()
+        };
+        for row in 0..rows {
+            let mut text = String::new();
+            for col in 0..cols {
+                text.push_str(&cluster(
+                    seed * per_frame + usize::from(row) * usize::from(cols) + usize::from(col),
+                ));
+            }
+            frame.lines.push(Line {
+                runs: vec![Run {
+                    start: 0,
+                    end: text.len(),
+                    cols: (0, cols),
+                    pen: Pen::default(),
+                }],
+                text,
+                ..Line::default()
+            });
+        }
+        frame
+    };
+    let median = |samples: &mut Vec<f64>| {
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    };
+
+    let frames = 40usize;
+    let mut cold = Vec::new();
+    let mut frame = build(0);
+    for seed in 0..frames {
+        frame = build(seed);
+        let at = Instant::now();
+        black_box(picture(&frame, 7.6, 16.5, 2.0, palette()));
+        cold.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let cold_ms = median(&mut cold);
+    let (slots, shapes, placed, images) = atlas_cache_sizes_for_test();
+    let distinct = frames * per_frame;
+    println!(
+        "cold clusters: median {cold_ms:.3} ms/frame ({:.5} ms/cluster), frames={frames} clusters/frame={per_frame} distinct={distinct}",
+        cold_ms / per_frame as f64
+    );
+    println!(
+        "atlas after cold: slots={slots} shapes={shapes} placed={placed} images={images} distinct_clusters={distinct}"
+    );
+
+    // Warm: toggling the first cell repaints only the first band, whose remaining clusters
+    // are all cache hits.
+    let tail: String = frame.lines[0].text.chars().skip(3).collect();
+    let mut warm = Vec::new();
+    for index in 0..200 {
+        let toggle = if index % 2 == 0 { 'x' } else { 'y' };
+        frame.lines[0].text = format!("{toggle}{tail}");
+        frame.lines[0].runs[0].end = frame.lines[0].text.len();
+        let at = Instant::now();
+        black_box(picture(&frame, 7.6, 16.5, 2.0, palette()));
+        warm.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let warm_ms = median(&mut warm);
+    println!(
+        "warm clusters: median {warm_ms:.3} ms/frame ({:.5} ms/cluster), clusters/frame={cols}",
+        warm_ms / f64::from(cols)
+    );
+    let (slots, shapes, placed, images) = atlas_cache_sizes_for_test();
+    println!("atlas after warm: slots={slots} shapes={shapes} placed={placed} images={images}");
+}
