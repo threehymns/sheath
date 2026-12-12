@@ -8,7 +8,7 @@ use super::{COLLAPSE_DRAG, MAX_HEIGHT, MIN_HEIGHT, Terminal};
 use crate::engine::{ShellFamily, ShellKind};
 use crate::grid::Frame;
 #[cfg(has_engine)]
-use nav::navigation_bytes;
+use nav::{navigation_bytes, shell_quote_fish};
 
 #[cfg(has_engine)]
 mod nav;

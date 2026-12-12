@@ -67,7 +67,12 @@ impl Terminal {
     /// storing: the poll recomputes it from the laid-out rect every frame, so what is
     /// applied when the interval passes — or the drag ends — is the latest one. Says
     /// whether the engine's size changed, as `Engine::resize` does.
-    fn resize_engine(&mut self, engine: &mut crate::engine::Engine, cols: u16, rows: u16) -> bool {
+    pub(super) fn resize_engine(
+        &mut self,
+        engine: &mut crate::engine::Engine,
+        cols: u16,
+        rows: u16,
+    ) -> bool {
         let want = (cols, rows, self.cell, self.line, self.scale);
         if self.applied == Some(want) {
             return false;
