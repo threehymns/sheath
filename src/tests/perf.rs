@@ -9,6 +9,7 @@
 
 use super::helpers::*;
 use crate::app::App;
+use crate::places::Places;
 use rune::text::TextSystem;
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit, WheelEvent};
 use std::collections::HashSet;
@@ -375,4 +376,49 @@ fn perf_typeahead() {
             samples[samples.len() / 2]
         );
     }
+}
+
+// The sidebar rebuilds its rows every frame, and building a row asks whether its place is
+// still there and which folder it opens. This times whole forced-commit frames (the
+// `perf_forced_commit` shape) over a synthetic sidebar of folder places built once outside
+// the timed region, at 50 and 200 places: the gap between the two medians is the per-place
+// cost the sidebar build pays, stat calls included.
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_sidebar_places -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_sidebar_places() {
+    let mut reports = Vec::new();
+    for count in [50usize, 200] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = Vec::new();
+        for i in 0..count {
+            let folder = dir.path().join(format!("place{i:03}"));
+            std::fs::create_dir(&folder).unwrap();
+            rows.push((
+                format!("folder:{}", folder.display()),
+                folder.display().to_string(),
+            ));
+        }
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join(crate::places::FILE);
+        write_places(&file, &rows, "");
+        let mut app = app(&dir);
+        app.places = Places::at(file);
+        let mut rt = runtime(app);
+        rt.frame(0.0);
+        reports.push(measure(
+            &format!("sidebar {count} places"),
+            &mut rt,
+            120,
+            Runtime::invalidate,
+        ));
+    }
+    print(&reports);
+    let slope = (reports[1].median - reports[0].median) / 150.0;
+    eprintln!("sidebar_places per-place slope: {slope:.4} ms/place");
 }
