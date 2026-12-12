@@ -111,6 +111,20 @@ impl App {
         Ok(())
     }
 
+    /// Gives the action the recorded keys, trading chords with the command that had them, and
+    /// saves both lines. A command back on its default loses its line; one left with no chord
+    /// gets an empty one.
+    fn swap_binding(&mut self, action: Action, shortcut: Option<&Shortcut>) {
+        let Some(other) = self.keybinds.swap(action, shortcut) else {
+            let _ = self.set_binding(action, shortcut);
+            return;
+        };
+        let _ = self.store.edit(crate::config::KEYBINDS, |doc| {
+            actions_kdl::keybinds::set(doc, &self.keybinds, action);
+            actions_kdl::keybinds::set(doc, &self.keybinds, other);
+        });
+    }
+
     pub fn record_key(&mut self, action: Action, event: &PhysicalInput) -> bool {
         let Some(recorder) = self.recorders.get_mut(&action) else {
             return false;
@@ -119,16 +133,15 @@ impl App {
             Outcome::Pass => false,
             Outcome::Consumed => true,
             Outcome::Change(next) => {
-                let same = next.as_ref() == self.keybinds.chord(action);
-                let result = if same {
-                    Ok(())
-                } else {
-                    self.set_binding(action, next.as_ref())
-                };
+                // A chord another command runs moves there, so the field keeps the keys the
+                // user pressed and both rows show their new shortcut at once.
+                if next.as_ref() != self.keybinds.chord(action) {
+                    self.swap_binding(action, next.as_ref());
+                }
                 self.recorders
                     .get_mut(&action)
                     .expect("every action has a recorder")
-                    .finish(next, result);
+                    .finish(next, Ok(()));
                 true
             }
         }
