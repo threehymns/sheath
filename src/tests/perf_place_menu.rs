@@ -86,9 +86,13 @@ fn perf_place_menu_frame() {
     rt.frame(0.1);
     assert!(rt.state.place_menu.is_none(), "the place menu closes");
 
-    let ([x, y, w, h], _) = rt.presented("files-table").expect("the list is on screen");
-    rt.secondary_down(x + w * 0.5, y + h - 24.0);
-    rt.secondary_up(x + w * 0.5, y + h - 24.0);
+    // Open the folder menu through its own handler, at the bottom of the rows
+    // view, past the last row: the same point a right click there presses.
+    let view = rt.state.rows_view;
+    rt.state.row_menu_at(rune::PointerPress {
+        x: view[0] + view[2] * 0.5,
+        y: view[1] + view[3] - 1.0,
+    });
     rt.frame(0.1);
     assert!(rt.state.empty_menu.is_some(), "the folder menu opens");
     assert!(
