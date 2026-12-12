@@ -74,6 +74,12 @@ impl Raster {
         }
     }
 
+    /// Bounds the atlas's caches at a frame boundary, before [`Raster::paint`] preloads the
+    /// bands being painted (see `Atlas::clear_if_over_cap`).
+    pub(super) fn trim_atlas(&mut self) {
+        self.atlas.clear_if_over_cap();
+    }
+
     /// Atlas cache sizes, for the ignored cold-clusters bench.
     #[cfg(test)]
     pub(super) fn atlas_cache_sizes(&self) -> (usize, usize, usize, usize) {

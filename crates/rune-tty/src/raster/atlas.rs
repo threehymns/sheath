@@ -54,10 +54,13 @@ pub struct Placed {
     pub slot: usize,
 }
 
-/// A face the atlas draws from: swash's view of it, and the bytes the shaper reads.
+/// A face the atlas draws from: swash's view of it, and the shaper's view with the shaping
+/// data built once for it — the parsed tables and caches `ShaperData::new` makes — reused by
+/// every multi-codepoint cluster this face shapes instead of rebuilt per shape miss. `None`
+/// when harfrust cannot parse the face, which leaves the charmap path to draw it.
 struct Face {
     swash: FontRef<'static>,
-    bytes: &'static [u8],
+    shaping: Option<(ShapeFace<'static>, ShaperData)>,
 }
 
 /// A cluster as one size and weight drew it: the size, the weight, and the glyphs it placed.
@@ -87,6 +90,11 @@ struct AsciiGlyphs {
 /// what keeps a character no face draws from being rasterized again on every frame.
 const ASCII_UNLOADED: u32 = u32::MAX;
 const ASCII_MISSING: u32 = u32::MAX - 1;
+
+/// The most glyph slots or shaped clusters held at once before every cache is dropped whole
+/// (see [`Atlas::clear_if_over_cap`]): past this, a long-lived pane that has shown tens of
+/// thousands of distinct clusters keeps that many glyph images resident for the session.
+const MAX_CACHED: usize = 32_768;
 
 pub struct Atlas {
     /// The theme's mono first, then the fallbacks.
@@ -185,6 +193,31 @@ impl Atlas {
             ASCII_UNLOADED | ASCII_MISSING => None,
             slot => Some(slot as usize),
         }
+    }
+
+    /// Drops every cached shape, image, placed cluster and ASCII set once the glyph slots or
+    /// the shaped clusters pass [`MAX_CACHED`]. Called at a frame boundary, before the preload
+    /// that follows rebuilds what the frame being painted needs: slot indices are internal to
+    /// the atlas and to the `placed`/`ascii` entries dropped with them, so nothing outside
+    /// this struct can be left pointing at a dropped image, and bands not repainted keep the
+    /// pixels they already have until they are painted again. Dropping whole, rather than
+    /// evicting entries, keeps that true by construction; the cost is re-shaping and
+    /// re-rasterizing the current frame's clusters once per cap crossing.
+    pub(crate) fn clear_if_over_cap(&mut self) {
+        if self.slots.len() <= MAX_CACHED && self.shapes.len() <= MAX_CACHED {
+            return;
+        }
+        self.clear_caches();
+    }
+
+    /// Every cache but the faces: shapes, images, the glyphs themselves, placed clusters and
+    /// the ASCII sets, whose slot indices refer to those glyphs.
+    pub(crate) fn clear_caches(&mut self) {
+        self.shapes.clear();
+        self.images.clear();
+        self.slots.clear();
+        self.placed.clear();
+        self.ascii.clear();
     }
 
     /// Cache sizes for the ignored cold-clusters bench: glyph slots held, shaped clusters
@@ -383,11 +416,16 @@ impl Atlas {
     }
 }
 
-/// The face's bytes, as swash's view of it and as the shaper's.
+/// The face's bytes, as swash's view of it and as the shaper's, the shaper's data built here
+/// once rather than on every cluster it shapes.
 fn face(bytes: &'static [u8]) -> Option<Face> {
+    let shaping = ShapeFace::from_index(bytes, 0).ok().map(|font| {
+        let data = ShaperData::new(&font);
+        (font, data)
+    });
     Some(Face {
         swash: FontRef::from_index(bytes, 0)?,
-        bytes,
+        shaping,
     })
 }
 
@@ -395,9 +433,8 @@ fn face(bytes: &'static [u8]) -> Option<Face> {
 /// the face's units per em. `None` when the face has no glyph for one of the characters: a
 /// `.notdef` is not a fallback's answer to a sequence it cannot draw.
 fn shape(face: &Face, cluster: &str) -> Option<(Vec<(u16, i32)>, u16)> {
-    let font = ShapeFace::from_index(face.bytes, 0).ok()?;
-    let data = ShaperData::new(&font);
-    let shaper = data.shaper(&font).build();
+    let (font, data) = face.shaping.as_ref()?;
+    let shaper = data.shaper(font).build();
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(cluster);
     buffer.guess_segment_properties();

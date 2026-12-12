@@ -242,6 +242,9 @@ impl Cache {
             line_px,
             scale,
         };
+        // Past its cap the atlas drops every cache here, at the frame boundary and before the
+        // preload inside `paint` rebuilds what these bands need (see `Atlas::clear_if_over_cap`).
+        cache.raster.trim_atlas();
         cache.raster.paint(
             frame,
             geometry,
