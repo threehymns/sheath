@@ -1,3 +1,5 @@
+mod perf;
+
 use super::*;
 
 fn open() -> Options {
