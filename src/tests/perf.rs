@@ -8,7 +8,8 @@
 //! ```
 
 use super::helpers::*;
-use crate::app::App;
+use crate::app::{App, Entry, Listing};
+use crate::rules::Rules;
 use rune::text::TextSystem;
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit, WheelEvent};
 use std::collections::HashSet;
@@ -233,6 +234,65 @@ fn perf_filter_parts() {
             );
         }),
     );
+}
+
+// `Listing::apply` rebuilds the shown rows on every scan landing and every search keystroke.
+// An entry rule with a `path=` pattern makes each row's hidden check walk the matchers, so
+// this isolates that pass (and its recount) from the rest of `apply_filter`.
+#[test]
+#[ignore]
+fn perf_listing_apply() {
+    let make_rows = || -> Vec<Entry> {
+        (0..20_000)
+            .map(|i| Entry::fixture(&format!("file{i:05}.txt"), false))
+            .collect()
+    };
+    // Fixture paths are the bare names, so the pattern names them directly; a `~/file*`
+    // pattern would match none of them and the ruled arm would time non-matching rows.
+    let doc: kdl::KdlDocument =
+        "entry-rule \"bench\" {\n    match path=\"file*\"\n    hidden #true\n}\n"
+            .parse()
+            .expect("the bench rule parses");
+    let ruled = Rules::parse(&doc).expect("the bench rule parses");
+    let none = Rules::default();
+    for (label, rules, expected) in [
+        ("entry path-rule", &ruled, 0usize),
+        ("no rules", &none, 20_000),
+    ] {
+        let mut listing = Listing::default();
+        listing.adopt(make_rows());
+        listing.apply("", None, rules, false);
+        assert_eq!(
+            listing.len(),
+            expected,
+            "perf_listing_apply {label}: the bench rule must match every fixture row \
+             before its cost is timed"
+        );
+        assert_eq!(
+            listing.total(),
+            expected,
+            "perf_listing_apply {label}: the unhidden count must match the shown rows \
+             before the recount cost is timed"
+        );
+        for _ in 0..3 {
+            listing.apply("", None, rules, false);
+        }
+        let mut samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let at = Instant::now();
+            listing.apply("", None, rules, false);
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        println!(
+            "perf_listing_apply {label:<16} median {median:.3} ms mean {mean:.3} ms \
+             rows={} total={}",
+            listing.len(),
+            black_box(listing.total())
+        );
+    }
 }
 
 // Typing in the search field filters the whole folder on every keystroke, so the frame that
@@ -480,6 +540,72 @@ fn perf_thumb_probe_text_entries() {
         "thumb probe has_thumbnail on text entries, 100k calls: median {:.3} ms, p95 {:.3} ms",
         samples[samples.len() / 2],
         samples[(samples.len() as f64 * 0.95) as usize]
+    );
+}
+
+// A watcher event storm: a build or a formatter writing file after file into the watched
+// folder, one frame between writes so each landing is its own frame. Without a debounce
+// every frame that hears of a change relists the whole folder (and drops the search index);
+// the timed region therefore covers the storm plus the wait for the last file to land.
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_watcher_storm -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_watcher_storm() {
+    let dir = long_folder(20_000);
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    // Untimed warm-up: the watcher opens and lands its one reconciliation read.
+    for _ in 0..200 {
+        if rt.state.watchers() == 1 {
+            break;
+        }
+        rt.frame(0.1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..5 {
+        rt.frame(0.1);
+    }
+    rt.state.settle_scan();
+
+    let at = Instant::now();
+    let mut redraws = 0usize;
+    for i in 0..200 {
+        std::fs::write(dir.path().join(format!("storm-{i:03}.txt")), "x").unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        if rt.frame(1.0 / 60.0) {
+            redraws += 1;
+        }
+    }
+    let mut settled = false;
+    for _ in 0..600 {
+        if rt.frame(0.1) {
+            redraws += 1;
+        }
+        settled = (0..rt.state.listing.len())
+            .filter_map(|i| rt.state.listing.row(i))
+            .any(|entry| entry.name == "storm-199.txt");
+        if settled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ms = at.elapsed().as_secs_f64() * 1e3;
+    std::hint::black_box(redraws);
+    eprintln!(
+        "perf_watcher_storm: {ms:.2} ms total, {redraws} redraw frames, settled={settled}, \
+         files=20000 writes=200"
+    );
+    assert!(
+        settled,
+        "watcher storm never settled: last written file never landed in the listing"
     );
 }
 
