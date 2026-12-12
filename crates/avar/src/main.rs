@@ -19,6 +19,8 @@ mod frame;
 mod icons;
 mod motion;
 mod panes;
+#[cfg(test)]
+mod perf;
 mod settings;
 mod tabs;
 
