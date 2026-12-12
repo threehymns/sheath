@@ -169,6 +169,13 @@ pub fn metadata(path: &Path) -> io::Result<Metadata> {
     })
 }
 
+/// The browser tree holds no links, so a path's own metadata is `metadata` itself. This shim
+/// lets the row builder the desktop search matches cached candidates through (`Entry::at`)
+/// run unchanged on the web build.
+pub fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
+    metadata(path)
+}
+
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     let path = normalize(path);
     if let Some((id, rel)) = grant_for(&path) {
