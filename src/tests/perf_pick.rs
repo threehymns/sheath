@@ -53,7 +53,10 @@ fn frame_median_ms(app: &mut App) -> f64 {
 }
 
 fn report(label: &str, ms: f64) {
-    println!("pick frame {label:<34} {ms:.3} ms/100 frames ({:.3} ms/frame)", ms / 100.0);
+    println!(
+        "pick frame {label:<34} {ms:.3} ms/100 frames ({:.3} ms/frame)",
+        ms / 100.0
+    );
 }
 
 // The per-frame answer work over a 20,000-file folder: an untyped multi-select whose
@@ -65,21 +68,21 @@ fn report(label: &str, ms: f64) {
 fn perf_pick_answer_frame() {
     let dir = long_folder(20_000);
 
-    let mut app = app(&dir);
-    app.pick = Some(Pick::new(&request(Mode::Open, true)));
-    app.select_all();
-    app.sync_pick_name();
-    assert_eq!(app.pick_answer().len(), 20_000, "every file chosen");
-    assert!(!app.pick_would_enter(), "the mirror list names no folder");
-    report("open multi untyped, 20000 rows", frame_median_ms(&mut app));
+    let mut multi = app(&dir);
+    multi.pick = Some(Pick::new(&request(Mode::Open, true)));
+    multi.select_all();
+    multi.sync_pick_name();
+    assert_eq!(multi.pick_answer().len(), 20_000, "every file chosen");
+    assert!(!multi.pick_would_enter(), "the mirror list names no folder");
+    report("open multi untyped, 20000 rows", frame_median_ms(&mut multi));
 
-    let mut app = app(&dir);
-    app.pick = Some(Pick::new(&request(Mode::Open, false)));
-    app.pick_name().text = "file19999.txt".to_owned();
-    app.pick_name().mark_edited();
-    assert_eq!(app.pick_answer(), [dir.path().join("file19999.txt")]);
-    assert!(!app.pick_would_enter());
-    report("open typed file19999.txt", frame_median_ms(&mut app));
+    let mut single = app(&dir);
+    single.pick = Some(Pick::new(&request(Mode::Open, false)));
+    single.pick_name().text = "file19999.txt".to_owned();
+    single.pick_name().mark_edited();
+    assert_eq!(single.pick_answer(), [dir.path().join("file19999.txt")]);
+    assert!(!single.pick_would_enter());
+    report("open typed file19999.txt", frame_median_ms(&mut single));
 
     #[cfg(unix)]
     {
@@ -87,18 +90,18 @@ fn perf_pick_answer_frame() {
         std::fs::create_dir(&elsewhere).unwrap();
         std::fs::write(dir.path().join("notes"), "x").unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.path().join("link")).unwrap();
-        let mut app = app(&dir);
-        app.pick = Some(Pick::new(&request(Mode::Save, false)));
-        app.pick_name().text = "link/../notes".to_owned();
-        app.pick_name().mark_edited();
+        let mut saved = app(&dir);
+        saved.pick = Some(Pick::new(&request(Mode::Save, false)));
+        saved.pick_name().text = "link/../notes".to_owned();
+        saved.pick_name().mark_edited();
         let notes = std::fs::canonicalize(dir.path()).unwrap().join("notes");
         assert_eq!(
-            app.pick_answer(),
+            saved.pick_answer(),
             [notes],
             "`link/../notes` walks out of the folder the link points at"
         );
-        assert!(!app.pick_would_enter());
-        report("save typed link/../notes", frame_median_ms(&mut app));
+        assert!(!saved.pick_would_enter());
+        report("save typed link/../notes", frame_median_ms(&mut saved));
     }
 }
 
