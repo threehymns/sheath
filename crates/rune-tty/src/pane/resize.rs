@@ -12,8 +12,6 @@
 
 use std::time::{Duration, Instant};
 
-use super::Terminal;
-
 /// How long a resize drag waits between applying sizes to the engine. Long enough that a
 /// handful of moves a second reflow instead of a hundred, short enough that the grid keeps
 /// up with a hand still moving: the drag paints the previous frame stretched in between.
@@ -28,7 +26,7 @@ pub fn split(scroll: f32) -> (usize, f32) {
     (whole as usize, scroll - whole)
 }
 
-/// Everything one frame's [`Terminal::drain`] produced. The app turns the copies into clipboard
+/// Everything one frame's `Terminal::drain` produced. The app turns the copies into clipboard
 /// writes and the notifications into toasts; the standalone window closes a block whose shell
 /// ended. Copies and notifications are empty on the web build.
 #[derive(Default)]
@@ -60,42 +58,13 @@ impl Drain {
     }
 }
 
-#[cfg(has_engine)]
-impl Terminal {
-    /// Hands the desired grid size to the engine, or defers it while a resize drag is
-    /// inside [`RESIZE_COALESCE`] of the last application. The desired size needs no
-    /// storing: the poll recomputes it from the laid-out rect every frame, so what is
-    /// applied when the interval passes — or the drag ends — is the latest one. Says
-    /// whether the engine's size changed, as `Engine::resize` does.
-    pub(super) fn resize_engine(
-        &mut self,
-        engine: &mut crate::engine::Engine,
-        cols: u16,
-        rows: u16,
-    ) -> bool {
-        let want = (cols, rows, self.cell, self.line, self.scale);
-        if self.applied == Some(want) {
-            return false;
-        }
-        if !resize_due(self.resizing, self.last_resize, Instant::now()) {
-            return false;
-        }
-        let changed = engine.resize(cols, rows, (self.cell, self.line), self.scale);
-        // The engine said no change only when its (clamped) size already is this one, so
-        // recording the want is exact either way and spares the repeat call next poll.
-        self.applied = Some(want);
-        if changed {
-            self.last_resize = Some(Instant::now());
-        }
-        changed
-    }
-}
-
 /// Whether a new grid size may be applied now: always outside a resize drag, and inside
 /// one only once the interval since the last application has passed (or none has happened
-/// yet in this drag, so its first move applies at once).
+/// yet in this drag, so its first move applies at once). The poll asks this while the
+/// engine is borrowed from the pane, so it takes the throttle's state by value rather
+/// than the pane by mutable reference.
 #[cfg_attr(not(any(has_engine, test)), allow(dead_code))]
-fn resize_due(resizing: bool, last: Option<Instant>, now: Instant) -> bool {
+pub(super) fn resize_due(resizing: bool, last: Option<Instant>, now: Instant) -> bool {
     !resizing || last.is_none_or(|at| now.saturating_duration_since(at) >= RESIZE_COALESCE)
 }
 

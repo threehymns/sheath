@@ -242,7 +242,22 @@ impl Terminal {
                 redraw = true;
             }
             redraw |= blinked;
-            redraw |= self.resize_engine(engine, cols, rows);
+            // A resize drag applies its size at most once per interval (see `resize.rs`);
+            // the want is recomputed from the rect each poll, so a deferred size needs
+            // no storing — the latest one applies when the interval passes or it ends.
+            let want = (cols, rows, self.cell, self.line, self.scale);
+            if self.applied != Some(want)
+                && resize::resize_due(self.resizing, self.last_resize, Instant::now())
+            {
+                let changed = engine.resize(cols, rows, (self.cell, self.line), self.scale);
+                // Unchanged means the engine already is this size (clamped), so
+                // recording the want spares the repeat call either way.
+                self.applied = Some(want);
+                if changed {
+                    self.last_resize = Some(Instant::now());
+                }
+                redraw |= changed;
+            }
             if engine.take_bell() {
                 redraw = true;
             }
