@@ -88,6 +88,44 @@ impl<A: Action> Keybinds<A> {
         Ok(())
     }
 
+    /// Takes `shortcut` for `action`, and moves whoever held it onto the chord `action` had. An
+    /// action with no chord of its own leaves the other one unbound. Returns every action whose
+    /// chord changed, the edited one first.
+    pub fn take(&mut self, action: A, shortcut: Option<&Shortcut>) -> Vec<A> {
+        let previous = self.chord(action).cloned();
+        let mut held = None;
+        if let Some(chord) = shortcut {
+            for (other, bound) in &self.chords {
+                if *other != action && bound == chord {
+                    held = Some(*other);
+                    break;
+                }
+            }
+        }
+        let mut changed = Vec::new();
+        if let Some(held) = held {
+            match &previous {
+                Some(chord) => {
+                    self.chords.insert(held, chord.clone());
+                }
+                None => {
+                    self.chords.remove(&held);
+                }
+            }
+            changed.push(held);
+        }
+        match shortcut {
+            Some(chord) => {
+                self.chords.insert(action, chord.clone());
+            }
+            None => {
+                self.chords.remove(&action);
+            }
+        }
+        changed.insert(0, action);
+        changed
+    }
+
     pub fn is_custom(&self, action: A) -> bool {
         self.chords.get(&action) != default_shortcut(action).as_ref()
     }
