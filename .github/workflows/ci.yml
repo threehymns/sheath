@@ -285,7 +285,9 @@ jobs:
         name: perf archive benchmarks (cargo test --release, name-filtered)
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/perf-target"
-          cargo test --release perf_archive_children_20k perf_archive_search_nomatch_100k perf_archive_lookup_tail_100k -- --ignored --nocapture --test-threads=1
+          cargo test --release perf_archive_children_20k -- --ignored --nocapture --test-threads=1
+          cargo test --release perf_archive_search_nomatch_100k -- --ignored --nocapture --test-threads=1
+          cargo test --release perf_archive_lookup_tail_100k -- --ignored --nocapture --test-threads=1
 
       - if: always()
         name: Write outcome summary
