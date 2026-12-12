@@ -185,7 +185,11 @@ fn perf_preview_apk_thumb() {
         package.finish().unwrap();
     }
     let warmup = crate::app::preview::bench_decode(&path, 96).unwrap();
-    assert_eq!((warmup.0, warmup.1), (96, 96), "the launcher icon is the thumbnail");
+    assert_eq!(
+        (warmup.0, warmup.1),
+        (96, 96),
+        "the launcher icon is the thumbnail"
+    );
     std::hint::black_box(&warmup);
     let mut samples = Vec::new();
     for _ in 0..5 {
