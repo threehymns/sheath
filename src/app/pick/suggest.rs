@@ -147,8 +147,22 @@ fn suggestions(
     }
     // The folder is read only when it is not the one the cache holds, or changed since: every
     // other keystroke filters the names already read, matching and sorting them in memory.
+    // The browser build never caches: its folder timestamps stay constant (seeded at the epoch,
+    // and mutations never stamp the parent), and `read_dir` on a shared or repository folder
+    // that has not listed yet answers Ok(empty) pending the async listing, so keying on that
+    // timestamp would poison the cache with an empty listing for the picker's lifetime. There
+    // every keystroke reads the folder afresh into memory and nothing is stored. A folder
+    // whose timestamp cannot be read is likewise never a hit: `None` would equal a cached
+    // `None` forever and never invalidate.
+    #[cfg(not(target_arch = "wasm32"))]
     let mtime = meta.modified().ok();
-    if cache.dir != dir || cache.mtime != mtime {
+    #[cfg(target_arch = "wasm32")]
+    let cache_hit = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let cache_hit = mtime.is_some() && cache.dir == dir && cache.mtime == mtime;
+    #[allow(unused_mut)]
+    let mut fetched: Option<Vec<CachedName>> = None;
+    if !cache_hit {
         let Ok(entries) = vfs::read_dir(&dir) else {
             return Vec::new();
         };
@@ -171,17 +185,28 @@ fn suggestions(
                 link,
             });
         }
-        cache.dir = dir.clone();
-        cache.mtime = mtime;
-        cache.names = names;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            cache.dir = dir.clone();
+            cache.mtime = mtime;
+            cache.names = names;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            fetched = Some(names);
+        }
     }
+    let listed: &[CachedName] = match &fetched {
+        Some(fetched) => fetched,
+        None => &cache.names,
+    };
     let base_folded = base.to_lowercase();
     let filter = filters.get(filter_at);
     // Each name keeps whether it matched with the typed case; the final sort reads that beside
     // the folder flag, so a folder that only matched without case still comes before a file
     // that matched exactly.
     let mut list: Vec<(bool, &CachedName, Suggestion)> = Vec::new();
-    for cached in &cache.names {
+    for cached in listed {
         let name = &cached.name;
         if name.as_str() == base {
             continue;
@@ -210,7 +235,9 @@ fn suggestions(
         (!a.2.dir, !a.0, a.1.lower.as_str()).cmp(&(!b.2.dir, !b.0, b.1.lower.as_str()))
     });
     list.truncate(LIMIT);
-    list.into_iter().map(|(_, _, suggestion)| suggestion).collect()
+    list.into_iter()
+        .map(|(_, _, suggestion)| suggestion)
+        .collect()
 }
 
 /// A name the mode answers with. Folders always complete so a picker can be navigated, and a Save
