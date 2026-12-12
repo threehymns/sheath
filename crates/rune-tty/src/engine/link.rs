@@ -21,7 +21,7 @@ impl Engine {
         }
         let uri = &uri[..len];
         let mut buf = vec![0u8; 256];
-        let same = |col: u16| {
+        let mut same = |col: u16| {
             self.hyperlink_bytes((col, at.1), &mut buf)
                 .is_some_and(|n| buf[..n] == *uri)
         };
