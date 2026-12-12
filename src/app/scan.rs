@@ -313,6 +313,9 @@ fn target_is_dir(path: &Path) -> bool {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod perf_fold;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{SEARCH_LIMIT, contains_folded, enumerate_below, search_below};
     use std::fs;
