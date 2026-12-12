@@ -250,7 +250,7 @@ jobs:
         name: perf_prompt_probe bench
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/perf-target"
-          cargo test --release perf_prompt_probe -- --ignored --nocapture --test-threads=1
+          cargo test --release --features terminal perf_prompt_probe -- --ignored --nocapture --test-threads=1
 
       # FileManager1 residual proof: the `#[ignore]`d
       # show_items_answers_through_a_real_file_manager test asserts Linux
