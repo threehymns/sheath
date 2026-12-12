@@ -43,8 +43,16 @@ enum Change {
 /// A worker's answer: the watched folder, its changes and the instant it registered at, or
 /// why opening failed.
 #[cfg(not(target_arch = "wasm32"))]
-type Opened =
-    Result<(PathBuf, Receiver<Change>, Arc<AtomicBool>, Arc<AtomicBool>, Instant), String>;
+type Opened = Result<
+    (
+        PathBuf,
+        Receiver<Change>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+        Instant,
+    ),
+    String,
+>;
 
 #[derive(Default)]
 pub(super) struct Watch {
@@ -201,7 +209,13 @@ impl Watch {
                 let opened_at = Instant::now();
                 // Hand changes over, then hold the watcher here until told to stop.
                 if opened_tx
-                    .send(Ok((watched, changes, changed_pending, gone_pending, opened_at)))
+                    .send(Ok((
+                        watched,
+                        changes,
+                        changed_pending,
+                        gone_pending,
+                        opened_at,
+                    )))
                     .is_err()
                 {
                     return;
