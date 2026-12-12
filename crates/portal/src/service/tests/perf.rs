@@ -7,6 +7,7 @@
 //! phase the backoff schedule happens to favour.
 
 use super::{TestBus, call, connect, handle, script, serve};
+use crate::spec;
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::time::Instant;
@@ -15,10 +16,8 @@ use zbus::zvariant::OwnedValue;
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_portal_exit_poll() {
-    let Some(bus) = TestBus::start() else {
-        eprintln!("skipping: no dbus-daemon (set SHEATH_DBUS_DAEMON to one)");
-        return;
-    };
+    let bus = TestBus::start()
+        .expect("perf_portal_exit_poll requires dbus-daemon (set SHEATH_DBUS_DAEMON to one)");
     let dir = tempfile::tempdir().unwrap();
     let picker = script(
         dir.path(),
@@ -30,8 +29,10 @@ fn perf_portal_exit_poll() {
 
     // One call, timed from the call to the reply; returns that time minus the picker's sleep.
     let mut run = |trial: usize, sleep_ms: u32| {
-        // SAFETY: this ignored bench runs alone by exact name with --test-threads=1, and the
-        // picker is this process's own child, so no other thread reads the variable.
+        // SAFETY: this ignored bench runs alone by exact name with --test-threads=1. In-process
+        // threads exist (the bus executor and the picker's pipe readers), but none reads this
+        // variable; only the picker child inherits it at spawn. This follows the manual-bench
+        // precedent in src/tests/terminal/perf.rs.
         unsafe {
             std::env::set_var(
                 "SHEATH_PERF_PICKER_SLEEP",
@@ -45,7 +46,20 @@ fn perf_portal_exit_poll() {
             "OpenFile",
             HashMap::<String, OwnedValue>::new(),
         );
-        black_box((response, results.len()));
+        assert_eq!(response, spec::CHOSE, "trial {trial}: the picker chose");
+        let uris: Vec<String> = Vec::<String>::try_from(
+            results
+                .get("uris")
+                .unwrap_or_else(|| panic!("trial {trial}: the reply carries uris"))
+                .clone(),
+        )
+        .unwrap_or_else(|error| panic!("trial {trial}: uris are strings: {error}"));
+        assert_eq!(
+            uris,
+            ["file:///tmp/chosen.txt"],
+            "trial {trial}: the reply carries the picker's path"
+        );
+        black_box(results.len());
         at.elapsed().as_secs_f64() * 1e3 - f64::from(sleep_ms)
     };
 
