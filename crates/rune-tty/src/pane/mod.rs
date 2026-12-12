@@ -7,8 +7,11 @@ mod link;
 mod metrics;
 mod mouse;
 mod protocol;
+mod resize;
 mod search;
 mod select;
+
+pub use resize::{Drain, split};
 
 pub(crate) use mouse::MouseAction;
 
@@ -44,47 +47,6 @@ pub const COLLAPSE_DRAG: f32 = MIN_HEIGHT / 2.0;
 /// own line box replaces it on the first frame.
 const LINE_HEIGHT: f32 = 16.5;
 
-/// A row's place in the scroll: whole rows back from the bottom, and the fraction of a row the
-/// content is shifted by. Keeping the fraction out of libghostty's viewport is what makes a
-/// trackpad's small deltas move pixels without re-wrapping the screen.
-pub fn split(scroll: f32) -> (usize, f32) {
-    let scroll = scroll.max(0.0);
-    let whole = scroll.floor();
-    (whole as usize, scroll - whole)
-}
-
-/// Everything one frame's [`Terminal::drain`] produced. The app turns the copies into clipboard
-/// writes and the notifications into toasts; the standalone window closes a block whose shell
-/// ended. Copies and notifications are empty on the web build.
-#[derive(Default)]
-pub struct Drain {
-    /// Whether the rows the view draws changed, so the frame is worth rebuilding.
-    pub redraw: bool,
-    /// Clipboard writes the shell asked for (OSC 52).
-    pub copies: Vec<String>,
-    /// Desktop notifications the shell sent (OSC 9, OSC 777).
-    pub notifications: Vec<(String, String)>,
-    /// Whether the shell behind the pane ended, so its caller can close it.
-    pub exited: bool,
-    /// How long until the cursor's next half, when it blinks.
-    pub blink: Option<Duration>,
-}
-
-impl Drain {
-    /// Folds another pane's poll into this one, keeping the soonest blink: a tab polls every
-    /// block it holds and reports once.
-    pub fn merge(&mut self, other: Drain) {
-        self.redraw |= other.redraw;
-        self.copies.extend(other.copies);
-        self.notifications.extend(other.notifications);
-        self.exited |= other.exited;
-        self.blink = match (self.blink, other.blink) {
-            (Some(soonest), Some(wait)) => Some(soonest.min(wait)),
-            (soonest, wait) => soonest.or(wait),
-        };
-    }
-}
-
 pub struct Terminal {
     open: bool,
     height: f32,
@@ -101,6 +63,13 @@ pub struct Terminal {
     /// Whether the drag in flight has shown the pane. A gesture that did is a resize, so its
     /// release is not the click that opens a collapsed pane.
     opened: bool,
+    /// A resize drag is in flight (see `resize.rs`): while it is, the poll applies a new
+    /// grid size to the engine at most once per `RESIZE_COALESCE` instead of per move.
+    resizing: bool,
+    /// When the engine last took a new grid size, and the size and cell metrics it took:
+    /// the throttle's state, and the record of what a poll can skip re-asking for.
+    last_resize: Option<Instant>,
+    applied: Option<(u16, u16, f32, f32, f32)>,
     /// The screen's rect from its layout, which the grid size comes from.
     pub rect: [f32; 4],
     /// One cell, in points: the mono font's advance and line box, measured from the font.
@@ -154,6 +123,9 @@ impl Default for Terminal {
             blink_on: true,
             blink_at: Instant::now(),
             opened: false,
+            resizing: false,
+            last_resize: None,
+            applied: None,
             rect: [0.0; 4],
             cell: 7.6,
             line: LINE_HEIGHT,
@@ -270,7 +242,7 @@ impl Terminal {
                 redraw = true;
             }
             redraw |= blinked;
-            redraw |= engine.resize(cols, rows, (self.cell, self.line), self.scale);
+            redraw |= self.resize_engine(engine, cols, rows);
             if engine.take_bell() {
                 redraw = true;
             }
