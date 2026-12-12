@@ -1033,19 +1033,22 @@ impl App {
         if self.pick.is_some() || self.in_archive() {
             return None;
         }
-        let selected = self.selected_ids();
-        let pressed_only = vec![pressed.to_owned()];
-        let carried: &[String] = if selected.iter().any(|id| id == pressed) {
-            &selected
+        // One walk in view order, cloning paths only when the pressed row is among the
+        // selected; otherwise the pressed row alone is found once.
+        let mut rows = Vec::new();
+        let mut pressed_selected = false;
+        for entry in self.listing.selected_rows() {
+            pressed_selected |= entry.id == pressed;
+            rows.push(entry);
+        }
+        if pressed_selected {
+            let paths: Vec<PathBuf> = rows.iter().map(|entry| entry.path.clone()).collect();
+            if paths.is_empty() { None } else { Some(paths) }
         } else {
-            &pressed_only
-        };
-        let paths: Vec<PathBuf> = carried
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .map(|(path, _, _)| path)
-            .collect();
-        if paths.is_empty() { None } else { Some(paths) }
+            self.listing
+                .find(pressed)
+                .map(|entry| vec![entry.path.clone()])
+        }
     }
 
     /// What a drag-out element offers the system once its press travels far enough: the
@@ -1099,9 +1102,13 @@ impl App {
         record_left_global(paths);
     }
 
-    pub fn clear_own_drop_left(&mut self) {
+    fn clear_drop_left_records(&mut self) {
         self.own_drop_left.clear();
         take_left_global();
+    }
+
+    pub fn clear_own_drop_left(&mut self) {
+        self.clear_drop_left_records();
         // The drag-out handle sets `own_drag_out`/`own_drag_pressed` and then calls
         // this (`on_drag_start` in the table), so an active session here is a drag
         // beginning: publish the paths it carries for the other windows. Every other
@@ -1143,10 +1150,11 @@ impl App {
     pub fn begin_external_drag(&mut self, pressed: &str) {
         self.own_drag_out = true;
         self.own_drag_pressed = Some(pressed.to_owned());
-        self.clear_own_drop_left();
+        self.clear_drop_left_records();
         // The payload-time snapshot when there is one (it names what the receiver was
-        // actually offered); otherwise the pressed row's paths as they stand now.
-        self.own_drag_exported = take_export_snapshot(pressed).or_else(|| {
+        // actually offered); otherwise the pressed row's paths as they stand now, resolved
+        // once. Publish that same set for the sibling windows instead of resolving again.
+        let exported = take_export_snapshot(pressed).or_else(|| {
             self.drag_out_paths(pressed).map(|paths| {
                 paths
                     .into_iter()
@@ -1157,6 +1165,15 @@ impl App {
                     .collect()
             })
         });
+        let owner = self as *const Self as usize;
+        match &exported {
+            Some(items) => {
+                let paths: Vec<PathBuf> = items.iter().map(|(path, _)| path.clone()).collect();
+                record_own_drag_global(owner, &paths);
+            }
+            None => clear_own_drag_global(owner),
+        }
+        self.own_drag_exported = exported;
     }
 
     pub fn finish_external_drag(&mut self, pressed: &str, outcome: DragOutcome) {
