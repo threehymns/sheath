@@ -23,6 +23,7 @@ mod rules;
 mod rules_actions;
 mod rules_drag;
 mod rules_editor;
+mod rules_glob;
 mod rules_list;
 mod rules_tab;
 mod scroll;
