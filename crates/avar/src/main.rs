@@ -292,8 +292,7 @@ pub fn poll(s: &mut Window, t: f64, tx: &mut Tx) -> bool {
     // The palette's and the editor's wheels: the same physics the app's list shares, with no
     // drag push, because nothing here is a draggable list.
     s.areas.known_into(&mut s.known_areas);
-    for index in 0..s.known_areas.len() {
-        let key = s.known_areas[index];
+    for &key in &s.known_areas {
         s.areas.begin_frame(key, t);
         let limits = s.scroll_limits(key);
         redraw |= s.areas.step_key(key, limits, 0.0, tx).redraw;
@@ -313,7 +312,8 @@ pub fn poll(s: &mut Window, t: f64, tx: &mut Tx) -> bool {
             // What is left of the frame once parsing, readback and the view build are taken
             // out: Rune's layout, paint encoding, the GPU pass and any idle wait.
             let rest = (frame - parse - readback - built).max(0.0);
-            let rate = (stats.parsed - s.parsed) as f64 / elapsed.as_secs_f64() / (1024.0 * 1024.0);
+            let parsed = (stats.parsed - s.parsed) as f64;
+            let rate = parsed / elapsed.as_secs_f64() / (1024.0 * 1024.0);
             eprintln!(
                 "term: {frames} fps ({frame:.0} ms): parse {parse:.1}, readback {readback:.1}, \
                  view {built:.1}, rest {rest:.1} ms | {rate:.1} MiB/s, queue {} KiB, lag {} ms",
