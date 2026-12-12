@@ -175,16 +175,16 @@ impl Entry {
         #[cfg(target_arch = "wasm32")]
         let is_apk = false;
         // A target that reports no date falls back to the link's own, fetched only then:
-        // the common case stays at the one stat the caller already made.
-        let modified = match meta.modified() {
-            Ok(time) => Some(time),
-            Err(_) if !meta_is_link => link_modified(&path),
-            Err(_) => None,
-        };
-        let created = match meta.created() {
-            Ok(time) => Some(time),
-            Err(_) if !meta_is_link => link_created(&path),
-            Err(_) => None,
+        // the common case stays at the one stat the caller already made. One lazy fetch
+        // serves both dates, so a filesystem with no birth time costs a working link one
+        // extra stat, not two.
+        let modified = meta.modified().ok();
+        let created = meta.created().ok();
+        let (modified, created) = if !meta_is_link && (modified.is_none() || created.is_none()) {
+            let (link_modified, link_created) = link_dates(&path);
+            (modified.or(link_modified), created.or(link_created))
+        } else {
+            (modified, created)
         };
         Some(Entry {
             name_key: format!("name-{id}"),
@@ -259,29 +259,20 @@ impl Entry {
 }
 
 // The link's own dates, for a target that reports none of its own. Only the
-// fallback in `build` asks, and only on a platform that has links.
+// fallback in `build` asks, and only on a platform that has links. One stat
+// serves both: on a filesystem without birth times both dates fall back, and
+// asking for each separately would stat the link twice.
 #[cfg(not(target_arch = "wasm32"))]
-fn link_modified(path: &Path) -> Option<SystemTime> {
-    fs::symlink_metadata(path)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
+fn link_dates(path: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => (meta.modified().ok(), meta.created().ok()),
+        Err(_) => (None, None),
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn link_modified(_path: &Path) -> Option<SystemTime> {
-    None
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn link_created(path: &Path) -> Option<SystemTime> {
-    fs::symlink_metadata(path)
-        .ok()
-        .and_then(|meta| meta.created().ok())
-}
-
-#[cfg(target_arch = "wasm32")]
-fn link_created(_path: &Path) -> Option<SystemTime> {
-    None
+fn link_dates(_path: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
+    (None, None)
 }
 
 pub enum Preview {
