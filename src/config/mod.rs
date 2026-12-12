@@ -301,6 +301,12 @@ struct Loaded {
     doc: Option<KdlDocument>,
     problem: Option<Problem>,
     stamp: Option<Stamp>,
+    /// The text `doc` was last read from or written as, kept so an edit that
+    /// never reaches the disk can put the stored document back exactly as it
+    /// was: `Store::edit` takes the document instead of cloning it, so the
+    /// pristine text is the only untouched copy left. Set and cleared together
+    /// with `doc` by every install and every successful edit.
+    text: Option<String>,
 }
 
 pub struct Store {
@@ -334,6 +340,7 @@ impl Store {
                     doc: None,
                     problem: None,
                     stamp: None,
+                    text: None,
                 },
             );
         }
@@ -401,7 +408,14 @@ impl Store {
             self.write_error = Some(error.clone());
             return Err(error);
         }
-        let Some(doc) = self.files.get(name).and_then(|file| file.doc.clone()) else {
+        // Take the stored document and edit it in place, instead of deep-cloning
+        // the whole document per edit: cloning a 1,000-rule config costs thousands
+        // of allocations on the UI thread for every toggle. The pristine text
+        // stays cached in the file's `text`, so a failed write or a panicking
+        // closure restores the stored document exactly as it was — the file on
+        // disk is untouched either way (the closure runs before any write, and
+        // `write_atomic` leaves the old file whole on failure).
+        let Some(mut doc) = self.files.get_mut(name).and_then(|file| file.doc.take()) else {
             let error = format!(
                 "{} has not been read, so nothing is written to it",
                 path.display()
@@ -409,12 +423,16 @@ impl Store {
             self.write_error = Some(error.clone());
             return Err(error);
         };
-        // The edit lands on a copy, so a failed write leaves the stored document as it was.
-        let mut doc = doc;
-        edit(&mut doc);
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| edit(&mut doc)))
+        {
+            self.restore_taken(name, doc);
+            std::panic::resume_unwind(payload);
+        }
         let text = doc.to_string();
         if let Err(err) = write_atomic(&path, &text) {
             self.write_error = Some(err.clone());
+            self.restore_taken(name, doc);
             return Err(err);
         }
         self.write_error = None;
@@ -428,9 +446,39 @@ impl Store {
                 stamp.hash = Some(text_hash(&text));
                 stamp
             });
+            file.text = Some(text);
             file.problem = None;
         }
         Ok(())
+    }
+
+    /// Puts a taken document back after its edit never reached the disk — a
+    /// failed write, or a closure that panicked — so the stored document
+    /// never shows an edit the file does not have: the document is re-parsed
+    /// from the cached pristine text. If no text was cached or it no longer
+    /// parses (a panicking parse counts as unavailable), the taken document
+    /// is dropped and the stored document is left `None` — unwritable —
+    /// rather than reinstalling the edited or half-edited document over text
+    /// it does not match. The text is cleared with it, keeping the pair the
+    /// invariant requires.
+    fn restore_taken(&mut self, name: &'static str, _taken: KdlDocument) {
+        let pristine = self
+            .files
+            .get(name)
+            .and_then(|file| file.text.as_deref())
+            .and_then(|text| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    text.parse::<KdlDocument>()
+                }))
+                .ok()
+                .and_then(|parsed| parsed.ok())
+            });
+        if let Some(file) = self.files.get_mut(name) {
+            file.doc = pristine;
+            if file.doc.is_none() {
+                file.text = None;
+            }
+        }
     }
 
     /// Re-reads a file when it changes; the watcher reports which file changed, not what changed.
@@ -531,22 +579,24 @@ impl Store {
             stamp,
             text,
         } = back;
-        let (doc, problem) = match text {
+        let (doc, problem, text) = match text {
             Ok(text) => match text.parse::<KdlDocument>() {
-                Ok(doc) => (Some(doc), None),
-                // Keep the last document that parsed; writing it back would discard the user's
-                // edits in progress.
+                Ok(doc) => (Some(doc), None, Some(text)),
+                // Keep the last document that parsed, with its text; writing it back would
+                // discard the user's edits in progress.
                 Err(err) => (
                     self.files.get(name).and_then(|file| file.doc.clone()),
                     Some(syntax_problem(name, &path, &err)),
+                    self.files.get(name).and_then(|file| file.text.clone()),
                 ),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                (Some(KdlDocument::new()), None)
+                (Some(KdlDocument::new()), None, Some(String::new()))
             }
             Err(err) => (
                 self.files.get(name).and_then(|file| file.doc.clone()),
                 Some(read_problem(name, &path, &err)),
+                self.files.get(name).and_then(|file| file.text.clone()),
             ),
         };
         self.files.insert(
@@ -555,6 +605,7 @@ impl Store {
                 doc,
                 problem,
                 stamp,
+                text,
             },
         );
     }
@@ -672,5 +723,152 @@ mod tests {
             doc.to_string().contains("22222"),
             "the new text is the one installed: {doc}"
         );
+    }
+
+    /// `edit` takes the stored document instead of cloning it, so a panicking
+    /// closure must put it back: the panic propagates, the document on record
+    /// is as it was, and the store stays writable — never left with `None`.
+    #[test]
+    fn a_panicking_edit_restores_the_stored_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = "settings {\n    show-hidden #false\n}\n";
+        std::fs::write(dir.path().join(CONFIG), original).unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = store.edit(CONFIG, |doc| {
+                doc.nodes_mut().clear();
+                panic!("the edit blows up");
+            });
+        }));
+        assert!(panicked.is_err(), "the closure's panic propagates");
+        assert!(
+            store.writable(CONFIG),
+            "the store is not left without a document"
+        );
+        assert_eq!(
+            store
+                .doc(CONFIG)
+                .expect("the restored document")
+                .to_string(),
+            original,
+            "the stored document is as it was, not half-edited"
+        );
+        store
+            .edit(CONFIG, |_| {})
+            .expect("a later edit still writes");
+    }
+
+    /// A failed write restores the stored document as it was: callers re-derive
+    /// their in-memory state from `doc`, so an edit that never reached the file
+    /// must not show there either. A folder standing at the target path refuses
+    /// the atomic rename, which is the failure under test.
+    #[test]
+    fn a_failed_write_restores_the_stored_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = "settings {\n    show-hidden #false\n}\n";
+        let path = dir.path().join(CONFIG);
+        std::fs::write(&path, original).unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        assert!(
+            store.edit(CONFIG, |doc| doc.nodes_mut().clear()).is_err(),
+            "the rename over a folder fails"
+        );
+        assert!(store.write_error.is_some(), "and the failure is recorded");
+        assert!(store.writable(CONFIG), "the store keeps its document");
+        assert_eq!(
+            store
+                .doc(CONFIG)
+                .expect("the restored document")
+                .to_string(),
+            original,
+            "the stored document is as it was, not the unwritten edit"
+        );
+    }
+
+    /// Perf bench (print-only): the wall time one `Store::edit` toggle takes on
+    /// documents holding 0, 100 and 1,000 entry rules — a settings flip through
+    /// `Settings::write`, as `save_setting` drives it per click, plus an
+    /// empty-closure variant that isolates the fixed per-edit overhead (clone,
+    /// serialize, write, stamp) from the setting's own write. Every iteration
+    /// times a full edit (the file really is rewritten, as on the UI thread)
+    /// and keeps the `Result` observable. Run with:
+    /// `cargo test --release perf_config_edit -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "perf bench: cargo test --release perf_config_edit -- --ignored --nocapture --test-threads=1"]
+    fn perf_config_edit() {
+        use crate::settings::{Setting, Settings};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn median_p95(samples: &mut [f64]) -> (f64, f64) {
+            samples.sort_by(|a, b| a.partial_cmp(b).expect("bench samples are finite"));
+            (
+                samples[samples.len() / 2],
+                samples[samples.len() * 95 / 100],
+            )
+        }
+
+        const ITERATIONS: usize = 200;
+        for rules in [0usize, 100, 1000] {
+            let dir = tempfile::tempdir().expect("a tempdir for the bench config");
+            let mut text = String::from("settings {\n    show-hidden #false\n}\n");
+            for i in 0..rules {
+                text.push_str(&format!(
+                    "entry-rule \"rule-{i}\" {{\n    match path=\"~/bench-{i}/**\" name=\"*.log\"\n    exclude path=\"~/bench-{i}/keep/**\"\n    hidden #true\n}}\n"
+                ));
+            }
+            std::fs::write(dir.path().join(CONFIG), &text).expect("the bench config writes");
+            let mut store = Store::at(dir.path().to_path_buf());
+            assert_eq!(
+                store
+                    .doc(CONFIG)
+                    .expect("the bench config parses")
+                    .nodes()
+                    .len(),
+                rules + 1,
+                "the fixture holds the settings block plus every entry rule"
+            );
+
+            let mut settings = Settings::default();
+            let mut toggle_one = |store: &mut Store, flip: bool| {
+                settings.show_hidden = flip;
+                let started = Instant::now();
+                let result = store.edit(CONFIG, |doc| settings.write(doc, Setting::ShowHidden));
+                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                black_box(result).expect("the bench toggle writes");
+                elapsed
+            };
+            for i in 0..5 {
+                toggle_one(&mut store, i % 2 == 0);
+            }
+            let mut toggle_ms: Vec<f64> = (0..ITERATIONS)
+                .map(|i| toggle_one(&mut store, i % 2 == 0))
+                .collect();
+
+            let mut empty_one = |store: &mut Store| {
+                let started = Instant::now();
+                let result = store.edit(CONFIG, |_| {});
+                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                black_box(result).expect("the bench empty edit writes");
+                elapsed
+            };
+            for _ in 0..5 {
+                empty_one(&mut store);
+            }
+            let mut empty_ms: Vec<f64> = (0..ITERATIONS).map(|_| empty_one(&mut store)).collect();
+
+            let (toggle_median, toggle_p95) = median_p95(&mut toggle_ms);
+            let (empty_median, empty_p95) = median_p95(&mut empty_ms);
+            eprintln!(
+                "perf_config_edit rules={rules} bytes={} toggle_median_ms={toggle_median:.3} \
+                 toggle_p95_ms={toggle_p95:.3} empty_median_ms={empty_median:.3} \
+                 empty_p95_ms={empty_p95:.3} iterations={ITERATIONS}",
+                text.len()
+            );
+        }
     }
 }

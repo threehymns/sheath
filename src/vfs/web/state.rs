@@ -95,12 +95,15 @@ pub(super) fn op_done(error: Option<String>) {
 }
 
 /// An OPFS save or removal the browser finished. A failure shows in the app, as a shared
-/// folder write's does; there is no listing of Sheath's own files to drop.
+/// folder write's does; there is no listing of Sheath's own files to drop. A success needs
+/// no frame at all: it changed none of the folders on screen (navigation already reloads via
+/// `show`, and settings changes change no listing), so marking dirty here only bought a
+/// second full scan per save. A failure wakes the frame that drains the error.
 pub(super) fn opfs_done(error: Option<String>) {
     if let Some(error) = error {
         fail(error);
+        wake();
     }
-    touched();
 }
 
 /// The window's waker, so a browser read that lands later draws a frame.
@@ -251,4 +254,30 @@ pub fn pick_folder() {
         }
         touched();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opfs_done_success_leaves_dirty_clear() {
+        let _ = take_dirty();
+        let _ = take_error();
+        opfs_done(None);
+        assert!(!take_dirty(), "an OPFS save must not mark the state dirty");
+        assert_eq!(take_error(), None);
+    }
+
+    #[test]
+    fn opfs_done_error_sets_error_not_dirty() {
+        let _ = take_dirty();
+        let _ = take_error();
+        opfs_done(Some("no space".to_owned()));
+        assert!(
+            !take_dirty(),
+            "an OPFS failure must not mark the state dirty"
+        );
+        assert_eq!(take_error().as_deref(), Some("no space"));
+    }
 }

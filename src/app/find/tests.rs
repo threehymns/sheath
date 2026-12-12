@@ -1,3 +1,6 @@
+//! Finder tests: landing a vanished build, the supplement beside an index,
+//! and the hit-row cache's lifecycle.
+
 use super::{Finder, Hit, Supplement, merge_hits};
 use crate::app::Entry;
 use std::fs;
@@ -125,6 +128,13 @@ fn cached_hit_rows_are_dropped_when_the_index_is_invalidated() {
         finder.hits.is_empty(),
         "the same folder drops the cached rows with the invalidation"
     );
+
+    finder.hits.insert(
+        PathBuf::from("/some/root/notes.md"),
+        Entry::fixture("notes.md", false),
+    );
+    finder.clear_hits();
+    assert!(finder.hits.is_empty(), "clear_hits drops the cached rows");
 
     finder.hits.insert(
         PathBuf::from("/some/root/notes.md"),
