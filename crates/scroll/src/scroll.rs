@@ -59,9 +59,10 @@ pub struct Limits {
 }
 
 /// What a step asks of the host. `scroll_to` moves the viewport; `redraw` means the view must
-/// rebuild because what it paints changed — only the overshoot a pull past an end draws (a
-/// viewport's offset paints itself shifted, so a plain move never asks for the view); `again`
-/// asks for the wake that keeps the physics ticking.
+/// rebuild because what it paints changed for a reason other than the overshoot, which paints
+/// through the area's live cell (a viewport's offset and a springing overshoot both paint
+/// themselves shifted, so neither asks for the view); `again` asks for the wake that keeps
+/// the physics ticking.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Step {
     pub scroll_to: Option<f32>,
@@ -159,7 +160,6 @@ impl Scroll {
         self.step = 0.0;
         let max = limits.max;
         let bounce = limits.bounce && max > 0.0;
-        let overshoot_before = self.overshoot;
         let past = self.worst(max);
         let target = current - wheel.dy;
         let (offset, overshoot) = if target < 0.0 && bounce {
@@ -180,7 +180,6 @@ impl Scroll {
         if offset != current {
             out.scroll_to = Some(offset);
         }
-        out.redraw = overshoot != overshoot_before;
         if limits.inertia && !wheel.momentum {
             if wheel.precise {
                 // Precise deltas are the fingers' own speed, which `push` turns into a coast on
@@ -261,11 +260,12 @@ impl Scroll {
             }
         }
         if dt > 0.0 && self.overshoot != 0.0 {
+            // The spring only moves the live cell (published by the caller); it asks for the
+            // wake that keeps ticking, never for the view.
             self.overshoot *= (-OVERSCROLL_RETURN * dt).exp();
             if self.overshoot.abs() < 0.5 {
                 self.overshoot = 0.0;
             }
-            out.redraw = true;
             out.again = true;
         }
         // A frame with its own precise deltas is still the fingers moving; the coast starts
