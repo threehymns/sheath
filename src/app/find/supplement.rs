@@ -1,7 +1,9 @@
 //! The supplement beside a search index: the paths below the folder that fff's walker
-//! never visits (hidden and ignored names), enumerated on a worker beside the index
-//! build, then matched in memory per keystroke. Only matches are read back into rows.
+//! never visits (hidden and ignored names), enumerated beside the index build on a
+//! worker, then matched in memory per keystroke. Only matches are read back into rows.
+//! On the web build the same enumeration is the whole search, cached per folder instead.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -11,24 +13,23 @@ use super::super::scan::Found;
 /// One path the supplement enumerated below a folder.
 type Candidate = super::super::scan::BelowEntry;
 
-/// The supplement enumerated beside one index generation.
+/// The supplement enumerated beside one index generation. On the desktop build it is
+/// tagged with that generation ([`TaggedSupplement`]) and serves only beside the index
+/// it was enumerated with; on the web build it is cached per folder instead.
 pub(super) struct Supplement {
     pub(super) root: PathBuf,
     pub(super) candidates: Vec<Candidate>,
     // The enumeration hit its cap, so candidates below it may be missing.
     pub(super) truncated: bool,
-    // The build generation enumerated beside; promoted only beside that index.
-    pub(super) generation: u64,
 }
 
 impl Supplement {
-    pub(super) fn read(root: &Path, generation: u64) -> Supplement {
+    pub(super) fn read(root: &Path) -> Supplement {
         let found = super::super::scan::enumerate_below(root);
         Supplement {
             root: root.to_path_buf(),
             candidates: found.entries,
             truncated: found.truncated,
-            generation,
         }
     }
 
@@ -53,7 +54,26 @@ impl Supplement {
     }
 }
 
+/// A supplement tagged with the build generation it was enumerated beside, so it can
+/// promote and serve only beside that generation's index, never another.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct TaggedSupplement {
+    pub(super) supplement: Supplement,
+    pub(super) generation: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TaggedSupplement {
+    pub(super) fn read(root: &Path, generation: u64) -> TaggedSupplement {
+        TaggedSupplement {
+            supplement: Supplement::read(root),
+            generation,
+        }
+    }
+}
+
 /// Adds the supplement's entries to the ranked search, by path, cut to `limit`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn merge_found(primary: Found, supplement: Found, limit: usize) -> Found {
     let mut seen: HashSet<PathBuf> = primary
         .entries
@@ -76,113 +96,62 @@ pub(super) fn merge_found(primary: Found, supplement: Found, limit: usize) -> Fo
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::super::super::scan::Found;
-    use super::{Supplement, merge_found};
-    use crate::app::Entry;
-    use std::fs;
+    use super::super::{Finder, Index};
+    use super::{Supplement, TaggedSupplement};
     use std::path::PathBuf;
 
-    fn at(path: &str) -> Entry {
-        let mut entry = Entry::fixture(path.rsplit('/').next().unwrap(), false);
-        entry.path = PathBuf::from(path);
-        entry
-    }
-
     #[test]
-    fn supplement_adds_only_the_paths_the_ranked_search_missed() {
-        let ranked = Found {
-            entries: vec![at("/r/notes.md"), at("/r/alpha/notes-old.md")],
-            truncated: false,
+    fn a_landed_supplement_holds_for_its_index_and_never_crosses_generation() {
+        let root = PathBuf::from("/some/root");
+        let supplement = |generation: u64| TaggedSupplement {
+            supplement: Supplement {
+                root: root.clone(),
+                candidates: Vec::new(),
+                truncated: false,
+            },
+            generation,
         };
-        let extra = Found {
-            entries: vec![
-                at("/r/notes.md"),
-                at("/r/.hidden-notes.md"),
-                at("/r/ignored.log"),
-            ],
-            truncated: false,
+        let mut finder = Finder {
+            building: Some(root.clone()),
+            ..Finder::default()
         };
-        let merged = merge_found(ranked, extra, 10);
-        let paths: Vec<String> = merged
-            .entries
-            .iter()
-            .map(|entry| entry.path.display().to_string())
-            .collect();
+        // Beside the build still in flight: held pending, nothing served yet.
+        assert_eq!(finder.land_supplement(supplement(1)), None);
+        assert!(finder.pending_supplement.is_some());
+        assert!(finder.supplement.is_none());
+        // Its index lands (a real job, no picker): the pending supplement promotes.
+        finder.jobs.request(root.clone(), move |root| Index {
+            root,
+            picker: None,
+            generation: 1,
+        });
+        let mut landed = None;
+        for _ in 0..5_000 {
+            if let Some(root) = finder.land() {
+                landed = Some(root);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(landed.as_deref(), Some(root.as_path()));
         assert_eq!(
-            paths,
-            [
-                "/r/notes.md",
-                "/r/alpha/notes-old.md",
-                "/r/.hidden-notes.md",
-                "/r/ignored.log"
-            ],
-            "ranked matches lead, the missed ones follow, and no path repeats"
+            finder.supplement_generation, 1,
+            "the supplement enumerated beside generation 1 serves beside it"
         );
-        assert!(!merged.truncated);
-    }
-
-    #[test]
-    fn supplement_truncates_to_the_limit_and_says_so() {
-        let ranked = Found {
-            entries: vec![at("/r/a-notes.md")],
-            truncated: false,
-        };
-        let extra = Found {
-            entries: vec![at("/r/.b-notes.md"), at("/r/.c-notes.md")],
-            truncated: false,
-        };
-        let merged = merge_found(ranked, extra, 2);
-        assert_eq!(merged.entries.len(), 2);
-        assert!(
-            merged.truncated,
-            "the cut drops matches, so the count is a floor"
+        assert!(finder.supplement.is_some());
+        // A later generation landing while generation 1 is served is dropped, and a
+        // same-generation one promotes: supplements never cross generations.
+        assert_eq!(finder.land_supplement(supplement(2)), None);
+        assert_eq!(finder.supplement_generation, 1);
+        assert_eq!(
+            finder.land_supplement(supplement(1)).as_deref(),
+            Some(root.as_path())
         );
-    }
-
-    #[test]
-    fn supplement_matches_its_cached_candidates_without_rewalking() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("alpha")).unwrap();
-        fs::write(dir.path().join("alpha/.notes-hidden.md"), "x").unwrap();
-        fs::write(dir.path().join("alpha/ignored-notes.log"), "x").unwrap();
-        fs::write(dir.path().join("other.txt"), "x").unwrap();
-        let supplement = Supplement::read(dir.path(), 0);
-
-        // A file arriving after enumeration is not a candidate until the next generation
-        // enumerates again: a query matches the cache, it never walks the tree.
-        fs::write(dir.path().join("late-notes.md"), "x").unwrap();
-        let found = supplement.matching("notes", 10);
-        let names: Vec<&str> = found
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        assert!(
-            names.contains(&".notes-hidden.md"),
-            "a hidden candidate matches: {names:?}"
-        );
-        assert!(
-            names.contains(&"ignored-notes.log"),
-            "an ignored candidate matches: {names:?}"
-        );
-        assert!(
-            !names.contains(&"late-notes.md"),
-            "the cached set is matched, not re-walked: {names:?}"
-        );
-        assert!(
-            found
-                .entries
-                .iter()
-                .all(|entry| entry.relative.as_deref() == Some("alpha")),
-            "matches below carry the folder they were found in"
-        );
-        assert!(!found.truncated);
-
-        let capped = supplement.matching("notes", 1);
-        assert_eq!(capped.entries.len(), 1);
-        assert!(
-            capped.truncated,
-            "the cut drops matches, so the count is a floor"
-        );
+        // A different root is dropped even while its build is in flight here.
+        finder.building = Some(root.clone());
+        let mut foreign = supplement(1);
+        foreign.supplement.root = PathBuf::from("/elsewhere");
+        assert_eq!(finder.land_supplement(foreign), None);
+        assert!(finder.pending_supplement.is_none());
     }
 }

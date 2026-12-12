@@ -331,22 +331,52 @@ fn uri_rest_to_path(rest: &[u8]) -> Option<PathBuf> {
     )))
 }
 
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+fn push_percent(out: &mut String, b: u8) {
+    out.push('%');
+    out.push(HEX[(b >> 4) as usize] as char);
+    out.push(HEX[(b & 0xf) as usize] as char);
+}
+
+/// Reserved size for a URI list: `file://` plus CRLF per path on top of its bytes
+/// (escapes grow past it, but one reservation beats regrowth per path).
+fn uri_list_capacity(paths: &[PathBuf]) -> usize {
+    paths.iter().map(|path| path.as_os_str().len() + 9).sum()
+}
+
 /// One `file://` URI per path, percent-encoded, CRLF-terminated: the `text/uri-list` shape
 /// every file manager reads.
+#[cfg(test)]
 fn uri_list(paths: &[PathBuf]) -> String {
-    let mut out = String::new();
-    for path in paths {
-        out.push_str(&file_uri(path));
-        out.push_str("\r\n");
-    }
+    let mut out = String::with_capacity(uri_list_capacity(paths));
+    write_uri_list(&mut out, paths);
     out
 }
 
-/// A `file://` URI built from raw path bytes, percent-encoding everything the text form
-/// keeps only as characters — byte for byte, so invalid UTF-8 survives intact.
+fn write_uri_list(out: &mut String, paths: &[PathBuf]) {
+    for path in paths {
+        write_file_uri(out, path);
+        out.push_str("\r\n");
+    }
+}
+
+/// Appends a `file://` URI built from raw path bytes, percent-encoding everything the
+/// text form keeps only as characters — byte for byte, so invalid UTF-8 survives intact.
 #[cfg(unix)]
-fn file_uri_bytes(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len());
+fn write_file_uri_bytes(out: &mut String, bytes: &[u8]) {
+    // A UNC path (`//host/...`) makes the server the URI's authority.
+    let (prefix, bytes) = if bytes.starts_with(b"//") {
+        (
+            "file://",
+            &bytes[bytes.iter().take_while(|&&b| b == b'/').count()..],
+        )
+    } else if bytes.first() == Some(&b'/') {
+        ("file://", bytes)
+    } else {
+        ("file:///", bytes)
+    };
+    out.push_str(prefix);
     for &b in bytes {
         let keep = b.is_ascii_alphanumeric()
             || matches!(
@@ -370,35 +400,35 @@ fn file_uri_bytes(bytes: &[u8]) -> String {
                     | b'@'
             );
         if keep {
-            encoded.push(b as char);
+            out.push(b as char);
         } else {
-            encoded.push_str(&format!("%{b:02X}"));
+            push_percent(out, b);
         }
-    }
-    if bytes.starts_with(b"//") {
-        // A UNC path: the server becomes the URI's authority.
-        format!("file://{}", encoded.trim_start_matches('/'))
-    } else if bytes.first() == Some(&b'/') {
-        format!("file://{encoded}")
-    } else {
-        format!("file:///{encoded}")
     }
 }
 
-fn file_uri(path: &Path) -> String {
+fn write_file_uri(out: &mut String, path: &Path) {
     // On Unix the URI is built from the path's own bytes: a name that is not valid UTF-8
     // percent-encodes byte for byte instead of collapsing to U+FFFD, which would name a
     // different file. Backslashes are data there and encode as `%5C`.
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        file_uri_bytes(path.as_os_str().as_bytes())
+        write_file_uri_bytes(out, path.as_os_str().as_bytes());
     }
     #[cfg(not(unix))]
     {
         // Backslashes are separators on Windows: only there are they turned into `/`.
         let text = path.display().to_string().replace('\\', "/");
-        let mut encoded = String::with_capacity(text.len());
+        // A UNC path: the server becomes the URI's authority.
+        let (prefix, text) = if text.starts_with("//") {
+            ("file://", text.trim_start_matches('/'))
+        } else if text.starts_with('/') {
+            ("file://", text.as_str())
+        } else {
+            ("file:///", text.as_str())
+        };
+        out.push_str(prefix);
         for ch in text.chars() {
             let keep = ch.is_ascii_alphanumeric()
                 || matches!(
@@ -422,36 +452,46 @@ fn file_uri(path: &Path) -> String {
                         | '@'
                 );
             if keep {
-                encoded.push(ch);
+                out.push(ch);
             } else {
-                for byte in ch.to_string().bytes() {
-                    encoded.push_str(&format!("%{byte:02X}"));
+                let mut buf = [0u8; 4];
+                for &byte in ch.encode_utf8(&mut buf).as_bytes() {
+                    push_percent(out, byte);
                 }
             }
         }
-        match text.strip_prefix("//") {
-            // A UNC path: the server becomes the URI's authority.
-            Some(_) => format!("file://{}", encoded.trim_start_matches('/')),
-            None if text.starts_with('/') => format!("file://{encoded}"),
-            None => format!("file:///{encoded}"),
-        }
     }
+}
+
+#[cfg(test)]
+fn file_uri(path: &Path) -> String {
+    let mut out = String::with_capacity(path.as_os_str().len() + 7);
+    write_file_uri(&mut out, path);
+    out
 }
 
 /// The offer a Copy or Cut writes to the system clipboard: the files as a URI list, the
 /// cut/copy markers other file managers read, and the paths as text for a terminal paste.
 fn clipboard_offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
-    let text_paths: Vec<String> = paths.iter().map(|path| copy_path(path)).collect();
+    // Resolve home once for the whole batch: `home_dir` stats the folder, and tilde
+    // shortening every path would otherwise pay that stat per path.
+    let home = crate::app::home_dir().map(|home| {
+        home.to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .to_owned()
+    });
+    let text_paths: Vec<String> = paths
+        .iter()
+        .map(|path| copy_path_with_home(path, home.as_deref()))
+        .collect();
+    // The GNOME payload is the marker plus the URI list in one reserved buffer,
+    // written once instead of formatting a copy of the whole list behind the marker.
+    let mut gnome = String::with_capacity(uri_list_capacity(paths) + 6);
+    gnome.push_str(if cut { "cut\r\n" } else { "copy\r\n" });
+    write_uri_list(&mut gnome, paths);
     ClipboardOffer::new()
         .files(paths.iter().cloned())
-        .mime(
-            GNOME_COPY_MIME,
-            format!(
-                "{}\r\n{}",
-                if cut { "cut" } else { "copy" },
-                uri_list(paths)
-            ),
-        )
+        .mime(GNOME_COPY_MIME, gnome)
         .mime(
             KDE_CUT_MIME,
             if cut { b"1".to_vec() } else { b"0".to_vec() },
@@ -503,6 +543,17 @@ pub(super) fn copy_path(path: &Path) -> String {
 
 #[cfg(target_os = "windows")]
 pub(super) fn copy_path(path: &Path) -> String {
+    path.display().to_string()
+}
+
+/// `copy_path` against a home folder resolved once for a batch (see `clipboard_offer`).
+#[cfg(not(target_os = "windows"))]
+pub(super) fn copy_path_with_home(path: &Path, home: Option<&str>) -> String {
+    App::short_path_with_home(path, home)
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn copy_path_with_home(path: &Path, _home: Option<&str>) -> String {
     path.display().to_string()
 }
 
@@ -1645,5 +1696,41 @@ mod tests {
         }
         fs::write(cur.join("bottom.txt"), b"").unwrap();
         bench_copy("60-deep chain", &deep);
+    }
+
+    /// Manual benchmark: `uri_list` and `clipboard_offer` over 20,000 paths with spaces and
+    /// non-ASCII names, built once outside the timed region (7 samples, median printed).
+    ///
+    /// ```sh
+    /// cargo test --release --lib perf_uri_list_large -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_uri_list_large() {
+        fn median(label: &str, mut run: impl FnMut() -> usize) {
+            std::hint::black_box(run());
+            let mut samples = Vec::new();
+            for _ in 0..7 {
+                let at = std::time::Instant::now();
+                let len = run();
+                samples.push(at.elapsed().as_secs_f64() * 1e3);
+                std::hint::black_box(len);
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!(
+                "perf_uri_list_large {label}: median {:.3} ms (samples: {samples:.3?} ms)",
+                samples[samples.len() / 2]
+            );
+        }
+        let base = crate::app::home_dir().unwrap_or_else(|| PathBuf::from("/home/you"));
+        let paths: Vec<PathBuf> = (0..20_000)
+            .map(|i| base.join(format!("some file {i} café.txt")))
+            .collect();
+        median("uri_list 20000 paths", || uri_list(&paths).len());
+        median("clipboard_offer 20000 paths", || {
+            let offer = clipboard_offer(&paths, false);
+            std::hint::black_box(&offer);
+            paths.len()
+        });
     }
 }
