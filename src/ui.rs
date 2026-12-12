@@ -71,16 +71,28 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         // and taking it out of the layout is what stops the pane from pushing the rows above it.
         content = content.child(terminal::grip(s, k));
     }
+    // A closed pane's slot is 0-width and hidden, so its content is never built: building it
+    // would copy the preview text and rebuild every section for a slot that shows none of it.
+    // No peek is enabled, so nothing shows a closed sidebar either; the grips and toggles live
+    // in the shell, outside the pane content.
     let shell = SplitView::new(content)
         .sidebar(
             &s.sidebar,
             |s: &mut App| &mut s.sidebar,
-            sidebar::sidebar(s, k),
+            if s.sidebar.is_open() {
+                sidebar::sidebar(s, k)
+            } else {
+                el().key("sidebar-closed")
+            },
         )
         .inspector(
             &s.inspector,
             |s: &mut App| &mut s.inspector,
-            inspector::inspector(s, k),
+            if s.inspector.is_open() {
+                inspector::inspector(s, k)
+            } else {
+                el().key("inspector-closed")
+            },
         )
         .toolbar(toolbar(s, k))
         .titlebar_inset(cx.titlebar_inset())

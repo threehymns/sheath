@@ -405,6 +405,53 @@ fn perf_coast() {
     print(&reports);
 }
 
+// A closed pane's content used to be built every frame and thrown away in its 0-width slot:
+// the inspector copied up to 6,000 preview characters and formatted times for a pane nobody
+// could see, and the sidebar rebuilt every section. This times whole frames with both panes
+// shut against both open, on a 10k listing with a full 6,000-character preview loaded. Each
+// frame invalidates first, so it rebuilds the view instead of coasting on the last one.
+// Report only: no timing assertion, CI noise is not a gate.
+#[test]
+#[ignore]
+fn perf_closed_panes() {
+    let (dir, mut rt) = list_runtime(10_000);
+    std::fs::write(dir.path().join("file00.txt"), "a".repeat(6_000)).unwrap();
+    rt.state.select_id("f:file00.txt");
+    rt.state.settle_read();
+    assert!(
+        matches!(&rt.state.preview, Some(crate::app::Preview::Text(body)) if body.chars().count() == 6_000),
+        "the bench needs the full 6,000-character preview loaded"
+    );
+    // Let the pane springs settle, so no sample pays for the open/close motion.
+    let settle = |rt: &mut Runtime<App>| {
+        for _ in 0..10 {
+            rt.frame(0.25);
+        }
+    };
+    rt.state.sidebar.set_open(false);
+    rt.state.inspector.set_open(false);
+    settle(&mut rt);
+    let mut reports = vec![measure(
+        "panes closed 10000",
+        &mut rt,
+        200,
+        Runtime::invalidate,
+    )];
+    rt.state.sidebar.set_open(true);
+    rt.state.inspector.set_open(true);
+    settle(&mut rt);
+    reports.push(measure(
+        "panes open 10000",
+        &mut rt,
+        200,
+        Runtime::invalidate,
+    ));
+    print(&reports);
+    for r in &reports {
+        println!("{}: {:.2} ms median", r.label, r.median);
+    }
+}
+
 // External-drag feedback on every pointer move: `ext_drop_feedback` runs per target under the
 // pointer and, for a Move, re-checks every carried source against the destination (same-folder,
 // into-itself, readability/volume in `move_preflight`). Each sample is one Shift drag (a Move)
