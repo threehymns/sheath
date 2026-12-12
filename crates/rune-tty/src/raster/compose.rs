@@ -477,7 +477,7 @@ pub(super) fn band_rects(
     if shifted || bands.is_empty() {
         return vec![[0, 0, width, height]];
     }
-    let mut rects = Vec::with_capacity(bands.len());
+    let mut rects: Vec<[u32; 4]> = Vec::with_capacity(bands.len());
     for (index, &band) in bands.iter().enumerate() {
         let (x0, x1) = spans.get(index).copied().unwrap_or((0, width));
         let y = band as u32 * line_px;
