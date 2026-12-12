@@ -248,7 +248,14 @@ impl Terminal {
             // A switch between light and dark while the shell runs belongs on the screen too,
             // not just on the next shell that starts.
             engine.set_theme(theme);
-            let mut redraw = engine.drain();
+            // An idle poll (nothing pending, not holding, not stale, blink not due) skips the
+            // drain; the reader's wake — an EOF exit included — asks for the next one.
+            let mut redraw = if !blinked && !self.fresh && !engine.holding() && engine.drain_idle()
+            {
+                false
+            } else {
+                engine.drain()
+            };
             // A search scrolls the viewport from the engine's side; the pane's fractional
             // scroll follows it so the rows drawn are the rows the match is on.
             if engine.searching() {

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,15 @@ pub struct Incoming {
     arrivals: Mutex<VecDeque<(usize, Instant)>>,
     /// Set when the pane ends, so a reader waiting for room stops instead of waiting forever.
     closed: AtomicBool,
+    /// Queued bytes, mirroring `queue.len()` as it is set under the queue lock in `push` and
+    /// `take_into`: a drain can ask whether anything waits without taking that lock, which is
+    /// what an idle frame does on every animation tick. A heuristic only — [`len`](Incoming::len)
+    /// staying the locked, exact count is what stats and tests read.
+    queued: AtomicUsize,
+    /// Set when the reader reaches the end of the PTY (the shell closed its side), before it
+    /// sets `pending` and wakes the window, so a drain that wakes for the EOF can see the child
+    /// is worth a `try_wait` without asking on every idle poll.
+    eof: AtomicBool,
 }
 
 impl Incoming {
@@ -107,6 +116,8 @@ impl Incoming {
             room: Condvar::new(),
             arrivals: Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
+            eof: AtomicBool::new(false),
         }
     }
 
@@ -116,6 +127,7 @@ impl Incoming {
             return;
         };
         queue.extend(bytes);
+        self.queued.store(queue.len(), Ordering::Release);
         drop(queue);
         if let Ok(mut arrivals) = self.arrivals.lock() {
             arrivals.push_back((bytes.len(), Instant::now()));
@@ -157,6 +169,7 @@ impl Incoming {
         // so catching up on a burst costs the bytes parsed and not the backlog behind them.
         let take = budget.min(queue.len());
         out.extend(queue.drain(..take));
+        self.queued.store(queue.len(), Ordering::Release);
         drop(queue);
         self.spent(take);
         self.room.notify_all();
@@ -172,6 +185,16 @@ impl Incoming {
 
     pub fn len(&self) -> usize {
         self.queue.lock().map(|queue| queue.len()).unwrap_or(0)
+    }
+
+    /// Queued bytes by the lock-free mirror (see the field): an idle drain's whole question.
+    pub fn queued(&self) -> usize {
+        self.queued.load(Ordering::Acquire)
+    }
+
+    /// Whether the reader has reached the end of the PTY.
+    pub fn eof(&self) -> bool {
+        self.eof.load(Ordering::Acquire)
     }
 
     /// How long the oldest unparsed byte has waited. A frame drawn now shows the screen as it was
@@ -436,6 +459,9 @@ fn read_forever(
             }
             match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => {
+                    // EOF first, so the wake this sets up is seen with the flag that explains
+                    // it: the drain it asks for is the one that tries the child.
+                    incoming.eof.store(true, Ordering::Release);
                     if !pending.swap(true, Ordering::AcqRel) {
                         wake();
                     }
