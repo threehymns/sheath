@@ -87,9 +87,39 @@ impl Entry {
     pub(super) fn read(dir_entry: &fs::DirEntry) -> Option<Entry> {
         let path = dir_entry.path();
         let name = dir_entry.file_name().to_string_lossy().into_owned();
-        // `DirEntry::metadata` reports the link itself, so a symlink's size and kind come from
-        // its target.
-        Entry::build(path, name, dir_entry.metadata().ok()?)
+        // `file_type` comes from the directory read itself on native builds, so it names a
+        // link without a stat. A link's rows show its target's size, date and kind, so a
+        // working link needs only the target's metadata — the one stat — where keeping the
+        // link's own metadata first cost a second. A dangling link has no target to stat, so
+        // it falls back to its own metadata, as a plain entry uses its only one.
+        let mut link_meta = None;
+        let is_symlink = match dir_entry.file_type() {
+            Ok(file_type) => file_type.is_symlink(),
+            Err(_) => {
+                let meta = dir_entry.metadata().ok()?;
+                let is_symlink = meta.file_type().is_symlink();
+                link_meta = Some(meta);
+                is_symlink
+            }
+        };
+        if is_symlink {
+            match fs::metadata(&path) {
+                Ok(target) => Entry::build(path, name, true, target, false),
+                Err(_) => {
+                    let link = match link_meta {
+                        Some(meta) => meta,
+                        None => dir_entry.metadata().ok()?,
+                    };
+                    Entry::build(path, name, true, link, true)
+                }
+            }
+        } else {
+            let meta = match link_meta {
+                Some(meta) => meta,
+                None => dir_entry.metadata().ok()?,
+            };
+            Entry::build(path, name, false, meta, true)
+        }
     }
 
     /// The row for a path a search found below the folder on screen. `relative` is the folder it
@@ -97,8 +127,20 @@ impl Entry {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn at(path: PathBuf, relative: Option<String>) -> Option<Entry> {
         let name = path.file_name()?.to_string_lossy().into_owned();
+        // A path-only caller has no `DirEntry` to read a free `file_type` from, so the
+        // link's own metadata is the stat that names it: a plain entry needs no other, and
+        // a link's rows show its target's fields, falling back to the link's own for a
+        // dangling one.
         let link_meta = fs::symlink_metadata(&path).ok()?;
-        let mut entry = Entry::build(path, name, link_meta)?;
+        let is_symlink = link_meta.file_type().is_symlink();
+        let mut entry = if is_symlink {
+            match fs::metadata(&path) {
+                Ok(target) => Entry::build(path, name, true, target, false)?,
+                Err(_) => Entry::build(path, name, true, link_meta, true)?,
+            }
+        } else {
+            Entry::build(path, name, false, link_meta, true)?
+        };
         if let Some(relative) = relative {
             // A name is only unique within its own folder, so a match from below carries the
             // folder it was found in. Without it two `notes.txt` rows would share one id, and
@@ -111,14 +153,17 @@ impl Entry {
         Some(entry)
     }
 
-    fn build(path: PathBuf, name: String, link_meta: fs::Metadata) -> Option<Entry> {
-        let is_symlink = link_meta.file_type().is_symlink();
-        let target_meta = if is_symlink {
-            fs::metadata(&path).ok()
-        } else {
-            None
-        };
-        let meta = target_meta.as_ref().unwrap_or(&link_meta);
+    /// The row from the one metadata the caller fetched: `meta` is the target's for a
+    /// working link (`meta_is_link` false) and the entry's own otherwise, so the size,
+    /// dates, kind and permissions are the target's for a link and its own for the rest,
+    /// exactly as the two-stat read reported them.
+    fn build(
+        path: PathBuf,
+        name: String,
+        is_symlink: bool,
+        meta: fs::Metadata,
+        meta_is_link: bool,
+    ) -> Option<Entry> {
         let is_dir = meta.is_dir();
         // The id's `:` separators keep it clear of the `/`-separated key paths Rune uses.
         let id = row_id(None, &name);
@@ -129,6 +174,18 @@ impl Entry {
         let is_apk = !is_dir && is_apk(&path);
         #[cfg(target_arch = "wasm32")]
         let is_apk = false;
+        // A target that reports no date falls back to the link's own, fetched only then:
+        // the common case stays at the one stat the caller already made.
+        let modified = match meta.modified() {
+            Ok(time) => Some(time),
+            Err(_) if !meta_is_link => link_modified(&path),
+            Err(_) => None,
+        };
+        let created = match meta.created() {
+            Ok(time) => Some(time),
+            Err(_) if !meta_is_link => link_created(&path),
+            Err(_) => None,
+        };
         Some(Entry {
             name_key: format!("name-{id}"),
             id,
@@ -141,10 +198,10 @@ impl Entry {
             is_apk,
             relative: None,
             size: if is_dir { 0 } else { meta.len() },
-            modified: meta.modified().or_else(|_| link_meta.modified()).ok(),
-            created: meta.created().or_else(|_| link_meta.created()).ok(),
+            modified,
+            created,
             readonly: meta.permissions().readonly(),
-            permissions: crate::format::permissions(meta),
+            permissions: crate::format::permissions(&meta),
         })
     }
 
@@ -199,6 +256,32 @@ impl Entry {
     pub fn kind(&self) -> &str {
         &self.kind
     }
+}
+
+// The link's own dates, for a target that reports none of its own. Only the
+// fallback in `build` asks, and only on a platform that has links.
+#[cfg(not(target_arch = "wasm32"))]
+fn link_modified(path: &Path) -> Option<SystemTime> {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn link_modified(_path: &Path) -> Option<SystemTime> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn link_created(path: &Path) -> Option<SystemTime> {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|meta| meta.created().ok())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn link_created(_path: &Path) -> Option<SystemTime> {
+    None
 }
 
 pub enum Preview {
@@ -399,6 +482,31 @@ mod tests {
         assert_eq!(escape_id_component("plain.txt"), "plain.txt");
         assert_eq!(escape_id_relative("a:b/c"), "a%3Ab:c");
         assert_eq!(escape_id_relative("src/deep"), "src:deep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_row_shows_its_targets_fields_and_a_dangling_link_still_lists() {
+        let dir = std::env::temp_dir().join(format!("sheath-links-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("real.txt"), "12345").unwrap();
+        std::os::unix::fs::symlink("real.txt", dir.join("filelink")).unwrap();
+        std::os::unix::fs::symlink("folder", dir.join("dirlink")).unwrap();
+        std::os::unix::fs::symlink("nowhere", dir.join("deadlink")).unwrap();
+        let rows: std::collections::HashMap<String, Entry> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|item| Entry::read(&item))
+            .map(|entry| (entry.name.clone(), entry))
+            .collect();
+        let filelink = &rows["filelink"];
+        assert!(filelink.is_symlink && !filelink.is_dir);
+        assert_eq!(filelink.size, 5);
+        let dirlink = &rows["dirlink"];
+        assert!(dirlink.is_symlink && dirlink.is_dir);
+        let deadlink = &rows["deadlink"];
+        assert!(deadlink.is_symlink && !deadlink.is_dir);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(unix)]
