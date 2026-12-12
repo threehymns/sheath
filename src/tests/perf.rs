@@ -1366,7 +1366,7 @@ fn perf_watch_retarget() {
     let root = dir.path().to_path_buf();
     let mut navigate = Vec::with_capacity(20);
     for i in 0..20 {
-        let target = if i.is_multiple_of(2) {
+        let target = if i % 2 == 0 {
             sub.clone()
         } else {
             root.clone()
