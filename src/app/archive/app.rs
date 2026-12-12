@@ -153,7 +153,7 @@ impl App {
             remove_created(&target);
             return Err(error);
         }
-        super::paths::open_external(&target)
+        crate::app::paths::open_external(&target)
     }
 
     /// A folder's size inside the archive, read from the entries already in memory.
