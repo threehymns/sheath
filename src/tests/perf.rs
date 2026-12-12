@@ -8,6 +8,7 @@
 //! ```
 
 use super::helpers::*;
+use crate::app::pick::{Mode, Pick, Request};
 use crate::app::{App, Entry, Listing};
 use crate::rules::Rules;
 use rune::text::TextSystem;
@@ -492,6 +493,124 @@ fn perf_typeahead() {
             samples[samples.len() / 2]
         );
     }
+}
+
+// What `file1999` completes to: the name itself first (`.` sorts before the `0` of
+// `file19990.txt`), then the next seven of the ten names it prefixes, in panel order.
+fn file1999_suggestions() -> Vec<String> {
+    let mut expected = vec!["file1999.txt".to_owned()];
+    expected.extend((19_990..19_997).map(|i| format!("file{i}.txt")));
+    expected
+}
+
+fn suggestion_texts(app: &App) -> Vec<String> {
+    app.pick
+        .as_ref()
+        .expect("a picker field")
+        .suggestions
+        .iter()
+        .map(|suggestion| suggestion.text.clone())
+        .collect()
+}
+
+// The exact panel `prefix` offers in `perf_pick_completion`'s folder, in panel order. Only
+// the two prefixes that bench types are pinned here.
+fn assert_suggestions(app: &App, prefix: &str) {
+    let expected = if prefix == "f" {
+        (0..8)
+            .map(|i| format!("file{i:02}.txt"))
+            .collect::<Vec<_>>()
+    } else {
+        file1999_suggestions()
+    };
+    assert_eq!(
+        suggestion_texts(app),
+        expected,
+        "the names `{prefix}` completes to, in panel order"
+    );
+}
+
+// One simulated keystroke in the picker's field: the text lands, completion begins, and the
+// next poll's sync is timed. Beginning clears what the list was built for on the unfixed code,
+// so the sync always rebuilds it; a fix that keeps that gate honest times accordingly.
+fn pick_keystroke(app: &mut App, prefix: &str, samples: &mut Vec<f64>) {
+    app.pick_name().text = prefix.to_owned();
+    app.begin_pick_suggestions();
+    let at = Instant::now();
+    black_box(app.sync_pick_suggestions());
+    samples.push(at.elapsed().as_secs_f64() * 1e3);
+}
+
+// Typing in the picker's field completes against the folder the typed prefix points into. The
+// first shape repeats one prefix, as a key that leaves the text standing does; the second
+// alternates two, as real typing changes the text every keystroke. Both run against one
+// 20,000-file folder built outside the timing, and the assertions pin the exact suggestions
+// each prefix offers so a faster path has to offer the same ones.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_pick_completion() {
+    let dir = long_folder(20_000);
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        mode: Mode::Open,
+        multiple: false,
+        modal: true,
+        print0: false,
+        name: String::new(),
+        name_bytes: None,
+        filters: Vec::new(),
+        filter_current: None,
+        filter_out: None,
+        accept_label: None,
+        start: None,
+        title: None,
+        parent_window: None,
+        choices: Vec::new(),
+    }));
+    let mut warm = Vec::new();
+    pick_keystroke(&mut app, "f", &mut warm);
+    assert_eq!(
+        suggestion_texts(&app),
+        (0..8)
+            .map(|i| format!("file{i:02}.txt"))
+            .collect::<Vec<_>>(),
+        "the first eight names `f` completes to, in panel order"
+    );
+    pick_keystroke(&mut app, "file1999", &mut warm);
+    assert_eq!(
+        suggestion_texts(&app),
+        file1999_suggestions(),
+        "the first eight names `file1999` completes to, in panel order"
+    );
+    let scenarios: [(&str, &[&str]); 3] = [
+        ("f, text unchanged", &["f"]),
+        ("file1999, text unchanged", &["file1999"]),
+        ("f/file1999 alternating", &["f", "file1999"]),
+    ];
+    for (label, prefixes) in scenarios {
+        let mut samples = Vec::with_capacity(20);
+        let mut last = "";
+        for i in 0..20 {
+            let prefix = prefixes[i % prefixes.len()];
+            pick_keystroke(&mut app, prefix, &mut samples);
+            // Outside the timed sync in `pick_keystroke`: pin every step, the alternating
+            // `f` steps included, not only the warm-up and the final state.
+            assert_suggestions(&app, prefix);
+            last = prefix;
+        }
+        // Again after the loop, outside its timing, for the prefix it ended on.
+        assert_suggestions(&app, last);
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "pick completion {label:<28} {:.3} ms/keystroke",
+            samples[samples.len() / 2]
+        );
+    }
+    assert_eq!(
+        suggestion_texts(&app),
+        file1999_suggestions(),
+        "the last alternating keystroke still completes `file1999` the same way"
+    );
 }
 
 // A watcher event storm: a build or a formatter writing file after file into the watched
