@@ -1,0 +1,261 @@
+use super::read::{archived_preview_bytes, read_entry_bounded};
+use crate::app::{PREVIEW_LIMIT, Preview};
+use std::fs::File;
+use std::io::Write;
+
+use super::*;
+
+fn temp(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("sheath-{}-{name}", std::process::id()))
+}
+
+#[test]
+fn an_entry_past_the_limit_is_refused_from_its_declared_size() {
+    let zip_path = temp("bounded.zip");
+    {
+        let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        writer
+            .start_file("big.bin", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&[7u8; 100]).unwrap();
+        writer.finish().unwrap();
+    }
+    let refused = read_entry_bounded(&zip_path, "big.bin", 10)
+        .expect_err("a 100-byte entry does not fit a 10-byte limit");
+    assert!(refused.contains("larger"), "{refused}");
+    assert_eq!(
+        read_entry_bounded(&zip_path, "big.bin", 100).unwrap().len(),
+        100,
+        "at the limit it reads whole"
+    );
+    std::fs::remove_file(&zip_path).ok();
+
+    let tar_path = temp("bounded.tar");
+    {
+        let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(100);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "big.bin", &[7u8; 100][..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let refused = read_entry_bounded(&tar_path, "big.bin", 10)
+        .expect_err("a 100-byte tar entry does not fit a 10-byte limit");
+    assert!(refused.contains("larger"), "{refused}");
+    std::fs::remove_file(&tar_path).ok();
+}
+
+#[test]
+fn an_archived_text_preview_is_refused_from_its_listed_size() {
+    let zip_path = temp("preview-helper.zip");
+    {
+        let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        writer
+            .start_file("notes.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"hello\n").unwrap();
+        writer.finish().unwrap();
+    }
+    assert!(
+        matches!(
+            archived_preview_bytes(&zip_path, "notes.txt", PREVIEW_LIMIT + 1),
+            Some(Preview::TooLarge)
+        ),
+        "past the preview limit the listed size alone refuses the entry"
+    );
+    assert!(
+        matches!(
+            archived_preview_bytes(&zip_path, "notes.txt", 6),
+            Some(Preview::Text(text)) if text == "hello\n"
+        ),
+        "within the limit the entry previews as its bytes"
+    );
+    assert!(
+        archived_preview_bytes(&zip_path, "gone.txt", 6).is_none(),
+        "an entry that is no longer there previews nothing"
+    );
+    std::fs::remove_file(&zip_path).ok();
+}
+
+// Benchmarks for the archive index scans. Fixtures are built before any timing, and
+// nothing asserts here: run `--release` and compare the printed medians.
+//
+// cargo test --release perf_archive_children_20k \
+//   perf_archive_search_nomatch_100k perf_archive_lookup_tail_100k \
+//   -- --ignored --nocapture --test-threads=1
+
+fn bench_zip(name: &str, names: impl Iterator<Item = String>) -> PathBuf {
+    let path = temp(name);
+    let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    for entry in names {
+        writer.start_file(entry, options).unwrap();
+        writer.write_all(b"x").unwrap();
+    }
+    writer.finish().unwrap();
+    path
+}
+
+fn bench_median(label: &str, calls: usize, samples: usize, mut each: impl FnMut() -> usize) {
+    std::hint::black_box(each());
+    let mut ms: Vec<f64> = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let at = std::time::Instant::now();
+        let mut total = 0usize;
+        for _ in 0..calls {
+            total += each();
+        }
+        std::hint::black_box(total);
+        ms.push(at.elapsed().as_secs_f64() * 1e3 / calls as f64);
+    }
+    ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "perf_archive {label:<28} median {:.4} ms/call (n={samples}, {calls} calls/sample)",
+        ms[ms.len() / 2]
+    );
+}
+
+#[test]
+#[ignore]
+fn perf_archive_children_20k() {
+    // 200 folders of 100 files: the folder asked about holds 100 of the 20k entries.
+    let path = bench_zip(
+        "bench-children.zip",
+        (0..200).flat_map(|folder| {
+            (0..100).map(move |file| format!("d{folder:03}/f{file:03}.txt"))
+        }),
+    );
+    let archive = Archive::open(path.clone(), String::new()).unwrap();
+    assert_eq!(archive.children("d000"), 100);
+    bench_median("children(d000) of 20k", 50, 7, || archive.children("d000"));
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+#[ignore]
+fn perf_archive_search_nomatch_100k() {
+    let path = bench_zip(
+        "bench-search.zip",
+        (0..100_000).map(|index| format!("f{index:06}.txt")),
+    );
+    let archive = Archive::open(path.clone(), String::new()).unwrap();
+    assert!(archive.search("zzzznomatch", 10, true).entries.is_empty());
+    bench_median("search nomatch of 100k", 5, 7, || {
+        archive.search("zzzznomatch", 10, true).entries.len()
+    });
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+#[ignore]
+fn perf_archive_lookup_tail_100k() {
+    let path = bench_zip(
+        "bench-lookup.zip",
+        (0..100_000).map(|index| format!("f{index:06}.txt")),
+    );
+    let archive = Archive::open(path.clone(), String::new()).unwrap();
+    let tail = "f099999.txt";
+    assert_eq!(archive.size_of(tail), Some(1));
+    bench_median("lookup tail of 100k", 200, 7, || {
+        archive.source_of(tail).map_or(0, |source| source.len())
+            + archive.size_of(tail).map_or(0, |size| size as usize)
+    });
+    std::fs::remove_file(&path).ok();
+}
+
+/// Times `write_entry` for one folder of 20,000 tiny entries in the archive
+/// at `archive_path`, built by the caller outside the timed region. Each
+/// sample extracts into a fresh folder and removes it again untimed, so
+/// what the samples measure is the extraction alone.
+fn bench_folder_extract(label: &str, archive_path: &Path) {
+    if cfg!(debug_assertions) {
+        eprintln!(
+            "warning: perf_{label}_folder_extract_20k is running in a debug build \
+             (debug_assertions); timings will be inflated — rerun with --release \
+             for representative numbers"
+        );
+    }
+    let archive = Archive::open(archive_path.to_path_buf(), String::new()).unwrap();
+    let out_parent = temp(&format!("perf-{label}-folder-extract-out"));
+    let _ = std::fs::remove_dir_all(&out_parent);
+    std::fs::create_dir_all(&out_parent).unwrap();
+    let mut samples = Vec::new();
+    for sample in 0..3 {
+        let out = out_parent.join(format!("sample{sample}"));
+        let started = std::time::Instant::now();
+        archive.write_entry("folder", &out).unwrap();
+        samples.push(started.elapsed().as_secs_f64() * 1e3);
+        std::hint::black_box(&out);
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    let _ = std::fs::remove_dir_all(&out_parent);
+    eprintln!(
+        "perf_{label}_folder_extract_20k (20000 tiny entries): median {median:.3} ms, \
+         min {:.3} ms, max {:.3} ms ({} samples)",
+        samples[0],
+        samples[samples.len() - 1],
+        samples.len()
+    );
+    std::hint::black_box(median);
+}
+
+/// Manual benchmark: extracting a ZIP folder of 20,000 tiny entries.
+/// A reader restarted per entry re-parses the central directory every
+/// time, so the folder extraction grows with the square of the count.
+///
+/// ```sh
+/// cargo test --release perf_zip_folder_extract_20k -- --ignored --nocapture --test-threads=1
+/// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_zip_folder_extract_20k() {
+    let zip_path = temp("perf-zip-folder-extract.zip");
+    {
+        let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        for i in 0..20_000 {
+            writer
+                .start_file(
+                    format!("folder/file{i:05}.txt"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    bench_folder_extract("zip", &zip_path);
+    std::fs::remove_file(&zip_path).ok();
+}
+
+/// Manual benchmark, the control for `perf_zip_folder_extract_20k`:
+/// extracting a tar folder of the same 20,000 tiny entries, read in one
+/// pass over the archive.
+///
+/// ```sh
+/// cargo test --release perf_tar_folder_extract_20k -- --ignored --nocapture --test-threads=1
+/// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_tar_folder_extract_20k() {
+    let tar_path = temp("perf-tar-folder-extract.tar");
+    {
+        let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+        for i in 0..20_000 {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, format!("folder/file{i:05}.txt"), &b"x"[..])
+                .unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    bench_folder_extract("tar", &tar_path);
+    std::fs::remove_file(&tar_path).ok();
+}
