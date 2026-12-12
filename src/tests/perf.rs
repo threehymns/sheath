@@ -341,6 +341,65 @@ fn perf_coast() {
     print(&reports);
 }
 
+// External-drag feedback on every pointer move: `ext_drop_feedback` runs per target under the
+// pointer and, for a Move, re-checks every carried source against the destination (same-folder,
+// into-itself, readability/volume in `move_preflight`). Each sample is one Shift drag (a Move)
+// over an alternating destination folder row plus the frame that evaluates it; the sources live
+// outside the folder on screen so the app's own rows stay out of the timing. Fixtures are built
+// before the clock starts; reports only, no threshold asserted.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_ext_drop_feedback_move() {
+    for kind in ["files", "folders"] {
+        for count in [1usize, 10, 100, 1000] {
+            let holder = tempfile::tempdir().unwrap();
+            std::fs::create_dir(holder.path().join("alpha")).unwrap();
+            std::fs::create_dir(holder.path().join("beta")).unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let mut paths = Vec::with_capacity(count);
+            for i in 0..count {
+                let path = outside.path().join(format!("item{i:04}"));
+                if kind == "files" {
+                    std::fs::write(&path, "x").unwrap();
+                } else {
+                    std::fs::create_dir(&path).unwrap();
+                }
+                paths.push(path);
+            }
+            let mut rt = runtime(app(&holder));
+            rt.frame(0.0);
+            let dests = [
+                rt.find("f:alpha").expect("the alpha row is on screen"),
+                rt.find("f:beta").expect("the beta row is on screen"),
+            ];
+            let shift = Mods {
+                shift: true,
+                ..Mods::default()
+            };
+            let ops = rune::DragOperations::COPY | rune::DragOperations::MOVE;
+            for i in 0..5 {
+                rt.drag_files_with(paths.clone(), Some(dests[i % 2]), shift, ops);
+                rt.frame(1.0 / 60.0);
+            }
+            let mut samples = Vec::with_capacity(50);
+            for i in 0..50 {
+                let carried = paths.clone();
+                let at = Instant::now();
+                rt.drag_files_with(carried, Some(dests[i % 2]), shift, ops);
+                rt.frame(1.0 / 60.0);
+                samples.push(at.elapsed().as_secs_f64() * 1e3);
+            }
+            black_box(&paths);
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "ext_drop_feedback move {kind} {count}: median {:.3} ms, p95 {:.3} ms",
+                samples[samples.len() / 2],
+                samples[(samples.len() as f64 * 0.95) as usize]
+            );
+        }
+    }
+}
+
 // Typeahead: the letters of a name, matched against every row of the folder in the frame that
 // takes the key. `rt.key` queues the event, so the frame after it is the one that pays. A match
 // also selects the row and reads its preview, which is why the whole frame is timed.
