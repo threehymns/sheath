@@ -116,7 +116,7 @@ pub(super) fn paste_name_claimed(
 /// is a component prefix, so `foo/bar` sits under `foo` but `foobar` does not. `is_dir` says
 /// which items can be ancestors: a file is never one. Archive entries pass their virtual inner
 /// paths the same way, so extraction shares the rule.
-pub(super) fn without_descendants<T>(
+pub(crate) fn without_descendants<T>(
     items: &[T],
     path: impl Fn(&T) -> &Path,
     is_dir: impl Fn(&T) -> bool,
@@ -124,6 +124,11 @@ pub(super) fn without_descendants<T>(
 where
     T: Clone,
 {
+    // `is_dir` answered once per item, not once per pair: the scan below asks it of
+    // every other item for every item, and the paste caller answers with two stats
+    // (`is_dir` and `is_symlink`), so a batch of N paid up to 2N² stats before a single
+    // file moved. Caching the flags keeps the pairwise rule itself untouched.
+    let folders: Vec<bool> = items.iter().map(|item| is_dir(item)).collect();
     items
         .iter()
         .enumerate()
@@ -131,7 +136,7 @@ where
             let own = path(item);
             !items.iter().enumerate().any(|(other_index, other)| {
                 other_index != *index
-                    && is_dir(other)
+                    && folders[other_index]
                     && !path(other).as_os_str().is_empty()
                     && path(other) != own
                     && own.starts_with(path(other))
@@ -142,10 +147,27 @@ where
 }
 
 /// Whether two paths name the same folder, spelled however they came: canonical when the disk
-/// answers, lexical otherwise.
+/// answers, lexical otherwise. Identical spellings are the same folder however the disk would
+/// answer, so they never pay for either canonicalize.
 pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// [`same_folder`] with `b`'s canonical form already computed (`None` when the disk did not
+/// answer for it): per-move feedback asks after every carried source against one destination,
+/// and re-canonicalizing that destination per source was the whole cost.
+pub(super) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), canon_b) {
+        (Ok(a), Some(b)) => a == b,
         _ => a == b,
     }
 }
@@ -157,8 +179,35 @@ pub(super) fn into_itself(source: &Path, destination: &Path) -> bool {
     if fs::is_symlink(source) || !fs::is_dir(source) {
         return false;
     }
-    match (fs::canonicalize(source), fs::canonicalize(destination)) {
-        (Ok(source), Ok(destination)) => destination.starts_with(&source),
+    into_itself_canon_dest(
+        source,
+        destination,
+        fs::canonicalize(destination).ok().as_deref(),
+    )
+}
+
+/// [`into_itself`] reusing the caller's already-computed canonical destination and the source's
+/// link metadata (`is_symlink`/`is_dir` read off it, which for a non-link is the same answer
+/// `metadata` gave): feedback runs this per carried source per pointer move.
+pub(super) fn into_itself_canon(
+    source: &Path,
+    destination: &Path,
+    canon_destination: Option<&Path>,
+    link_meta: &fs::Metadata,
+) -> bool {
+    if link_meta.file_type().is_symlink() || !link_meta.is_dir() {
+        return false;
+    }
+    into_itself_canon_dest(source, destination, canon_destination)
+}
+
+fn into_itself_canon_dest(
+    source: &Path,
+    destination: &Path,
+    canon_destination: Option<&Path>,
+) -> bool {
+    match (fs::canonicalize(source), canon_destination) {
+        (Ok(source), Some(destination)) => destination.starts_with(&source),
         _ => destination.starts_with(source),
     }
 }
@@ -282,22 +331,52 @@ fn uri_rest_to_path(rest: &[u8]) -> Option<PathBuf> {
     )))
 }
 
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+fn push_percent(out: &mut String, b: u8) {
+    out.push('%');
+    out.push(HEX[(b >> 4) as usize] as char);
+    out.push(HEX[(b & 0xf) as usize] as char);
+}
+
+/// Reserved size for a URI list: `file://` plus CRLF per path on top of its bytes
+/// (escapes grow past it, but one reservation beats regrowth per path).
+fn uri_list_capacity(paths: &[PathBuf]) -> usize {
+    paths.iter().map(|path| path.as_os_str().len() + 9).sum()
+}
+
 /// One `file://` URI per path, percent-encoded, CRLF-terminated: the `text/uri-list` shape
 /// every file manager reads.
+#[cfg(test)]
 fn uri_list(paths: &[PathBuf]) -> String {
-    let mut out = String::new();
-    for path in paths {
-        out.push_str(&file_uri(path));
-        out.push_str("\r\n");
-    }
+    let mut out = String::with_capacity(uri_list_capacity(paths));
+    write_uri_list(&mut out, paths);
     out
 }
 
-/// A `file://` URI built from raw path bytes, percent-encoding everything the text form
-/// keeps only as characters — byte for byte, so invalid UTF-8 survives intact.
+fn write_uri_list(out: &mut String, paths: &[PathBuf]) {
+    for path in paths {
+        write_file_uri(out, path);
+        out.push_str("\r\n");
+    }
+}
+
+/// Appends a `file://` URI built from raw path bytes, percent-encoding everything the
+/// text form keeps only as characters — byte for byte, so invalid UTF-8 survives intact.
 #[cfg(unix)]
-fn file_uri_bytes(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len());
+fn write_file_uri_bytes(out: &mut String, bytes: &[u8]) {
+    // A UNC path (`//host/...`) makes the server the URI's authority.
+    let (prefix, bytes) = if bytes.starts_with(b"//") {
+        (
+            "file://",
+            &bytes[bytes.iter().take_while(|&&b| b == b'/').count()..],
+        )
+    } else if bytes.first() == Some(&b'/') {
+        ("file://", bytes)
+    } else {
+        ("file:///", bytes)
+    };
+    out.push_str(prefix);
     for &b in bytes {
         let keep = b.is_ascii_alphanumeric()
             || matches!(
@@ -321,35 +400,35 @@ fn file_uri_bytes(bytes: &[u8]) -> String {
                     | b'@'
             );
         if keep {
-            encoded.push(b as char);
+            out.push(b as char);
         } else {
-            encoded.push_str(&format!("%{b:02X}"));
+            push_percent(out, b);
         }
-    }
-    if bytes.starts_with(b"//") {
-        // A UNC path: the server becomes the URI's authority.
-        format!("file://{}", encoded.trim_start_matches('/'))
-    } else if bytes.first() == Some(&b'/') {
-        format!("file://{encoded}")
-    } else {
-        format!("file:///{encoded}")
     }
 }
 
-fn file_uri(path: &Path) -> String {
+fn write_file_uri(out: &mut String, path: &Path) {
     // On Unix the URI is built from the path's own bytes: a name that is not valid UTF-8
     // percent-encodes byte for byte instead of collapsing to U+FFFD, which would name a
     // different file. Backslashes are data there and encode as `%5C`.
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        file_uri_bytes(path.as_os_str().as_bytes())
+        write_file_uri_bytes(out, path.as_os_str().as_bytes());
     }
     #[cfg(not(unix))]
     {
         // Backslashes are separators on Windows: only there are they turned into `/`.
         let text = path.display().to_string().replace('\\', "/");
-        let mut encoded = String::with_capacity(text.len());
+        // A UNC path: the server becomes the URI's authority.
+        let (prefix, text) = if text.starts_with("//") {
+            ("file://", text.trim_start_matches('/'))
+        } else if text.starts_with('/') {
+            ("file://", text.as_str())
+        } else {
+            ("file:///", text.as_str())
+        };
+        out.push_str(prefix);
         for ch in text.chars() {
             let keep = ch.is_ascii_alphanumeric()
                 || matches!(
@@ -373,36 +452,46 @@ fn file_uri(path: &Path) -> String {
                         | '@'
                 );
             if keep {
-                encoded.push(ch);
+                out.push(ch);
             } else {
-                for byte in ch.to_string().bytes() {
-                    encoded.push_str(&format!("%{byte:02X}"));
+                let mut buf = [0u8; 4];
+                for &byte in ch.encode_utf8(&mut buf).as_bytes() {
+                    push_percent(out, byte);
                 }
             }
         }
-        match text.strip_prefix("//") {
-            // A UNC path: the server becomes the URI's authority.
-            Some(_) => format!("file://{}", encoded.trim_start_matches('/')),
-            None if text.starts_with('/') => format!("file://{encoded}"),
-            None => format!("file:///{encoded}"),
-        }
     }
+}
+
+#[cfg(test)]
+fn file_uri(path: &Path) -> String {
+    let mut out = String::with_capacity(path.as_os_str().len() + 7);
+    write_file_uri(&mut out, path);
+    out
 }
 
 /// The offer a Copy or Cut writes to the system clipboard: the files as a URI list, the
 /// cut/copy markers other file managers read, and the paths as text for a terminal paste.
 fn clipboard_offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
-    let text_paths: Vec<String> = paths.iter().map(|path| copy_path(path)).collect();
+    // Resolve home once for the whole batch: `home_dir` stats the folder, and tilde
+    // shortening every path would otherwise pay that stat per path.
+    let home = crate::app::home_dir().map(|home| {
+        home.to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .to_owned()
+    });
+    let text_paths: Vec<String> = paths
+        .iter()
+        .map(|path| copy_path_with_home(path, home.as_deref()))
+        .collect();
+    // The GNOME payload is the marker plus the URI list in one reserved buffer,
+    // written once instead of formatting a copy of the whole list behind the marker.
+    let mut gnome = String::with_capacity(uri_list_capacity(paths) + 6);
+    gnome.push_str(if cut { "cut\r\n" } else { "copy\r\n" });
+    write_uri_list(&mut gnome, paths);
     ClipboardOffer::new()
         .files(paths.iter().cloned())
-        .mime(
-            GNOME_COPY_MIME,
-            format!(
-                "{}\r\n{}",
-                if cut { "cut" } else { "copy" },
-                uri_list(paths)
-            ),
-        )
+        .mime(GNOME_COPY_MIME, gnome)
         .mime(
             KDE_CUT_MIME,
             if cut { b"1".to_vec() } else { b"0".to_vec() },
@@ -457,6 +546,17 @@ pub(super) fn copy_path(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// `copy_path` against a home folder resolved once for a batch (see `clipboard_offer`).
+#[cfg(not(target_os = "windows"))]
+pub(super) fn copy_path_with_home(path: &Path, home: Option<&str>) -> String {
+    App::short_path_with_home(path, home)
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn copy_path_with_home(path: &Path, _home: Option<&str>) -> String {
+    path.display().to_string()
+}
+
 /// A link at `to` storing `target` exactly as given. `target_is_dir` is the one thing a
 /// Windows link needs that the stored target may not say (a relative target reads against the
 /// folder the link sits in, which the caller resolves).
@@ -488,8 +588,16 @@ fn make_link(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Copies `from` to `to`, which must not already be there: the destination is claimed
 /// exclusively (a created folder, a `create_new` file), so a failure cleans up only what
-/// this copy itself made and leaves another process's entry at `to` untouched.
+/// this copy itself made and leaves another process's entry at `to` untouched. A folder
+/// copying into itself is refused here, once per top-level copy, so the recursion below
+/// never rechecks each node it reaches.
 pub(super) fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
+    if into_itself(from, to) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a folder can't copy into itself",
+        ));
+    }
     copy_entry_inner(from, to)
 }
 
@@ -594,7 +702,11 @@ pub(super) fn rename_or_copy(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
-    if fs::is_symlink(from) {
+    // One stat per node decides the branch and, for a folder or file, is the
+    // metadata preserved at the destination; only a link's target is probed.
+    let meta = fs::symlink_metadata(from)?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
         // A link copies as a link, target stored verbatim: dereferencing would turn a link to
         // a folder into a tree of its target (and a link to an ancestor into a descent that
         // only stops at the path-length limit), and a dangling link would fail the copy.
@@ -607,24 +719,14 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
         };
         return make_link_at(&target, to, target_is_dir);
     }
-    if fs::is_dir(from) {
-        let meta = fs::metadata(from)?;
-        if into_itself(from, to) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a folder can't copy into itself",
-            ));
-        }
+    if file_type.is_dir() {
         // A granted folder the browser has not listed yet reads as empty through read_dir,
-        // which would copy (and, for a cut, then delete) an empty shell of the tree. The
-        // listing gate asks for the listings and WouldBlocks until they land, like an
-        // unfetched file copy; native builds list synchronously and it always passes.
+        // which would copy (and, for a cut, then delete) an empty shell. The listing gate
+        // asks for the listings and WouldBlocks until they land; native builds always pass.
         fs::require_listed_subtree(from)?;
-        // The destination is claimed before the source is listed, so the name check a
-        // caller made moments ago has the shortest window to be raced in; `create_dir`
-        // fails exclusive, and that failure touches nothing that was already there. (A
-        // destination inside the source never reaches the listing: `into_itself` above
-        // refused it.)
+        // The destination is claimed before the source is listed, so a caller's name
+        // check has the shortest window to be raced in; `create_dir` fails exclusive.
+        // (A destination inside the source was refused by `copy_entry` above.)
         create_restricted_dir(to)?;
         let copied = (|| {
             let entries: Vec<PathBuf> = fs::read_dir(from)?
@@ -632,7 +734,7 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
                 .collect::<io::Result<Vec<_>>>()?;
             for entry in &entries {
                 let name = entry.file_name().expect("a listed entry has a name");
-                copy_entry(entry, &to.join(name))?;
+                copy_entry_inner(entry, &to.join(name))?;
             }
             // The source's mode and time land last: filling the folder stamps its time
             // anew, and a source mode without owner write must not keep its own children
@@ -649,7 +751,6 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
     } else {
         // Only a regular file streams: a device or fifo would copy forever (or until
         // the disk fills) instead of failing like the missing file next to it.
-        let meta = fs::metadata(from)?;
         if !meta.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -879,10 +980,9 @@ impl App {
             return;
         }
         let paths: Vec<PathBuf> = self
-            .selected_ids()
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .map(|(path, _, _)| path)
+            .listing
+            .selected_rows()
+            .map(|entry| entry.path.clone())
             .collect();
         if paths.is_empty() {
             return;
@@ -1464,6 +1564,33 @@ mod tests {
     }
 
     #[test]
+    fn descendant_twins_empty_paths_and_case_keep_their_items() {
+        let items: Vec<(PathBuf, bool)> = vec![
+            (PathBuf::from(""), true),
+            (PathBuf::from("foo/bar.txt"), false),
+            (PathBuf::from("/x/foo"), true),
+            (PathBuf::from("/x/foo"), true),
+            (PathBuf::from("/x/foo/bar.txt"), false),
+            (PathBuf::from("/x//foo/baz.txt"), false),
+            (PathBuf::from("/X/foo/bar.txt"), false),
+        ];
+        let kept = without_descendants(&items, |(path, _)| path.as_path(), |(_, is_dir)| *is_dir);
+        let kept: Vec<&Path> = kept.iter().map(|(path, _)| path.as_path()).collect();
+        assert_eq!(
+            kept,
+            vec![
+                Path::new(""),
+                Path::new("foo/bar.txt"),
+                Path::new("/x/foo"),
+                Path::new("/x/foo"),
+                Path::new("/X/foo/bar.txt"),
+            ],
+            "an empty folder anchors nothing, twins keep each other, a differently \
+             spelled descendant still drops, and case still decides"
+        );
+    }
+
+    #[test]
     fn a_claimed_folded_name_numbers_its_twin_before_anything_lands() {
         let dir = tempfile::tempdir().unwrap();
         let claimed: HashSet<String> = [folded_name("Notes.txt")].into_iter().collect();
@@ -1483,5 +1610,126 @@ mod tests {
     fn a_path_outside_home_is_copied_whole() {
         let path = Path::new("/somewhere/else/notes.md");
         assert_eq!(copy_path(path), path.display().to_string());
+    }
+
+    #[test]
+    fn copying_a_folder_into_itself_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("inner.txt"), b"inside").unwrap();
+        let dest = src.join("x");
+        let err = copy_entry(&src, &dest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!fs::lexists(&dest), "nothing was created inside the source");
+        assert_eq!(fs::read_to_string(src.join("inner.txt")).unwrap(), "inside");
+    }
+
+    /// Manual benchmark: copying a tree with `copy_entry`. Times only the copy
+    /// of three fixtures built once outside the timed region (a flat folder of
+    /// 2000 empty files, a nested folder of ~1100 folders, and a 60-deep
+    /// chain), each into a fresh destination that is removed after its sample
+    /// is taken, so per-node path checks in the recursion are what the samples
+    /// measure.
+    ///
+    /// ```sh
+    /// cargo test --release --lib perf_copy_tree -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_copy_tree() {
+        fn bench_copy(label: &str, src: &Path) {
+            let root = tempfile::tempdir().unwrap();
+            let dest = root.path().join("warmup");
+            copy_entry(src, &dest).unwrap();
+            std::hint::black_box(&dest);
+            fs::remove_dir_all(&dest).unwrap();
+            let mut samples = Vec::new();
+            for rep in 0..7 {
+                let dest = root.path().join(format!("copy{rep}"));
+                let at = std::time::Instant::now();
+                copy_entry(src, &dest).unwrap();
+                let elapsed = at.elapsed().as_secs_f64() * 1e3;
+                std::hint::black_box(&dest);
+                samples.push(elapsed);
+                fs::remove_dir_all(&dest).unwrap();
+            }
+            samples.sort_by(f64::total_cmp);
+            let median = samples[samples.len() / 2];
+            eprintln!(
+                "perf_copy_tree {label}: median {median:.3} ms \
+                 (samples: {samples:.3?} ms)"
+            );
+            std::hint::black_box(median);
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path();
+
+        let flat = base.join("flat-src");
+        fs::create_dir(&flat).unwrap();
+        for i in 0..2000 {
+            fs::write(flat.join(format!("f{i:04}.txt")), b"").unwrap();
+        }
+        bench_copy("flat 2000 files", &flat);
+
+        let nested = base.join("nested-src");
+        fs::create_dir(&nested).unwrap();
+        for a in 0..33 {
+            let mid = nested.join(format!("a{a:02}"));
+            fs::create_dir(&mid).unwrap();
+            for b in 0..33 {
+                let leaf = mid.join(format!("b{b:02}"));
+                fs::create_dir(&leaf).unwrap();
+                fs::write(leaf.join("leaf.txt"), b"").unwrap();
+            }
+        }
+        bench_copy("nested ~1100 dirs", &nested);
+
+        let deep = base.join("deep-src");
+        fs::create_dir(&deep).unwrap();
+        let mut cur = deep.clone();
+        for i in 0..60 {
+            cur = cur.join(format!("d{i:02}"));
+            fs::create_dir(&cur).unwrap();
+        }
+        fs::write(cur.join("bottom.txt"), b"").unwrap();
+        bench_copy("60-deep chain", &deep);
+    }
+
+    /// Manual benchmark: `uri_list` and `clipboard_offer` over 20,000 paths with spaces and
+    /// non-ASCII names, built once outside the timed region (7 samples, median printed).
+    ///
+    /// ```sh
+    /// cargo test --release --lib perf_uri_list_large -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_uri_list_large() {
+        fn median(label: &str, mut run: impl FnMut() -> usize) {
+            std::hint::black_box(run());
+            let mut samples = Vec::new();
+            for _ in 0..7 {
+                let at = std::time::Instant::now();
+                let len = run();
+                samples.push(at.elapsed().as_secs_f64() * 1e3);
+                std::hint::black_box(len);
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!(
+                "perf_uri_list_large {label}: median {:.3} ms (samples: {samples:.3?} ms)",
+                samples[samples.len() / 2]
+            );
+        }
+        let base = crate::app::home_dir().unwrap_or_else(|| PathBuf::from("/home/you"));
+        let paths: Vec<PathBuf> = (0..20_000)
+            .map(|i| base.join(format!("some file {i} café.txt")))
+            .collect();
+        median("uri_list 20000 paths", || uri_list(&paths).len());
+        median("clipboard_offer 20000 paths", || {
+            let offer = clipboard_offer(&paths, false);
+            std::hint::black_box(&offer);
+            paths.len()
+        });
     }
 }

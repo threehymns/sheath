@@ -594,10 +594,7 @@ fn the_filter_sheet_walks_by_page_and_backwards_tab() {
     let dir = fixture();
     let mut app = app(&dir);
     let filters: Vec<_> = (0..7)
-        .map(|at| crate::app::pick::Filter {
-            label: format!("Filter {at}"),
-            globs: vec!["*".to_owned()],
-        })
+        .map(|at| crate::app::pick::Filter::new(format!("Filter {at}"), vec!["*".to_owned()]))
         .collect();
     app.pick = Some(Pick::new(&Request {
         filters,
