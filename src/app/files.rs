@@ -1514,6 +1514,11 @@ mod tests {
             copy_entry(&source, std::hint::black_box(dest)).unwrap();
             samples.push(at.elapsed().as_secs_f64() * 1e3);
         }
+        assert_eq!(
+            fs::read_dir(&dests[1]).unwrap().count(),
+            2000,
+            "timed copy must land every source file"
+        );
         samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "perf_copy_tree median: {:.3} ms (n=5, 2000 empty files per copy)",
