@@ -156,7 +156,9 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
         // area caps the list at 380pt), so building and laying out every filtered action on
         // every keystroke paid for rows nobody sees. Only the mounted window builds;
         // `scroll_into_view` still reaches any row by its key, which is what the arrow keys
-        // drive. The overscan is pinned small because the default (two viewports a side)
+        // drive. The estimate is the plain row height: Rune adds the container gap to the
+        // stride itself (extent + gap), so including `ROW_GAP` here would count it twice.
+        // The overscan is pinned small because the default (two viewports a side)
         // would mount this whole short list anyway. The version is the query, the only
         // input that rekeys the rows: an unchanged query skips the per-row key calls while
         // the builders still read the live selection and enabled state.
@@ -176,7 +178,7 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
             })
             .virtual_rows(
                 program.len(),
-                ROW_HEIGHT + ROW_GAP,
+                ROW_HEIGHT,
                 move |_: &H, i| Cow::Owned(format!("command-{}", keys[i].id())),
                 move |s: &H, i| palette_row(s, k, icon_of, panel, rows[i], i),
             )
