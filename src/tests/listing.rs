@@ -552,8 +552,8 @@ fn resetting_an_empty_listing_keeps_the_empty_version() {
     listing.reset();
     assert_eq!(listing.version(), 0);
 
-    let mut listing = listing(&["alpha"]);
-    listing.reset();
-    assert_eq!(listing.version(), 0, "nothing shows after a reset");
-    assert_eq!(listing.len(), 0);
+    let mut nonempty = listing(&["alpha"]);
+    nonempty.reset();
+    assert_eq!(nonempty.version(), 0, "nothing shows after a reset");
+    assert_eq!(nonempty.len(), 0);
 }
