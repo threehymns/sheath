@@ -13,6 +13,7 @@ use rune::text::TextSystem;
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit, WheelEvent};
 use std::collections::HashSet;
 use std::hint::black_box;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -341,6 +342,62 @@ fn perf_coast() {
     print(&reports);
 }
 
+// Directory listing scan: re-reading a folder stats every entry, and a symlink
+// historically cost a second stat for its target. This times the real scan
+// entry point (`reload` + `settle_scan`, the worker `Scan::read` behind them)
+// over a folder built once outside the timed region: 10,000 plain files plus
+// 10,000 symlinks to them (symlinks only where the platform makes them).
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_listing_scan -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_listing_scan() {
+    let dir = TempDir::new().unwrap();
+    for i in 0..10_000 {
+        std::fs::write(dir.path().join(format!("file{i:05}.txt")), "x").unwrap();
+    }
+    #[cfg(unix)]
+    for i in 0..10_000 {
+        std::os::unix::fs::symlink(
+            dir.path().join(format!("file{i:05}.txt")),
+            dir.path().join(format!("link{i:05}.txt")),
+        )
+        .unwrap();
+    }
+    let mut app = app(&dir);
+    let rows = app.listing.folder_len();
+    let expected_rows = if cfg!(unix) { 20_000 } else { 10_000 };
+    let contents = if cfg!(unix) {
+        "10000 files + 10000 symlinks"
+    } else {
+        "10000 files"
+    };
+    for _ in 0..20 {
+        app.reload();
+        app.settle_scan();
+    }
+    let mut samples = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let at = Instant::now();
+        app.reload();
+        app.settle_scan();
+        assert_eq!(app.listing.folder_len(), expected_rows);
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+    eprintln!(
+        "perf_listing_scan {rows} rows ({contents}): \
+         median {:.3} ms, p95 {:.3} ms per scan",
+        median, p95
+    );
+}
+
 // Typeahead: the letters of a name, matched against every row of the folder in the frame that
 // takes the key. `rt.key` queues the event, so the frame after it is the one that pays. A match
 // also selects the row and reads its preview, which is why the whole frame is timed.
@@ -430,4 +487,72 @@ fn perf_pick_glob_matches() {
         elapsed / 100.0
     );
     assert_eq!(matched, 0, "no .txt row matches an image filter");
+}
+
+// The batch-planning cost of a multi-item paste: `without_descendants` decides which
+// clipboard paths sit under another path in the batch, and the paste caller asks it with
+// `is_dir && !is_symlink`, a pair of stats per check. The fixture is built once, outside
+// the timed region: `count` flat files (the worst case — no ancestor short-circuits the
+// scan) plus ten folders with a file inside each, held together with their folder.
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_paste_plan_without_descendants -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_paste_plan_without_descendants() {
+    fn median_p95(mut samples: Vec<f64>) -> (f64, f64) {
+        samples.sort_by(f64::total_cmp);
+        (
+            samples[samples.len() / 2],
+            samples[(samples.len() as f64 * 0.95) as usize],
+        )
+    }
+    for count in [200usize, 1_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut items: Vec<PathBuf> = (0..count)
+            .map(|i| {
+                let path = dir.path().join(format!("file{i:05}.txt"));
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        for group in 0..10 {
+            let folder = dir.path().join(format!("group{group}"));
+            std::fs::create_dir(&folder).unwrap();
+            let inner = folder.join("inner.txt");
+            std::fs::write(&inner, "x").unwrap();
+            items.push(folder);
+            items.push(inner);
+        }
+        let kept = count + 10;
+        let run = || {
+            black_box(crate::app::without_descendants(
+                &items,
+                |path| path.as_path(),
+                |path| crate::vfs::is_dir(path) && !crate::vfs::is_symlink(path),
+            ))
+        };
+        assert_eq!(
+            run().len(),
+            kept,
+            "a folder and its inner file land once, under the folder"
+        );
+        for _ in 0..2 {
+            black_box(run());
+        }
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let at = Instant::now();
+            black_box(run());
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        let (median, p95) = median_p95(samples);
+        eprintln!(
+            "without_descendants paste-plan {count} files + 10 folders: \
+             median {median:.3} ms, p95 {p95:.3} ms (kept {kept})"
+        );
+    }
 }
