@@ -157,6 +157,52 @@ fn perf_preview_stream_decode() {
     );
 }
 
+/// An APK thumbnail: a small launcher icon beside a 64 MiB stored payload the icon
+/// extraction never needs. Reading the whole package to find the icon costs the payload.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_preview_apk_thumb() {
+    use image::codecs::png::PngEncoder;
+    use image::{ExtendedColorType, ImageEncoder};
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.apk");
+    let icon = source(192, 192);
+    let mut icon_bytes = Vec::new();
+    PngEncoder::new(&mut icon_bytes)
+        .write_image(icon.as_raw(), 192, 192, ExtendedColorType::Rgb8)
+        .unwrap();
+    {
+        let mut package = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        package
+            .start_file("res/mipmap-xxxhdpi/ic_launcher.png", stored)
+            .unwrap();
+        package.write_all(&icon_bytes).unwrap();
+        package.start_file("assets/payload.bin", stored).unwrap();
+        package.write_all(&vec![0u8; 64 * 1024 * 1024]).unwrap();
+        package.finish().unwrap();
+    }
+    let warmup = crate::app::preview::bench_decode(&path, 96).unwrap();
+    assert_eq!((warmup.0, warmup.1), (96, 96), "the launcher icon is the thumbnail");
+    std::hint::black_box(&warmup);
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let at = Instant::now();
+        let decoded = crate::app::preview::bench_decode(&path, 96).unwrap();
+        let elapsed = at.elapsed().as_secs_f64() * 1e3;
+        std::hint::black_box(&decoded);
+        samples.push(elapsed);
+    }
+    println!(
+        "perf_preview_apk_thumb apk icon -> 96 px: median {:.2} ms (file {:.1} MB, runs {:?})",
+        median(samples.clone()),
+        std::fs::metadata(&path).unwrap().len() as f64 / 1e6,
+        samples,
+    );
+}
+
 fn median(mut samples: Vec<f64>) -> f64 {
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
     samples[samples.len() / 2]
