@@ -345,7 +345,10 @@ impl Rules {
             .filter(|(_, rule)| rule.kind == Kind::Entry && rule.props.hidden != Prop::Unset)
             .map(|(index, _)| index)
             .collect();
-        Ok(Rules { rules, hidden_entries })
+        Ok(Rules {
+            rules,
+            hidden_entries,
+        })
     }
 
     pub fn resolve(&self, path: &Path, count: usize) -> Resolved {
