@@ -349,4 +349,6 @@ pub(super) fn ensure_dir(tree: &mut Tree, dir: &Path) {
 }
 
 #[cfg(test)]
+mod land_bench;
+#[cfg(test)]
 mod tests;
