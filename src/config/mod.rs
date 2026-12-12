@@ -673,4 +673,87 @@ mod tests {
             "the new text is the one installed: {doc}"
         );
     }
+
+    /// Perf bench (print-only): the wall time one `Store::edit` toggle takes on
+    /// documents holding 0, 100 and 1,000 entry rules — a settings flip through
+    /// `Settings::write`, as `save_setting` drives it per click, plus an
+    /// empty-closure variant that isolates the fixed per-edit overhead (clone,
+    /// serialize, write, stamp) from the setting's own write. Every iteration
+    /// times a full edit (the file really is rewritten, as on the UI thread)
+    /// and keeps the `Result` observable. Run with:
+    /// `cargo test --release perf_config_edit -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "perf bench: cargo test --release perf_config_edit -- --ignored --nocapture --test-threads=1"]
+    fn perf_config_edit() {
+        use crate::settings::{Setting, Settings};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn median_p95(samples: &mut [f64]) -> (f64, f64) {
+            samples.sort_by(|a, b| a.partial_cmp(b).expect("bench samples are finite"));
+            (
+                samples[samples.len() / 2],
+                samples[samples.len() * 95 / 100],
+            )
+        }
+
+        const ITERATIONS: usize = 200;
+        for rules in [0usize, 100, 1000] {
+            let dir = tempfile::tempdir().expect("a tempdir for the bench config");
+            let mut text = String::from("settings {\n    show-hidden #false\n}\n");
+            for i in 0..rules {
+                text.push_str(&format!(
+                    "entry-rule \"rule-{i}\" {{\n    match path=\"~/bench-{i}/**\" name=\"*.log\"\n    exclude path=\"~/bench-{i}/keep/**\"\n    hidden #true\n}}\n"
+                ));
+            }
+            std::fs::write(dir.path().join(CONFIG), &text).expect("the bench config writes");
+            let mut store = Store::at(dir.path().to_path_buf());
+            assert_eq!(
+                store
+                    .doc(CONFIG)
+                    .expect("the bench config parses")
+                    .nodes()
+                    .len(),
+                rules + 1,
+                "the fixture holds the settings block plus every entry rule"
+            );
+
+            let mut settings = Settings::default();
+            let mut toggle_one = |store: &mut Store, flip: bool| {
+                settings.show_hidden = flip;
+                let started = Instant::now();
+                let result = store.edit(CONFIG, |doc| settings.write(doc, Setting::ShowHidden));
+                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                black_box(result).expect("the bench toggle writes");
+                elapsed
+            };
+            for i in 0..5 {
+                toggle_one(&mut store, i % 2 == 0);
+            }
+            let mut toggle_ms: Vec<f64> = (0..ITERATIONS)
+                .map(|i| toggle_one(&mut store, i % 2 == 0))
+                .collect();
+
+            let mut empty_one = |store: &mut Store| {
+                let started = Instant::now();
+                let result = store.edit(CONFIG, |_| {});
+                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                black_box(result).expect("the bench empty edit writes");
+                elapsed
+            };
+            for _ in 0..5 {
+                empty_one(&mut store);
+            }
+            let mut empty_ms: Vec<f64> = (0..ITERATIONS).map(|_| empty_one(&mut store)).collect();
+
+            let (toggle_median, toggle_p95) = median_p95(&mut toggle_ms);
+            let (empty_median, empty_p95) = median_p95(&mut empty_ms);
+            eprintln!(
+                "perf_config_edit rules={rules} bytes={} toggle_median_ms={toggle_median:.3} \
+                 toggle_p95_ms={toggle_p95:.3} empty_median_ms={empty_median:.3} \
+                 empty_p95_ms={empty_p95:.3} iterations={ITERATIONS}",
+                text.len()
+            );
+        }
+    }
 }
