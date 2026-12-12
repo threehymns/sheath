@@ -13,28 +13,56 @@ impl Terminal {
     /// cell-filling glyphs (a block, a box rule) meet.
     ///
     /// It runs on every poll, over the style the rows are drawn with, so changing the font (or a
-    /// window moving to a display at another scale) takes effect without a restart.
+    /// window moving to a display at another scale) takes effect without a restart. A poll over
+    /// the same style, scale and fonts as the last one reuses that measurement instead of
+    /// shaping "M" again: the style (which carries the font family), the scale's bits and the
+    /// text system's font epoch are the whole key, so a font gaining or losing a face is a new
+    /// epoch and re-measures like a new style does.
     pub fn measure(&mut self, style: rune::TextStyle, scale: f32) {
         if self.fixed {
             return;
         }
         let natural = style.lh(0.0);
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        let epoch = rune::text::font_epoch();
+        if let Some((seen, scale_bits, seen_epoch, cell, line, _tracking)) = self.measured
+            && seen == natural
+            && scale_bits == scale.to_bits()
+            && seen_epoch == epoch
+        {
+            self.scale = scale;
+            self.cell = cell;
+            self.line = line;
+            #[cfg(any(feature = "text-renderer", not(has_engine)))]
+            {
+                self.tracking = _tracking;
+            }
+            return;
+        }
         let advance = rune::text::advance("M", natural);
         let (_, box_height) = rune::text::measure("M", &[], natural, None);
         if advance <= 1.0 || box_height <= 4.0 {
             return;
         }
-        let scale = if scale > 0.0 { scale } else { 1.0 };
         self.scale = scale;
         self.cell = (advance * scale).round().max(1.0) / scale;
         self.line = (box_height * scale).round().max(1.0) / scale;
         // The shaper advances by the font's own width; tracking it to the pixel-aligned cell is
         // how the glyphs land on the same grid the pane draws and points at. Only the text
         // renderer shapes again, so the raster build does not carry it.
+        let tracking = self.cell - advance;
         #[cfg(any(feature = "text-renderer", not(has_engine)))]
         {
-            self.tracking = self.cell - advance;
+            self.tracking = tracking;
         }
+        self.measured = Some((
+            natural,
+            scale.to_bits(),
+            epoch,
+            self.cell,
+            self.line,
+            tracking,
+        ));
     }
 
     /// The style the rows are drawn in: the font's own line box, tracked to the pixel-aligned
