@@ -293,19 +293,25 @@ impl App {
                     .clone()
                     .or_else(|| command_line.as_ref().map(|(dir, _)| dir.clone()))
                     .unwrap_or_else(default_location);
-                App::open_in(start, session, Some(pick::Pick::new(request)))
+                App::open_in(start, session, Some(pick::Pick::new(request)), None)
             }
             None => {
-                let start = match &command_line {
-                    Some((dir, _)) => dir.clone(),
-                    // Without a folder on the command line, the window reopens where it was left.
-                    None => session
-                        .folder()
-                        .filter(|path| crate::vfs::is_dir(path))
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(default_location),
+                // Without a folder on the command line, the window reopens where it was left.
+                // That check stats the saved folder once; its answer rides into `open_in` so
+                // reporting a dropped folder does not stat the same (gone) folder again.
+                let (start, saved_is_dir) = match &command_line {
+                    Some((dir, _)) => (dir.clone(), None),
+                    None => {
+                        let saved_is_dir = session.folder().map(|path| crate::vfs::is_dir(path));
+                        let start = session
+                            .folder()
+                            .filter(|_| saved_is_dir == Some(true))
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(default_location);
+                        (start, saved_is_dir)
+                    }
                 };
-                App::open_in(start, session, None)
+                App::open_in(start, session, None, saved_is_dir)
             }
         };
         let selected_file = match &request {
@@ -318,7 +324,12 @@ impl App {
         app
     }
 
-    fn open_in(path: PathBuf, session: Session, pick: Option<pick::Pick>) -> App {
+    fn open_in(
+        path: PathBuf,
+        session: Session,
+        pick: Option<pick::Pick>,
+        saved_is_dir: Option<bool>,
+    ) -> App {
         let store = Store::open();
         let config = Settings::from_doc(store.doc(config::CONFIG));
         let keybinds = actions_kdl::keybinds::read(store.doc(config::KEYBINDS));
@@ -347,13 +358,15 @@ impl App {
         // carried and forgets the folder it named: capture both before that, and report the
         // capture after, so a damaged session or a saved folder that is gone is not silent.
         let session_problem = app.session.error().map(str::to_owned).or_else(|| {
-            app.session.dropped_folder(&path).map(|folder| {
-                format!(
-                    "The saved folder {} is no longer a folder, so the window opened in \
+            app.session
+                .dropped_folder(&path, saved_is_dir)
+                .map(|folder| {
+                    format!(
+                        "The saved folder {} is no longer a folder, so the window opened in \
                          the default folder.",
-                    folder.display()
-                )
-            })
+                        folder.display()
+                    )
+                })
         });
         app.views = Views::load();
         app.places = Places::load();
