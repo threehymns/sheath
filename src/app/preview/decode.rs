@@ -46,10 +46,9 @@ pub(super) fn decode(key: &Key) -> Decoded {
     }
 }
 
-/// Decode a picture on disk without reading it whole: refuse an oversized or non-regular
-/// file from the metadata before it is opened, sniff its format from its first bytes, and
-/// stream the rasters the image crate decodes from there. A small PNG or JPEG still goes to
-/// Rune by path once its header says it fits the preview whole.
+/// Decode a picture on disk without reading it whole: refuse oversized/non-regular files
+/// from metadata before opening, sniff format from its first bytes, then stream-decode
+/// the raster. A small PNG/JPEG still goes to Rune by path if its header fits whole.
 fn decode_file(key: &Key, extension: &str) -> Decoded {
     if key.size > MAX_ALLOC {
         return Decoded::Failed("That picture is too large to preview.".into());
@@ -64,9 +63,8 @@ fn decode_file(key: &Key, extension: &str) -> Decoded {
     if meta.len() > MAX_ALLOC {
         return Decoded::Failed("That picture is too large to preview.".into());
     }
-    // An APK is a ZIP archive whose face is its launcher icon, not a raster to sniff, and
-    // AVIF and HEIC are ISOBMFF rasters whose codecs the image crate does not carry; those
-    // three keep their byte-based decoders, fed by the bounded read.
+    // APK (ZIP launcher icon) and AVIF/HEIC (codecs the image crate lacks) keep their
+    // byte-based decoders, fed by the bounded read.
     match extension {
         "apk" => match read_bounded(&key.path) {
             Ok(bytes) => apk::icon(&bytes, key.pixels),
