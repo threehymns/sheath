@@ -1,7 +1,7 @@
 //! The kernel's contract, driven through a stand-in app enum: no window, no files.
 
 use actions::{Action, Keybinds};
-use rune::{Key, KeyEvent, Mods, Shortcut, ShortcutError};
+use rune::{Key, KeyEvent, Mods, Shortcut};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Test {
@@ -67,17 +67,53 @@ fn defaults_are_bound_and_an_unbound_action_has_no_chord() {
 }
 
 #[test]
-fn a_chord_taken_by_another_action_is_a_conflict() {
+fn a_chord_taken_by_another_action_swaps_the_two_shortcuts() {
     let mut binds = Keybinds::<Test>::defaults();
-    assert!(
-        matches!(
-            binds.set(Test::Rename, Some(&chord("ctrl+c"))),
-            Err(ShortcutError::Conflict)
-        ),
-        "Copy already holds Ctrl+C"
+    assert_eq!(
+        binds.swap(Test::Rename, Some(&chord("ctrl+c"))),
+        Some(Test::Copy),
+        "Copy held Ctrl+C, so it takes the chord Rename had"
     );
-    assert!(binds.set(Test::Rename, Some(&chord("ctrl+r"))).is_ok());
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+c")));
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("f2")));
     assert!(binds.is_custom(Test::Rename));
+    assert!(binds.is_custom(Test::Copy), "F2 is not Copy's default");
+    assert!(
+        binds.set(Test::Rename, Some(&chord("ctrl+r"))).is_ok(),
+        "a free chord still binds, and the setter never refuses"
+    );
+    assert!(binds.is_custom(Test::Rename));
+}
+
+#[test]
+fn a_chord_taken_from_an_action_that_had_none_leaves_it_unbound() {
+    let mut binds = Keybinds::<Test>::defaults();
+    assert_eq!(
+        binds.swap(Test::Unbound, Some(&chord("ctrl+c"))),
+        Some(Test::Copy),
+        "the action being taken from is reported"
+    );
+    assert_eq!(binds.chord(Test::Unbound), Some(&chord("ctrl+c")));
+    assert_eq!(
+        binds.chord(Test::Copy),
+        None,
+        "the edited action had no chord to give back"
+    );
+}
+
+#[test]
+fn swapped_chords_run_the_action_that_now_holds_them() {
+    let mut binds = Keybinds::<Test>::defaults();
+    let ctrl_c = chord("ctrl+c");
+    binds.swap(Test::Rename, Some(&ctrl_c));
+    let pressed = KeyEvent {
+        key: Key::Command('c'),
+        mods: ctrl_c.modifiers(),
+    };
+    assert!(binds.matches(Test::Rename, &pressed));
+    assert!(!binds.matches(Test::Copy, &pressed));
+    assert!(binds.matches(Test::Copy, &press(Key::Function(2))));
+    assert!(!binds.matches(Test::Rename, &press(Key::Function(2))));
 }
 
 #[test]
