@@ -35,7 +35,7 @@ use rune::color::srgb_encode;
 
 use crate::grid::{Frame, Line, Placement};
 
-use compose::{Geometry, Pass, Raster};
+use compose::{Geometry, Pass, Raster, band_rects};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
@@ -72,6 +72,11 @@ pub(crate) struct Cache {
     /// The pixels of the image last handed to [`Pixels`], kept so the rows that did not change
     /// keep theirs: only the bands that changed are painted again.
     rgba: Vec<u8>,
+    /// Whether `rgba` holds the image `pixels` holds. A whole compose hands its buffer to
+    /// `pixels` and recycles the one `pixels` gives back, whose bands are the previous image's,
+    /// so only the repainted bands are fresh then: a stepped scroll restores the buffer from
+    /// `pixels` before shifting it, or it would move the previous image's bands.
+    rgba_current: bool,
     width: u32,
     height: u32,
     /// The geometry and palette the pixels are in. `None` until an image is drawn.
@@ -99,6 +104,7 @@ impl Cache {
             raster: Raster::new(),
             pixels: Pixels::new(),
             rgba: Vec::new(),
+            rgba_current: false,
             width: 0,
             height: 0,
             drawn: None,
@@ -180,6 +186,7 @@ impl Cache {
         let bands_total = usize::from(frame.rows) + 2;
         let row_bytes = width as usize * line_px as usize * 4;
         let mut bands: Vec<usize> = Vec::new();
+        let mut shifted = false;
         if full {
             cache.reset(width, height);
             bands.extend(0..bands_total);
@@ -200,14 +207,18 @@ impl Cache {
             // screen. The pixels move with it and only the bands that have no source are
             // painted, which is what a scroll costs instead of the whole grid. A placement is
             // anchored to the viewport, so moving the text's pixels would move the image with
-            // it: a frame carrying one is diffed band by band instead.
+            // it: a frame carrying one is diffed band by band instead. The retained buffer is
+            // restored from the streamed image first when a whole compose handed its buffer
+            // over, or the shift would move the previous image's bands.
             if !has_images
                 && bands.len() * 2 > bands_total
                 && let Some((step, paints)) = stepped(cache, frame, bands_total)
                 && paints.len() + 2 < bands_total
+                && cache.restore_rgba()
             {
                 shift_pixels(&mut cache.rgba, row_bytes, bands_total, step);
                 bands = paints;
+                shifted = true;
             }
         }
         if bands.is_empty() {
@@ -261,7 +272,28 @@ impl Cache {
         cache.placements.clone_from(&frame.images);
         cache.drawn = Some(stamp);
         cache.generation = frame.generation;
-        cache.pixels.set(width, height, cache.rgba.clone());
+        if full {
+            // Hand the painted buffer to the image and take back the one it held, sized for
+            // the next compose: a resize, a new palette or a moved placement is whole anyway,
+            // and the spare keeps its allocation. Its bands are the previous image's, so the
+            // retained buffer is not the diff master until a stepped scroll restores it.
+            let mut spare = cache
+                .pixels
+                .replace(width, height, std::mem::take(&mut cache.rgba));
+            spare.resize((width * height * 4) as usize, 0);
+            cache.rgba = spare;
+            cache.rgba_current = false;
+        } else {
+            // Only the bands painted again are copied into the streamed image: the retained
+            // buffer is the source, and the bands it did not touch keep the pixels the image
+            // already holds. A stepped scroll shifted every band of the retained buffer, but
+            // paints only the bands that entered at an edge, so the whole image is copied.
+            bands.sort_unstable();
+            let rects = band_rects(&bands, shifted, width, height, line_px);
+            cache
+                .pixels
+                .update_rects(width, height, &cache.rgba, &rects);
+        }
         Some(cache.pixels.clone())
     }
 }
@@ -292,14 +324,19 @@ thread_local! {
     static TEST: RefCell<Option<Cache>> = const { RefCell::new(None) };
 }
 
-/// The image the last [`picture`] composed, for a test that compares it with a whole compose: the
-/// streamed [`Pixels`] belongs to the runtime, and its bytes are not readable from here.
+/// The image the last [`picture`] composed, for a test that compares it with a whole compose:
+/// read back from the streamed [`Pixels`], whose bytes are the ones the view uploads.
 #[cfg(test)]
 fn streamed_for_test() -> Vec<u8> {
     TEST.with(|slot| {
         slot.borrow()
             .as_ref()
-            .map(|cache| cache.rgba.clone())
+            .map(|cache| {
+                cache
+                    .pixels
+                    .with_rgba(|_, _, bytes| bytes.to_vec())
+                    .unwrap_or_default()
+            })
             .unwrap_or_default()
     })
 }
