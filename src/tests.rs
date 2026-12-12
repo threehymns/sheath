@@ -15,6 +15,7 @@ mod perf;
 mod perf_find;
 mod perf_preview;
 mod perf_startup;
+mod perf_trash_sheet_names;
 mod pick;
 mod place_menu;
 mod ruled_settings;
