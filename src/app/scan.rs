@@ -8,9 +8,12 @@ use std::time::SystemTime;
 use super::entry::compare_time;
 
 /// Whether `name` holds `query`, ignoring case the way `name.to_lowercase().contains(&query)`
-/// does. A plain ASCII name is compared against the lowercased query byte by byte: a keystroke
-/// runs this on every row of the folder, and a lowercased copy of each name costs more than the
-/// comparison does. Anything else takes the copy.
+/// does (`query` arrives already lowercased, folded once per keystroke by the callers). A plain
+/// ASCII name is compared byte by byte: a keystroke runs this on every row, and a lowercased
+/// copy of each name costs more than the comparison. Anything else streams the name through
+/// `char::to_lowercase`, the same expansion `str::to_lowercase` applies (`İ`
+/// included), against the query's chars, so no row pays for a copy; a non-ASCII query
+/// never fits a lowercased ASCII name, so those rows answer `false` straight away.
 pub(super) fn contains_folded(name: &str, query: &str) -> bool {
     if name.is_ascii() && query.is_ascii() {
         query.is_empty()
@@ -18,8 +21,15 @@ pub(super) fn contains_folded(name: &str, query: &str) -> bool {
                 .as_bytes()
                 .windows(query.len())
                 .any(|window| window.eq_ignore_ascii_case(query.as_bytes()))
+    } else if name.is_ascii() {
+        false
     } else {
-        name.to_lowercase().contains(query)
+        // Restarting from the name at each start keeps this allocation-free.
+        let starts = lowered_chars(name).count();
+        (0..starts).any(|start| {
+            let mut lowered = lowered_chars(name).skip(start);
+            query.chars().all(|want| lowered.next() == Some(want))
+        })
     }
 }
 
@@ -29,8 +39,16 @@ pub(super) fn starts_with_folded(name: &str, query: &str) -> bool {
         name.len() >= query.len()
             && name.as_bytes()[..query.len()].eq_ignore_ascii_case(query.as_bytes())
     } else {
-        name.to_lowercase().starts_with(query)
+        let mut wanted = query.chars();
+        query.is_empty()
+            || (lowered_chars(name).all(|got| wanted.next() == Some(got))
+                && wanted.next().is_none())
     }
+}
+
+/// `name` through `char::to_lowercase` with no copy: `name.to_lowercase()`'s chars.
+fn lowered_chars(name: &str) -> impl Iterator<Item = char> + '_ {
+    name.chars().flat_map(char::to_lowercase)
 }
 
 pub(super) struct Scan {
