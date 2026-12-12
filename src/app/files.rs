@@ -1480,6 +1480,33 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "perf bench: cargo test --release perf_copy_tree -- --ignored --nocapture"]
+    fn perf_copy_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        for i in 0..2000 {
+            fs::write(source.join(format!("f{i:04}.txt")), "").unwrap();
+        }
+        let dests: Vec<PathBuf> = (0..6)
+            .map(|i| dir.path().join(format!("dest{i}")))
+            .collect();
+        // Warm-up copy, untimed; the timed copies land at fresh destinations.
+        copy_entry(&source, std::hint::black_box(&dests[0])).unwrap();
+        let mut samples = Vec::with_capacity(5);
+        for dest in &dests[1..] {
+            let at = std::time::Instant::now();
+            copy_entry(&source, std::hint::black_box(dest)).unwrap();
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "perf_copy_tree median: {:.3} ms (n=5, 2000 empty files per copy)",
+            samples[samples.len() / 2]
+        );
+    }
+
+    #[test]
     fn a_path_outside_home_is_copied_whole() {
         let path = Path::new("/somewhere/else/notes.md");
         assert_eq!(copy_path(path), path.display().to_string());
