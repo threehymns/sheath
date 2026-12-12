@@ -1375,6 +1375,7 @@ fn perf_copy_selection_large() {
     for _ in 0..9 {
         let at = Instant::now();
         rt.state.copy_selection(false, &mut tx);
+        black_box(&rt.state.clipboard);
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
     samples.sort_by(f64::total_cmp);
