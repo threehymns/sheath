@@ -488,8 +488,16 @@ fn make_link(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Copies `from` to `to`, which must not already be there: the destination is claimed
 /// exclusively (a created folder, a `create_new` file), so a failure cleans up only what
-/// this copy itself made and leaves another process's entry at `to` untouched.
+/// this copy itself made and leaves another process's entry at `to` untouched. A folder
+/// copying into itself is refused here, once per top-level copy, so the recursion below
+/// never rechecks each node it reaches.
 pub(super) fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
+    if into_itself(from, to) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a folder can't copy into itself",
+        ));
+    }
     copy_entry_inner(from, to)
 }
 
@@ -594,7 +602,11 @@ pub(super) fn rename_or_copy(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
-    if fs::is_symlink(from) {
+    // One stat per node decides the branch and, for a folder or file, is the
+    // metadata preserved at the destination; only a link's target is probed.
+    let meta = fs::symlink_metadata(from)?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
         // A link copies as a link, target stored verbatim: dereferencing would turn a link to
         // a folder into a tree of its target (and a link to an ancestor into a descent that
         // only stops at the path-length limit), and a dangling link would fail the copy.
@@ -607,24 +619,14 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
         };
         return make_link_at(&target, to, target_is_dir);
     }
-    if fs::is_dir(from) {
-        let meta = fs::metadata(from)?;
-        if into_itself(from, to) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a folder can't copy into itself",
-            ));
-        }
+    if file_type.is_dir() {
         // A granted folder the browser has not listed yet reads as empty through read_dir,
-        // which would copy (and, for a cut, then delete) an empty shell of the tree. The
-        // listing gate asks for the listings and WouldBlocks until they land, like an
-        // unfetched file copy; native builds list synchronously and it always passes.
+        // which would copy (and, for a cut, then delete) an empty shell. The listing gate
+        // asks for the listings and WouldBlocks until they land; native builds always pass.
         fs::require_listed_subtree(from)?;
-        // The destination is claimed before the source is listed, so the name check a
-        // caller made moments ago has the shortest window to be raced in; `create_dir`
-        // fails exclusive, and that failure touches nothing that was already there. (A
-        // destination inside the source never reaches the listing: `into_itself` above
-        // refused it.)
+        // The destination is claimed before the source is listed, so a caller's name
+        // check has the shortest window to be raced in; `create_dir` fails exclusive.
+        // (A destination inside the source was refused by `copy_entry` above.)
         create_restricted_dir(to)?;
         let copied = (|| {
             let entries: Vec<PathBuf> = fs::read_dir(from)?
@@ -632,7 +634,7 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
                 .collect::<io::Result<Vec<_>>>()?;
             for entry in &entries {
                 let name = entry.file_name().expect("a listed entry has a name");
-                copy_entry(entry, &to.join(name))?;
+                copy_entry_inner(entry, &to.join(name))?;
             }
             // The source's mode and time land last: filling the folder stamps its time
             // anew, and a source mode without owner write must not keep its own children
@@ -649,7 +651,6 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
     } else {
         // Only a regular file streams: a device or fifo would copy forever (or until
         // the disk fills) instead of failing like the missing file next to it.
-        let meta = fs::metadata(from)?;
         if !meta.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1483,6 +1484,19 @@ mod tests {
     fn a_path_outside_home_is_copied_whole() {
         let path = Path::new("/somewhere/else/notes.md");
         assert_eq!(copy_path(path), path.display().to_string());
+    }
+
+    #[test]
+    fn copying_a_folder_into_itself_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("inner.txt"), b"inside").unwrap();
+        let dest = src.join("x");
+        let err = copy_entry(&src, &dest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!fs::lexists(&dest), "nothing was created inside the source");
+        assert_eq!(fs::read_to_string(src.join("inner.txt")).unwrap(), "inside");
     }
 
     /// Manual benchmark: copying a tree with `copy_entry`. Times only the copy
