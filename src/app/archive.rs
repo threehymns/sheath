@@ -80,10 +80,12 @@ struct DirStat {
 /// The stat for `key`, inserting it on first use. The borrowed lookup runs first, so a key
 /// already present costs no owned `String` on this rebuild's hot path.
 fn stat_for<'a>(stats: &'a mut HashMap<String, DirStat>, key: &str) -> &'a mut DirStat {
-    if let Some(stat) = stats.get_mut(key) {
-        return stat;
+    if !stats.contains_key(key) {
+        stats.insert(key.to_owned(), DirStat::default());
     }
-    stats.entry(key.to_owned()).or_default()
+    stats
+        .get_mut(key)
+        .expect("just inserted or already present")
 }
 
 /// The per-folder counts for `items`, keyed by the folder's inner path (the root is "").
