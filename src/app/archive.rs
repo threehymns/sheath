@@ -1327,4 +1327,90 @@ mod tests {
         );
         std::fs::remove_file(&zip_path).ok();
     }
+
+    // Benchmarks for the archive index scans. Fixtures are built before any timing, and
+    // nothing asserts here: run `--release` and compare the printed medians.
+    //
+    // cargo test --release perf_archive_children_20k \
+    //   perf_archive_search_nomatch_100k perf_archive_lookup_tail_100k \
+    //   -- --ignored --nocapture --test-threads=1
+
+    fn bench_zip(name: &str, names: impl Iterator<Item = String>) -> PathBuf {
+        let path = temp(name);
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for entry in names {
+            writer.start_file(entry, options).unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer.finish().unwrap();
+        path
+    }
+
+    fn bench_median(label: &str, calls: usize, samples: usize, mut each: impl FnMut() -> usize) {
+        std::hint::black_box(each());
+        let mut ms: Vec<f64> = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let at = std::time::Instant::now();
+            let mut total = 0usize;
+            for _ in 0..calls {
+                total += each();
+            }
+            std::hint::black_box(total);
+            ms.push(at.elapsed().as_secs_f64() * 1e3 / calls as f64);
+        }
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "perf_archive {label:<28} median {:.4} ms/call (n={samples}, {calls} calls/sample)",
+            ms[ms.len() / 2]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_archive_children_20k() {
+        // 200 folders of 100 files: the folder asked about holds 100 of the 20k entries.
+        let path = bench_zip(
+            "bench-children.zip",
+            (0..200).flat_map(|folder| {
+                (0..100).map(move |file| format!("d{folder:03}/f{file:03}.txt"))
+            }),
+        );
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        assert_eq!(archive.children("d000"), 100);
+        bench_median("children(d000) of 20k", 50, 7, || archive.children("d000"));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_archive_search_nomatch_100k() {
+        let path = bench_zip(
+            "bench-search.zip",
+            (0..100_000).map(|index| format!("f{index:06}.txt")),
+        );
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        assert!(archive.search("zzzznomatch", 10, true).entries.is_empty());
+        bench_median("search nomatch of 100k", 5, 7, || {
+            archive.search("zzzznomatch", 10, true).entries.len()
+        });
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_archive_lookup_tail_100k() {
+        let path = bench_zip(
+            "bench-lookup.zip",
+            (0..100_000).map(|index| format!("f{index:06}.txt")),
+        );
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        let tail = "f099999.txt";
+        assert_eq!(archive.size_of(tail), Some(1));
+        bench_median("lookup tail of 100k", 200, 7, || {
+            archive.source_of(tail).map_or(0, |source| source.len())
+                + archive.size_of(tail).map_or(0, |size| size as usize)
+        });
+        std::fs::remove_file(&path).ok();
+    }
 }
