@@ -8,9 +8,11 @@
 //! ```
 
 use super::helpers::*;
-use crate::app::App;
+use crate::app::{App, Entry, Found, Listing};
+use crate::rules::Rules;
 use rune::text::TextSystem;
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit, WheelEvent};
+use rune_kit::SortDir;
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -372,6 +374,63 @@ fn perf_typeahead() {
         samples.sort_by(f64::total_cmp);
         println!(
             "typeahead `{letter}` 20000: {:.2} ms for the frame that takes the key",
+            samples[samples.len() / 2]
+        );
+    }
+}
+
+// A header sort while a recursive search shows: the shown rows are search
+// results the next filter run replaces, so only the parked folder rows need
+// the sort. Times `Listing::sort` over 20,000 parked rows plus 20,000 shown
+// search rows, with the shuffled fixture built outside the timed region.
+#[test]
+#[ignore]
+fn perf_sort() {
+    const COUNT: usize = 20_000;
+    // A stride coprime with COUNT permutes the names and sizes deterministically.
+    let shuffled = |offset: usize| -> Vec<Entry> {
+        (0..COUNT)
+            .map(|i| {
+                let mut entry = Entry::fixture(
+                    &format!("file{:05}.txt", (i * 7919 + offset) % COUNT),
+                    false,
+                );
+                entry.size = ((i * 104_729 + offset) % COUNT) as u64;
+                entry
+            })
+            .collect()
+    };
+    let searching = || {
+        let mut listing = Listing::default();
+        listing.adopt(shuffled(0));
+        listing.apply(
+            "file",
+            Some(Found {
+                entries: shuffled(977),
+                truncated: false,
+            }),
+            &Rules::default(),
+            true,
+        );
+        black_box(listing.is_searching());
+        listing
+    };
+    for column in ["name", "size"] {
+        let sort = (column.to_owned(), SortDir::Ascending);
+        let mut warm = searching();
+        warm.sort(&sort, true);
+        black_box(warm.folder_len());
+        let mut samples = Vec::with_capacity(21);
+        for _ in 0..21 {
+            let mut listing = searching();
+            let at = Instant::now();
+            listing.sort(&sort, true);
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+            black_box(listing.folder_len());
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "perf_sort {column} {COUNT}: {:.3} ms",
             samples[samples.len() / 2]
         );
     }
