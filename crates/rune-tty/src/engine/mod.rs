@@ -627,7 +627,10 @@ mod tests {
             engine.scrollback() >= 2,
             "25 lines at 10 rows leave scrollback to scroll into"
         );
-        assert!(engine.set_scroll(2), "scrolling back two rows moves the viewport");
+        assert!(
+            engine.set_scroll(2),
+            "scrolling back two rows moves the viewport"
+        );
 
         let first = engine
             .read_edge(false)
@@ -641,7 +644,10 @@ mod tests {
         engine.fetch_edges();
         let lead = engine.lead.as_ref().expect("fetch_edges reads a lead row");
         assert_eq!(lead.text.trim_end(), "line-12", "row above the viewport");
-        let trail = engine.trail.as_ref().expect("fetch_edges reads a trail row");
+        let trail = engine
+            .trail
+            .as_ref()
+            .expect("fetch_edges reads a trail row");
         assert_eq!(trail.text.trim_end(), "line-23", "row below the viewport");
         engine.kill();
     }
@@ -659,16 +665,9 @@ mod tests {
         let dir = std::env::temp_dir();
         let wake: Waker = Arc::new(|| {});
         let (cols, rows) = (200u16, 35u16);
-        let mut engine = Engine::spawn(
-            &dir,
-            cols,
-            rows,
-            (8.0, 16.0),
-            2.0,
-            crate::theme(true),
-            wake,
-        )
-        .expect("a shell on a pty");
+        let mut engine =
+            Engine::spawn(&dir, cols, rows, (8.0, 16.0), 2.0, crate::theme(true), wake)
+                .expect("a shell on a pty");
         let body = "the quick brown fox jumps over the lazy dog compiling sheath v0.1.0 ";
         let mut screen = String::new();
         for row in 0..60 {
@@ -686,14 +685,19 @@ mod tests {
             "60 lines at {rows} rows leave scrollback to scroll into"
         );
         for _ in 0..5 {
-            let warm = engine.read_edge(true).expect("read_edge(true) reads a row back");
+            let warm = engine
+                .read_edge(true)
+                .expect("read_edge(true) reads a row back");
             assert!(!warm.text.is_empty(), "the last viewport row is not blank");
             black_box(warm);
             engine.fetch_edges();
         }
         let lead = engine.lead.as_ref().expect("fetch_edges reads a lead row");
         assert!(!lead.text.is_empty(), "the lead row is not blank");
-        let trail = engine.trail.as_ref().expect("fetch_edges reads a trail row");
+        let trail = engine
+            .trail
+            .as_ref()
+            .expect("fetch_edges reads a trail row");
         assert!(!trail.text.is_empty(), "the trail row is not blank");
         let mut edge = Vec::with_capacity(200);
         for _ in 0..200 {

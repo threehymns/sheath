@@ -103,7 +103,10 @@ impl Engine {
         // where scraping every row would have kept the last row it managed to read.
         // `Dirty::Full` below means no row this read skipped is trusted by the next fill.
         let kept = if last {
-            snapshot.rows().ok().map(|rows| rows.saturating_sub(1) as usize)
+            snapshot
+                .rows()
+                .ok()
+                .map(|rows| rows.saturating_sub(1) as usize)
         } else {
             Some(0)
         };
