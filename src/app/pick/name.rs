@@ -19,11 +19,7 @@ impl App {
         let Some(filter) = pick.filter() else {
             return true;
         };
-        filter.globs.is_empty()
-            || filter
-                .globs
-                .iter()
-                .any(|glob| super::glob_matches(glob, &entry.name))
+        filter.matches_name(&entry.name)
     }
 
     /// The files a choice would return: selected, visible, and passing the filter.
@@ -155,10 +151,7 @@ impl App {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        filter
-            .globs
-            .iter()
-            .any(|glob| super::glob_matches(glob, &name))
+        filter.matches_name(&name)
     }
 
     /// The paths an accept would print right now. The footer's count and its disabled state read

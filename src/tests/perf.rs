@@ -8,11 +8,15 @@
 //! ```
 
 use super::helpers::*;
-use crate::app::App;
+use crate::app::pick::{Mode, Pick, Request};
+use crate::app::{App, Entry, Listing};
+use crate::places::Places;
+use crate::rules::Rules;
 use rune::text::TextSystem;
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit, WheelEvent};
 use std::collections::HashSet;
 use std::hint::black_box;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -234,6 +238,65 @@ fn perf_filter_parts() {
     );
 }
 
+// `Listing::apply` rebuilds the shown rows on every scan landing and every search keystroke.
+// An entry rule with a `path=` pattern makes each row's hidden check walk the matchers, so
+// this isolates that pass (and its recount) from the rest of `apply_filter`.
+#[test]
+#[ignore]
+fn perf_listing_apply() {
+    let make_rows = || -> Vec<Entry> {
+        (0..20_000)
+            .map(|i| Entry::fixture(&format!("file{i:05}.txt"), false))
+            .collect()
+    };
+    // Fixture paths are the bare names, so the pattern names them directly; a `~/file*`
+    // pattern would match none of them and the ruled arm would time non-matching rows.
+    let doc: kdl::KdlDocument =
+        "entry-rule \"bench\" {\n    match path=\"file*\"\n    hidden #true\n}\n"
+            .parse()
+            .expect("the bench rule parses");
+    let ruled = Rules::parse(&doc).expect("the bench rule parses");
+    let none = Rules::default();
+    for (label, rules, expected) in [
+        ("entry path-rule", &ruled, 0usize),
+        ("no rules", &none, 20_000),
+    ] {
+        let mut listing = Listing::default();
+        listing.adopt(make_rows());
+        listing.apply("", None, rules, false);
+        assert_eq!(
+            listing.len(),
+            expected,
+            "perf_listing_apply {label}: the bench rule must match every fixture row \
+             before its cost is timed"
+        );
+        assert_eq!(
+            listing.total(),
+            expected,
+            "perf_listing_apply {label}: the unhidden count must match the shown rows \
+             before the recount cost is timed"
+        );
+        for _ in 0..3 {
+            listing.apply("", None, rules, false);
+        }
+        let mut samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let at = Instant::now();
+            listing.apply("", None, rules, false);
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        println!(
+            "perf_listing_apply {label:<16} median {median:.3} ms mean {mean:.3} ms \
+             rows={} total={}",
+            listing.len(),
+            black_box(listing.total())
+        );
+    }
+}
+
 // Typing in the search field filters the whole folder on every keystroke, so the frame that
 // takes the key pays for every row rather than for the window on screen. Typeahead does the same
 // walk for its first letter. This times the app's half of that, without Rune's layout.
@@ -400,6 +463,62 @@ fn perf_ext_drop_feedback_move() {
     }
 }
 
+// Directory listing scan: re-reading a folder stats every entry, and a symlink
+// historically cost a second stat for its target. This times the real scan
+// entry point (`reload` + `settle_scan`, the worker `Scan::read` behind them)
+// over a folder built once outside the timed region: 10,000 plain files plus
+// 10,000 symlinks to them (symlinks only where the platform makes them).
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_listing_scan -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_listing_scan() {
+    let dir = TempDir::new().unwrap();
+    for i in 0..10_000 {
+        std::fs::write(dir.path().join(format!("file{i:05}.txt")), "x").unwrap();
+    }
+    #[cfg(unix)]
+    for i in 0..10_000 {
+        std::os::unix::fs::symlink(
+            dir.path().join(format!("file{i:05}.txt")),
+            dir.path().join(format!("link{i:05}.txt")),
+        )
+        .unwrap();
+    }
+    let mut app = app(&dir);
+    let rows = app.listing.folder_len();
+    let expected_rows = if cfg!(unix) { 20_000 } else { 10_000 };
+    let contents = if cfg!(unix) {
+        "10000 files + 10000 symlinks"
+    } else {
+        "10000 files"
+    };
+    for _ in 0..20 {
+        app.reload();
+        app.settle_scan();
+    }
+    let mut samples = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let at = Instant::now();
+        app.reload();
+        app.settle_scan();
+        assert_eq!(app.listing.folder_len(), expected_rows);
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+    eprintln!(
+        "perf_listing_scan {rows} rows ({contents}): \
+         median {:.3} ms, p95 {:.3} ms per scan",
+        median, p95
+    );
+}
+
 // Typeahead: the letters of a name, matched against every row of the folder in the frame that
 // takes the key. `rt.key` queues the event, so the frame after it is the one that pays. A match
 // also selects the row and reads its preview, which is why the whole frame is timed.
@@ -434,4 +553,527 @@ fn perf_typeahead() {
             samples[samples.len() / 2]
         );
     }
+}
+
+fn median(samples: &mut [f64]) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+// A pointer press on a row name, left held: the file drag exists but is not travelling, which
+// is all `drop_row` and `resolve_transfer` read. The caller rewrites the drag's public row
+// fields to stage the aim it times.
+fn pressed_drag(rt: &mut Runtime<App>) {
+    let (x, y) = name_point(rt, "f:file00.txt");
+    rt.pointer_down(x, y);
+    rt.frame(0.05);
+}
+
+// Mid-drag, a reload reorders the rows under the cached index: `drop_row` rescans the whole
+// listing for the aimed path, and every visible row's version and body ask it again. The aim
+// is staged on the last of 20k rows with the cached index at 0, so each call scans all 20k.
+#[test]
+#[ignore]
+fn perf_drop_row_stale() {
+    let (_dir, mut rt) = list_runtime(20_000);
+    pressed_drag(&mut rt);
+    let last = rt.state.listing.len() - 1;
+    let path = rt
+        .state
+        .listing
+        .row(last)
+        .expect("the last row")
+        .path
+        .clone();
+    let drag = rt
+        .state
+        .file_drag
+        .as_mut()
+        .expect("the press starts a drag");
+    drag.row = Some(0);
+    drag.row_path = Some(path);
+    for _ in 0..10 {
+        black_box(rt.state.drop_row());
+    }
+    let mut samples = Vec::new();
+    for _ in 0..15 {
+        let at = Instant::now();
+        for _ in 0..1_000 {
+            black_box(rt.state.drop_row());
+        }
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "drop_row stale index, 20000 rows: {:.3} ms per 1000 calls (median of 15)",
+        median(&mut samples)
+    );
+}
+
+// `resolve_transfer` runs on every pointer move while dragging: it only needs the first
+// selected row's path, to ask whether the drop stays on this volume. With all 20k rows
+// selected, collecting every selected id just to take the first shows up in full.
+#[test]
+#[ignore]
+fn perf_resolve_transfer_first() {
+    let (dir, mut rt) = list_runtime(20_000);
+    pressed_drag(&mut rt);
+    rt.state.listing.select_all();
+    let destination = dir.path().to_path_buf();
+    let drag = rt
+        .state
+        .file_drag
+        .as_ref()
+        .expect("the press starts a drag");
+    for _ in 0..10 {
+        black_box(rt.state.resolve_transfer(drag, &destination, false));
+    }
+    let mut samples = Vec::new();
+    for _ in 0..15 {
+        let at = Instant::now();
+        for _ in 0..1_000 {
+            black_box(rt.state.resolve_transfer(drag, &destination, false));
+        }
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "resolve_transfer first selected, 20000 rows: {:.3} ms per 1000 calls (median of 15)",
+        median(&mut samples)
+    );
+}
+
+// What `file1999` completes to: the name itself first (`.` sorts before the `0` of
+// `file19990.txt`), then the next seven of the ten names it prefixes, in panel order.
+fn file1999_suggestions() -> Vec<String> {
+    let mut expected = vec!["file1999.txt".to_owned()];
+    expected.extend((19_990..19_997).map(|i| format!("file{i}.txt")));
+    expected
+}
+
+fn suggestion_texts(app: &App) -> Vec<String> {
+    app.pick
+        .as_ref()
+        .expect("a picker field")
+        .suggestions
+        .iter()
+        .map(|suggestion| suggestion.text.clone())
+        .collect()
+}
+
+// The exact panel `prefix` offers in `perf_pick_completion`'s folder, in panel order. Only
+// the two prefixes that bench types are pinned here.
+fn assert_suggestions(app: &App, prefix: &str) {
+    let expected = if prefix == "f" {
+        (0..8)
+            .map(|i| format!("file{i:02}.txt"))
+            .collect::<Vec<_>>()
+    } else {
+        file1999_suggestions()
+    };
+    assert_eq!(
+        suggestion_texts(app),
+        expected,
+        "the names `{prefix}` completes to, in panel order"
+    );
+}
+
+// One simulated keystroke in the picker's field: the text lands, completion begins, and the
+// next poll's sync is timed. Beginning clears what the list was built for on the unfixed code,
+// so the sync always rebuilds it; a fix that keeps that gate honest times accordingly.
+fn pick_keystroke(app: &mut App, prefix: &str, samples: &mut Vec<f64>) {
+    app.pick_name().text = prefix.to_owned();
+    app.begin_pick_suggestions();
+    let at = Instant::now();
+    black_box(app.sync_pick_suggestions());
+    samples.push(at.elapsed().as_secs_f64() * 1e3);
+}
+
+// Typing in the picker's field completes against the folder the typed prefix points into. The
+// first shape repeats one prefix, as a key that leaves the text standing does; the second
+// alternates two, as real typing changes the text every keystroke. Both run against one
+// 20,000-file folder built outside the timing, and the assertions pin the exact suggestions
+// each prefix offers so a faster path has to offer the same ones.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_pick_completion() {
+    let dir = long_folder(20_000);
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&Request {
+        mode: Mode::Open,
+        multiple: false,
+        modal: true,
+        print0: false,
+        name: String::new(),
+        name_bytes: None,
+        filters: Vec::new(),
+        filter_current: None,
+        filter_out: None,
+        accept_label: None,
+        start: None,
+        title: None,
+        parent_window: None,
+        choices: Vec::new(),
+    }));
+    let mut warm = Vec::new();
+    pick_keystroke(&mut app, "f", &mut warm);
+    assert_eq!(
+        suggestion_texts(&app),
+        (0..8)
+            .map(|i| format!("file{i:02}.txt"))
+            .collect::<Vec<_>>(),
+        "the first eight names `f` completes to, in panel order"
+    );
+    pick_keystroke(&mut app, "file1999", &mut warm);
+    assert_eq!(
+        suggestion_texts(&app),
+        file1999_suggestions(),
+        "the first eight names `file1999` completes to, in panel order"
+    );
+    let scenarios: [(&str, &[&str]); 3] = [
+        ("f, text unchanged", &["f"]),
+        ("file1999, text unchanged", &["file1999"]),
+        ("f/file1999 alternating", &["f", "file1999"]),
+    ];
+    for (label, prefixes) in scenarios {
+        let mut samples = Vec::with_capacity(20);
+        let mut last = "";
+        for i in 0..20 {
+            let prefix = prefixes[i % prefixes.len()];
+            pick_keystroke(&mut app, prefix, &mut samples);
+            // Outside the timed sync in `pick_keystroke`: pin every step, the alternating
+            // `f` steps included, not only the warm-up and the final state.
+            assert_suggestions(&app, prefix);
+            last = prefix;
+        }
+        // Again after the loop, outside its timing, for the prefix it ended on.
+        assert_suggestions(&app, last);
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "pick completion {label:<28} {:.3} ms/keystroke",
+            samples[samples.len() / 2]
+        );
+    }
+    assert_eq!(
+        suggestion_texts(&app),
+        file1999_suggestions(),
+        "the last alternating keystroke still completes `file1999` the same way"
+    );
+}
+
+// The picker's per-row filter check over a folder nothing matches: a `*.txt` folder under the
+// portal's fourteen-glob `image/*` filter, so every row pays every glob. `pick_matches` is the
+// call each realized row makes for its memo version (and again in its body on a rebuild), so
+// this isolates what view builds pay before memoization can help. Run with:
+// `cargo test --release perf_pick_glob -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn perf_pick_glob_matches() {
+    let dir = long_folder(20_000);
+    let mut app = app(&dir);
+    let request = crate::app::pick::parse(&[
+        "--pick".to_owned(),
+        "--filter".to_owned(),
+        "Images:*.png,*.jpg,*.jpeg,*.gif,*.webp,*.svg,*.bmp,*.tif,*.tiff,*.avif,*.heic,*.ico,*.xcf,*.psd"
+            .to_owned(),
+    ])
+    .unwrap()
+    .expect("a picker request");
+    assert_eq!(request.filters[0].globs.len(), 14);
+    app.pick = Some(crate::app::pick::Pick::new(&request));
+    assert_eq!(
+        app.listing.len(),
+        20_000,
+        "the whole folder is realized as rows"
+    );
+    let mut matched = 0usize;
+    let mut seen = 0usize;
+    // One warm pass so first-touch costs are not in the sample.
+    for i in 0..app.listing.len() {
+        if let Some(entry) = app.listing.row(i) {
+            seen += 1;
+            matched += usize::from(app.pick_matches(entry));
+        }
+    }
+    assert_eq!(seen, 20_000, "the warm pass saw every row");
+    let at = Instant::now();
+    for _ in 0..100 {
+        seen = 0;
+        for i in 0..app.listing.len() {
+            if let Some(entry) = app.listing.row(i) {
+                seen += 1;
+                matched += usize::from(black_box(app.pick_matches(entry)));
+            }
+        }
+        assert_eq!(seen, 20_000, "every timed pass saw every row");
+    }
+    let elapsed = at.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "pick_matches 20000 *.txt rows x14 image globs x100: {:.2} ms total, {:.3} ms per pass, matched {matched}",
+        elapsed,
+        elapsed / 100.0
+    );
+    assert_eq!(matched, 0, "no .txt row matches an image filter");
+}
+
+// Every row's version computation probes for a thumbnail, and only images and APKs are ever
+// queued one, so on an all-text folder every probe is a path allocation and a hash that can
+// only miss. This times 100k has_thumbnail calls on such entries through the App entry point
+// the row versions use, with thumbnails on (the default).
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_thumb_probe_text_entries -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_thumb_probe_text_entries() {
+    let dir = long_folder(200);
+    let app = app(&dir);
+    assert!(app.config.show_thumbnails, "thumbnails start on");
+    let entries: Vec<&crate::app::Entry> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .collect();
+    assert!(!entries.is_empty(), "the folder has rows to probe");
+    assert!(
+        entries.iter().all(|entry| !entry.is_image && !entry.is_apk),
+        "every row is text: none is ever queued a thumbnail"
+    );
+    let probe = |app: &App| {
+        let mut hits = 0usize;
+        for k in 0..100_000 {
+            hits += app.has_thumbnail(entries[k % entries.len()]) as usize;
+        }
+        hits
+    };
+    assert_eq!(probe(&app), 0, "no text row has a thumbnail");
+    for _ in 0..2 {
+        black_box(probe(&app));
+    }
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let at = Instant::now();
+        black_box(probe(&app));
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "thumb probe has_thumbnail on text entries, 100k calls: median {:.3} ms, p95 {:.3} ms",
+        samples[samples.len() / 2],
+        samples[(samples.len() as f64 * 0.95) as usize]
+    );
+}
+
+// A watcher event storm: a build or a formatter writing file after file into the watched
+// folder, one frame between writes so each landing is its own frame. Without a debounce
+// every frame that hears of a change relists the whole folder (and drops the search index);
+// the timed region therefore covers the storm plus the wait for the last file to land.
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_watcher_storm -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_watcher_storm() {
+    let dir = long_folder(20_000);
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    // Untimed warm-up: the watcher opens and lands its one reconciliation read.
+    for _ in 0..200 {
+        if rt.state.watchers() == 1 {
+            break;
+        }
+        rt.frame(0.1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..5 {
+        rt.frame(0.1);
+    }
+    rt.state.settle_scan();
+
+    let at = Instant::now();
+    let mut redraws = 0usize;
+    for i in 0..200 {
+        std::fs::write(dir.path().join(format!("storm-{i:03}.txt")), "x").unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        if rt.frame(1.0 / 60.0) {
+            redraws += 1;
+        }
+    }
+    let mut settled = false;
+    for _ in 0..600 {
+        if rt.frame(0.1) {
+            redraws += 1;
+        }
+        settled = (0..rt.state.listing.len())
+            .filter_map(|i| rt.state.listing.row(i))
+            .any(|entry| entry.name == "storm-199.txt");
+        if settled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ms = at.elapsed().as_secs_f64() * 1e3;
+    std::hint::black_box(redraws);
+    eprintln!(
+        "perf_watcher_storm: {ms:.2} ms total, {redraws} redraw frames, settled={settled}, \
+         files=20000 writes=200"
+    );
+    assert!(
+        settled,
+        "watcher storm never settled: last written file never landed in the listing"
+    );
+}
+
+// The batch-planning cost of a multi-item paste: `without_descendants` decides which
+// clipboard paths sit under another path in the batch, and the paste caller asks it with
+// `is_dir && !is_symlink`, a pair of stats per check. The fixture is built once, outside
+// the timed region: `count` flat files (the worst case — no ancestor short-circuits the
+// scan) plus ten folders with a file inside each, held together with their folder.
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_paste_plan_without_descendants -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_paste_plan_without_descendants() {
+    fn median_p95(mut samples: Vec<f64>) -> (f64, f64) {
+        samples.sort_by(f64::total_cmp);
+        (
+            samples[samples.len() / 2],
+            samples[(samples.len() as f64 * 0.95) as usize],
+        )
+    }
+    for count in [200usize, 1_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut items: Vec<PathBuf> = (0..count)
+            .map(|i| {
+                let path = dir.path().join(format!("file{i:05}.txt"));
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        for group in 0..10 {
+            let folder = dir.path().join(format!("group{group}"));
+            std::fs::create_dir(&folder).unwrap();
+            let inner = folder.join("inner.txt");
+            std::fs::write(&inner, "x").unwrap();
+            items.push(folder);
+            items.push(inner);
+        }
+        let kept = count + 10;
+        let run = || {
+            black_box(crate::app::without_descendants(
+                &items,
+                |path| path.as_path(),
+                |path| crate::vfs::is_dir(path) && !crate::vfs::is_symlink(path),
+            ))
+        };
+        assert_eq!(
+            run().len(),
+            kept,
+            "a folder and its inner file land once, under the folder"
+        );
+        for _ in 0..2 {
+            black_box(run());
+        }
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let at = Instant::now();
+            black_box(run());
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        let (median, p95) = median_p95(samples);
+        eprintln!(
+            "without_descendants paste-plan {count} files + 10 folders: \
+             median {median:.3} ms, p95 {p95:.3} ms (kept {kept})"
+        );
+    }
+}
+
+// Native proxy for the redundant scan an OPFS save completion used to trigger on the web
+// build: `opfs_done` marked the browser state dirty, the next poll saw `take_dirty()` and
+// called `reload()`, which runs a full `Scan::read` and applies it — even though navigation
+// (`show`) already reloads, and a settings/keybind save changes no folder listing. There is
+// no OPFS in a native test, so this times one such scan directly: `reload()` + `settle_scan()`
+// is exactly that `Scan::read` plus its apply. Code-traced counts: before the fix, 1 redundant
+// scan per OPFS save/removal completion (2 scans per navigation that saved session first);
+// after, 0. The median below is the per-scan cost that count multiplies.
+#[test]
+#[ignore]
+fn perf_opfs_second_scan() {
+    for count in [200usize, 20_000] {
+        let (_dir, mut rt) = list_runtime(count);
+        for _ in 0..5 {
+            rt.state.reload();
+            rt.state.settle_scan();
+        }
+        let rows = rt.state.listing.folder_len();
+        let iterations = 20usize;
+        let mut samples = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let at = Instant::now();
+            rt.state.reload();
+            rt.state.settle_scan();
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        println!(
+            "perf_opfs_second_scan count={count} rows={rows} scans=1_per_iter iterations={iterations} entries_scanned={} median_ms={median:.3} mean_ms={mean:.3} redundant_scans_per_opfs_save_before=1 after=0",
+            rows * iterations
+        );
+    }
+}
+
+// The sidebar rebuilds its rows every frame, and building a row asks whether its place is
+// still there and which folder it opens. This times whole forced-commit frames (the
+// `perf_forced_commit` shape) over a synthetic sidebar of folder places built once outside
+// the timed region, at 50 and 200 places: the gap between the two medians is the per-place
+// cost the sidebar build pays, stat calls included.
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_sidebar_places -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_sidebar_places() {
+    let mut reports = Vec::new();
+    for count in [50usize, 200] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = Vec::new();
+        for i in 0..count {
+            let folder = dir.path().join(format!("place{i:03}"));
+            std::fs::create_dir(&folder).unwrap();
+            rows.push((
+                format!("folder:{}", folder.display()),
+                folder.display().to_string(),
+            ));
+        }
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join(crate::places::FILE);
+        write_places(&file, &rows, "");
+        let mut app = app(&dir);
+        app.places = Places::at(file);
+        let mut rt = runtime(app);
+        rt.frame(0.0);
+        reports.push(measure(
+            &format!("sidebar {count} places"),
+            &mut rt,
+            120,
+            Runtime::invalidate,
+        ));
+    }
+    print(&reports);
+    let slope = (reports[1].median - reports[0].median) / 150.0;
+    eprintln!("sidebar_places per-place slope: {slope:.4} ms/place");
 }
