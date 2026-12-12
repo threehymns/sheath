@@ -3,6 +3,8 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+mod links;
+
 pub(crate) const PREVIEW_LIMIT: u64 = 24 * 1024;
 
 /// One id component escaped for a row id: `%`, `:`, `/` and `\` become `%XX`, so a name
@@ -181,7 +183,7 @@ impl Entry {
         let modified = meta.modified().ok();
         let created = meta.created().ok();
         let (modified, created) = if !meta_is_link && (modified.is_none() || created.is_none()) {
-            let (link_modified, link_created) = link_dates(&path);
+            let (link_modified, link_created) = links::link_dates(&path);
             (modified.or(link_modified), created.or(link_created))
         } else {
             (modified, created)
@@ -256,23 +258,6 @@ impl Entry {
     pub fn kind(&self) -> &str {
         &self.kind
     }
-}
-
-// The link's own dates, for a target that reports none of its own. Only the
-// fallback in `build` asks, and only on a platform that has links. One stat
-// serves both: on a filesystem without birth times both dates fall back, and
-// asking for each separately would stat the link twice.
-#[cfg(not(target_arch = "wasm32"))]
-fn link_dates(path: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => (meta.modified().ok(), meta.created().ok()),
-        Err(_) => (None, None),
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn link_dates(_path: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
-    (None, None)
 }
 
 pub enum Preview {
@@ -473,31 +458,6 @@ mod tests {
         assert_eq!(escape_id_component("plain.txt"), "plain.txt");
         assert_eq!(escape_id_relative("a:b/c"), "a%3Ab:c");
         assert_eq!(escape_id_relative("src/deep"), "src:deep");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_link_row_shows_its_targets_fields_and_a_dangling_link_still_lists() {
-        let dir = std::env::temp_dir().join(format!("sheath-links-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("folder")).unwrap();
-        std::fs::write(dir.join("real.txt"), "12345").unwrap();
-        std::os::unix::fs::symlink("real.txt", dir.join("filelink")).unwrap();
-        std::os::unix::fs::symlink("folder", dir.join("dirlink")).unwrap();
-        std::os::unix::fs::symlink("nowhere", dir.join("deadlink")).unwrap();
-        let rows: std::collections::HashMap<String, Entry> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter_map(|item| Entry::read(&item))
-            .map(|entry| (entry.name.clone(), entry))
-            .collect();
-        let filelink = &rows["filelink"];
-        assert!(filelink.is_symlink && !filelink.is_dir);
-        assert_eq!(filelink.size, 5);
-        let dirlink = &rows["dirlink"];
-        assert!(dirlink.is_symlink && dirlink.is_dir);
-        let deadlink = &rows["deadlink"];
-        assert!(deadlink.is_symlink && !deadlink.is_dir);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(unix)]
