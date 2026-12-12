@@ -124,6 +124,11 @@ pub(crate) fn without_descendants<T>(
 where
     T: Clone,
 {
+    // `is_dir` answered once per item, not once per pair: the scan below asks it of
+    // every other item for every item, and the paste caller answers with two stats
+    // (`is_dir` and `is_symlink`), so a batch of N paid up to 2N² stats before a single
+    // file moved. Caching the flags keeps the pairwise rule itself untouched.
+    let folders: Vec<bool> = items.iter().map(|item| is_dir(item)).collect();
     items
         .iter()
         .enumerate()
@@ -131,7 +136,7 @@ where
             let own = path(item);
             !items.iter().enumerate().any(|(other_index, other)| {
                 other_index != *index
-                    && is_dir(other)
+                    && folders[other_index]
                     && !path(other).as_os_str().is_empty()
                     && path(other) != own
                     && own.starts_with(path(other))
@@ -1460,6 +1465,33 @@ mod tests {
                 Path::new("/x/lone.txt"),
             ],
             "a component prefix decides, so `foobar` is no cousin of `foo/bar.txt`"
+        );
+    }
+
+    #[test]
+    fn descendant_twins_empty_paths_and_case_keep_their_items() {
+        let items: Vec<(PathBuf, bool)> = vec![
+            (PathBuf::from(""), true),
+            (PathBuf::from("foo/bar.txt"), false),
+            (PathBuf::from("/x/foo"), true),
+            (PathBuf::from("/x/foo"), true),
+            (PathBuf::from("/x/foo/bar.txt"), false),
+            (PathBuf::from("/x//foo/baz.txt"), false),
+            (PathBuf::from("/X/foo/bar.txt"), false),
+        ];
+        let kept = without_descendants(&items, |(path, _)| path.as_path(), |(_, is_dir)| *is_dir);
+        let kept: Vec<&Path> = kept.iter().map(|(path, _)| path.as_path()).collect();
+        assert_eq!(
+            kept,
+            vec![
+                Path::new(""),
+                Path::new("foo/bar.txt"),
+                Path::new("/x/foo"),
+                Path::new("/x/foo"),
+                Path::new("/X/foo/bar.txt"),
+            ],
+            "an empty folder anchors nothing, twins keep each other, a differently \
+             spelled descendant still drops, and case still decides"
         );
     }
 
