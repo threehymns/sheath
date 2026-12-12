@@ -129,7 +129,7 @@ fn perf_texture_compose() {
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_band_rects() {
-    use crate::raster::compose::{band_rects, changed_columns};
+    use crate::raster::compose::band_rects;
     use crate::raster::picture;
     use std::hint::black_box;
     use std::time::Instant;
@@ -154,20 +154,10 @@ fn perf_band_rects() {
             ..Line::default()
         }
     };
-    // Rect count and copied bytes for the update from `olds` to `news` over `bands`.
-    let rect_stats = |olds: &[Line], news: &[Line], bands: &[usize], cols: u16, width: u32| {
-        let spans: Vec<(u32, u32)> = olds
-            .iter()
-            .zip(news)
-            .map(|(old, new)| {
-                let (c0, c1) = changed_columns(Some(old), Some(new), cols);
-                (
-                    u32::from(c0) * cell_px,
-                    ((u32::from(c1) + 1) * cell_px).min(width),
-                )
-            })
-            .collect();
-        let rects = band_rects(bands, &spans, false, width, 0, line_px);
+    // Rect count and copied bytes for the update over `bands`. Base branch: the old
+    // `band_rects` takes no spans, so every band copies at full width.
+    let rect_stats = |_olds: &[Line], _news: &[Line], bands: &[usize], _cols: u16, width: u32| {
+        let rects = band_rects(bands, false, width, 0, line_px);
         let bytes: u64 = rects
             .iter()
             .map(|rect| u64::from(rect[2]) * u64::from(rect[3]) * 4)
