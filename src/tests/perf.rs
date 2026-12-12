@@ -613,6 +613,72 @@ fn perf_pick_completion() {
     );
 }
 
+// A watcher event storm: a build or a formatter writing file after file into the watched
+// folder, one frame between writes so each landing is its own frame. Without a debounce
+// every frame that hears of a change relists the whole folder (and drops the search index);
+// the timed region therefore covers the storm plus the wait for the last file to land.
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_watcher_storm -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_watcher_storm() {
+    let dir = long_folder(20_000);
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    // Untimed warm-up: the watcher opens and lands its one reconciliation read.
+    for _ in 0..200 {
+        if rt.state.watchers() == 1 {
+            break;
+        }
+        rt.frame(0.1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..5 {
+        rt.frame(0.1);
+    }
+    rt.state.settle_scan();
+
+    let at = Instant::now();
+    let mut redraws = 0usize;
+    for i in 0..200 {
+        std::fs::write(dir.path().join(format!("storm-{i:03}.txt")), "x").unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        if rt.frame(1.0 / 60.0) {
+            redraws += 1;
+        }
+    }
+    let mut settled = false;
+    for _ in 0..600 {
+        if rt.frame(0.1) {
+            redraws += 1;
+        }
+        settled = (0..rt.state.listing.len())
+            .filter_map(|i| rt.state.listing.row(i))
+            .any(|entry| entry.name == "storm-199.txt");
+        if settled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ms = at.elapsed().as_secs_f64() * 1e3;
+    std::hint::black_box(redraws);
+    eprintln!(
+        "perf_watcher_storm: {ms:.2} ms total, {redraws} redraw frames, settled={settled}, \
+         files=20000 writes=200"
+    );
+    assert!(
+        settled,
+        "watcher storm never settled: last written file never landed in the listing"
+    );
+}
+
 // The batch-planning cost of a multi-item paste: `without_descendants` decides which
 // clipboard paths sit under another path in the batch, and the paste caller asks it with
 // `is_dir && !is_symlink`, a pair of stats per check. The fixture is built once, outside
