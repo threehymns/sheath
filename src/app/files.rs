@@ -1890,11 +1890,13 @@ mod tests {
     /// 2000 empty files, a nested folder of ~1100 folders, and a 60-deep
     /// chain), each into a fresh destination that is removed after its sample
     /// is taken, so per-node path checks in the recursion are what the samples
-    /// measure.
+    /// measure. Unix-only: copying a directory here preserves its timestamps on
+    /// the way, which is unsupported (and panics in the warm-up) on Windows.
     ///
     /// ```sh
     /// cargo test --release --lib perf_copy_tree -- --ignored --nocapture --test-threads=1
     /// ```
+    #[cfg(unix)]
     #[test]
     #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
     fn perf_copy_tree() {
