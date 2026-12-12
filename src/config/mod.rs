@@ -453,19 +453,31 @@ impl Store {
     }
 
     /// Puts a taken document back after its edit never reached the disk — a
-    /// failed write, or a closure that panicked — so the stored document is
-    /// never left taken (`None`) and never shows an edit the file does not
-    /// have: the document is re-parsed from the cached pristine text, falling
-    /// back to the taken document itself only if no text was cached (which a
-    /// stored document always has) or it no longer parses.
-    fn restore_taken(&mut self, name: &'static str, taken: KdlDocument) {
+    /// failed write, or a closure that panicked — so the stored document
+    /// never shows an edit the file does not have: the document is re-parsed
+    /// from the cached pristine text. If no text was cached or it no longer
+    /// parses (a panicking parse counts as unavailable), the taken document
+    /// is dropped and the stored document is left `None` — unwritable —
+    /// rather than reinstalling the edited or half-edited document over text
+    /// it does not match. The text is cleared with it, keeping the pair the
+    /// invariant requires.
+    fn restore_taken(&mut self, name: &'static str, _taken: KdlDocument) {
         let pristine = self
             .files
             .get(name)
             .and_then(|file| file.text.as_deref())
-            .and_then(|text| text.parse::<KdlDocument>().ok());
+            .and_then(|text| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    text.parse::<KdlDocument>()
+                }))
+                .ok()
+                .and_then(|parsed| parsed.ok())
+            });
         if let Some(file) = self.files.get_mut(name) {
-            file.doc = Some(pristine.unwrap_or(taken));
+            file.doc = pristine;
+            if file.doc.is_none() {
+                file.text = None;
+            }
         }
     }
 
