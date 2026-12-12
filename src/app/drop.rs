@@ -663,11 +663,7 @@ impl App {
         }
         let drag = self.file_drag.as_ref().filter(|drag| drag.dragging)?;
         let count = self.listing.selection_len();
-        let first = self
-            .selected_ids()
-            .into_iter()
-            .next()
-            .and_then(|id| self.listing.find(&id));
+        let first = self.listing.selected_rows().next();
         let icon = match first {
             Some(entry) if entry.is_dir => &glyphs::FOLDER,
             _ => &glyphs::FILE,
