@@ -185,7 +185,8 @@ impl Session {
     /// caller with a wake-up to schedule can ask for one at the settling moment instead
     /// of leaving the write to whatever wakes the window next.
     pub fn settle_wait(&self) -> Option<Duration> {
-        self.changed_at.map(|at| SETTLE.saturating_sub(at.elapsed()))
+        self.changed_at
+            .map(|at| SETTLE.saturating_sub(at.elapsed()))
     }
 
     fn save(&mut self) {
@@ -363,7 +364,10 @@ mod tests {
         assert!(!session.flush_settled(), "nothing has settled yet");
 
         assert!(session.flush(), "the owed write lands on flush");
-        assert_eq!(Session::at(path.clone()).columns(), Some([150.0, 92.0, 158.0]));
+        assert_eq!(
+            Session::at(path.clone()).columns(),
+            Some([150.0, 92.0, 158.0])
+        );
         assert!(!session.flush(), "a second flush writes nothing again");
     }
 
