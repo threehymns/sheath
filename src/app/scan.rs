@@ -89,8 +89,8 @@ pub(crate) struct Found {
 /// Every entry named like `query`, from `root` and the folders below it. Hidden names are
 /// collected like any other; the caller filters the rows by the folder's `show_hidden`, the same
 /// way it filters a plain listing. A browser tab has no filesystem to index, so this walk is its
-/// whole search; on the desktop it supplements fff, whose walker never visits hidden or ignored
-/// names, with the ones it missed.
+/// whole search.
+#[cfg(target_arch = "wasm32")]
 pub(super) fn search_below(root: &Path, query: &str, limit: usize) -> Found {
     let mut entries = Vec::new();
     let mut truncated = false;
@@ -154,13 +154,119 @@ pub(super) fn search_below(root: &Path, query: &str, limit: usize) -> Found {
     Found { entries, truncated }
 }
 
-/// Every entry below `root`, hidden and ignored names included, up to `SUPPLEMENT_LIMIT`:
-/// the unfiltered enumeration behind [`search_below`] with an empty query, which the desktop
-/// search caches beside its index and matches each query against in memory, so a keystroke
-/// never walks the tree again. The walk stops at the cap and says so in `truncated`.
+/// One path below a folder, with the name and folder it was found under: everything a search
+/// below the folder needs to match a query later, and nothing else. No size, dates or kind
+/// strings — only the rows that survive the match are read back into full entries.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn enumerate_below(root: &Path) -> Found {
-    search_below(root, "", SUPPLEMENT_LIMIT)
+pub(crate) struct BelowEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) name: String,
+    pub(crate) relative: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct BelowFound {
+    pub(crate) entries: Vec<BelowEntry>,
+    pub(crate) truncated: bool,
+}
+
+/// Every path below `root`, hidden and ignored names included, up to `SUPPLEMENT_LIMIT`:
+/// the unfiltered enumeration the desktop search caches beside its index and matches each
+/// query against in memory, so a keystroke never walks the tree again. The walk stops at the
+/// cap and says so in `truncated`, and the paths come back in the order a search below the
+/// folder sorts its matches: by the folder they were found in, then by name.
+///
+/// This is the lightweight half of that walk. It reads each entry's type from the directory
+/// itself and stats only symlinks (whose target decides whether the walk descends into them)
+/// and entries whose type the directory did not say, so enumerating a tree costs a `stat` per
+/// folder plus its links instead of one per path. The folder each entry was found in rides
+/// down the stack instead of being recomputed from its path.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn enumerate_below(root: &Path) -> BelowFound {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut stack = vec![(root.to_path_buf(), None)];
+    // A symlinked folder can point back at an ancestor, and the walk follows links so a
+    // symlinked subfolder's contents are searchable: without this the same real folder would
+    // be walked forever under ever longer link paths.
+    let mut seen = std::collections::HashSet::new();
+    while let Some((dir, relative)) = stack.pop() {
+        if let Ok(real) = fs::canonicalize(&dir)
+            && !seen.insert(real)
+        {
+            continue;
+        }
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in read.flatten() {
+            let path = item.path();
+            let Some(descend) = descends(&item, &path) else {
+                continue;
+            };
+            let name = item.file_name().to_string_lossy().into_owned();
+            if descend {
+                let below = match &relative {
+                    None => name.clone(),
+                    Some(folder) => format!("{folder}{}{name}", std::path::MAIN_SEPARATOR),
+                };
+                stack.push((path.clone(), Some(below)));
+            }
+            entries.push(BelowEntry {
+                path,
+                name,
+                relative: relative.clone(),
+            });
+            if entries.len() >= SUPPLEMENT_LIMIT {
+                truncated = true;
+                break;
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    // The folder's own matches lead, then each folder below in path order.
+    entries.sort_by(|a, b| {
+        a.relative
+            .as_deref()
+            .unwrap_or("")
+            .cmp(b.relative.as_deref().unwrap_or(""))
+            .then_with(|| rune_kit::natural_cmp(&a.name, &b.name))
+    });
+    BelowFound { entries, truncated }
+}
+
+/// Whether the walk descends into an entry: a folder, or a symlink whose target is one. The
+/// type usually rides along in the directory read, so this stats only symlinks; an entry
+/// whose type the directory did not say (`DT_UNKNOWN` on some filesystems) falls back to its
+/// metadata, and an entry that cannot be statted at all is skipped, as the row read skipped
+/// it. The `Ok(file_type)` branch does not stat, so it may include an entry that vanished
+/// after the read, consuming a `SUPPLEMENT_LIMIT` slot in `enumerate_below`; such an entry
+/// is dropped later, when a match is read back through `Entry::at`.
+#[cfg(not(target_arch = "wasm32"))]
+fn descends(item: &fs::DirEntry, path: &Path) -> Option<bool> {
+    match item.file_type() {
+        Ok(kind) if kind.is_symlink() => Some(target_is_dir(path)),
+        Ok(kind) => Some(kind.is_dir()),
+        Err(_) => {
+            let meta = item.metadata().ok()?;
+            if meta.file_type().is_symlink() {
+                Some(target_is_dir(path))
+            } else {
+                Some(meta.is_dir())
+            }
+        }
+    }
+}
+
+/// Whether a symlink's target is a folder. A dangling link, or one that cannot be statted,
+/// has no folder to descend into.
+#[cfg(not(target_arch = "wasm32"))]
+fn target_is_dir(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false)
 }
 
 impl Scan {

@@ -556,6 +556,125 @@ fn perf_typeahead() {
     }
 }
 
+// The supplement enumeration on the first search beside a ready index: fff's walker never
+// visits hidden names, so the first `find` after the index lands enumerates every path below
+// the folder synchronously in that keystroke's frame, then caches the paths and matches them
+// in memory. Each cold rep rebuilds the app (fixture and index settle stay outside the timed
+// region) so the timed first `find` pays the enumeration; the warm reps re-run the same
+// `apply_filter` against the cached supplement.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_supplement_walk() {
+    let dir = TempDir::new().unwrap();
+    for sub in 0..100 {
+        let folder = dir.path().join(format!("sub{sub:03}"));
+        std::fs::create_dir(&folder).unwrap();
+        for i in 0..150 {
+            std::fs::write(folder.join(format!("zz-{sub:03}-{i:03}.txt")), "x").unwrap();
+        }
+        for i in 0..20 {
+            std::fs::write(folder.join(format!("notes-{sub:03}-{i:02}.txt")), "x").unwrap();
+        }
+        for i in 0..25 {
+            std::fs::write(
+                folder.join(format!(".notes-hidden-{sub:03}-{i:02}.txt")),
+                "x",
+            )
+            .unwrap();
+        }
+    }
+    let deep = dir.path().join("sub000").join("nested").join("inner");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("notes-deep.txt"), "x").unwrap();
+    #[cfg(unix)]
+    {
+        let first = dir.path().join("sub000");
+        std::os::unix::fs::symlink(first.join("notes-000-00.txt"), first.join("notes-link.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(first.join("missing.txt"), first.join("notes-dangling.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(dir.path().join("sub001"), first.join("notes-dir-link"))
+            .unwrap();
+    }
+    // Unsorted (relative, name, path) triples: names alone would miss a row landing in the
+    // wrong folder, under the wrong path, or in a different order on a later find.
+    let triples = |app: &App| -> Vec<(Option<String>, String, std::path::PathBuf)> {
+        (0..app.listing.len())
+            .filter_map(|i| app.listing.row(i))
+            .map(|entry| {
+                (
+                    entry.relative.clone(),
+                    entry.name.clone(),
+                    entry.path.clone(),
+                )
+            })
+            .collect()
+    };
+    let deep_relative = format!(
+        "sub000{}nested{}inner",
+        std::path::MAIN_SEPARATOR,
+        std::path::MAIN_SEPARATOR
+    );
+    let mut expected: Option<Vec<(Option<String>, String, std::path::PathBuf)>> = None;
+    let mut cold = Vec::with_capacity(5);
+    let mut settled = None;
+    for _ in 0..5 {
+        let mut app = app(&dir);
+        app.show_hidden = true;
+        app.search = TextEdit::new("notes");
+        app.apply_filter();
+        app.settle_find();
+        let at = Instant::now();
+        app.apply_filter();
+        cold.push(at.elapsed().as_secs_f64() * 1e3);
+        std::hint::black_box(app.listing.len());
+        let got = triples(&app);
+        match &expected {
+            None => {
+                assert!(
+                    !got.is_empty(),
+                    "the first find beside the index finds the notes files"
+                );
+                assert!(
+                    got.iter().any(|(relative, name, _)| {
+                        relative.as_deref() == Some(deep_relative.as_str())
+                            && name == "notes-deep.txt"
+                    }),
+                    "the sub-subfolder entry is found under its nested folder"
+                );
+                expected = Some(got);
+            }
+            Some(want) => assert_eq!(&got, want, "every cold first find sees the same rows"),
+        }
+        settled = Some(app);
+    }
+    let mut settled = settled.unwrap();
+    let mut warm = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let at = Instant::now();
+        settled.apply_filter();
+        warm.push(at.elapsed().as_secs_f64() * 1e3);
+        std::hint::black_box(settled.listing.len());
+    }
+    let got = triples(&settled);
+    assert_eq!(
+        Some(&got),
+        expected.as_ref(),
+        "the warm cached find sees the same rows as the cold enumeration"
+    );
+    cold.sort_by(f64::total_cmp);
+    warm.sort_by(f64::total_cmp);
+    eprintln!(
+        "perf_supplement_walk cold first find (~19600 paths): {:.3} ms median",
+        cold[cold.len() / 2]
+    );
+    eprintln!(
+        "perf_supplement_walk warm cached find: {:.3} ms median ({} rows)",
+        warm[warm.len() / 2],
+        settled.listing.len()
+    );
+}
+
 // A header sort while a recursive search shows: the shown rows are search
 // results the next filter run replaces, so only the parked folder rows need
 // the sort. Times `Listing::sort` over 20,000 parked rows plus 20,000 shown
