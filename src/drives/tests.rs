@@ -96,6 +96,55 @@ fn a_failed_probe_is_reported_once_and_cleared_by_the_next_success() {
     assert!(poll.cleared, "a working probe clears the notice");
 }
 
+/// A broken probe tool backs off exponentially (capped) instead of re-forking every cadence,
+/// and a successful probe puts the plain cadence back.
+#[test]
+fn repeated_probe_errors_back_off_until_a_success_resets_them() {
+    assert_eq!(backoff_interval(0), REFRESH_EVERY);
+    assert_eq!(backoff_interval(1), REFRESH_EVERY * 2);
+    assert_eq!(backoff_interval(2), MAX_REFRESH_EVERY);
+    assert_eq!(backoff_interval(9), MAX_REFRESH_EVERY);
+
+    let mut drives = Drives {
+        active: true,
+        checked: Some(Instant::now()),
+        ..Drives::default()
+    };
+    drives
+        .probe
+        .request((), |()| Err("lsblk: command not found".to_owned()));
+    probed(&mut drives);
+    let first_wait = drives
+        .next_refresh()
+        .expect("a backed-off list still schedules its next probe");
+    assert!(
+        first_wait > REFRESH_EVERY && first_wait <= MAX_REFRESH_EVERY,
+        "{first_wait:?}"
+    );
+
+    drives
+        .probe
+        .request((), |()| Err("lsblk: command not found".to_owned()));
+    probed(&mut drives);
+    let second_wait = drives
+        .next_refresh()
+        .expect("the next probe is still scheduled");
+    assert!(
+        second_wait > first_wait,
+        "{second_wait:?} after {first_wait:?}"
+    );
+
+    drives.probe.request((), |()| Ok(Vec::new()));
+    probed(&mut drives);
+    let cleared_wait = drives
+        .next_refresh()
+        .expect("a cleared list waits out the plain cadence");
+    assert!(
+        cleared_wait <= REFRESH_EVERY && cleared_wait > Duration::ZERO,
+        "{cleared_wait:?}"
+    );
+}
+
 #[test]
 fn a_mount_worker_round_trip_clears_the_busy_row() {
     let path = PathBuf::from("/tmp/sheath-worker-stick");
