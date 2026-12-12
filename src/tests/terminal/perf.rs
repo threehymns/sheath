@@ -471,12 +471,24 @@ fn perf_pty_throughput() {
 }
 
 /// What a navigation pays to ask whether the shell sits at an empty prompt: the pair
-/// `follow_to` asks (`shell_input_ready` and `at_prompt`), and each on its own. Nothing
-/// is written inside the timed loops, so the fixture — an empty marked prompt on the
-/// last row — reads the same on every iteration.
+/// `follow_to` asks (`shell_input_ready` and `at_prompt`), and each on its own, on two
+/// fixtures — a single empty marked prompt on the last row, and a screen of finished
+/// prompts (each with typed input) above an empty last prompt, the shape a long-lived
+/// shell actually presents. Nothing is written inside the timed loops, so each fixture
+/// reads the same on every iteration.
 #[test]
 #[ignore]
 fn perf_prompt_probe() {
+    fn measure(engine: &mut Engine, ask: fn(&mut Engine) -> bool) -> (f64, f64) {
+        let mut samples = Vec::new();
+        for _ in 0..1_000 {
+            let at = Instant::now();
+            std::hint::black_box(ask(engine));
+            samples.push(at.elapsed().as_secs_f64() * 1e6);
+        }
+        stats(samples)
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let wake: rune::Waker = std::sync::Arc::new(|| {});
     let (cols, rows) = (80u16, 24u16);
@@ -490,41 +502,40 @@ fn perf_prompt_probe() {
         wake,
     )
     .unwrap();
-    let mut fixture = "\r\n".repeat((rows - 1) as usize);
-    fixture.push_str("\x1b]133;A\x07$ \x1b]133;B\x07");
-    engine.feed(fixture.as_bytes());
-    assert!(
-        engine.shell_input_ready() && engine.at_prompt(),
-        "the fixture is an empty marked prompt on the last row"
-    );
-
-    let mut pair = Vec::new();
-    for _ in 0..1_000 {
-        let at = Instant::now();
-        std::hint::black_box(engine.shell_input_ready() && engine.at_prompt());
-        pair.push(at.elapsed().as_secs_f64() * 1e6);
+    let mut single = "\r\n".repeat((rows - 1) as usize);
+    single.push_str("\x1b]133;A\x07$ \x1b]133;B\x07");
+    let mut multi = String::new();
+    for i in 0..rows - 1 {
+        multi.push_str(&format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07cmd{i}\x1b]133;C\x07out\x1b]133;D;0\x07\r\n"
+        ));
     }
-    let mut shell_only = Vec::new();
-    for _ in 0..1_000 {
-        let at = Instant::now();
-        std::hint::black_box(engine.shell_input_ready());
-        shell_only.push(at.elapsed().as_secs_f64() * 1e6);
-    }
-    let mut prompt_only = Vec::new();
-    for _ in 0..1_000 {
-        let at = Instant::now();
-        std::hint::black_box(engine.at_prompt());
-        prompt_only.push(at.elapsed().as_secs_f64() * 1e6);
+    multi.push_str("\x1b]133;A\x07$ \x1b]133;B\x07");
+    for (label, fixture) in [
+        ("empty marked prompt on the last row", single),
+        ("many prior prompts, empty last prompt", multi),
+    ] {
+        engine.feed(fixture.as_bytes());
+        assert!(
+            engine.shell_input_ready() && engine.at_prompt(),
+            "the fixture is an empty marked prompt on the last row: {label}"
+        );
+        let (pair_median, pair_p95) =
+            measure(&mut engine, |e| e.shell_input_ready() && e.at_prompt());
+        let (shell_median, shell_p95) = measure(&mut engine, Engine::shell_input_ready);
+        let (prompt_median, prompt_p95) = measure(&mut engine, Engine::at_prompt);
+        println!(
+            "prompt pair shell_input_ready+at_prompt ({cols}x{rows}, {label}): \
+             median {pair_median:.1} us, p95 {pair_p95:.1} us"
+        );
+        println!(
+            "prompt shell_input_ready alone ({label}): \
+             median {shell_median:.1} us, p95 {shell_p95:.1} us"
+        );
+        println!(
+            "prompt at_prompt alone ({label}): median {prompt_median:.1} us, \
+             p95 {prompt_p95:.1} us"
+        );
     }
     engine.kill();
-
-    let (pair_median, pair_p95) = stats(pair);
-    let (shell_median, shell_p95) = stats(shell_only);
-    let (prompt_median, prompt_p95) = stats(prompt_only);
-    println!(
-        "prompt pair shell_input_ready+at_prompt ({cols}x{rows}, empty marked prompt\
-         on the last row): median {pair_median:.1} us, p95 {pair_p95:.1} us"
-    );
-    println!("prompt shell_input_ready alone: median {shell_median:.1} us, p95 {shell_p95:.1} us");
-    println!("prompt at_prompt alone: median {prompt_median:.1} us, p95 {prompt_p95:.1} us");
 }
