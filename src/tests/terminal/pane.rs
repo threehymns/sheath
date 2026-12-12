@@ -73,6 +73,30 @@ fn the_search_field_opens_focused_and_closes_clean() {
     assert!(!pane.searching());
 }
 
+/// A build without the terminal has no shell to send keys to, but the open stub still owns
+/// the keyboard its caller offered it: the keys it declines would land on the file list
+/// behind the pane, Backspace included.
+#[cfg(not(feature = "terminal"))]
+#[test]
+fn a_stub_pane_consumes_the_keys_it_is_offered() {
+    use rune::{Key, KeyEvent, Mods};
+
+    let backspace = KeyEvent {
+        key: Key::Backspace,
+        mods: Mods::default(),
+    };
+    let mut pane = Terminal::new();
+    assert!(!pane.key(&backspace), "a closed pane declines every key");
+    pane.open(PathBuf::from("/tmp"));
+    assert!(pane.is_open() && pane.focus, "opening focuses the stub");
+    assert!(
+        pane.key(&backspace),
+        "the focused stub takes Backspace rather than letting it reach the file list"
+    );
+    pane.focus = false;
+    assert!(!pane.key(&backspace), "an unfocused stub declines");
+}
+
 #[test]
 fn the_pane_toggles_and_keeps_its_height_in_range() {
     let mut pane = Terminal::new();
@@ -209,7 +233,7 @@ fn a_drag_that_collapses_again_is_not_a_click() {
 /// A selection made after the grid settled reaches the rows the view draws. A drag extends one
 /// every cell the pointer crosses, and none of those moves arrives with a byte from the shell:
 /// the wash has to come from the readback that follows the selection, not from new output.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
 #[test]
 fn a_selection_reaches_the_frame_without_new_output() {
     use rune_tty::engine::Engine;
@@ -277,7 +301,7 @@ fn a_selection_reaches_the_frame_without_new_output() {
 /// The pane's own frame follows the selection without waiting for the shell: a press and the
 /// drag that widens it carry no output of their own, so the poll right after them is the only
 /// thing that can put the wash on screen.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
 #[test]
 fn a_selection_reaches_the_pane_frame_without_new_output() {
     let dir = tempfile::tempdir().unwrap();

@@ -4,13 +4,13 @@
 use std::path::PathBuf;
 
 use super::{COLLAPSE_DRAG, MAX_HEIGHT, MIN_HEIGHT, Terminal};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 use crate::engine::ShellKind;
 use crate::grid::Frame;
 
 // The pane's state is built on both targets; only the native build has an engine behind it, so
 // the web build's copy has fields and methods nothing reads.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     pub fn is_open(&self) -> bool {
         self.open
@@ -41,10 +41,10 @@ impl Terminal {
         self.session = self.session.wrapping_add(1);
         // The engine leaves before the collapse, so losing focus does not write a report into a
         // PTY that is about to be hung up.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         let engine = self.engine.take();
         self.collapse();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(mut engine) = engine {
             engine.kill();
         }
@@ -58,7 +58,7 @@ impl Terminal {
     /// Whether the shell behind the pane has exited, which closes the pane: a dead shell has no
     /// prompt to type at, and opening the pane again starts a fresh one.
     pub fn shell_exited(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = &self.engine {
             return engine.shell_exited();
         }
@@ -80,25 +80,29 @@ impl Terminal {
     /// command bar, the toggle): bringing the pane back with a drag must not type a `cd` into
     /// whatever program happens to be running.
     fn open_inner(&mut self, dir: PathBuf, follow: bool) {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(has_engine))]
         let _ = follow;
         if !self.open {
             self.open = true;
             self.fresh = true;
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(has_engine)]
             if self.engine.is_none() {
                 self.pending = Some(dir.clone());
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(not(has_engine))]
             {
                 let _ = dir;
-                self.notice = Some(
-                    "The terminal runs in Sheath's desktop app; the browser tab has no shell."
-                        .to_owned(),
-                );
+                // The reason differs by build: a browser tab has no shell at all, and a
+                // native build without the terminal feature was made without one on purpose.
+                #[cfg(target_arch = "wasm32")]
+                let why = "the browser tab has no shell";
+                #[cfg(not(target_arch = "wasm32"))]
+                let why = "this build was made without the terminal (rebuild with \
+                    `--features terminal`)";
+                self.notice = Some(format!("No terminal here: {why}."));
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if follow {
             self.follow_to(&dir);
         }
@@ -108,7 +112,7 @@ impl Terminal {
     /// Whether the shell behind the pane is sitting at an empty prompt, so typing at it
     /// cannot land in a running program or extend a half-typed command.
     pub fn shell_input_ready(&mut self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             return engine.shell_input_ready();
         }
@@ -118,11 +122,11 @@ impl Terminal {
     /// Whether an open pane has a shell behind it that can take input (paths dropped on it
     /// are typed at the prompt): no engine, nothing to type into.
     pub fn accepts_input(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         {
             self.open && self.engine.is_some()
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(has_engine))]
         {
             false
         }
@@ -133,7 +137,7 @@ impl Terminal {
     /// terminal's input (mouse tracking or not) would swallow the command as its own
     /// input, and a half-typed line would be submitted by the command's newline. A shell
     /// whose readiness cannot be shown is left where it is rather than guessed at.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(has_engine)]
     fn follow_to(&mut self, dir: &std::path::Path) {
         let Some(engine) = self.engine.as_mut() else {
             return;
@@ -204,7 +208,7 @@ impl Terminal {
 /// The command that takes `kind`'s shell to `path`, in that shell's own form: PowerShell
 /// gets `-LiteralPath` so wildcard characters in folder names stay literal, and `cmd`
 /// gets `/d` so the change also switches drives.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 fn navigation_command(kind: ShellKind, path: &str) -> String {
     match kind {
         ShellKind::PowerShell => {
@@ -219,7 +223,7 @@ fn navigation_command(kind: ShellKind, path: &str) -> String {
 /// The navigation command as bytes: on Unix a POSIX or Elvish shell keeps the directory's
 /// raw path bytes (a non-UTF-8 name must not be mangled by a lossy display conversion),
 /// while other shells take the string form above, as Windows paths always could.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 fn navigation_bytes(kind: ShellKind, dir: &std::path::Path) -> Vec<u8> {
     #[cfg(unix)]
     if matches!(kind, ShellKind::Posix | ShellKind::Elvish) {
@@ -242,7 +246,7 @@ fn navigation_bytes(kind: ShellKind, dir: &std::path::Path) -> Vec<u8> {
 /// A path quoted at the byte level for a POSIX shell, or for Elvish when `elvish`: plain
 /// bytes stay plain, anything else is single-quoted — POSIX-escaped (`'\''`), or with
 /// quotes doubled for Elvish, whose single-quoted strings are literal.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 fn shell_quote_bytes(path: &[u8], elvish: bool) -> Vec<u8> {
     let plain = !path.is_empty()
         && path.iter().all(|&b| {
@@ -276,7 +280,7 @@ fn shell_quote_bytes(path: &[u8], elvish: bool) -> Vec<u8> {
 /// A path quoted for Elvish: plain paths stay plain, anything else is single-quoted with
 /// embedded quotes doubled — Elvish single-quoted strings are literal, backslashes
 /// included, so doubling is the only escape.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 fn shell_quote_elvish(path: &str) -> String {
     let plain = !path.is_empty()
         && path.bytes().all(|b| {
@@ -296,7 +300,7 @@ fn shell_quote_elvish(path: &str) -> String {
 /// plain paths stay plain, anything else is single-quoted with embedded quotes doubled,
 /// which is PowerShell's escape. A comma is never plain: unquoted it would separate
 /// arguments, and under `-LiteralPath` a quoted path is one path however it is spelled.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 fn shell_quote_windows(path: &str) -> String {
     let plain = !path.is_empty()
         && path.bytes().all(|b| {
@@ -314,7 +318,7 @@ fn shell_quote_windows(path: &str) -> String {
 
 /// A path quoted for the command processor: plain paths stay plain, anything else is
 /// double-quoted, the quoting `cmd` reads.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 fn shell_quote_cmd(path: &str) -> String {
     let plain = !path.is_empty()
         && path.bytes().all(|b| {
@@ -333,7 +337,7 @@ fn shell_quote_cmd(path: &str) -> String {
 /// A path quoted for a POSIX shell, as `App` quotes the paths a drop types (the pane crate
 /// cannot reach the app's copy): plain paths stay plain, anything else is single-quoted with
 /// embedded quotes escaped the POSIX way.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 fn shell_quote(path: &str) -> String {
     let plain = !path.is_empty()
         && path.bytes().all(|b| {
@@ -359,7 +363,7 @@ fn shell_quote(path: &str) -> String {
     quoted
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, has_engine))]
 mod tests {
     use super::*;
 

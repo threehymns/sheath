@@ -5,7 +5,10 @@ edition = "2024"
 description = "A terminal window: rune-tty's pane, a shell, and nothing else"
 
 [dependencies]
-rune-tty.workspace = true
+# The pane with its engine, named explicitly: the workspace takes rune-tty without its
+# `ghostty` default, but this window is a terminal, so it builds one (and libghostty with
+# Zig) whatever Sheath's own default is.
+rune-tty = { workspace = true, features = ["ghostty"] }
 rune.workspace = true
 rune-kit.workspace = true
 rune-theme-opencode.workspace = true

@@ -2,7 +2,7 @@
 //! spans, built as elements. The desktop default streams the whole grid as one texture instead
 //! and never calls this; the text renderer and the web build draw rows this way.
 
-#![cfg(any(feature = "text-renderer", target_arch = "wasm32"))]
+#![cfg(any(feature = "text-renderer", not(has_engine)))]
 
 use crate::grid::{Line, UnderlineKind};
 use rune::{El, Span, Transition, el, text};
