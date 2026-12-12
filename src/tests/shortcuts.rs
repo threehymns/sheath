@@ -1,7 +1,7 @@
 use super::helpers::*;
 use crate::app::{SettingsTab, SheetKind};
 use crate::keybinds::{Action, Keybinds};
-use rune::{Key, KeyEvent, Mods, ShortcutError, Tx};
+use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Shortcut, Tx};
 use std::fs;
 
 #[test]
@@ -65,17 +65,140 @@ fn a_recorded_shortcut_replaces_the_default() {
 }
 
 #[test]
-fn a_chord_another_command_uses_is_refused() {
+fn a_chord_another_command_uses_moves_to_the_edited_command() {
+    let dir = fixture();
+    let (mut app, path) = app_in_config_dir(&dir);
+    let refresh = app.keybinds.chord(Action::Refresh).cloned().unwrap();
+    let back = app.keybinds.chord(Action::Back).cloned().unwrap();
+
+    app.set_binding(Action::Back, Some(&refresh)).unwrap();
+
+    assert_eq!(app.keybinds.chord(Action::Back), Some(&refresh));
+    assert_eq!(
+        app.keybinds.chord(Action::Refresh),
+        Some(&back),
+        "the other command takes the chord the edited command had"
+    );
+    assert!(
+        app.recorders
+            .values()
+            .all(|recorder| recorder.error().is_none()),
+        "no field shows an error"
+    );
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("back "),
+        "the edited command is saved: {text}"
+    );
+    assert!(
+        text.contains("refresh "),
+        "the other command is saved: {text}"
+    );
+    let saved = saved_keybinds(&dir);
+    assert_eq!(saved.chord(Action::Back), Some(&refresh));
+    assert_eq!(saved.chord(Action::Refresh), Some(&back));
+}
+
+#[test]
+fn the_field_records_a_taken_chord_without_an_error() {
     let dir = fixture();
     let (mut app, _path) = app_in_config_dir(&dir);
     let refresh = app.keybinds.chord(Action::Refresh).cloned().unwrap();
     let back = app.keybinds.chord(Action::Back).cloned().unwrap();
 
+    app.recorders.get_mut(&Action::Back).unwrap().begin();
+    let input = PhysicalInput::Key {
+        key: PhysicalKeyCode::KeyR,
+        mods: refresh.modifiers(),
+        pressed: true,
+        repeat: false,
+        text: None,
+        consumed_mods: Mods::default(),
+    };
+    assert!(app.record_key(Action::Back, &input));
+
+    let recorder = app.recorders.get(&Action::Back).unwrap();
+    assert!(recorder.error().is_none(), "the field shows no error");
+    assert!(!recorder.is_recording(), "the field stops recording");
+    assert_eq!(app.keybinds.chord(Action::Back), Some(&refresh));
+    assert_eq!(app.keybinds.chord(Action::Refresh), Some(&back));
+}
+
+#[test]
+fn a_moved_shortcut_runs_the_edited_command() {
+    let dir = fixture();
+    let (mut app, _path) = app_in_config_dir(&dir);
+    let mut tx = Tx::default();
+    app.select_id("f:notes.md");
+    let refresh = app.keybinds.chord(Action::Refresh).cloned().unwrap();
+    app.set_binding(Action::Rename, Some(&refresh)).unwrap();
+
+    let new = event_for(&app, Action::Rename, Key::Command('r'));
+    assert!(crate::app::on_key(&mut app, &new, &mut tx));
     assert_eq!(
-        app.set_binding(Action::Back, Some(&refresh)),
-        Err(ShortcutError::Conflict)
+        app.sheet.as_ref().map(|s| s.kind),
+        Some(SheetKind::Rename),
+        "the taken keys now run the edited command"
     );
-    assert_eq!(app.keybinds.chord(Action::Back), Some(&back));
+    app.close_sheet();
+
+    fs::write(dir.path().join("late.txt"), "late").unwrap();
+    let old = event_for(&app, Action::Refresh, Key::Function(2));
+    assert!(crate::app::on_key(&mut app, &old, &mut tx));
+    assert!(app.sheet.is_none(), "the old keys no longer rename");
+    app.settle_scan();
+    assert!(
+        names(&app).contains(&"late.txt"),
+        "the old keys now run the other command"
+    );
+}
+
+#[test]
+fn a_command_back_on_its_default_leaves_no_line_in_the_file() {
+    let dir = fixture();
+    let (mut app, path) = app_in_config_dir(&dir);
+    let f2: Shortcut = "f2".parse().unwrap();
+    let copy = app.keybinds.chord(Action::Copy).cloned().unwrap();
+
+    app.set_binding(Action::Rename, Some(&copy)).unwrap();
+    assert_eq!(app.keybinds.chord(Action::Copy), Some(&f2));
+
+    app.set_binding(Action::Copy, Some(&copy)).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("rename"),
+        "the default needs no line: {text}"
+    );
+    assert!(!text.contains("copy"), "the default needs no line: {text}");
+    assert_eq!(
+        app.keybinds.chord(Action::Rename),
+        Keybinds::defaults().chord(Action::Rename)
+    );
+    assert_eq!(
+        app.keybinds.chord(Action::Copy),
+        Keybinds::defaults().chord(Action::Copy)
+    );
+}
+
+#[test]
+fn a_command_that_loses_its_shortcut_writes_an_empty_line() {
+    let dir = fixture();
+    let (mut app, path) = app_in_config_dir(&dir);
+    app.set_binding(Action::Rename, None).unwrap();
+    let refresh = app.keybinds.chord(Action::Refresh).cloned().unwrap();
+
+    app.set_binding(Action::Rename, Some(&refresh)).unwrap();
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("refresh \"\""),
+        "the other command lost its shortcut: {text}"
+    );
+    assert_eq!(app.keybinds.chord(Action::Refresh), None);
+    let saved = saved_keybinds(&dir);
+    assert_eq!(saved.chord(Action::Refresh), None);
+    assert_eq!(saved.chord(Action::Rename), Some(&refresh));
 }
 
 #[test]
