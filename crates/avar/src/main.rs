@@ -33,7 +33,13 @@ use action::{Action, routed_action};
 use actions::{Keybinds, Outcome, Recorder, default_shortcut};
 use actions_ui::{KeybindHost, Palette, PaletteHost};
 use motion::{TabDirection, TabTiming, TabTransition};
-use rune::{El, Key, KeyEvent, PhysicalInput, Shortcut, ShortcutError, Tx, Waker, col};
+use rune::{
+    El, Key, KeyEvent, PhysicalInput, Shortcut, ShortcutError, Tx, WakeKey, Waker, col,
+};
+
+/// The blink timer's replaceable wake token: re-asking each poll replaces the one
+/// pending entry instead of stacking one per frame.
+const BLINK_WAKE: WakeKey = WakeKey::new(1);
 use rune_kit::shell::PaneState;
 use rune_theme_opencode as theme;
 use scroll::Host;
@@ -287,7 +293,9 @@ pub fn poll(s: &mut Window, t: f64, tx: &mut Tx) -> bool {
         return redraw;
     }
     if let Some(wait) = blink {
-        tx.wake_after(wait);
+        tx.wake_after_key(BLINK_WAKE, wait);
+    } else {
+        tx.cancel_wake(BLINK_WAKE);
     }
     // The palette's and the editor's wheels: the same physics the app's list shares, with no
     // drag push, because nothing here is a draggable list.

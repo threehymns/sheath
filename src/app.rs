@@ -750,10 +750,17 @@ impl App {
     /// for the frame the earliest running timer needs, which this late in the frame no poll
     /// has asked for.
     pub(crate) fn notice_layout(&mut self, rect: [f32; 4], tx: &mut rune::Tx) {
+        // An unchanged rect asks for nothing: the poll's keyed toast wake stands. A
+        // changed one re-asks under the same key (a slide lays out every frame), or
+        // cancels it when no timer is running any more.
+        let changed = self.notice_at != rect;
         if let Some(due) = self.notice_rect(rect) {
-            tx.wake_after(std::time::Duration::from_secs_f64(
-                (due - self.toast_now()).max(0.0),
-            ));
+            tx.wake_after_key(
+                scrolling::TOAST_WAKE,
+                std::time::Duration::from_secs_f64((due - self.toast_now()).max(0.0)),
+            );
+        } else if changed {
+            tx.cancel_wake(scrolling::TOAST_WAKE);
         }
     }
 

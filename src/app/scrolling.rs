@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use rune::{ScrollPos, Tx};
+use rune::{ScrollPos, Tx, WakeKey};
 use rune_kit::ToastEvent;
 use scroll::{Areas, Host, Limits};
 
@@ -10,6 +10,14 @@ use super::*;
 
 // The file table and the grid share this viewport, and the drag maths works from its offset.
 pub const FILES: &str = "files-table";
+
+/// Replaceable wake tokens for the poll's repeating timers. Keyed wakes replace in
+/// place, so re-asking every poll keeps one pending entry per source instead of
+/// accumulating a duplicate per frame; the source cancels its key when it has
+/// nothing due. Ids only need to be unique within this window's runtime.
+pub(super) const DRIVES_WAKE: WakeKey = WakeKey::new(1);
+pub(super) const WATCH_WAKE: WakeKey = WakeKey::new(2);
+pub(super) const TOAST_WAKE: WakeKey = WakeKey::new(3);
 
 pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
     let redraw = s.poll(t, tx);
@@ -213,8 +221,12 @@ impl App {
         }
         // A window resting between probes draws nothing, so the next refresh has to be asked
         // for here or a drive plugged in later waits for whatever wakes the window next.
+        // Keyed: every poll re-asks with a slightly shorter wait, and the key replaces
+        // the one pending entry instead of stacking one per frame.
         if let Some(wait) = self.drives.next_refresh() {
-            tx.wake_after(wait);
+            tx.wake_after_key(DRIVES_WAKE, wait);
+        } else {
+            tx.cancel_wake(DRIVES_WAKE);
         }
         // Only a reveal owed before this poll began is issued here: it names rows in the tree
         // already on screen, where a landing this poll may have replaced the listing (and
@@ -248,6 +260,7 @@ impl App {
             // the folder being left must not fire in the one landed on.
             self.watch_reload_due = None;
             self.watch_reload_first = None;
+            tx.cancel_wake(WATCH_WAKE);
             redraw |= self.leave_gone_folder();
         } else {
             // A watcher that opens asks for one read: the folder was listed before it existed,
@@ -295,7 +308,6 @@ impl App {
                 let capped = first + std::time::Duration::from_secs(1);
                 let due = (now + quiet).min(capped);
                 self.watch_reload_due = Some(due);
-                tx.wake_after(due.saturating_duration_since(now));
             }
             let due = self.watch_reload_due.is_some_and(|at| at <= now);
             if due || (reconcile && self.watch_reload_due.is_none()) {
@@ -303,6 +315,13 @@ impl App {
                 self.watch_reload_first = None;
                 self.reload();
                 redraw = true;
+            }
+            // One keyed wake for the pending reload, re-asked each poll with the time
+            // left: a storm's changes replace the same entry instead of stacking one
+            // per change, and a reload that fired or was dropped leaves none behind.
+            match self.watch_reload_due {
+                Some(at) => tx.wake_after_key(WATCH_WAKE, at.saturating_duration_since(now)),
+                None => tx.cancel_wake(WATCH_WAKE),
             }
         }
         // A folder listing, a file read, or the folder picker finished in the browser.
@@ -325,9 +344,16 @@ impl App {
         self.notices.step(ToastEvent::Tick { now });
         redraw |= self.notices.entries().len() != before;
         // Nothing else may ask for a frame before a toast is due, so the poll that is already
-        // running asks for the next one to land on time.
+        // running asks for the next one to land on time. Keyed, as for the drives: the
+        // due time is the toast clock's, so the wait stays relative, and re-asking
+        // each poll replaces the one pending entry.
         if let Some(due) = self.notices.next_due() {
-            tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
+            tx.wake_after_key(
+                TOAST_WAKE,
+                std::time::Duration::from_secs_f64((due - now).max(0.0)),
+            );
+        } else {
+            tx.cancel_wake(TOAST_WAKE);
         }
         if let Some(edit) = self.rule_edit.as_mut() {
             let dirty = edit.dirty();
