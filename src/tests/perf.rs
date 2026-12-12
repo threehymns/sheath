@@ -161,11 +161,7 @@ fn perf_scroll() {
             let at = Instant::now();
             let mut redraw = false;
             for i in 0..20_000 {
-                redraw |= crate::app::poll(
-                    &mut app,
-                    (round * 20_000 + i) as f64 / 60.0,
-                    &mut tx,
-                );
+                redraw |= crate::app::poll(&mut app, (round * 20_000 + i) as f64 / 60.0, &mut tx);
             }
             black_box(redraw);
             samples.push(at.elapsed().as_secs_f64() * 1e9 / 20_000.0);
