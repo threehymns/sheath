@@ -81,6 +81,33 @@ fn a_chord_taken_by_another_action_is_a_conflict() {
 }
 
 #[test]
+fn swapping_gives_each_action_the_other_chord() {
+    let mut binds = Keybinds::<Test>::defaults();
+    let moved = binds.swap(Test::Rename, Some(&chord("ctrl+c")));
+    assert_eq!(moved, Some(Test::Copy));
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+c")));
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("f2")));
+}
+
+#[test]
+fn swapping_from_an_unbound_action_clears_the_other() {
+    let mut binds = Keybinds::<Test>::defaults();
+    let moved = binds.swap(Test::Unbound, Some(&chord("ctrl+c")));
+    assert_eq!(moved, Some(Test::Copy));
+    assert_eq!(binds.chord(Test::Unbound), Some(&chord("ctrl+c")));
+    assert_eq!(binds.chord(Test::Copy), None);
+}
+
+#[test]
+fn swapping_to_a_free_chord_leaves_the_other_actions_alone() {
+    let mut binds = Keybinds::<Test>::defaults();
+    let moved = binds.swap(Test::Rename, Some(&chord("ctrl+r")));
+    assert_eq!(moved, None);
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+r")));
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("ctrl+c")));
+}
+
+#[test]
 fn reset_restores_the_default_and_clearing_unbinds() {
     let mut binds = Keybinds::<Test>::defaults();
     binds
