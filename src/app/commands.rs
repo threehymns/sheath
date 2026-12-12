@@ -111,6 +111,19 @@ impl App {
         Ok(())
     }
 
+    /// Moves `shortcut` onto `action` and gives the command that held it the shortcut `action`
+    /// had, or none when it had no shortcut. Both lines land in the file together.
+    pub fn swap_binding(&mut self, action: Action, shortcut: Option<&Shortcut>) -> Option<Action> {
+        let displaced = self.keybinds.swap(action, shortcut);
+        let _ = self.store.edit(crate::config::KEYBINDS, |doc| {
+            actions_kdl::keybinds::set(doc, &self.keybinds, action);
+            if let Some(other) = displaced {
+                actions_kdl::keybinds::set(doc, &self.keybinds, other);
+            }
+        });
+        displaced
+    }
+
     pub fn record_key(&mut self, action: Action, event: &PhysicalInput) -> bool {
         let Some(recorder) = self.recorders.get_mut(&action) else {
             return false;
@@ -123,7 +136,15 @@ impl App {
                 let result = if same {
                     Ok(())
                 } else {
-                    self.set_binding(action, next.as_ref())
+                    match self.set_binding(action, next.as_ref()) {
+                        // The keys already run another command: move that command to the keys
+                        // this one had instead of refusing the change.
+                        Err(ShortcutError::Conflict) => {
+                            self.swap_binding(action, next.as_ref());
+                            Ok(())
+                        }
+                        result => result,
+                    }
                 };
                 self.recorders
                     .get_mut(&action)
