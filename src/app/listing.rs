@@ -222,12 +222,14 @@ impl Listing {
             .count()
     }
 
-    // A sort reorders every row; the caller's next `apply` rebuilds the shown order. The parked
-    // rows sort too, so clearing the query shows the order the window now asks for.
+    // A sort reorders every row; the caller's next `apply` rebuilds the shown order. While a
+    // search shows, the rows are its ranked results and the next `apply` replaces them outright,
+    // so only the parked rows sort: clearing the query then shows the order the window asks for.
     pub(crate) fn sort(&mut self, sort: &(String, SortDir), folders_first: bool) {
-        sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
         if let Some(parked) = &mut self.parked {
             sort_rows(parked, &sort.0, sort.1, folders_first);
+        } else {
+            sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
         }
         self.version = self.version.wrapping_add(1);
     }
