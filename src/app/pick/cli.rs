@@ -26,6 +26,9 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
         parent_window: None,
         choices: Vec::new(),
     };
+    // The first picker option seen before `--pick` was ever asked for: it is an orphan only
+    // if no `--pick` turns up later, but it is the one to name when none does.
+    let mut orphan: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].clone();
@@ -33,6 +36,9 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
             None => (arg.clone(), None),
         };
+        if !requested && orphan.is_none() && super::args::picker_option(&flag) {
+            orphan = Some(flag.clone());
+        }
         match flag.as_str() {
             "--pick" => {
                 requested = true;
@@ -41,11 +47,20 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
                         .ok_or_else(|| format!("--pick={value} is not open, save or folder"))?;
                 }
             }
-            "--multiple" => request.multiple = true,
+            "--multiple" => {
+                no_value(flag.as_str(), inline.as_deref())?;
+                request.multiple = true;
+            }
             // The portal's `modal=false`: the dialog keeps the window that asked as its parent
             // but stops taking that window's input.
-            "--non-modal" => request.modal = false,
-            "--print0" => request.print0 = true,
+            "--non-modal" => {
+                no_value(flag.as_str(), inline.as_deref())?;
+                request.modal = false;
+            }
+            "--print0" => {
+                no_value(flag.as_str(), inline.as_deref())?;
+                request.print0 = true;
+            }
             // A plain name is the text it spells, so it takes over from bytes an earlier
             // `--name-encoded` left: the last name option on the line is the name.
             "--name" => {
@@ -102,6 +117,12 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
                     &mut index,
                 )?));
             }
+            // The portal's form of the report file when its path is not UTF-8: the bytes
+            // come back here, where the answer writes the report (`finish_pick`).
+            "--filter-out-encoded" => {
+                let path = value(flag.as_str(), inline, args, &mut index)?;
+                request.filter_out = Some(decode_path(&path));
+            }
             "--accept-label" => {
                 request.accept_label = named(value(flag.as_str(), inline, args, &mut index)?)
                     .map(|label| without_mnemonic(&label))
@@ -119,7 +140,20 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
         }
         index += 1;
     }
+    // Picker options with no `--pick` anywhere on the line opened no dialog: refuse them
+    // rather than dropping them and opening the browser as though nothing was asked.
+    if !requested && let Some(flag) = orphan {
+        return Err(format!("{flag} is a picker option and needs --pick"));
+    }
     Ok(requested.then_some(request))
+}
+
+/// A switch takes no value: `--multiple=false` would otherwise switch on what it spells off.
+fn no_value(flag: &str, inline: Option<&str>) -> Result<(), String> {
+    match inline {
+        Some(_) => Err(format!("{flag} takes no value")),
+        None => Ok(()),
+    }
 }
 
 /// The value a flag takes, either inline (`--in=/tmp`) or as the next word.
@@ -472,6 +506,27 @@ mod tests {
         assert!(
             request.name_bytes.is_none(),
             "the plain name is the one the field and the answer spell"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_filter_out_encoded_report_path_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let request = parse(&[
+            "--pick".to_owned(),
+            "--filter-out-encoded".to_owned(),
+            "/tmp/rep%FFort".to_owned(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            request.filter_out,
+            Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+                b"/tmp/rep\xffort"
+            ))),
+            "the report file is the exact path the portal named"
         );
     }
 

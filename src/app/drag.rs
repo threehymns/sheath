@@ -268,7 +268,18 @@ impl App {
                 } else if let Some(destination) = self.drop_target(&drag) {
                     // The modifiers held at the release resolve the transfer: one pressed
                     // after the last Move (over the target, pointer still) still counts.
-                    drag.mods = release_mods;
+                    // A release that carries no modifier key at all — Rune's Up over a
+                    // target outside the press element (a path-bar crumb) can arrive
+                    // with none even while the copy key is held — falls back to the
+                    // modifiers the drag last resolved under, which the poll keeps
+                    // live, so a held copy key still copies there.
+                    if release_mods.ctrl
+                        || release_mods.alt
+                        || release_mods.cmd
+                        || release_mods.shift
+                    {
+                        drag.mods = release_mods;
+                    }
                     let op = self.resolve_transfer(&drag, &destination, drag.drive.is_some());
                     match op {
                         Transfer::Copy => {
@@ -356,8 +367,16 @@ impl App {
             } else {
                 // Neither moved: a listing that landed reordered must not re-aim the
                 // resting pointer at a different row. The aimed folder stands (and the
-                // badge follows a modifier change), unless that folder is gone.
-                if drag.mods != mods {
+                // badge follows a modifier change), unless that folder is gone. A poll
+                // carrying no modifier key at all must not clear a held copy/move key:
+                // the poll that runs inside a pointer-up over a target outside the
+                // press element (a path-bar crumb) arrives with none even while the
+                // key is held, and clearing there would turn the drop into a move. A
+                // real pointer move still carries the truthful modifiers via `drag_to`.
+                let poll_has_key = mods.ctrl || mods.alt || mods.cmd || mods.shift;
+                let held_has_key =
+                    drag.mods.ctrl || drag.mods.alt || drag.mods.cmd || drag.mods.shift;
+                if drag.mods != mods && (poll_has_key || !held_has_key) {
                     drag.mods = mods;
                     if let Some(destination) = self.drop_target(&drag) {
                         drag.op = self.resolve_transfer(&drag, &destination, drag.drive.is_some());

@@ -34,6 +34,10 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
                 .focusable(true)
                 .no_focus_ring()
                 .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
+                // As the list's viewport does: a press in the grid takes the keyboard
+                // from the terminal, so typed-ahead keys jump between tiles here instead
+                // of going to the shell.
+                .on_press(|s: &mut App| s.term.set_focus(false))
                 .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
                 .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
                 // Files dropped from another app land in the folder on screen; a folder
@@ -120,10 +124,22 @@ fn grid_sort(
     column: &str,
     direction: SortDir,
 ) -> El {
+    // The sorted column says so in its name, not only in its chevron: a reader hears
+    // which way the tiles are sorted without having to find the arrow.
+    let label = if column == id {
+        match direction {
+            SortDir::Ascending => format!("Sort by {title}, sorted ascending"),
+            SortDir::Descending => format!("Sort by {title}, sorted descending"),
+        }
+    } else {
+        format!("Sort by {title}")
+    };
     row()
         .key(format!("grid-sort-{id}"))
         .role("button")
-        .label(format!("Sort by {title}"))
+        .label(label)
+        .focusable(true)
+        .press_on_return()
         .h(SORT_BUTTON_HEIGHT)
         .px(10.0)
         .center_y()
@@ -170,6 +186,7 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
         thumb: s.config.show_thumbnails && s.has_thumbnail(entry),
         icons: s.config.system_icons,
         selected: s.is_selected(&entry.id),
+        focused: s.listing.focused() == Some(entry.id.as_str()),
         drop: s.drop_row() == Some(index) || s.ext_drop_row.as_deref() == Some(entry.id.as_str()),
         cut: s.is_cut(&entry.path),
         // A picker draws the rows its filter rejects faint: they are not part of an answer.
@@ -196,6 +213,7 @@ struct TileVersion<'a> {
     thumb: bool,
     icons: bool,
     selected: bool,
+    focused: bool,
     drop: bool,
     cut: bool,
     picked: bool,
@@ -221,10 +239,17 @@ fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
     } else {
         k.c.icon_muted
     };
+    // A search hit from below carries its folder in its name too, as the caption under
+    // the tile shows it: two same-named tiles from different folders must not read alike.
+    let tile_label = match &entry.relative {
+        Some(relative) => format!("{}, {}", entry.name, relative),
+        None => entry.name.clone(),
+    };
     let mut tile = col()
         .key(entry.id.clone())
         .role("gridcell")
-        .label(entry.name.clone())
+        .label(tile_label)
+        .focus_selected(s.is_selected(&entry.id))
         .column_index(column)
         .w(TILE_WIDTH)
         .h(TILE_HEIGHT)
@@ -280,7 +305,8 @@ fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
     if !s.pick_matches(entry) {
         tile = tile.opacity(0.35);
     }
-    tile = if s.drop_row() == Some(index) || s.ext_drop_row.as_deref() == Some(entry.id.as_str()) {
+    let drop = s.drop_row() == Some(index) || s.ext_drop_row.as_deref() == Some(entry.id.as_str());
+    tile = if drop {
         tile.fill(k.alpha(k.c.text_accent, 0.3))
             .outline(1.0, -1.0, k.c.border_focus)
     } else if s.is_selected(&entry.id) {
@@ -288,6 +314,12 @@ fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
     } else {
         tile.hover(k.c.hover)
     };
+    // The focused tile is outlined over its fill, as a drop target is, so of the selected
+    // tiles the one the keys walk from can be told apart. A drop target already has the
+    // outline; this would only paint it twice.
+    if !drop && s.listing.focused() == Some(entry.id.as_str()) {
+        tile = tile.outline(1.0, -1.0, k.c.border_focus);
+    }
     // A folder tile takes files dropped from another app into itself.
     if entry.is_dir {
         let dest = entry.path.clone();

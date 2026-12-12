@@ -95,6 +95,109 @@ fn the_inspector_summarises_a_selection_of_several_rows() {
 }
 
 #[test]
+fn a_selection_with_a_folder_shows_no_size_in_the_inspector() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.listing
+        .set_selection(["f:alpha".to_owned(), "f:notes.md".to_owned()].into());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.contains("inspector"))
+        .filter_map(|e| e.text.clone())
+        .collect();
+    assert!(
+        texts.iter().any(|text| text == "—"),
+        "a folder among the chosen rows leaves the Size row blank: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text == "24 B"),
+        "the file's bytes alone are not shown as the selection's size: {texts:?}"
+    );
+}
+
+#[test]
+fn a_pane_width_change_is_remembered_once_the_frame_settles() {
+    let dir = fixture();
+    let mut app = app(&dir);
+
+    app.frame_begins();
+    assert_eq!(
+        app.session.sidebar_width(),
+        None,
+        "panes nobody touched write nothing"
+    );
+
+    app.sidebar.set_width(260.0);
+    app.frame_begins();
+    assert_eq!(app.session.sidebar_width(), Some(260.0));
+    assert_eq!(
+        app.session.inspector_width(),
+        Some(286.0),
+        "the inspector's width as it stands rides along"
+    );
+
+    app.sidebar.set_open(false);
+    app.frame_begins();
+    assert_eq!(
+        app.session.sidebar_open(),
+        Some(false),
+        "closing the sidebar is remembered with its width"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn copy_path_for_an_archive_entry_is_the_archive_itself() {
+    use std::io::Write as _;
+
+    let dir = fixture();
+    let archive = dir.path().join("bundle.zip");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        writer
+            .start_file("readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"hello\n").unwrap();
+        writer.finish().unwrap();
+    }
+    let mut plain = app(&dir);
+    plain.select_id("f:notes.md");
+
+    let mut app = app(&dir);
+    app.open_archive(archive.clone());
+    app.select_id("f:readme.txt");
+    let entry_path = app
+        .selected_entry()
+        .expect("the archive entry is selected")
+        .path
+        .clone();
+    assert!(
+        entry_path.starts_with(&archive),
+        "the row's own path runs through the archive: {}",
+        entry_path.display()
+    );
+    assert_eq!(
+        app.copied_path(&entry_path),
+        archive,
+        "Copy Path carries the archive, the real path the entry lives at"
+    );
+    let entry_path = plain
+        .selected_entry()
+        .expect("the file is selected")
+        .path
+        .clone();
+    assert_eq!(
+        plain.copied_path(&entry_path),
+        entry_path,
+        "a row on disk copies its own path"
+    );
+}
+
+#[test]
 fn copy_and_paste_puts_a_copy_beside_the_file() {
     let dir = fixture();
     let mut app = app(&dir);
@@ -148,6 +251,119 @@ fn cut_and_paste_moves_the_file_into_the_folder_on_screen() {
     assert!(!dir.path().join("file2.txt").exists());
     assert!(rt.state.clipboard.is_none(), "a cut is pasted once");
     assert_eq!(rt.state.listing.focused(), Some("f:file2.txt"));
+}
+
+#[test]
+fn pasting_a_cut_whose_file_is_gone_says_so_and_keeps_the_cut() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    app.select_id("f:file2.txt");
+    app.run_action(Action::Cut, &mut tx);
+    let source = dir.path().join("file2.txt");
+    assert!(app.is_cut(&source), "cut rows are dimmed");
+
+    fs::remove_file(&source).unwrap();
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("no longer exists")),
+        "every source gone is reported: {:?}",
+        rt.state.error
+    );
+    assert!(
+        rt.state.clipboard.as_ref().is_some_and(|held| held.cut),
+        "a paste that landed nothing does not spend the cut"
+    );
+    assert!(rt.state.is_cut(&source));
+    assert!(!dir.path().join("alpha").join("file2.txt").exists());
+}
+
+#[test]
+fn a_spent_cut_pastes_as_a_copy_not_a_second_move() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.state.select_id("f:notes.md");
+    action_key(&mut rt, Action::Cut, rune::Key::Command('x'));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+    assert!(dir.path().join("alpha").join("notes.md").exists());
+    assert!(!dir.path().join("notes.md").exists());
+    assert!(rt.state.clipboard.is_none(), "a cut is pasted once");
+
+    // A new file takes the cut's old name: the spent system offer, rewritten as a
+    // copy, copies it instead of moving it away.
+    fs::write(dir.path().join("notes.md"), "recreated").unwrap();
+    rt.state.navigate(dir.path().to_path_buf());
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("notes.md")).unwrap(),
+        "recreated",
+        "the second paste copied; it did not move the file again"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("notes copy.md")).unwrap(),
+        "recreated"
+    );
+    assert!(dir.path().join("alpha").join("notes.md").exists());
+}
+
+#[test]
+fn escape_collapsing_a_selection_drops_the_cut_but_escape_with_nothing_to_dismiss_keeps_it() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    app.select_id("f:file2.txt");
+    app.listing.toggle("f:file10.txt");
+    app.sync_focus();
+    app.run_action(Action::Cut, &mut tx);
+    let source = dir.path().join("file2.txt");
+    assert!(app.is_cut(&source));
+
+    // Escape with a selection to collapse is handled, and drops the cut hold.
+    let handled = crate::app::on_key(
+        &mut app,
+        &rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        },
+        &mut tx,
+    );
+    assert!(handled);
+    assert_eq!(app.selection_len(), 1, "Escape narrows the selection");
+    assert!(
+        !app.is_cut(&source),
+        "the cut rows stop ghosting once Escape dismisses the selection"
+    );
+
+    // A cut made again on a single row, then Escape with nothing to dismiss:
+    // not handled, and the cut is kept.
+    app.select_id("f:file2.txt");
+    app.run_action(Action::Cut, &mut tx);
+    assert!(app.is_cut(&source));
+    let handled = crate::app::on_key(
+        &mut app,
+        &rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        },
+        &mut tx,
+    );
+    assert!(!handled);
+    assert!(app.is_cut(&source), "an unhandled Escape keeps the cut");
 }
 
 #[test]
@@ -331,6 +547,242 @@ fn pasting_a_folder_into_itself_is_refused() {
 }
 
 #[test]
+fn a_cut_paste_whose_batch_collides_moves_nothing_and_keeps_the_cut() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::write(dir.path().join("free.txt"), "free").unwrap();
+    fs::write(dir.path().join("clash.txt"), "the source").unwrap();
+    fs::write(dir.path().join("alpha").join("clash.txt"), "already here").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![dir.path().join("free.txt"), dir.path().join("clash.txt")],
+        cut: true,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state.error.as_deref().is_some_and(|error| {
+            error.contains("clash.txt") && error.contains("already exists")
+        }),
+        "the collision is named: {:?}",
+        rt.state.error
+    );
+    assert!(
+        !dir.path().join("alpha").join("free.txt").exists(),
+        "the item ahead of the collision did not move either"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("free.txt")).unwrap(),
+        "free"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("clash.txt")).unwrap(),
+        "the source"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("clash.txt")).unwrap(),
+        "already here",
+        "the file holding the name is left alone"
+    );
+    assert!(
+        rt.state.clipboard.as_ref().is_some_and(|held| held.cut),
+        "a refused cut paste keeps its hold"
+    );
+}
+
+#[test]
+fn a_cut_paste_of_two_sources_with_one_name_moves_nothing() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    fs::write(dir.path().join("dup.txt"), "the root one").unwrap();
+    fs::write(dir.path().join("alpha").join("dup.txt"), "alpha's").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![
+            dir.path().join("dup.txt"),
+            dir.path().join("alpha").join("dup.txt"),
+        ],
+        cut: true,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("beta"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("dup.txt") && error.contains("both land")),
+        "the doubled name is named: {:?}",
+        rt.state.error
+    );
+    assert!(!dir.path().join("beta").join("dup.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("dup.txt")).unwrap(),
+        "the root one"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("dup.txt")).unwrap(),
+        "alpha's"
+    );
+    assert!(
+        rt.state.clipboard.as_ref().is_some_and(|held| held.cut),
+        "a refused cut paste keeps its hold"
+    );
+}
+
+#[test]
+fn a_copy_batch_numbers_a_name_claimed_earlier_in_the_batch() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    fs::write(dir.path().join("shared.txt"), "from the root").unwrap();
+    fs::write(dir.path().join("alpha").join("shared.txt"), "from alpha").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![
+            dir.path().join("shared.txt"),
+            dir.path().join("alpha").join("shared.txt"),
+        ],
+        cut: false,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("beta"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state.error.is_none(),
+        "numbering a batch collision is no error: {:?}",
+        rt.state.error
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("shared.txt")).unwrap(),
+        "from the root",
+        "the first source keeps the name"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("shared copy.txt")).unwrap(),
+        "from alpha",
+        "the second is numbered against the first's claim, not left to clash on disk"
+    );
+    assert!(dir.path().join("shared.txt").exists());
+    assert!(dir.path().join("alpha").join("shared.txt").exists());
+}
+
+#[test]
+fn a_copy_batch_with_a_folder_for_its_own_destination_copies_nothing() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::write(dir.path().join("free.txt"), "free").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![dir.path().join("free.txt"), dir.path().join("alpha")],
+        cut: false,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("into itself")),
+        "the refusal is reported: {:?}",
+        rt.state.error
+    );
+    assert!(
+        !dir.path().join("alpha").join("free.txt").exists(),
+        "the item ahead of the folder was not copied either"
+    );
+    assert!(dir.path().join("free.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_duplicate_preserves_mode_and_modified_time() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let dir = fixture();
+    let mut app = app(&dir);
+    let file_time = UNIX_EPOCH + Duration::from_secs(1_234_567);
+    let dir_time = UNIX_EPOCH + Duration::from_secs(2_345_678);
+    let stamp = |path: &Path, time: SystemTime, mode: u32| {
+        fs::File::open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(time))
+            .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    let source_file = dir.path().join("old.txt");
+    fs::write(&source_file, "old").unwrap();
+    stamp(&source_file, file_time, 0o640);
+    let source_dir = dir.path().join("olddir");
+    fs::create_dir(&source_dir).unwrap();
+    let child = source_dir.join("child.txt");
+    fs::write(&child, "child").unwrap();
+    stamp(&child, file_time, 0o600);
+    // Stamped after the child lands in it: filling a folder resets its time, so this is the
+    // time a copy that stamps late must keep.
+    stamp(&source_dir, dir_time, 0o751);
+
+    app.reload();
+    app.settle_scan();
+    app.select_id("f:old.txt");
+    app.listing.toggle("f:olddir");
+    app.sync_focus();
+    app.run_action(Action::Duplicate, &mut Tx::default());
+    app.settle_scan();
+
+    let copied_file = fs::metadata(dir.path().join("old copy.txt")).unwrap();
+    assert_eq!(
+        copied_file.mode() & 0o777,
+        0o640,
+        "the file copy keeps the source mode"
+    );
+    assert_eq!(
+        copied_file.modified().unwrap(),
+        file_time,
+        "the file copy keeps the source modified time"
+    );
+
+    let copied_dir = dir.path().join("olddir copy");
+    let dir_meta = fs::metadata(&copied_dir).unwrap();
+    assert_eq!(
+        dir_meta.mode() & 0o777,
+        0o751,
+        "the folder copy keeps the source mode"
+    );
+    assert_eq!(
+        dir_meta.modified().unwrap(),
+        dir_time,
+        "the folder copy keeps the source modified time, stamped after its children landed"
+    );
+    assert_eq!(
+        fs::read_to_string(copied_dir.join("child.txt")).unwrap(),
+        "child"
+    );
+    assert_eq!(
+        fs::metadata(copied_dir.join("child.txt"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        file_time,
+        "a child keeps its source modified time too"
+    );
+}
+
+#[test]
 fn duplicating_a_search_hit_copies_it_beside_the_hit_not_in_the_search_root() {
     let dir = fixture();
     fs::write(dir.path().join("alpha").join("dup.txt"), "deep").unwrap();
@@ -455,6 +907,34 @@ fn new_file_picks_a_free_name_and_selects_it() {
     app.settle_scan();
     assert!(dir.path().join("New File 2.txt").is_file());
     assert_eq!(app.listing.focused().as_deref(), Some("f:New File 2.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn new_file_numbers_past_a_dangling_link_holding_its_name() {
+    let dir = fixture();
+    std::os::unix::fs::symlink("nowhere", dir.path().join("New File.txt")).unwrap();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+
+    app.new_file(&mut tx);
+    app.settle_scan();
+
+    assert!(dir.path().join("New File 2.txt").is_file());
+    assert_eq!(app.listing.focused().as_deref(), Some("f:New File 2.txt"));
+    let held = dir.path().join("New File.txt");
+    assert!(
+        held.symlink_metadata().unwrap().file_type().is_symlink(),
+        "the dangling link keeps its name"
+    );
+    assert_eq!(
+        std::fs::read_link(&held).unwrap(),
+        std::path::PathBuf::from("nowhere")
+    );
+    assert!(
+        !dir.path().join("nowhere").exists(),
+        "the new file was not written through the link"
+    );
 }
 
 #[test]
@@ -857,4 +1337,121 @@ fn an_alias_of_a_folder_opens_as_a_folder() {
     let alias = dir.path().join("alpha alias");
     assert!(alias.symlink_metadata().unwrap().file_type().is_symlink());
     assert!(alias.is_dir());
+}
+
+#[test]
+fn a_copy_batch_of_folded_twins_numbers_the_second_arrival() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    fs::write(dir.path().join("Notes.txt"), "from the root").unwrap();
+    fs::write(dir.path().join("alpha").join("notes.txt"), "from alpha").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![
+            dir.path().join("Notes.txt"),
+            dir.path().join("alpha").join("notes.txt"),
+        ],
+        cut: false,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("beta"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state.error.is_none(),
+        "numbering a folded twin is no error: {:?}",
+        rt.state.error
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("Notes.txt")).unwrap(),
+        "from the root",
+        "the first source keeps the name"
+    );
+    assert!(
+        !dir.path().join("beta").join("notes.txt").exists(),
+        "the second arrival did not land under the folded twin's name to overwrite it"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("notes copy.txt")).unwrap(),
+        "from alpha",
+        "the second is numbered against the first's folded claim"
+    );
+    assert!(dir.path().join("Notes.txt").exists());
+    assert!(dir.path().join("alpha").join("notes.txt").exists());
+}
+
+#[test]
+fn pasting_a_folder_and_a_file_inside_it_copies_once_under_the_folder() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![
+            dir.path().join("alpha"),
+            dir.path().join("alpha").join("inner.txt"),
+        ],
+        cut: false,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("beta"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state.error.is_none(),
+        "the descendant copies with its folder, not against it: {:?}",
+        rt.state.error
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("alpha").join("inner.txt")).unwrap(),
+        "inside",
+        "the copy landed once, under the folder"
+    );
+    assert!(
+        !dir.path().join("beta").join("inner.txt").exists(),
+        "and did not stray to the destination's top level on its own"
+    );
+}
+
+#[test]
+fn pasting_a_cut_folder_and_a_file_inside_it_moves_once_under_the_folder() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
+    app.clipboard = Some(crate::app::Clipboard {
+        paths: vec![
+            dir.path().join("alpha"),
+            dir.path().join("alpha").join("inner.txt"),
+        ],
+        cut: true,
+    });
+
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("beta"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state.error.is_none(),
+        "the descendant does not fail on the path its folder's move took: {:?}",
+        rt.state.error
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("beta").join("alpha").join("inner.txt")).unwrap(),
+        "inside",
+        "the cut landed once, under the folder"
+    );
+    assert!(
+        !dir.path().join("alpha").exists(),
+        "the folder itself moved"
+    );
+    assert!(
+        rt.state.clipboard.is_none(),
+        "the landed cut is spent, as any landed cut is"
+    );
 }

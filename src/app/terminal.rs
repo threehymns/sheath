@@ -6,7 +6,23 @@ impl App {
     /// time; after that the shell keeps its session, so collapsing and opening again is the same
     /// session.
     pub fn toggle_terminal(&mut self) {
+        // `perform` reaches this from its chord without asking `action_enabled`, so the toggle
+        // carries the same guard the palette applies: no shell inside an archive, and none
+        // where the folder on screen is not a directory to start one in. The explicit opens
+        // (`open_terminal_here`, `open_terminal_in_selection`) are not toggles and keep their
+        // own menu predicates.
+        if self.in_archive() || !crate::vfs::is_dir(&self.cwd) {
+            return;
+        }
         self.term.toggle(self.cwd.clone());
+    }
+
+    /// Opens the pane in `dir` for an explicit "open here": a shell already showing there is
+    /// taken to `dir` at its empty prompt when it safely can be, and replaced by a fresh
+    /// shell in `dir` when it cannot (busy, half-typed, unmarked prompt, unknown quoting).
+    /// A first open is unchanged: it starts a shell in `dir` either way.
+    pub(super) fn open_terminal_at(&mut self, dir: std::path::PathBuf) {
+        self.term.open_here(dir);
     }
 
     pub fn terminal_copy(&mut self, tx: &mut Tx) {

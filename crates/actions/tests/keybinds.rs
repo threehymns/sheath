@@ -1,7 +1,7 @@
 //! The kernel's contract, driven through a stand-in app enum: no window, no files.
 
-use actions::{Action, Keybinds};
-use rune::{Key, KeyEvent, Mods, Shortcut, ShortcutError};
+use actions::{Action, Keybinds, Outcome, Recorder};
+use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Shortcut, ShortcutError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Test {
@@ -99,6 +99,41 @@ fn reset_restores_the_default_and_clearing_unbinds() {
 }
 
 #[test]
+fn entries_cannot_load_a_conflict_the_first_claimant_keeps_the_chord() {
+    // Rename is declared before Copy, so it keeps Ctrl+C and Copy is dropped unbound, even
+    // though Ctrl+C is Copy's default and the entry never named Copy.
+    let binds = Keybinds::<Test>::from_entries([(Test::Rename, Some(chord("ctrl+c")))]);
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+c")));
+    assert_eq!(binds.chord(Test::Copy), None);
+
+    // Declaration order, not entry order: Rename wins F3 although Copy's entry came first.
+    let binds = Keybinds::<Test>::from_entries([
+        (Test::Copy, Some(chord("f3"))),
+        (Test::Rename, Some(chord("f3"))),
+    ]);
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("f3")));
+    assert_eq!(binds.chord(Test::Copy), None);
+}
+
+#[test]
+fn reset_does_not_steal_a_chord_another_action_now_holds() {
+    let mut binds = Keybinds::<Test>::defaults();
+    binds
+        .set(Test::Copy, None)
+        .expect("clearing always succeeds");
+    binds
+        .set(Test::Rename, Some(&chord("ctrl+c")))
+        .expect("Ctrl+C is free once Copy lets go");
+    binds.reset(Test::Copy);
+    assert_eq!(
+        binds.chord(Test::Copy),
+        None,
+        "Copy's default belongs to Rename now, so resetting Copy keeps its binding"
+    );
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+c")));
+}
+
+#[test]
 fn entries_apply_over_the_defaults() {
     let binds =
         Keybinds::<Test>::from_entries([(Test::Rename, Some(chord("f3"))), (Test::Copy, None)]);
@@ -113,6 +148,157 @@ fn matches_reads_the_physical_key() {
     assert!(binds.matches(Test::Rename, &press(Key::Function(2))));
     assert!(!binds.matches(Test::Rename, &press(Key::Function(3))));
     assert!(!binds.matches(Test::Copy, &press(Key::Function(2))));
+}
+
+fn press_with(key: Key, mods: Mods) -> KeyEvent {
+    KeyEvent { key, mods }
+}
+
+#[test]
+fn a_shifted_glyph_matches_the_key_it_is_shifted_from() {
+    let shift_ctrl = Mods {
+        shift: true,
+        ctrl: true,
+        cmd: true,
+        ..Mods::default()
+    };
+    let mut binds = Keybinds::<Test>::defaults();
+    // The shipped Linux form of ToggleHidden is Shift+Ctrl+Period: its event carries `>`.
+    binds
+        .set(Test::Rename, Some(&chord("shift+ctrl+period")))
+        .expect("Shift+Ctrl+Period is free");
+    assert!(binds.matches(Test::Rename, &press_with(Key::Command('>'), shift_ctrl)));
+    assert!(binds.matches(
+        Test::Rename,
+        &press_with(Key::Text(">".to_owned()), shift_ctrl)
+    ));
+    assert!(
+        !binds.matches(
+            Test::Rename,
+            &press_with(
+                Key::Command('>'),
+                Mods {
+                    ctrl: true,
+                    cmd: true,
+                    ..Mods::default()
+                }
+            )
+        ),
+        "without Shift the chord does not match, modifiers apart"
+    );
+
+    binds
+        .set(Test::Rename, Some(&chord("shift+ctrl+1")))
+        .expect("Shift+Ctrl+1 is free");
+    assert!(binds.matches(Test::Rename, &press_with(Key::Command('!'), shift_ctrl)));
+    binds
+        .set(Test::Rename, Some(&chord("ctrl+1")))
+        .expect("Ctrl+1 is free once Shift+Ctrl+1 let go");
+    assert!(
+        !binds.matches(
+            Test::Rename,
+            &press_with(
+                Key::Command('!'),
+                Mods {
+                    ctrl: true,
+                    cmd: true,
+                    ..Mods::default()
+                }
+            )
+        ),
+        "a shifted glyph without Shift held is not the unshifted key"
+    );
+    assert!(binds.matches(
+        Test::Rename,
+        &press_with(
+            Key::Command('1'),
+            Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            }
+        )
+    ));
+}
+
+#[test]
+fn insert_and_printscreen_match_their_chords() {
+    let ctrl = Mods {
+        ctrl: true,
+        cmd: true,
+        ..Mods::default()
+    };
+    let mut binds = Keybinds::<Test>::defaults();
+    binds
+        .set(Test::Rename, Some(&chord("ctrl+insert")))
+        .expect("Ctrl+Insert is free");
+    assert!(binds.matches(Test::Rename, &press_with(Key::Insert, ctrl)));
+    binds
+        .set(Test::Rename, Some(&chord("ctrl+printscreen")))
+        .expect("Ctrl+PrintScreen is free");
+    assert!(binds.matches(Test::Rename, &press_with(Key::PrintScreen, ctrl)));
+}
+
+#[test]
+fn an_altgr_glyph_matches_the_key_its_layout_puts_it_on() {
+    let mut binds = Keybinds::<Test>::defaults();
+    binds
+        .set(Test::Rename, Some(&chord("ctrl+alt+e")))
+        .expect("Ctrl+Alt+E is free");
+    assert!(binds.matches(
+        Test::Rename,
+        &press_with(
+            Key::Command('€'),
+            Mods {
+                ctrl: true,
+                cmd: true,
+                alt: true,
+                ..Mods::default()
+            }
+        )
+    ));
+}
+
+#[test]
+fn a_recorded_shift_digit_matches_the_shifted_glyph_event() {
+    // The recorder binds the physical key and the held modifiers, so recording
+    // Shift+Ctrl+Digit1 must be the chord the `!` event carries.
+    let mut recorder = Recorder::default();
+    recorder.begin();
+    let outcome = recorder.input(&PhysicalInput::Key {
+        key: PhysicalKeyCode::Digit1,
+        mods: Mods {
+            shift: true,
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+        pressed: true,
+        repeat: false,
+        text: None,
+        consumed_mods: Mods::default(),
+    });
+    let Outcome::Change(Some(recorded)) = outcome else {
+        panic!("Shift+Ctrl+Digit1 records a chord");
+    };
+    assert_eq!(recorded, chord("shift+ctrl+1"));
+
+    let mut binds = Keybinds::<Test>::defaults();
+    binds
+        .set(Test::Rename, Some(&recorded))
+        .expect("the recorded chord is free");
+    assert!(binds.matches(
+        Test::Rename,
+        &press_with(
+            Key::Command('!'),
+            Mods {
+                shift: true,
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            }
+        )
+    ));
 }
 
 #[test]

@@ -19,7 +19,7 @@ use crate::app::App;
 use crate::icons;
 use crate::keybinds::Action;
 
-use dialogs::{empty_menu, header_menu, place_menu, row_menu, sheet_layer};
+use dialogs::{drive_menu, empty_menu, header_menu, place_menu, row_menu, sheet_layer};
 use settings::settings_layer;
 use table::{empty_state, file_table};
 
@@ -164,6 +164,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.place_menu.is_some() {
         place_menu(s, k, &mut layers);
+    }
+    if s.drive_menu.is_some() {
+        drive_menu(s, k, &mut layers);
     }
     if let Some(sheet) = &s.sheet {
         sheet_layer(s, sheet, k, &mut layers);

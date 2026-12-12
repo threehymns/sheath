@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use super::{COLLAPSE_DRAG, MAX_HEIGHT, MIN_HEIGHT, Terminal};
 #[cfg(has_engine)]
-use crate::engine::ShellKind;
+use crate::engine::{ShellFamily, ShellKind};
 use crate::grid::Frame;
 
 // The pane's state is built on both targets; only the native build has an engine behind it, so
@@ -73,6 +73,51 @@ impl Terminal {
         self.open_inner(dir, true);
     }
 
+    /// Opens the pane in `dir` for an explicit "open here": a running session already showing
+    /// is taken to `dir` when it safely can be (see [`follow`](Terminal::follow)), and replaced
+    /// by a fresh shell in `dir` when it cannot — the shell is busy, its line is half typed,
+    /// or its quoting is unknown. A pane that was not already open with a session keeps the
+    /// first-open path unchanged.
+    pub fn open_here(&mut self, dir: PathBuf) {
+        if self.open && self.has_session() {
+            if self.follow(&dir) {
+                self.set_focus(true);
+                return;
+            }
+            self.close();
+        }
+        self.open(dir);
+    }
+
+    /// Whether a shell session is running behind the pane, showing or collapsed.
+    pub fn has_session(&self) -> bool {
+        #[cfg(has_engine)]
+        {
+            self.engine.is_some()
+        }
+        #[cfg(not(has_engine))]
+        {
+            false
+        }
+    }
+
+    /// Takes a running shell to `dir` when it safely can go: it is at an empty prompt — the
+    /// OSC 133 mark seen, nothing typed since, no command running, no mouse-tracking program
+    /// in front of it — and its quoting is known. Says whether the shell is in `dir` (already
+    /// there, or typed there); a declined follow types nothing and leaves the shell where it
+    /// is. With no session there is nothing to take anywhere, and this says so.
+    pub fn follow(&mut self, dir: &std::path::Path) -> bool {
+        #[cfg(has_engine)]
+        {
+            self.follow_to(dir)
+        }
+        #[cfg(not(has_engine))]
+        {
+            let _ = dir;
+            false
+        }
+    }
+
     /// Shows the pane in `dir`, starting a shell there the first time and keeping the one it
     /// already has — brought to `dir` first when it is somewhere else: "Open Terminal Here"
     /// means here, and a shell resurfaced in the folder it started in is a pane that ignored
@@ -103,8 +148,18 @@ impl Terminal {
             }
         }
         #[cfg(has_engine)]
-        if follow {
-            self.follow_to(&dir);
+        if follow && self.engine.is_some() && !self.follow_to(&dir) {
+            // The follow declined — no prompt mark yet, a program running, a half-typed
+            // line, unknown quoting — so there is no safe way to take this shell to `dir`.
+            // An explicit open still has to land in `dir` (the same guarantee `open_here`
+            // gives), so the un-followable session is replaced by a fresh shell there
+            // instead of resurfacing in the folder it started in. A shell already in
+            // `dir` makes `follow_to` say true and is kept; the drag path passes
+            // `follow = false` and never reaches this.
+            self.close();
+            self.open = true;
+            self.fresh = true;
+            self.pending = Some(dir);
         }
         self.set_focus(true);
     }
@@ -133,27 +188,60 @@ impl Terminal {
     }
 
     /// Types the shell's own navigation command into the running shell when it reports
-    /// (OSC 7) a folder other than `dir`, but only at an empty prompt: a program with the
-    /// terminal's input (mouse tracking or not) would swallow the command as its own
-    /// input, and a half-typed line would be submitted by the command's newline. A shell
-    /// whose readiness cannot be shown is left where it is rather than guessed at.
+    /// (OSC 7) a folder other than `dir` and sits at an empty prompt. A program holding
+    /// the mouse has the terminal's input, so nothing is typed at it; a shell that never
+    /// reported its folder — or never marked a prompt (OSC 133), still has a half-typed
+    /// line, or runs a command, or quotes paths in a syntax this pane does not know — is
+    /// left where it is rather than guessed at. Says whether the shell is in `dir`
+    /// afterwards: already there counts, declined does not. The already-there shortcut
+    /// needs an actual report: the spawn folder seeds `pwd`, and a shell that never
+    /// reports OSC 7 keeps that seed after a manual `cd`, so an unreported match falls
+    /// through to the prompt and quoting gates — a decline there is what makes
+    /// `open_here` replace the shell instead of trusting the seed. The command itself is
+    /// written in the shell kind's own navigation syntax (PowerShell, `cmd`, Elvish), and
+    /// a POSIX-kind shell's quoting family decides between POSIX and fish quoting, with
+    /// an unknown family declining.
     #[cfg(has_engine)]
-    fn follow_to(&mut self, dir: &std::path::Path) {
+    fn follow_to(&mut self, dir: &std::path::Path) -> bool {
         let Some(engine) = self.engine.as_mut() else {
-            return;
+            return false;
         };
-        if !engine.shell_input_ready() {
-            return;
-        }
+        // Parse whatever is queued first: a typed character's echo and a command's end mark
+        // are prompt state, and both may still be sitting in the reader's queue.
+        engine.drain();
         let Some(pwd) = engine.pwd() else {
-            return;
+            return false;
         };
-        if pwd == dir {
-            return;
+        if pwd == dir && engine.pwd_reported() {
+            return true;
         }
-        let command = navigation_bytes(engine.shell_kind(), dir);
-        engine.write(&command);
+        if engine.mouse_tracking() {
+            return false;
+        }
+        // Both readiness readings must agree: the engine's (primary screen, OSC 133
+        // prompt, nothing typed on its line) and the pane's (the same mark tracked
+        // across queued input, so a follow-up `cd` never extends a half-typed line).
+        if !engine.shell_input_ready() || !engine.at_prompt() {
+            return false;
+        }
+        let kind = engine.shell_kind();
+        let command = match kind {
+            ShellKind::Posix => match engine.shell_family() {
+                ShellFamily::Fish => {
+                    format!("cd -- {}\n", shell_quote_fish(&dir.display().to_string())).into_bytes()
+                }
+                ShellFamily::Posix => navigation_bytes(kind, dir),
+                // An unknown POSIX-kind shell (`nu`, `xonsh`, ...): quoting guessed at
+                // is a mistyped `cd`.
+                ShellFamily::Other => return false,
+            },
+            // Kinds with a navigation syntax of their own (Elvish, PowerShell, `cmd`)
+            // are known quoting even though `family_of` leaves them `Other`.
+            _ => navigation_bytes(kind, dir),
+        };
+        engine.write_follow(&command);
         self.scroll_to_bottom();
+        true
     }
 
     pub fn toggle(&mut self, dir: PathBuf) {
@@ -334,20 +422,25 @@ fn shell_quote_cmd(path: &str) -> String {
     format!("\"{path}\"")
 }
 
-/// A path quoted for a POSIX shell, as `App` quotes the paths a drop types (the pane crate
-/// cannot reach the app's copy): plain paths stay plain, anything else is single-quoted with
-/// embedded quotes escaped the POSIX way.
+/// Whether a path needs no quoting at all: plain ASCII path characters only.
 #[cfg(has_engine)]
-fn shell_quote(path: &str) -> String {
-    let plain = !path.is_empty()
+fn plain_path(path: &str) -> bool {
+    !path.is_empty()
         && path.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(
                     b,
                     b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-' | b'~'
                 )
-        });
-    if plain {
+        })
+}
+
+/// A path quoted for a POSIX shell, as `App` quotes the paths a drop types (the pane crate
+/// cannot reach the app's copy): plain paths stay plain, anything else is single-quoted with
+/// embedded quotes escaped the POSIX way.
+#[cfg(has_engine)]
+fn shell_quote(path: &str) -> String {
+    if plain_path(path) {
         return path.to_owned();
     }
     let mut quoted = String::with_capacity(path.len() + 2);
@@ -361,6 +454,125 @@ fn shell_quote(path: &str) -> String {
     }
     quoted.push('\'');
     quoted
+}
+
+/// A path quoted for fish: also single-quoted, but fish reads `\'` and `\\` inside single
+/// quotes, so embedded quotes and backslashes are escaped there — the POSIX `'\''` form
+/// unbalances a fish path that holds a backslash before a quote.
+#[cfg(has_engine)]
+fn shell_quote_fish(path: &str) -> String {
+    if plain_path(path) {
+        return path.to_owned();
+    }
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('\'');
+    for ch in path.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '\'' => quoted.push_str("\\'"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+#[cfg(all(test, has_engine))]
+mod quote_tests {
+    use super::{shell_quote, shell_quote_fish};
+
+    #[test]
+    fn plain_paths_stay_plain() {
+        assert_eq!(shell_quote("/tmp/plain-dir_1"), "/tmp/plain-dir_1");
+        assert_eq!(shell_quote_fish("/tmp/plain-dir_1"), "/tmp/plain-dir_1");
+    }
+
+    #[test]
+    fn posix_paths_quote_the_posix_way() {
+        assert_eq!(shell_quote("/tmp/a b"), "'/tmp/a b'");
+        assert_eq!(shell_quote("/tmp/a'b"), "'/tmp/a'\\''b'");
+    }
+
+    #[test]
+    fn fish_paths_escape_inside_single_quotes() {
+        assert_eq!(shell_quote_fish("/tmp/a b"), "'/tmp/a b'");
+        assert_eq!(shell_quote_fish("/tmp/a'b"), "'/tmp/a\\'b'");
+        // A backslash before a quote must not end the string early either.
+        assert_eq!(shell_quote_fish("/tmp/a\\'b"), "'/tmp/a\\\\\\'b'");
+        assert_eq!(shell_quote_fish("/tmp/a\\b"), "'/tmp/a\\\\b'");
+    }
+}
+
+#[cfg(all(test, has_engine))]
+mod follow_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use rune::Waker;
+
+    use super::Terminal;
+    use crate::engine::Engine;
+
+    /// A pane with a spawned shell seeded in `dir` and nothing fed to it: no OSC 7, no prompt
+    /// mark — the state of an OSC 7-less shell that has not been touched since it started.
+    fn seeded(dir: &Path) -> Terminal {
+        let wake: Waker = Arc::new(|| {});
+        let engine = Engine::spawn(dir, 40, 10, (8.0, 16.0), 2.0, crate::theme(true), wake)
+            .expect("a shell on a pty");
+        let mut term = Terminal::new();
+        term.open(dir.to_path_buf());
+        term.engine = Some(engine);
+        term
+    }
+
+    /// The seeded spawn folder equalling the target is not "already there": unreported, the
+    /// equality falls through to the prompt gate, declines, and `open_here` replaces the
+    /// shell with a fresh one in the target instead of keeping a shell a manual `cd` may
+    /// have moved elsewhere.
+    #[test]
+    fn an_unreported_seed_declines_and_open_here_replaces_the_shell() {
+        let dir = std::env::temp_dir();
+        let mut term = seeded(&dir);
+        assert!(
+            term.engine
+                .as_ref()
+                .is_some_and(|engine| !engine.pwd_reported()),
+            "nothing has reported a directory yet"
+        );
+        assert!(
+            !term.follow(&dir),
+            "the seed matching the target must not shortcut the gates"
+        );
+
+        term.open_here(dir.clone());
+        assert!(
+            !term.has_session(),
+            "the declined shell was replaced, to start fresh in the target"
+        );
+        assert!(term.is_open(), "and the pane still opened");
+    }
+
+    /// Once the shell has reported the target folder itself, already-there counts again —
+    /// no prompt mark needed, because the report is the shell saying where it is.
+    #[test]
+    fn a_reported_match_shortcuts_the_gates() {
+        let dir = std::env::temp_dir();
+        let mut term = seeded(&dir);
+        term.engine
+            .as_mut()
+            .expect("the seeded shell")
+            .feed(format!("\x1b]7;file://{}\x07", dir.display()).as_bytes());
+        assert!(
+            term.engine.as_ref().is_some_and(Engine::pwd_reported),
+            "the fed OSC 7 is the report"
+        );
+        assert!(
+            term.follow(&dir),
+            "reported as already in the target, the shell stays"
+        );
+        assert!(term.has_session(), "the same shell is kept");
+        term.close();
+    }
 }
 
 #[cfg(all(test, has_engine))]

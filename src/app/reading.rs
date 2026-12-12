@@ -5,6 +5,8 @@
 //! read runs on `Latest`, so a newer selection supersedes a queued read and only the newest answer
 //! lands. A picture is not read here: its bytes are decoded on the preview worker.
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::archive::archived_preview_bytes;
 use super::entry::{Preview, read_preview};
 use crate::vfs as fs;
 use rune::{Latest, Waker};
@@ -43,6 +45,17 @@ impl Reader {
         self.jobs.request(id.to_owned(), move |id| Read {
             id,
             preview: read_preview(&path),
+        });
+    }
+
+    /// Reads one text entry out of an archive: its listed size refuses an oversized entry
+    /// before the archive is opened, and the bytes are fetched bounded by the preview
+    /// limit where the read runs, off the frame thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn read_archived(&mut self, id: &str, file: PathBuf, source: String, size: u64) {
+        self.jobs.request(id.to_owned(), move |id| Read {
+            id,
+            preview: archived_preview_bytes(&file, &source, size),
         });
     }
 

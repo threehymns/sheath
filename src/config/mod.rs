@@ -1,7 +1,7 @@
 mod disk;
 
 use crate::vfs as fs;
-use disk::{Readback, Stamp, stamp_of};
+use disk::{Readback, Stamp, stamp_of, text_hash};
 use kdl::KdlDocument;
 #[cfg(not(target_arch = "wasm32"))]
 use notify::Watcher;
@@ -96,6 +96,11 @@ pub fn state_dir() -> Option<PathBuf> {
     }
 }
 
+/// Counts atomic writes in this process, so each temporary name is unique to its write:
+/// two writers (this process's own overlapping saves, or a second Sheath window) must never
+/// share one temp file and rename each other's half-written text into place.
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Writes a sibling temporary file, then renames it, so a failed write leaves the old file whole.
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let Some(dir) = path.parent() else {
@@ -106,7 +111,8 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config".to_owned());
-    let temp = dir.join(format!(".{name}.tmp"));
+    let count = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!(".{name}.{}.{count}.tmp", std::process::id()));
     fs::write(&temp, text).map_err(|err| format!("Couldn’t write {}: {err}", temp.display()))?;
     fs::rename(&temp, path).map_err(|err| {
         let _ = fs::remove_file(&temp);
@@ -388,10 +394,12 @@ impl Store {
             return Err(error);
         };
         if !self.writable(name) {
-            return Err(format!(
+            let error = format!(
                 "{} does not parse, so nothing is written to it",
                 path.display()
-            ));
+            );
+            self.write_error = Some(error.clone());
+            return Err(error);
         }
         let Some(doc) = self.files.get(name).and_then(|file| file.doc.clone()) else {
             let error = format!(
@@ -414,7 +422,12 @@ impl Store {
         self.writes += 1;
         if let Some(file) = self.files.get_mut(name) {
             file.doc = Some(doc);
-            file.stamp = stamp_of(&path);
+            // Stamped with the text just written, so the watcher read that follows this
+            // write compares hash-to-hash and is skipped as unchanged.
+            file.stamp = stamp_of(&path).map(|mut stamp| {
+                stamp.hash = Some(text_hash(&text));
+                stamp
+            });
             file.problem = None;
         }
         Ok(())
@@ -445,17 +458,30 @@ impl Store {
                         wake();
                     }
                 });
-            let Ok(mut watcher) = watcher else {
-                return;
+            let mut watcher = match watcher {
+                Ok(watcher) => watcher,
+                Err(err) => {
+                    self.watch_failed(&err.to_string());
+                    return;
+                }
             };
-            if watcher
-                .watch(&dir, notify::RecursiveMode::NonRecursive)
-                .is_err()
-            {
+            if let Err(err) = watcher.watch(&dir, notify::RecursiveMode::NonRecursive) {
+                self.watch_failed(&err.to_string());
                 return;
             }
             self.changes = Some(rx);
             self._watcher = Some(watcher);
+        }
+    }
+
+    /// Records a watcher failure where the settings and rules surfaces already show write
+    /// problems, once per failure: a store whose `write_error` already says something keeps
+    /// that word, and a later successful edit clears this one like any other.
+    fn watch_failed(&mut self, problem: &str) {
+        if self.write_error.is_none() {
+            self.write_error = Some(format!(
+                "Couldn’t watch config files for changes: {problem}"
+            ));
         }
     }
 
@@ -473,6 +499,8 @@ impl Store {
     }
 
     /// Installs what a worker read, skipping a file that is unchanged since the last read.
+    /// Unchanged means the whole stamp matches — mtime, size and content hash — so a rewrite
+    /// that keeps the first two inside one mtime tick still lands.
     fn land(&mut self, reads: Vec<Readback>) -> bool {
         let mut changed = false;
         for back in reads {
@@ -555,11 +583,94 @@ impl Store {
         }
         if lost {
             self.changes = None;
+            // The sender hung up: no watcher will ever report a change again, which is a
+            // failure to surface once, not a quiet end to watching.
+            self.watch_failed("the watcher stopped");
         }
         if fired {
             // The read lands in a later poll, woken by its answer; this one reports no change.
             self.ask();
         }
         changed
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    /// A watcher that hung up is recorded in `write_error` — where settings and rules already
+    /// show write problems — once, and polling again does not replace or repeat it.
+    #[test]
+    fn a_lost_watcher_is_reported_once() {
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let mut store = Store::none();
+        store.changes = Some(rx);
+
+        assert!(!store.poll());
+        let reported = store
+            .write_error
+            .clone()
+            .expect("the lost watcher is recorded");
+        assert!(
+            reported.starts_with("Couldn’t watch config files for changes"),
+            "{reported}"
+        );
+
+        assert!(!store.poll());
+        assert_eq!(
+            store.write_error.as_deref(),
+            Some(reported.as_str()),
+            "a second poll neither repeats nor replaces the report"
+        );
+    }
+
+    /// A failure never overwrites a write problem already on record: one clear message at a
+    /// time, and a successful edit is what clears it.
+    #[test]
+    fn a_watcher_failure_never_overwrites_an_existing_write_error() {
+        let mut store = Store::none();
+        store.write_error = Some("Couldn’t write somewhere: no".to_owned());
+        store.watch_failed("the watcher stopped");
+        assert_eq!(
+            store.write_error.as_deref(),
+            Some("Couldn’t write somewhere: no")
+        );
+    }
+
+    /// Size and mtime can both survive a same-length rewrite inside one mtime tick; the
+    /// content hash in the stamp is what still tells the new text from the old.
+    #[test]
+    fn same_size_and_mtime_with_different_text_still_lands() {
+        let back = |text: &str| Readback {
+            name: CONFIG,
+            path: PathBuf::from(CONFIG),
+            stamp: Some(Stamp {
+                modified: Some(std::time::SystemTime::UNIX_EPOCH),
+                len: 9,
+                hash: Some(text_hash(text)),
+            }),
+            text: Ok(text.to_owned()),
+        };
+        let mut store = Store::none();
+
+        assert!(
+            store.land(vec![back("a \"11111\"\n")]),
+            "the first read lands"
+        );
+        assert!(
+            !store.land(vec![back("a \"11111\"\n")]),
+            "the same text under the same stamp is unchanged and skipped"
+        );
+        assert!(
+            store.land(vec![back("a \"22222\"\n")]),
+            "same size, same mtime, different text: the hash differs, so it lands"
+        );
+        let doc = store.doc(CONFIG).expect("the landed document");
+        assert!(
+            doc.to_string().contains("22222"),
+            "the new text is the one installed: {doc}"
+        );
     }
 }

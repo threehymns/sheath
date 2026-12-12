@@ -94,12 +94,20 @@ impl App {
     }
 
     pub fn can_up(&self) -> bool {
-        self.cwd.parent().is_some()
+        self.in_archive() || self.cwd.parent().is_some()
+    }
+
+    /// An explicit Refresh: on the web build a granted folder's listing is cached, so the
+    /// cache is dropped first or the reload below would read the same rows back. Internal
+    /// reloads (a landing, a write) must not invalidate — the landing itself would loop.
+    pub fn refresh(&mut self) {
+        crate::vfs::invalidate(&self.cwd);
+        self.reload();
     }
 
     pub fn reload(&mut self) {
         // A read means the folders below may have changed too, so the index starts over.
-        self.finder.invalidate();
+        self.finder.invalidate(&self.cwd);
         // While a search shows, this read refreshes the folder's parked rows; the query runs
         // again once the rebuilt index lands.
         let keep = self.listing.focused().map(str::to_owned);
@@ -209,11 +217,12 @@ impl App {
         }
         self.apply_filter();
         match self.pending_select.take() {
-            // While a search is still walking, the rows on screen are the folder's own and a
-            // selection owed under a search id (a renamed hit) matches nothing yet: it waits
-            // for the find to land instead of being spent on the wrong list.
+            // While a search is still walking — or the landing listing is still empty
+            // (a web folder whose fetch has not landed reads empty first) — a selection
+            // owed matches nothing yet: it waits for the real rows instead of being
+            // spent on the wrong list (navigation clears it via show()).
             Some((ids, reveal))
-                if self.listing.is_searching()
+                if (self.listing.is_searching() || self.listing.is_empty())
                     && !ids.iter().any(|id| self.listing.find(id).is_some()) =>
             {
                 self.pending_select = Some((ids, reveal));
@@ -252,7 +261,6 @@ impl App {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         self.land_scan();
-        self.pending_reveal = None;
         // A folder switch also opens its watcher on a worker; the tests that count the handles
         // the app holds wait for that too. `settle` leaves the open for the next poll, which
         // owes the read the same way a frame does.
@@ -262,10 +270,11 @@ impl App {
     // A search-index walk runs on the pool too, so a test waits for it the same way.
     #[cfg(test)]
     pub(crate) fn settle_find(&mut self) {
-        while self.finder.is_building() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        while self.finder.is_building() || self.land_find() {
+            while self.finder.is_building() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
-        self.land_find();
     }
 
     // The read sorted as asked; a sort change since then reorders the rows here. A search's
@@ -275,22 +284,19 @@ impl App {
         self.listing.sort(&self.sort, self.config.folders_first);
     }
 
-    /// Opens the pane in the chosen folder, or in the folder on screen when the chosen row is a
-    /// file. The pane keeps the shell it already has.
+    /// Opens the pane in the chosen folder, or in the folder holding the chosen row when it is
+    /// a file — a search hit below the folder on screen opens in its own folder, not the search
+    /// root. The pane keeps the shell it already has.
     pub fn open_terminal_in_selection(&mut self) {
-        let path = self
-            .selected_entry()
-            .filter(|entry| entry.is_dir)
-            .map(|entry| entry.path.clone())
-            .unwrap_or_else(|| self.cwd.clone());
-        self.term.open(path);
+        let path = terminal_dir(self.selected_entry(), &self.cwd, self.in_archive());
+        self.open_terminal_at(path);
     }
 
     /// Opens the terminal in the folder on screen, whatever is selected: the empty-space
     /// menu's "here" is this folder, not the selection.
     pub fn open_terminal_here(&mut self) {
         let path = self.cwd.clone();
-        self.term.open(path);
+        self.open_terminal_at(path);
     }
 
     pub fn entry_hidden(&self, entry: &Entry) -> bool {
@@ -311,6 +317,8 @@ impl App {
     pub fn apply_filter(&mut self) {
         self.stop_scrolling();
         let query = self.search.text.trim().to_lowercase();
+        self.watch
+            .retarget_with(&self.cwd, !query.is_empty() && !self.in_archive());
         // A query cleared or replaced retires the selection the old search parked: while
         // the same search runs on, that selection stays owed and answers when its rows do.
         let replaced = !self.search_applied.is_empty() && self.search_applied != query;
@@ -327,14 +335,17 @@ impl App {
             {
                 self.archive
                     .as_ref()
-                    .map(|archive| archive.search(&query, SEARCH_LIMIT))
+                    .map(|archive| archive.search(&query, SEARCH_LIMIT, self.show_hidden))
             }
             #[cfg(target_arch = "wasm32")]
             {
                 None
             }
         } else {
-            Some(self.finder.find(&self.cwd, &query, SEARCH_LIMIT))
+            Some(
+                self.finder
+                    .find(&self.cwd, &query, SEARCH_LIMIT, self.show_hidden),
+            )
         };
         self.listing
             .apply(&query, found, &self.rules, self.show_hidden);
@@ -374,11 +385,13 @@ impl App {
                 self.apply_rules();
                 if self.layout != before {
                     self.stop_scrolling();
+                    self.reveal_focused();
                 }
             }
             Setting::FoldersFirst => {
                 self.sort_entries();
                 self.apply_filter();
+                self.reveal_focused();
             }
             Setting::ScrollInertia => {
                 if !on {
@@ -410,10 +423,11 @@ impl App {
         };
         self.layout_cut = false;
         self.stop_scrolling();
+        self.reveal_focused();
         if self.rule_presentation().layout.is_some() {
             self.visit.layout = Some(self.layout);
         } else {
-            self.remember_presentation();
+            self.remember_layout();
         }
     }
 
@@ -439,9 +453,29 @@ impl App {
                 crate::settings::Settings::clear(doc, setting)
             });
         }
+        let before = self.layout;
         self.apply_rules();
-        self.sort_entries();
-        self.apply_filter();
+        match setting {
+            // Only the settings whose reset changes what the listing shows get the
+            // re-sort/re-filter a toggle would do; resetting an unrelated setting must
+            // not kill scroll animation or re-read the folder under the user's feet.
+            Setting::ShowHidden => self.apply_filter(),
+            Setting::FoldersFirst => {
+                self.sort_entries();
+                self.apply_filter();
+                self.reveal_focused();
+            }
+            Setting::GridLayout => {
+                self.apply_filter();
+                if self.layout != before {
+                    // A layout reset strands the focused tile exactly like a layout
+                    // toggle does; reveal it under the new layout.
+                    self.layout_cut = false;
+                    self.reveal_focused();
+                }
+            }
+            _ => {}
+        }
         self.inspector.set_open(self.config.inspector);
         if !self.config.scroll_inertia {
             self.stop_coasting();
@@ -466,10 +500,11 @@ impl App {
             self.visit.sort = Some(SortKey::from_column(column).unwrap_or(SortKey::Name));
             self.visit.direction = Some(self.sort.1);
         } else {
-            self.remember_presentation();
+            self.remember_sort();
         }
         self.sort_entries();
         self.apply_filter();
+        self.reveal_focused();
     }
 
     pub fn resize_column(&mut self, column: &str, width: f32) {
@@ -511,7 +546,7 @@ impl App {
         let chosen = self.selection_len();
         if chosen > 1 {
             let size = self.selection_size();
-            let suffix = if size > 0 {
+            let suffix = if size > 0 && self.selection_folders() == 0 {
                 format!(" · {}", crate::format::size(size))
             } else {
                 String::new()
@@ -524,6 +559,55 @@ impl App {
             format!("{shown} {noun}")
         } else {
             format!("{shown} of {total} {noun}")
+        }
+    }
+}
+
+/// Where "Open Terminal Here" on a row lands: the row for a folder, its holding folder for a
+/// file, `cwd` when nothing is chosen. Archived rows run through the archive file, so they
+/// keep `cwd` (the folder holding the archive), as the menu/command already refuse archives.
+fn terminal_dir(entry: Option<&Entry>, cwd: &Path, archived: bool) -> PathBuf {
+    if archived {
+        return cwd.to_path_buf();
+    }
+    match entry {
+        Some(entry) if entry.is_dir => entry.path.clone(),
+        Some(entry) => entry
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cwd.to_path_buf()),
+        None => cwd.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminal_dir;
+    use crate::app::Entry;
+    use std::path::{Path, PathBuf};
+
+    fn entry(path: &str, is_dir: bool) -> Entry {
+        let mut entry = Entry::fixture(path.rsplit('/').next().unwrap(), is_dir);
+        entry.path = PathBuf::from(path);
+        entry
+    }
+
+    #[test]
+    fn a_file_row_opens_the_terminal_in_its_holding_folder() {
+        let cwd = Path::new("/work");
+        let hit = entry("/work/alpha/deep/notes.md", false);
+        let folder = entry("/work/alpha/deep", true);
+        // (row, archived, want): archived rows stay in `cwd`, like an unchosen row.
+        let cases = [
+            (Some(&hit), false, Path::new("/work/alpha/deep")),
+            (Some(&folder), false, Path::new("/work/alpha/deep")),
+            (Some(&hit), true, cwd),
+            (Some(&folder), true, cwd),
+            (None, false, cwd),
+        ];
+        for (row, archived, want) in cases {
+            assert_eq!(terminal_dir(row, cwd, archived), want);
         }
     }
 }

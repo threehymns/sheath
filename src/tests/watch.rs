@@ -24,6 +24,19 @@ fn shown(rt: &rune::Runtime<crate::app::App>, name: &str) -> bool {
         .any(|entry| entry.name == name)
 }
 
+/// Frames the runtime until `done` holds of the app, so a wait for a watcher's worker and the
+/// frame that lands it is one loop however many frames that takes.
+fn until(rt: &mut rune::Runtime<crate::app::App>, done: impl Fn(&crate::app::App) -> bool) -> bool {
+    for _ in 0..100 {
+        rt.frame(0.1);
+        if done(&rt.state) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    done(&rt.state)
+}
+
 #[test]
 fn a_file_added_by_someone_else_lands_in_the_list() {
     let dir = fixture();
@@ -285,5 +298,245 @@ fn opening_a_file_is_not_a_change_to_its_folder() {
     assert!(
         !crate::app::changed(&elsewhere, dir),
         "another folder's files are not this folder's change"
+    );
+}
+
+#[test]
+fn deleting_the_open_folder_opens_its_parent() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    assert!(
+        until(&mut rt, |state| state.watchers() == 1),
+        "the starting folder is watched"
+    );
+
+    let inner = dir.path().join("alpha");
+    rt.state.navigate(inner.clone());
+    assert!(
+        until(&mut rt, |state| state.cwd == inner && state.watchers() == 1),
+        "the inner folder is open and watched"
+    );
+
+    fs::remove_dir(&inner).unwrap();
+    assert!(
+        until(&mut rt, |state| state.cwd == dir.path()),
+        "deleting the open folder opens its parent instead of stranding the window"
+    );
+    assert!(
+        until(&mut rt, |state| state.watchers() == 1),
+        "the parent is watched where the window landed"
+    );
+}
+
+#[test]
+fn renaming_the_open_folder_opens_its_parent() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    assert!(
+        until(&mut rt, |state| state.watchers() == 1),
+        "the starting folder is watched"
+    );
+
+    let inner = dir.path().join("alpha");
+    rt.state.navigate(inner.clone());
+    assert!(
+        until(&mut rt, |state| state.cwd == inner && state.watchers() == 1),
+        "the inner folder is open and watched"
+    );
+
+    fs::rename(&inner, dir.path().join("moved")).unwrap();
+    assert!(
+        until(&mut rt, |state| state.cwd == dir.path()),
+        "renaming the open folder opens its parent instead of stranding the window"
+    );
+}
+
+#[test]
+fn a_folder_that_cannot_be_watched_says_so_once() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    assert!(
+        until(&mut rt, |state| state.watchers() == 1),
+        "the starting folder is watched"
+    );
+
+    // A folder that is not there cannot be watched: the worker's failure reaches the frame
+    // as a sticky notice rather than leaving the folder silently unwatched.
+    rt.state.navigate(dir.path().join("gone"));
+    assert!(
+        until(&mut rt, |state| state.notices.entries().iter().any(
+            |entry| entry.options.file == "watch" && entry.options.sticky
+        )),
+        "the failure is reported on a notice that waits instead of fading"
+    );
+    assert_eq!(
+        rt.state.watchers(),
+        0,
+        "the folder is left unwatched rather than watched badly"
+    );
+
+    let id = rt
+        .state
+        .notices
+        .entries()
+        .iter()
+        .find(|entry| entry.options.file == "watch")
+        .map(|entry| entry.id)
+        .expect("the watch notice is on the stack");
+    rt.state.dismiss_notice(id);
+    for _ in 0..20 {
+        rt.frame(0.1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        !rt.state
+            .notices
+            .entries()
+            .iter()
+            .any(|entry| entry.options.file == "watch"),
+        "the failure is reported once, not retried into a fresh toast"
+    );
+    assert_eq!(
+        rt.state.watchers(),
+        0,
+        "no watcher is retried behind the notice"
+    );
+}
+
+// The folder's own removal and rename arrive on its own path, where `changed` filters them
+// out; they are the events that strand a window, so they are told apart from a child's.
+#[test]
+fn the_folders_own_removal_and_rename_are_gone_but_a_childs_are_changes() {
+    use notify::event::{AccessKind, AccessMode, ModifyKind, RemoveKind, RenameMode};
+    use notify::{Event, EventKind};
+    use std::path::Path;
+
+    let dir = Path::new("/tmp/photos/album");
+    let child = dir.join("photo.jpg");
+
+    let removed = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(dir.to_path_buf());
+    assert!(
+        crate::app::gone_event(&removed, dir),
+        "the watched folder itself removed is gone"
+    );
+    assert!(
+        !crate::app::changed(&removed, dir),
+        "and is not a change in its listing"
+    );
+
+    let moved = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+        .add_path(dir.to_path_buf());
+    assert!(
+        crate::app::gone_event(&moved, dir),
+        "the watched folder itself moved away is gone"
+    );
+
+    let child_removed = Event::new(EventKind::Remove(RemoveKind::File)).add_path(child.clone());
+    assert!(
+        !crate::app::gone_event(&child_removed, dir),
+        "a file removed from the folder is not the folder gone"
+    );
+    assert!(
+        crate::app::changed(&child_removed, dir),
+        "and is a change in its listing"
+    );
+
+    let child_moved =
+        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From))).add_path(child);
+    assert!(
+        !crate::app::gone_event(&child_moved, dir),
+        "a file renamed in the folder is not the folder gone"
+    );
+
+    let opened = Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
+        .add_path(dir.to_path_buf());
+    assert!(
+        !crate::app::gone_event(&opened, dir),
+        "opening the folder itself is not it gone"
+    );
+
+    let elsewhere = Event::new(EventKind::Remove(RemoveKind::Folder))
+        .add_path(Path::new("/tmp/other/album").to_path_buf());
+    assert!(
+        !crate::app::gone_event(&elsewhere, dir),
+        "another folder removed is not this one gone"
+    );
+}
+
+#[test]
+fn a_gone_folder_targets_its_nearest_surviving_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = dir.path().join("kept");
+    fs::create_dir(&kept).unwrap();
+
+    assert_eq!(
+        crate::app::gone_target(&kept.join("gone").join("deeper"), crate::vfs::is_dir),
+        Some(kept.clone()),
+        "the nearest surviving ancestor is where the window goes"
+    );
+    assert_eq!(
+        crate::app::gone_target(&kept, crate::vfs::is_dir),
+        Some(dir.path().to_path_buf()),
+        "a folder that has gone is replaced by its parent"
+    );
+    assert_eq!(
+        crate::app::gone_target(&kept, |_| false),
+        None,
+        "with no surviving ancestor the caller falls back to home"
+    );
+}
+
+#[test]
+fn a_change_deep_in_the_tree_reaches_the_search_showing() {
+    let dir = fixture();
+    fs::create_dir_all(dir.path().join("alpha").join("deep")).unwrap();
+    fs::write(
+        dir.path().join("alpha").join("deep").join("notes-deep.md"),
+        "x",
+    )
+    .unwrap();
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    assert!(
+        until(&mut rt, |state| state.watchers() == 1),
+        "the folder starts watched"
+    );
+
+    rt.state.search = rune::TextEdit::new("notes");
+    rt.state.apply_filter();
+    rt.state.settle_find();
+    assert!(shown(&rt, "notes-deep.md"), "the deep match is on screen");
+    assert!(
+        until(&mut rt, |state| state.watchers() == 1),
+        "the search retargets the watch recursively and it opens"
+    );
+
+    fs::write(
+        dir.path().join("alpha").join("deep").join("notes-late.md"),
+        "x",
+    )
+    .unwrap();
+    assert!(
+        until(&mut rt, |state| {
+            (0..state.listing.len())
+                .filter_map(|i| state.listing.row(i))
+                .any(|entry| entry.name == "notes-late.md")
+        }),
+        "a deep change reaches the showing search through the recursive watch"
     );
 }

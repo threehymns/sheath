@@ -36,6 +36,24 @@ fn commands_that_ask_for_input_say_so_with_an_ellipsis() {
 }
 
 #[test]
+fn the_trash_command_names_what_it_does_on_this_platform() {
+    // A browser tab has no system Trash: trashing there deletes for good, so the palette —
+    // which reads `label()` — must say Delete Permanently there instead of promising a
+    // Trash, as the trash sheet and the row menu already do. On desktop the label is
+    // unchanged. The wasm branch is type-checked by `cargo check --target wasm32-unknown-unknown`
+    // (it cannot run under the desktop test harness).
+    #[cfg(target_arch = "wasm32")]
+    assert_eq!(Action::Trash.label(), "Delete Permanently");
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(Action::Trash.label(), "Move to Trash");
+    // The id is stable either way, so searching the palette for "trash" still finds it on web.
+    assert!(
+        actions::matching::<Action>("trash").contains(&Action::Trash),
+        "the palette search finds Trash by its id"
+    );
+}
+
+#[test]
 fn ctrl_p_and_ctrl_shift_p_open_the_command_bar() {
     let dir = fixture();
     let (app, _path) = app_in_config_dir(&dir);
@@ -171,7 +189,10 @@ fn the_command_bar_leaves_commands_that_need_a_selection_alone() {
     rt.frame(0.1);
 
     assert!(rt.state.sheet.is_none(), "nothing is selected to trash");
-    assert!(rt.state.palette.is_none());
+    assert!(
+        rt.state.palette.is_some(),
+        "Enter on a disabled row leaves the bar open, as a click on it does"
+    );
 }
 
 #[test]
@@ -371,4 +392,72 @@ fn the_command_bar_reaches_the_toolbars_switches() {
 
     run(&mut rt, "folders", "command-toggle-folders-first");
     assert!(!rt.state.config.folders_first);
+}
+
+#[test]
+fn a_picker_palette_offers_no_go_to_folder_sheet() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(crate::app::pick::Pick::new(
+        &crate::app::pick::parse(&["--pick".to_owned()])
+            .unwrap()
+            .unwrap(),
+    ));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    assert!(
+        !rt.state.action_enabled(Action::GoToFolder),
+        "Go to Folder is out of a dialog's commands, however it is reached"
+    );
+    rt.state.open_palette();
+    rt.invalidate();
+    rt.frame(0.1);
+    click(&mut rt, "command-go-to-folder");
+    assert!(
+        rt.state.sheet.is_none(),
+        "picking it in the palette opens no Navigate sheet over the dialog"
+    );
+
+    // The sidebar's Settings button is no side door either: disabled in a picker, so a
+    // press there changes nothing.
+    rt.state.close_palette();
+    rt.invalidate();
+    rt.frame(0.1);
+    click(&mut rt, "open-settings");
+    assert!(
+        rt.state.settings.is_none(),
+        "the settings button stays shut inside a dialog"
+    );
+}
+
+#[test]
+fn resetting_a_binding_whose_default_another_action_holds_says_so() {
+    let dir = fixture();
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // Rename moves off F2 and Move takes F2, so Rename's default is held by another
+    // action and resetting Rename must refuse rather than steal it back.
+    rt.state
+        .set_binding(Action::Rename, Some(&"ctrl+shift+r".parse().unwrap()))
+        .expect("the new chord is free");
+    let rename_default = actions::default_shortcut(Action::Rename).expect("Rename is bound");
+    rt.state
+        .set_binding(Action::Move, Some(&rename_default))
+        .expect("F2 is free once Rename moved");
+
+    rt.state.reset_binding(Action::Rename);
+    assert!(
+        rt.state.keybinds.is_custom(Action::Rename),
+        "the reset refused: the chord stays the custom one"
+    );
+    assert!(
+        matches!(
+            rt.state.recorders[&Action::Rename].error(),
+            Some(rune::ShortcutError::Conflict)
+        ),
+        "and the recorder carries the conflict for the field to show"
+    );
 }

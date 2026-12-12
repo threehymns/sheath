@@ -6,7 +6,7 @@ use rune_theme_opencode as theme;
 use super::inspector::selection_names;
 
 mod menus;
-pub(super) use menus::{empty_menu, header_menu, place_menu, row_menu};
+pub(super) use menus::{drive_menu, empty_menu, header_menu, place_menu, row_menu};
 
 pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
     match sheet.kind {
@@ -188,13 +188,20 @@ fn trash_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
         .build(k)
         .key("trash-cancel")
         .default_button();
-    let confirm = Button::new("Move to Trash")
-        .variant(ButtonVariant::Danger)
-        .icon(&theme::icons::TRASH)
-        .control_size(ControlSize::Regular)
-        .on_press(|s: &mut App, tx: &mut rune::Tx| s.submit_sheet(tx))
-        .build(k)
-        .key("trash-submit");
+    // A browser tab has no system Trash: trashing there removes the item for good (see
+    // `trash_targets` in the app), so the sheet says so instead of promising a Trash.
+    let on_web = cfg!(target_arch = "wasm32");
+    let confirm = Button::new(if on_web {
+        "Delete Permanently"
+    } else {
+        "Move to Trash"
+    })
+    .variant(ButtonVariant::Danger)
+    .icon(&theme::icons::TRASH)
+    .control_size(ControlSize::Regular)
+    .on_press(|s: &mut App, tx: &mut rune::Tx| s.submit_sheet(tx))
+    .build(k)
+    .key("trash-submit");
     body = body.child(
         row()
             .w_full()
@@ -203,18 +210,31 @@ fn trash_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
             .child(cancel)
             .child(confirm),
     );
-    Dialog::new("trash", "Move to Trash?")
-        .description(if sheet.many() {
-            "The items will move to the system Trash."
+    Dialog::new(
+        "trash",
+        if on_web {
+            "Delete Permanently?"
         } else {
-            "The item will move to the system Trash."
-        })
-        .width(400.0)
-        .fit()
-        .open(true)
-        .child(body)
-        .on_close(|s: &mut App| s.close_sheet())
-        .build(k, layers);
+            "Move to Trash?"
+        },
+    )
+    .description(if on_web {
+        if sheet.many() {
+            "The items will be deleted permanently and cannot be undone."
+        } else {
+            "The item will be deleted permanently and cannot be undone."
+        }
+    } else if sheet.many() {
+        "The items will move to the system Trash."
+    } else {
+        "The item will move to the system Trash."
+    })
+    .width(400.0)
+    .fit()
+    .open(true)
+    .child(body)
+    .on_close(|s: &mut App| s.close_sheet())
+    .build(k, layers);
 }
 
 fn delete_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {

@@ -48,11 +48,16 @@ impl Engine {
         {
             self.keybuf.clear();
         }
-        if !self.keybuf.is_empty()
-            && let Some(writer) = self.writer.as_mut()
-        {
-            let _ = writer.write_all(&self.keybuf);
-            let _ = writer.flush();
+        if !self.keybuf.is_empty() {
+            // A key typed at the prompt is input since it began, as much as bytes written
+            // through `write` are: Enter, arrows and control keys encode non-empty too, and
+            // counting them declines a follow-up `cd` until the next prompt cycle — the safe
+            // direction, since the screen's input cells only catch what echoes back marked.
+            self.input_since_prompt = true;
+            if let Some(writer) = self.writer.as_mut() {
+                let _ = writer.write_all(&self.keybuf);
+                let _ = writer.flush();
+            }
         }
         true
     }
@@ -236,6 +241,8 @@ fn glyph(key: &Key) -> Option<key::Key> {
         Key::End => G::End,
         Key::PageUp => G::PageUp,
         Key::PageDown => G::PageDown,
+        Key::Insert => G::Insert,
+        Key::PrintScreen => G::PrintScreen,
         Key::Escape => G::Escape,
         Key::Tab => G::Tab,
         Key::Function(n) => match n {
@@ -251,6 +258,19 @@ fn glyph(key: &Key) -> Option<key::Key> {
             10 => G::F10,
             11 => G::F11,
             12 => G::F12,
+            13 => G::F13,
+            14 => G::F14,
+            15 => G::F15,
+            16 => G::F16,
+            17 => G::F17,
+            18 => G::F18,
+            19 => G::F19,
+            20 => G::F20,
+            21 => G::F21,
+            22 => G::F22,
+            23 => G::F23,
+            24 => G::F24,
+            25 => G::F25,
             _ => return None,
         },
         _ => return None,
@@ -309,5 +329,22 @@ fn char_glyph(c: char) -> key::Key {
         '\\' => G::Backslash,
         '`' => G::Backquote,
         _ => G::Unidentified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glyph;
+    use ghostty_vt::key::Key as G;
+    use rune::Key;
+
+    #[test]
+    fn insert_print_screen_and_the_extra_function_keys_encode() {
+        assert_eq!(glyph(&Key::Insert), Some(G::Insert));
+        assert_eq!(glyph(&Key::PrintScreen), Some(G::PrintScreen));
+        assert_eq!(glyph(&Key::Function(13)), Some(G::F13));
+        assert_eq!(glyph(&Key::Function(20)), Some(G::F20));
+        assert_eq!(glyph(&Key::Function(25)), Some(G::F25));
+        assert_eq!(glyph(&Key::Function(26)), None, "past F25 there is no key");
     }
 }

@@ -28,8 +28,10 @@ mod terminal;
 mod thumbs;
 mod watch;
 
+#[cfg(test)]
+pub(crate) use scrolling::gone_target;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use watch::changed;
+pub(crate) use watch::{changed, gone_event};
 
 pub use actions_ui::Palette;
 pub use commands::SettingsTab;
@@ -45,7 +47,7 @@ pub use input::{list_key, on_key, viewport_key};
 pub use location::Location;
 pub use marquee::Marquee;
 pub use paths::{home_dir, is_home_path, root_dir};
-pub use places::{PlaceMenu, PlaceRename, place_rename_edit};
+pub use places::{DriveMenu, PlaceMenu, PlaceRename, place_rename_edit};
 pub use rules_view::{RULE_ROW_HEIGHT, RuleDrag, RuleEdit, RuleMenu, RuleProp, rule_key};
 pub use scrolling::{FILES, poll};
 pub use sheets::{Sheet, SheetKind};
@@ -54,7 +56,8 @@ use rune::time::Instant;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use rune::{Latest, PointerPress, TextEdit, Tx, Waker};
+use kdl::KdlDocument;
+use rune::{Latest, PointerPress, Shortcut, TextEdit, Tx, Waker};
 use rune_kit::shell::Reorder;
 use rune_kit::{PaneState, SortDir, ToastEvent, ToastPage, ToastStackState};
 
@@ -146,6 +149,7 @@ pub struct App {
     // The menu for a right click on the header, to keep or drop a column.
     pub header_menu: Option<PointerPress>,
     pub place_menu: Option<PlaceMenu>,
+    pub drive_menu: Option<DriveMenu>,
     pub place_rename: Option<PlaceRename>,
     pub settings: Option<SettingsTab>,
     pub palette: Option<Palette>,
@@ -260,9 +264,24 @@ impl App {
         // A picker starts where its request says, even when the browser would reopen the folder
         // it was left in.
         let command_line = start_location();
+        // A file named on the command line selects its row in the picker too, when no
+        // `--in` overrode the start: the browser does this, and the dialog should start
+        // on the file the caller named rather than merely beside it.
+        let pick_file = match &request {
+            Some(request) if request.start.is_none() => {
+                command_line.as_ref().and_then(|(_, name)| name.clone())
+            }
+            _ => None,
+        };
         let mut app = match &request {
             Some(request) => {
-                let start = request.start.clone().unwrap_or_else(default_location);
+                // No `--in` of its own: a folder named on the command line is the start, as it
+                // is for the browser below, rather than the default folder.
+                let start = request
+                    .start
+                    .clone()
+                    .or_else(|| command_line.as_ref().map(|(dir, _)| dir.clone()))
+                    .unwrap_or_else(default_location);
                 App::open_in(start, session, Some(pick::Pick::new(request)))
             }
             None => {
@@ -278,9 +297,11 @@ impl App {
                 App::open_in(start, session, None)
             }
         };
-        if request.is_none()
-            && let Some((_, Some(name))) = command_line
-        {
+        let selected_file = match &request {
+            None => command_line.as_ref().and_then(|(_, name)| name.clone()),
+            Some(_) => pick_file,
+        };
+        if let Some(name) = selected_file {
             app.pending_select = Some((vec![entry::row_id(None, &name)], false));
         }
         app
@@ -302,6 +323,27 @@ impl App {
         if let Some(height) = app.session.pane() {
             app.term.set_height(height);
         }
+        if let Some(width) = app.session.sidebar_width() {
+            app.sidebar = app.sidebar.with_width(width);
+        }
+        if let Some(width) = app.session.inspector_width() {
+            app.inspector = app.inspector.with_width(width);
+        }
+        if let Some(open) = app.session.sidebar_open() {
+            app.sidebar.set_open(open);
+        }
+        // Entering the first folder rewrites the session file, which clears the error it
+        // carried and forgets the folder it named: capture both before that, and report the
+        // capture after, so a damaged session or a saved folder that is gone is not silent.
+        let session_problem = app.session.error().map(str::to_owned).or_else(|| {
+            app.session.dropped_folder(&path).map(|folder| {
+                format!(
+                    "The saved folder {} is no longer a folder, so the window opened in \
+                         the default folder.",
+                    folder.display()
+                )
+            })
+        });
         app.views = Views::load();
         app.places = Places::load();
         app.drives = Drives::load();
@@ -309,8 +351,9 @@ impl App {
         app.history.push(Location::Folder(path.clone()));
         app.at = 0;
         app.enter(path);
+        let session_error = session_problem.or_else(|| app.session.error().map(str::to_owned));
         for (file, error) in [
-            (crate::session::FILE, app.session.error().map(str::to_owned)),
+            (crate::session::FILE, session_error),
             (crate::views::FILE, app.views.error().map(str::to_owned)),
             (crate::places::FILE, app.places.error().map(str::to_owned)),
         ] {
@@ -375,6 +418,7 @@ impl App {
             empty_menu: None,
             header_menu: None,
             place_menu: None,
+            drive_menu: None,
             place_rename: None,
             settings: None,
             palette: None,
@@ -449,7 +493,12 @@ impl App {
                     self.rule_error = None;
                 }
             }
-            Some(Err(error)) => self.rule_error = Some(error),
+            Some(Err(error)) => {
+                // A file the schema refuses leaves no rules, at startup or on a reload alike:
+                // keeping the last good set would let a broken edit go on ruling.
+                self.rules = Rules::default();
+                self.rule_error = Some(error);
+            }
             None => {}
         }
         self.raise_config_notices();
@@ -467,16 +516,61 @@ impl App {
                 ));
             }
         }
-        if let Some(error) = self.rule_error.clone() {
+        // Entries a codec skips are reported too, one message per file naming each bad entry,
+        // while the codec's defaults still stand in for them. A file that does not parse
+        // reports that instead (its loaded document is the last one that did), and a refused
+        // rule folds any settings problems into its own message below, so a file raises one
+        // toast however many of its entries are wrong.
+        let config_semantic = if self.store.problem(config::CONFIG).is_none() {
+            Self::semantic_problem(config::CONFIG, self.store.doc(config::CONFIG))
+        } else {
+            None
+        };
+        if self.rule_error.is_none()
+            && let Some(detail) = config_semantic.clone()
+        {
             let report = config::schema_problem(
                 config::CONFIG,
                 self.store.path(config::CONFIG).as_deref(),
-                &error,
+                &detail,
+            );
+            found.push(Notice::new(
+                config::CONFIG,
+                format!("{} has an entry it cannot read", config::CONFIG),
+                detail,
+                report,
+            ));
+        }
+        if self.store.problem(config::KEYBINDS).is_none()
+            && let Some(detail) =
+                Self::semantic_problem(config::KEYBINDS, self.store.doc(config::KEYBINDS))
+        {
+            let report = config::schema_problem(
+                config::KEYBINDS,
+                self.store.path(config::KEYBINDS).as_deref(),
+                &detail,
+            );
+            found.push(Notice::new(
+                config::KEYBINDS,
+                format!("{} has an entry it cannot read", config::KEYBINDS),
+                detail,
+                report,
+            ));
+        }
+        if let Some(error) = self.rule_error.clone() {
+            let detail = match &config_semantic {
+                Some(extra) => format!("{error}; {extra}"),
+                None => error,
+            };
+            let report = config::schema_problem(
+                config::CONFIG,
+                self.store.path(config::CONFIG).as_deref(),
+                &detail,
             );
             found.push(Notice::new(
                 config::CONFIG,
                 format!("{} has a rule it cannot read", config::CONFIG),
-                error,
+                detail,
                 report,
             ));
         }
@@ -505,6 +599,52 @@ impl App {
                 self.show_notice(notice);
             }
         }
+    }
+
+    /// What a codec would skip in `doc`, as one message naming each bad entry: an unknown
+    /// setting, a setting whose value is not `#true`/`#false`, an unknown command, or a chord
+    /// that does not parse. Validation only; the codecs still apply their defaults.
+    fn semantic_problem(name: &str, doc: Option<&KdlDocument>) -> Option<String> {
+        let doc = doc?;
+        let head = if name == config::CONFIG {
+            "settings"
+        } else if name == config::KEYBINDS {
+            "keybinds"
+        } else {
+            return None;
+        };
+        let mut problems = Vec::new();
+        for node in doc.nodes() {
+            if node.name().value() != head {
+                continue;
+            }
+            for child in node.children().into_iter().flat_map(|kids| kids.nodes()) {
+                let entry = child.name().value();
+                if name == config::CONFIG {
+                    if !crate::settings::Setting::ALL
+                        .iter()
+                        .any(|setting| setting.name() == entry)
+                    {
+                        problems.push(format!("unknown setting `{entry}`"));
+                    } else if child.get(0).and_then(|value| value.as_bool()).is_none() {
+                        problems.push(format!("`{entry}` needs #true or #false"));
+                    }
+                } else if Action::from_id(entry).is_none() {
+                    problems.push(format!("unknown command `{entry}`"));
+                } else {
+                    match child.get(0).and_then(|value| value.as_string()) {
+                        None => problems.push(format!("`{entry}` needs a quoted chord")),
+                        Some(raw) => {
+                            let raw = raw.trim();
+                            if !raw.is_empty() && raw.parse::<Shortcut>().is_err() {
+                                problems.push(format!("`{entry}` chord `{raw}` does not parse"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (!problems.is_empty()).then(|| problems.join("; "))
     }
 
     /// Puts a notice on the stack. Showing a key that is already there updates that toast in
@@ -705,6 +845,19 @@ impl App {
         self.report("drives", "Couldn’t list drives".to_owned(), error, true);
     }
 
+    /// Says why this folder's changes can't be watched, once: a folder left silently
+    /// unwatched would keep showing a stale listing with nothing to say so. The notice waits
+    /// for a watcher that opens instead of fading, and a repeated failure is not raised
+    /// twice, so a dismissed toast stays dismissed.
+    fn report_watch(&mut self, error: Option<String>) {
+        self.report(
+            "watch",
+            "Couldn’t watch this folder".to_owned(),
+            error,
+            true,
+        );
+    }
+
     /// Surfaces a problem under `title` and clears it once the state is written again. A
     /// repeated error is not raised twice, so a dismissed toast stays dismissed.
     fn report(&mut self, file: &'static str, title: String, error: Option<String>, sticky: bool) {
@@ -783,25 +936,37 @@ impl App {
         self.show_hidden = resolved.show_hidden.unwrap_or(self.config.show_hidden);
     }
 
-    fn remember_presentation(&mut self) {
-        let sort = SortKey::from_column(&self.sort.0).unwrap_or(SortKey::Name);
-        let resolved = Resolved {
-            layout: Some(self.layout),
-            sort: Some(sort),
-            direction: Some(self.sort.1),
-            show_hidden: None,
-        };
+    // Each remember writes only the slots its caller changed, merged over the folder's
+    // remembered entry: a value the current presentation merely inherited — from a rule, or
+    // from the last visit — must not be frozen into the views file by an unrelated toggle,
+    // or it would outvote the rule (and the global setting) on the next visit.
+    fn remember_layout(&mut self) {
         if self.pick.is_some() {
             // A picker changes nothing on disk, the views file included. The dialog keeps what
             // was chosen for it all the same: a config reload while it is open must not put the
             // rules' presentation back under the rows. Only the dialog records a visit: in the
             // browser a click is what the folder's rule, if it has one, gets to overrule.
-            self.visit = Resolved {
-                show_hidden: self.visit.show_hidden,
-                ..resolved
-            };
+            self.visit.layout = Some(self.layout);
             return;
         }
+        let mut resolved = self.views.get(&self.cwd);
+        resolved.layout = Some(self.layout);
+        self.views.set(&self.cwd, resolved);
+        let error = self.views.error().map(str::to_owned);
+        self.report_state(crate::views::FILE, error);
+    }
+
+    fn remember_sort(&mut self) {
+        let sort = SortKey::from_column(&self.sort.0).unwrap_or(SortKey::Name);
+        if self.pick.is_some() {
+            // As `remember_layout`: the dialog records a visit, never a view.
+            self.visit.sort = Some(sort);
+            self.visit.direction = Some(self.sort.1);
+            return;
+        }
+        let mut resolved = self.views.get(&self.cwd);
+        resolved.sort = Some(sort);
+        resolved.direction = Some(self.sort.1);
         self.views.set(&self.cwd, resolved);
         let error = self.views.error().map(str::to_owned);
         self.report_state(crate::views::FILE, error);
@@ -825,8 +990,38 @@ impl App {
 
     /// Marks the start of a frame for the stall log. The poll hook runs before the frame's input,
     /// its handlers and its view, so a freeze anywhere in them is timed.
-    pub fn frame_begins(&self) {
+    pub fn frame_begins(&mut self) {
         self.stalls.begin(&self.cwd);
+        self.save_settled_panes();
+    }
+
+    /// Writes the side panes' widths and the sidebar's openness down once they have settled.
+    /// The panes' grips are the kit's, so no handler of ours hears a release: a drag reports
+    /// itself by holding its pane's grip, and the first frame that finds no grip held with
+    /// widths the session does not already say is the settled one. Keyboard steps, double-click
+    /// resets and the sidebar toggle change no grip either, and settle the same way.
+    fn save_settled_panes(&mut self) {
+        if self.sidebar.is_resizing() || self.inspector.is_resizing() {
+            return;
+        }
+        let sidebar = self.sidebar.width();
+        let inspector = self.inspector.width();
+        let open = self.sidebar.is_open();
+        // What the session would restore where it saved nothing: each pane's default width,
+        // and a sidebar shown, as a fresh pane starts. Untouched panes write nothing.
+        let saved = (
+            self.session
+                .sidebar_width()
+                .unwrap_or_else(|| self.sidebar.default_width()),
+            self.session
+                .inspector_width()
+                .unwrap_or_else(|| self.inspector.default_width()),
+            self.session.sidebar_open().unwrap_or(true),
+        );
+        if (sidebar, inspector, open) == saved {
+            return;
+        }
+        self.save_session(|session| session.remember_panes(sidebar, inspector, open));
     }
 
     /// Reports the frame that just built, when it took far longer than a frame should.
@@ -837,6 +1032,11 @@ impl App {
     /// Whether a folder's size is still being walked, so the inspector can say so.
     pub fn folder_size_pending(&self) -> bool {
         self.sizer.is_pending()
+    }
+
+    /// Whether the landed folder walk skipped anything unreadable, so its size is a floor.
+    pub fn folder_size_incomplete(&self) -> bool {
+        self.sizer.incomplete()
     }
 
     #[cfg(test)]

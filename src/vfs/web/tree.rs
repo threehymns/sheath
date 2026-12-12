@@ -45,6 +45,11 @@ pub(super) struct Repo {
     pub(super) listed: BTreeSet<PathBuf>,
     /// Tree requests in flight, so a frame never asks twice.
     pub(super) pending: BTreeSet<PathBuf>,
+    /// Roots whose fetch failed: not listed (the gate keeps blocking on them) and not
+    /// retried per listing read — a fast-failing fetch would otherwise loop
+    /// fetch → fail → touched → reload forever, burning quota. Explicit Refresh
+    /// (invalidate) clears the mark so the user can retry deliberately.
+    pub(super) failed: BTreeSet<PathBuf>,
     /// Files whose bytes the browser is fetching.
     pub(super) fetching: BTreeSet<PathBuf>,
 }
@@ -157,8 +162,38 @@ impl Tree {
     }
 
     pub(super) fn land(&mut self, dir: &Path, info: super::browser::EntryInfo) {
+        // A listing for a folder that has gone since it was asked for lands nowhere, rather
+        // than resurrecting the folder's children under a parent that is no longer there.
+        if !self.find(dir).is_some_and(|item| item.is_dir) {
+            return;
+        }
         let path = dir.join(&info.name);
-        if self.find(&path).is_some() {
+        let modified = info
+            .modified
+            .map(|millis| SystemTime::UNIX_EPOCH + Duration::from_millis(millis as u64));
+        // A re-listing upserts: the row may have been resized, retimed or turned from a file
+        // into a folder (or the other way round) since it was first listed, and a refresh must
+        // show that rather than the first answer forever. Bytes already fetched stay fetched
+        // when the listing carries none and neither the size nor the modified time changed.
+        if let Some(item) = self.find_mut(&path) {
+            let same_len = item.len == info.size;
+            let modified_changed = modified.is_some_and(|when| when != item.modified);
+            item.is_dir = info.dir;
+            item.len = info.size;
+            if let Some(modified) = modified {
+                item.modified = modified;
+            }
+            item.readonly = false;
+            if info.dir {
+                item.content.clear();
+                item.fetched = true;
+            } else if let Some(text) = info.text {
+                item.content = text.into_bytes();
+                item.fetched = true;
+            } else if !(same_len && item.fetched && !modified_changed) {
+                item.content.clear();
+                item.fetched = false;
+            }
             return;
         }
         let fetched = info.dir || info.text.is_some();
@@ -167,13 +202,48 @@ impl Tree {
             is_dir: info.dir,
             len: info.size,
             content: info.text.map(String::into_bytes).unwrap_or_default(),
-            modified: info
-                .modified
-                .map(|millis| SystemTime::UNIX_EPOCH + Duration::from_millis(millis as u64))
-                .unwrap_or(SystemTime::UNIX_EPOCH),
+            modified: modified.unwrap_or(SystemTime::UNIX_EPOCH),
             readonly: false,
             fetched,
         });
+    }
+
+    /// Drops direct children of `dir` that a fresh listing no longer reports — and everything
+    /// below them — together with the listings remembered for them. A child the listing now
+    /// reports as a file keeps no descendants either.
+    pub(super) fn prune_absent(&mut self, dir: &Path, seen: &[PathBuf]) {
+        let absent: Vec<PathBuf> = self
+            .items
+            .iter()
+            .filter(|item| item.path.parent() == Some(dir) && !seen.contains(&item.path))
+            .map(|item| item.path.clone())
+            .collect();
+        let turned_file: Vec<PathBuf> = self
+            .items
+            .iter()
+            .filter(|item| {
+                item.path.parent() == Some(dir) && seen.contains(&item.path) && !item.is_dir
+            })
+            .map(|item| item.path.clone())
+            .collect();
+        if absent.is_empty() && turned_file.is_empty() {
+            return;
+        }
+        self.items.retain(|item| {
+            !absent
+                .iter()
+                .any(|root| item.path == *root || item.path.starts_with(root))
+                && !turned_file
+                    .iter()
+                    .any(|root| item.path != *root && item.path.starts_with(root))
+        });
+        let gone = |path: &PathBuf| {
+            absent
+                .iter()
+                .chain(&turned_file)
+                .any(|root| path == root || path.starts_with(root))
+        };
+        self.listed.retain(|path| !gone(path));
     }
 }
 
@@ -281,5 +351,69 @@ pub(super) fn ensure_dir(tree: &mut Tree, dir: &Path) {
             readonly: false,
             fetched: true,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::browser::EntryInfo;
+    use super::*;
+
+    fn tree_with_fetched_file() -> Tree {
+        let mut tree = seed();
+        tree.items.push(Item {
+            path: PathBuf::from("/granted/notes.txt"),
+            is_dir: false,
+            len: 3,
+            content: b"old".to_vec(),
+            modified: at(1_700_000_000),
+            readonly: false,
+            fetched: true,
+        });
+        tree
+    }
+
+    fn entry(modified_seconds: u64, text: Option<&str>) -> EntryInfo {
+        EntryInfo {
+            name: "notes.txt".to_owned(),
+            dir: false,
+            size: 3,
+            modified: Some((modified_seconds * 1000) as f64),
+            text: text.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn relisting_with_a_new_modified_time_drops_fetched_bytes() {
+        let mut tree = tree_with_fetched_file();
+        tree.land(Path::new("/granted"), entry(1_700_000_060, None));
+        let item = tree
+            .find(Path::new("/granted/notes.txt"))
+            .expect("row survives");
+        assert!(!item.fetched);
+        assert!(item.content.is_empty());
+        assert_eq!(item.modified, at(1_700_000_060));
+    }
+
+    #[test]
+    fn relisting_with_the_same_modified_time_keeps_fetched_bytes() {
+        let mut tree = tree_with_fetched_file();
+        tree.land(Path::new("/granted"), entry(1_700_000_000, None));
+        let item = tree
+            .find(Path::new("/granted/notes.txt"))
+            .expect("row survives");
+        assert!(item.fetched);
+        assert_eq!(item.content, b"old");
+    }
+
+    #[test]
+    fn relisting_with_text_keeps_the_new_bytes_despite_a_new_modified_time() {
+        let mut tree = tree_with_fetched_file();
+        tree.land(Path::new("/granted"), entry(1_700_000_060, Some("new")));
+        let item = tree
+            .find(Path::new("/granted/notes.txt"))
+            .expect("row survives");
+        assert!(item.fetched);
+        assert_eq!(item.content, b"new");
     }
 }

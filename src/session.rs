@@ -15,6 +15,11 @@ pub struct Session {
     columns: Option<[f32; 3]>,
     // The terminal pane's height, in points, so it opens at the size it was left.
     pane: Option<f32>,
+    // The sidebar's and inspector's widths, in points, and whether the sidebar shows:
+    // the side panes open at the sizes and state they were left in.
+    sidebar_width: Option<f32>,
+    inspector_width: Option<f32>,
+    sidebar_open: Option<bool>,
 }
 
 impl Session {
@@ -35,10 +40,19 @@ impl Session {
         let Some(text) = session.state.read() else {
             return session;
         };
-        let (folder, columns, pane) = parse(&text);
-        session.folder = folder;
-        session.columns = columns;
-        session.pane = pane;
+        match parse(&text) {
+            Ok(parsed) => {
+                session.folder = parsed.folder;
+                session.columns = parsed.columns;
+                session.pane = parsed.pane;
+                session.sidebar_width = parsed.sidebar_width;
+                session.inspector_width = parsed.inspector_width;
+                session.sidebar_open = parsed.sidebar_open;
+            }
+            Err(err) => session
+                .state
+                .fail(&format!("{err}. The window opens in its default folder.")),
+        }
         session
     }
 
@@ -50,12 +64,33 @@ impl Session {
         self.folder.as_deref()
     }
 
+    /// The saved folder when it is not the one being opened and is no longer a folder, so the
+    /// caller can say why the window opened elsewhere before entering the new folder rewrites
+    /// the session file.
+    pub fn dropped_folder(&self, opened: &Path) -> Option<&Path> {
+        self.folder
+            .as_deref()
+            .filter(|folder| *folder != opened && !crate::vfs::is_dir(folder))
+    }
+
     pub fn columns(&self) -> Option<[f32; 3]> {
         self.columns
     }
 
     pub fn pane(&self) -> Option<f32> {
         self.pane
+    }
+
+    pub fn sidebar_width(&self) -> Option<f32> {
+        self.sidebar_width
+    }
+
+    pub fn inspector_width(&self) -> Option<f32> {
+        self.inspector_width
+    }
+
+    pub fn sidebar_open(&self) -> Option<bool> {
+        self.sidebar_open
     }
 
     /// Remembers the terminal pane's height after a drag, not on every frame of one.
@@ -85,13 +120,43 @@ impl Session {
         self.save();
     }
 
+    /// Remembers the side panes' widths and whether the sidebar shows, once a resize or
+    /// toggle has settled, not on every frame of one.
+    pub fn remember_panes(&mut self, sidebar_width: f32, inspector_width: f32, sidebar_open: bool) {
+        let panes = (
+            Some(sidebar_width),
+            Some(inspector_width),
+            Some(sidebar_open),
+        );
+        if (self.sidebar_width, self.inspector_width, self.sidebar_open) == panes {
+            return;
+        }
+        self.sidebar_width = Some(sidebar_width);
+        self.inspector_width = Some(inspector_width);
+        self.sidebar_open = Some(sidebar_open);
+        self.save();
+    }
+
     fn save(&mut self) {
-        self.state
-            .write(&render(self.folder.as_deref(), self.columns, self.pane));
+        self.state.write(&render(
+            self.folder.as_deref(),
+            self.columns,
+            self.pane,
+            self.sidebar_width,
+            self.inspector_width,
+            self.sidebar_open,
+        ));
     }
 }
 
-fn render(folder: Option<&Path>, columns: Option<[f32; 3]>, pane: Option<f32>) -> String {
+fn render(
+    folder: Option<&Path>,
+    columns: Option<[f32; 3]>,
+    pane: Option<f32>,
+    sidebar_width: Option<f32>,
+    inspector_width: Option<f32>,
+    sidebar_open: Option<bool>,
+) -> String {
     let mut doc = KdlDocument::new();
     if let Some(folder) = folder {
         let mut node = KdlNode::new("folder");
@@ -110,26 +175,60 @@ fn render(folder: Option<&Path>, columns: Option<[f32; 3]>, pane: Option<f32>) -
         node.push(KdlEntry::new(height as f64));
         doc.nodes_mut().push(node);
     }
+    if let Some(width) = sidebar_width {
+        let mut node = KdlNode::new("sidebar-width");
+        node.push(KdlEntry::new(width as f64));
+        doc.nodes_mut().push(node);
+    }
+    if let Some(width) = inspector_width {
+        let mut node = KdlNode::new("inspector-width");
+        node.push(KdlEntry::new(width as f64));
+        doc.nodes_mut().push(node);
+    }
+    if let Some(open) = sidebar_open {
+        let mut node = KdlNode::new("sidebar-open");
+        node.push(KdlEntry::new(open));
+        doc.nodes_mut().push(node);
+    }
     doc.autoformat();
     format!("// What the window was last showing. Sheath owns this file.\n{doc}")
 }
 
-fn parse(text: &str) -> (Option<PathBuf>, Option<[f32; 3]>, Option<f32>) {
-    let Ok(doc) = text.parse::<KdlDocument>() else {
-        return (None, None, None);
+struct Parsed {
+    folder: Option<PathBuf>,
+    columns: Option<[f32; 3]>,
+    pane: Option<f32>,
+    sidebar_width: Option<f32>,
+    inspector_width: Option<f32>,
+    sidebar_open: Option<bool>,
+}
+
+fn parse(text: &str) -> Result<Parsed, String> {
+    let doc: KdlDocument = text.parse().map_err(|err: kdl::KdlError| err.to_string())?;
+    // The first node of each kind that is typed as the kind expects: a duplicate written
+    // over the good one with the wrong type (`folder 123` above `folder "/tmp"`) skips to
+    // the valid entry instead of reading as unset.
+    let number = |name: &str| {
+        doc.nodes()
+            .iter()
+            .filter(|node| node.name().value() == name)
+            .find_map(|node| {
+                node.get(0)
+                    .and_then(|entry| entry.as_float())
+                    .map(|value| value as f32)
+            })
     };
     let folder = doc
         .nodes()
         .iter()
-        .find(|node| node.name().value() == "folder")
-        .and_then(|node| node.get(0))
-        .and_then(|entry| entry.as_string())
+        .filter(|node| node.name().value() == "folder")
+        .find_map(|node| node.get(0).and_then(|entry| entry.as_string()))
         .map(PathBuf::from);
     let columns = doc
         .nodes()
         .iter()
-        .find(|node| node.name().value() == "columns")
-        .and_then(|node| {
+        .filter(|node| node.name().value() == "columns")
+        .find_map(|node| {
             let read = |name: &str| node.get(name).and_then(|entry| entry.as_float());
             Some([
                 read("kind")? as f32,
@@ -137,14 +236,19 @@ fn parse(text: &str) -> (Option<PathBuf>, Option<[f32; 3]>, Option<f32>) {
                 read("date")? as f32,
             ])
         });
-    let pane = doc
+    let sidebar_open = doc
         .nodes()
         .iter()
-        .find(|node| node.name().value() == "pane")
-        .and_then(|node| node.get(0))
-        .and_then(|entry| entry.as_float())
-        .map(|height| height as f32);
-    (folder, columns, pane)
+        .filter(|node| node.name().value() == "sidebar-open")
+        .find_map(|node| node.get(0).and_then(|entry| entry.as_bool()));
+    Ok(Parsed {
+        folder,
+        columns,
+        pane: number("pane"),
+        sidebar_width: number("sidebar-width"),
+        inspector_width: number("inspector-width"),
+        sidebar_open,
+    })
 }
 
 #[cfg(test)]
@@ -177,10 +281,119 @@ mod tests {
     }
 
     #[test]
+    fn the_pane_widths_survive_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut session = Session::at(path.clone());
+
+        session.remember_panes(240.0, 300.0, false);
+        // A later save of anything else carries the panes along, not over them.
+        session.remember(dir.path());
+
+        let loaded = Session::at(path);
+        assert_eq!(loaded.sidebar_width(), Some(240.0));
+        assert_eq!(loaded.inspector_width(), Some(300.0));
+        assert_eq!(loaded.sidebar_open(), Some(false));
+        assert_eq!(loaded.folder(), Some(dir.path()));
+    }
+
+    #[test]
+    fn a_session_file_without_pane_widths_reads_them_as_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            format!(
+                "folder \"{}\"\ncolumns kind=150.0 size=92.0 date=158.0\npane 200.0\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+
+        let loaded = Session::at(path);
+        assert_eq!(loaded.folder(), Some(dir.path()));
+        assert_eq!(loaded.columns(), Some([150.0, 92.0, 158.0]));
+        assert_eq!(loaded.pane(), Some(200.0));
+        assert_eq!(
+            loaded.sidebar_width(),
+            None,
+            "no widths saved, no widths read"
+        );
+        assert_eq!(loaded.inspector_width(), None);
+        assert_eq!(loaded.sidebar_open(), None);
+    }
+
+    #[test]
+    fn a_wrong_typed_duplicate_skips_to_the_valid_folder_and_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            format!(
+                "folder 123\nfolder \"{}\"\n\
+                 columns kind=\"wide\" size=92.0 date=158.0\n\
+                 columns kind=150.0 size=92.0 date=158.0\n\
+                 pane \"tall\"\npane 200.0\n\
+                 sidebar-width \"wide\"\nsidebar-width 300.0\n\
+                 inspector-width #true\ninspector-width 240.0\n\
+                 sidebar-open \"yes\"\nsidebar-open #true\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+
+        let loaded = Session::at(path);
+        assert_eq!(
+            loaded.folder(),
+            Some(dir.path()),
+            "the numeric folder is passed over for the valid one"
+        );
+        assert_eq!(loaded.columns(), Some([150.0, 92.0, 158.0]));
+        assert_eq!(loaded.pane(), Some(200.0));
+        assert_eq!(loaded.sidebar_width(), Some(300.0));
+        assert_eq!(loaded.inspector_width(), Some(240.0));
+        assert_eq!(loaded.sidebar_open(), Some(true));
+    }
+
+    #[test]
     fn a_damaged_file_remembers_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
         std::fs::write(&path, "folder {").unwrap();
-        assert_eq!(Session::at(path).folder(), None);
+        let session = Session::at(path.clone());
+        assert_eq!(session.folder(), None);
+        let error = session.error().expect("the damage is reported, not silent");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(
+            error.contains("default folder"),
+            "and says where the window opens instead: {error}"
+        );
+    }
+
+    #[test]
+    fn a_saved_folder_that_is_gone_is_the_dropped_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let gone = dir.path().join("gone");
+        let mut session = Session::at(path.clone());
+        session.remember(&gone);
+
+        let loaded = Session::at(path);
+        assert_eq!(loaded.folder(), Some(gone.as_path()));
+        assert_eq!(
+            loaded.dropped_folder(dir.path()),
+            Some(gone.as_path()),
+            "the folder opened instead is not the saved one, and the saved one is gone"
+        );
+        assert_eq!(
+            loaded.dropped_folder(&gone),
+            None,
+            "opening the saved folder itself drops nothing"
+        );
+        assert_eq!(
+            Session::at(dir.path().join("other.kdl")).dropped_folder(dir.path()),
+            None,
+            "a session that saved no folder drops none"
+        );
     }
 }

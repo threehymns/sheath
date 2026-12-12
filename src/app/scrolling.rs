@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rune::{ScrollPos, Tx};
@@ -18,6 +19,15 @@ pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
         s.frame_built();
     }
     redraw
+}
+
+/// The nearest folder above `cwd` that still exists, for a folder that has gone: the window
+/// opens its parent rather than showing a place that is no longer there.
+pub(crate) fn gone_target(cwd: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    cwd.ancestors()
+        .skip(1)
+        .find(|ancestor| exists(ancestor))
+        .map(Path::to_path_buf)
 }
 
 impl scroll::Host for App {
@@ -42,6 +52,12 @@ impl scroll::Host for App {
     fn record_area(&mut self, key: &'static str, rect: [f32; 4]) -> bool {
         let sized = key == FILES && self.rows_view != rect;
         if key == FILES {
+            // A new width reflows the grid's columns around the focused tile, so reveal it
+            // again under the new columns instead of leaving the old offset pointing at a
+            // different row. The width before this rect is the stored `rows_view`'s.
+            if self.is_grid() && self.rows_view[2] > 0.0 && rect[2] != self.rows_view[2] {
+                self.reveal_focused();
+            }
             self.rows_view = rect;
         }
         self.areas.set_region(key, rect);
@@ -91,6 +107,27 @@ impl App {
         self.areas.stop();
     }
 
+    /// Asks the next poll to reveal the focused row, through the same `pending_reveal` a
+    /// landed rename or creation uses: a layout switch, or a grid reflowed by a new width,
+    /// moves the row the focused tile sits in, stranding it off screen at the old offset.
+    pub(super) fn reveal_focused(&mut self) {
+        if let Some(id) = self.listing.focused() {
+            self.pending_reveal = Some(id.to_owned());
+        }
+    }
+
+    /// The key a pending reveal scrolls to: the entry's listing index through `scroll_key`,
+    /// which in the grid is the virtual row holding the tile — the tile's own key sits
+    /// inside a row that may not be realized, so scrolling to it reveals nothing — and in
+    /// the list is the entry's own id, exactly what the raw id named. An id no longer
+    /// shown names nothing either way, and falls back to itself.
+    fn reveal_key(&self, id: &str) -> String {
+        (0..self.listing.len())
+            .find(|&index| self.listing.row_id(index) == Some(id))
+            .and_then(|index| self.scroll_key(index))
+            .unwrap_or_else(|| id.to_owned())
+    }
+
     pub(super) fn stop_coasting(&mut self) {
         self.areas.stop_coasting();
     }
@@ -99,7 +136,28 @@ impl App {
         self.areas.stop_bouncing();
     }
 
+    /// Answers a `gone` watch poll: the watched folder was removed or moved, or its watcher
+    /// ended. A folder still there — a watcher that ended for another reason, or one recreated
+    /// at the same path — is watched and read again instead, once, for this one signal: the
+    /// poll already stopped the old watcher, so retargeting starts its replacement and a
+    /// failure to open that one is reported, not retried here. A folder that is no longer
+    /// there opens its nearest surviving ancestor, or home when none survives, exactly as
+    /// `leave_drive` sends a window off a drive that has gone.
+    fn leave_gone_folder(&mut self) -> bool {
+        if crate::vfs::lexists(&self.cwd) {
+            let cwd = self.cwd.clone();
+            self.watch.retarget(&cwd);
+            self.reload();
+            return true;
+        }
+        let target = gone_target(&self.cwd, crate::vfs::is_dir)
+            .unwrap_or_else(|| home_dir().unwrap_or_else(root_dir));
+        self.navigate(target);
+        true
+    }
+
     pub fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
+        let owed_reveal = self.pending_reveal.clone();
         #[cfg(test)]
         self.settle_scan();
         // Everything this frame does on the main thread is timed from here to the view's end.
@@ -135,6 +193,13 @@ impl App {
             self.report_drives(Some(error));
             redraw = true;
         }
+        // A probe that found a mounted drive gone or remounted elsewhere moves a window
+        // inside it (or leaves it) before any finished command lands: the watcher's `gone`
+        // alone misses a drive pulled out from under its mountpoint, whose empty folder
+        // husk still looks present on Linux.
+        if self.follow_gone_mounts(&drive_poll.gone_mounts) {
+            redraw = true;
+        }
         for finished in drive_poll.finished {
             self.finish_drive(finished);
             redraw = true;
@@ -144,28 +209,54 @@ impl App {
         if let Some(wait) = self.drives.next_refresh() {
             tx.wake_after(wait);
         }
-        if let Some(id) = self.pending_reveal.take() {
-            tx.scroll_into_view_in(FILES, id);
+        // Only a reveal owed before this poll began is issued here: it names rows in the tree
+        // already on screen, where a landing this poll may have replaced the listing (and
+        // with it the grid's row keys) under a reveal raised during the poll itself. That
+        // one waits for the next poll, when the tree built from the landed listing is the
+        // one on screen and its row keys are the ones `reveal_key` now computes.
+        if let Some(id) = &owed_reveal
+            && self.pending_reveal.as_deref() == Some(id.as_str())
+        {
+            self.pending_reveal = None;
+            let key = self.reveal_key(id);
+            tx.scroll_into_view_in(FILES, key);
         }
         if self.store.poll() {
             self.apply_config();
             redraw = true;
         }
         let watch = self.watch.poll();
-        // A watcher that opens asks for one read: the folder was listed before it existed, so a
-        // change in between was never seen. An archive's listing is re-read on this thread and a
-        // search's rows are parked, so the request waits for the first frame that is neither
-        // rather than being dropped. A change to the folder still refreshes it in both cases.
-        if watch.installed {
-            self.reconcile_owed = true;
-        }
-        let reconcile = self.reconcile_owed && !self.in_archive() && !self.listing.is_searching();
-        if reconcile {
-            self.reconcile_owed = false;
-        }
-        if watch.changed || reconcile {
-            self.reload();
+        // A folder the platform would not watch is reported once and left unwatched: entering
+        // a folder again asks afresh through the same retarget a navigation already makes.
+        // A watcher that does open takes the notice away, as a working drive probe does.
+        if let Some(error) = watch.error {
+            self.report_watch(Some(error));
             redraw = true;
+        } else if watch.installed {
+            self.report_watch(None);
+        }
+        if watch.gone {
+            // The folder itself went, or its watcher ended: leave it if it is really no
+            // longer there, and watch and read it again if it still is.
+            redraw |= self.leave_gone_folder();
+        } else {
+            // A watcher that opens asks for one read: the folder was listed before it existed,
+            // so a change in between was never seen. An archive's listing is re-read on this
+            // thread and a search's rows are parked, so the request waits for the first frame
+            // that is neither rather than being dropped. A change to the folder still
+            // refreshes it in both cases.
+            if watch.installed {
+                self.reconcile_owed = true;
+            }
+            let reconcile =
+                self.reconcile_owed && !self.in_archive() && !self.listing.is_searching();
+            if reconcile {
+                self.reconcile_owed = false;
+            }
+            if watch.changed || reconcile {
+                self.reload();
+                redraw = true;
+            }
         }
         // A folder listing, a file read, or the folder picker finished in the browser.
         if crate::vfs::take_dirty() {

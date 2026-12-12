@@ -63,6 +63,13 @@ impl App {
                 if pick.confirm.take().is_some() {
                     return true;
                 }
+                // The search field takes Escape before the dialog does: clearing it puts the
+                // folder's rows back, and the next Escape cancels, as the browser answers.
+                if self.search.focused && !self.search.text.is_empty() {
+                    self.search.clear();
+                    self.apply_filter();
+                    return true;
+                }
                 pick.ask = Some(Ask::Cancel);
                 pick.accept = None;
                 true
@@ -165,6 +172,14 @@ impl App {
                     pick.suggestion_at = (pick.suggestion_at + 5).min(last);
                     moved = true;
                 }
+                Key::Home => {
+                    pick.suggestion_at = 0;
+                    moved = true;
+                }
+                Key::End => {
+                    pick.suggestion_at = last;
+                    moved = true;
+                }
                 // A backwards Tab completes the name before the one on screen, so the keyboard
                 // can walk the list without leaving the field.
                 Key::Tab if event.mods.shift => {
@@ -208,7 +223,10 @@ impl App {
         match event.key {
             Key::Escape => pick.menu = false,
             Key::Up => pick.menu_at = pick.menu_at.saturating_sub(1),
+            Key::Tab if event.mods.shift => pick.menu_at = pick.menu_at.saturating_sub(1),
             Key::Down | Key::Tab => pick.menu_at = (pick.menu_at + 1).min(last),
+            Key::PageUp => pick.menu_at = pick.menu_at.saturating_sub(5),
+            Key::PageDown => pick.menu_at = (pick.menu_at + 5).min(last),
             Key::Home => pick.menu_at = 0,
             Key::End => pick.menu_at = last,
             Key::Enter => {
@@ -244,7 +262,10 @@ impl App {
         match event.key {
             Key::Escape => pick.choice_menu = None,
             Key::Up => pick.choice_at = pick.choice_at.saturating_sub(1),
+            Key::Tab if event.mods.shift => pick.choice_at = pick.choice_at.saturating_sub(1),
             Key::Down | Key::Tab => pick.choice_at = (pick.choice_at + 1).min(last),
+            Key::PageUp => pick.choice_at = pick.choice_at.saturating_sub(5),
+            Key::PageDown => pick.choice_at = (pick.choice_at + 5).min(last),
             Key::Home => pick.choice_at = 0,
             Key::End => pick.choice_at = last,
             Key::Enter => {

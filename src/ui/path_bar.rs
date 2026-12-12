@@ -29,7 +29,13 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
             bar = bar.child(icon(&icons::CHEVRON_RIGHT, 11.0).color(k.c.icon_faint));
         }
         if previous.is_some_and(|p| index > p + 1) {
-            bar = bar.child(text("…").font(k.ty.ui).color(k.c.text_faint).px(4.0));
+            bar = bar.child(
+                text("…")
+                    .a11y_hidden()
+                    .font(k.ty.ui)
+                    .color(k.c.text_faint)
+                    .px(4.0),
+            );
             bar = bar.child(icon(&icons::CHEVRON_RIGHT, 11.0).color(k.c.icon_faint));
         }
         let (name, target) = &crumbs[index];
@@ -46,7 +52,11 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
                 || s.ext_drop_crumb.as_deref() == Some(path.as_path())
         });
         if index == last {
+            // The current folder's crumb is not a link — pressing it would go nowhere —
+            // but it still says, in its full unshortened name, that it is the folder on
+            // screen, as the bar's own "Current folder: …" label does for the whole.
             let mut crumb = text(label)
+                .label(format!("{name} (current folder)"))
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .px(5.0)
@@ -84,7 +94,14 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
         } else {
             let help = target.label();
             let target = target.clone();
+            // A link in name as well as in look: its accessible name is the crumb's full
+            // name, not the shortened text on screen, and it is a Tab stop whose Return
+            // press goes there as a click does. The full path stays the tooltip's job.
             let mut crumb = text(label)
+                .role("link")
+                .label(name.clone())
+                .focusable(true)
+                .press_on_return()
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
                 .px(5.0)
@@ -154,7 +171,7 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
                 .label("Refresh")
                 .help("Refresh")
                 .shortcut(s.keybinds.accelerator(Action::Refresh))
-                .on_press(|s: &mut App| s.reload())
+                .on_press(|s: &mut App| s.refresh())
                 .build(k)
                 .key("refresh"),
         );

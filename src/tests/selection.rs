@@ -43,12 +43,39 @@ fn invert_selection_swaps_which_rows_are_selected() {
 }
 
 #[test]
-fn nothing_in_the_file_area_takes_focus_but_its_viewport() {
+fn the_file_area_tab_stops_are_its_viewport_and_its_sort_controls() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
 
-    for layout in ["list", "grid"] {
+    // The rows and tiles themselves never take focus — the viewport walks them — but
+    // the sort controls are Tab stops in either layout, so the columns can be sorted
+    // from the keyboard.
+    for (layout, expected) in [
+        (
+            "list",
+            vec![
+                "files-table",
+                "kind",
+                "modified",
+                "name",
+                "resize",
+                "resize",
+                "resize",
+                "size",
+            ],
+        ),
+        (
+            "grid",
+            vec![
+                "files-table",
+                "grid-sort-kind",
+                "grid-sort-modified",
+                "grid-sort-name",
+                "grid-sort-size",
+            ],
+        ),
+    ] {
         if layout == "grid" {
             click(&mut rt, "toggle-layout");
             rt.frame(0.2);
@@ -63,11 +90,52 @@ fn nothing_in_the_file_area_takes_focus_but_its_viewport() {
             .collect();
         focusable.sort();
         assert_eq!(
-            focusable,
-            ["files-table"],
+            focusable, expected,
             "{layout}: the file area's focus targets"
         );
     }
+}
+
+#[test]
+fn page_down_moves_by_the_rows_on_screen_in_the_list() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    click(&mut rt, "f:file00.txt");
+    rt.key(KeyEvent {
+        key: Key::Home,
+        mods: Mods::default(),
+    });
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    let height = rt.state.rows_view[3];
+    assert!(height > 0.0, "the viewport has been laid out");
+    let fitted = (height / crate::app::ROW_HEIGHT).floor() as usize;
+    assert!(fitted >= 1, "at least one row fits");
+    assert_ne!(fitted, 10, "the fitted page is not the old fixed ten rows");
+    rt.key(KeyEvent {
+        key: Key::PageDown,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.listing.focused(),
+        Some(format!("f:file{fitted:02}.txt").as_str()),
+        "PageDown moves the rows that fit"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::PageUp,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.listing.focused(),
+        Some("f:file00.txt"),
+        "PageUp returns by the same page"
+    );
 }
 
 #[test]
@@ -201,7 +269,11 @@ fn command_a_selects_every_row() {
     rt.key(select_all);
     rt.frame(0.1);
     assert_eq!(rt.state.selection_len(), 4);
-    assert_eq!(rt.state.phrase_for_count(), "4 of 4 selected · 31 B");
+    assert_eq!(
+        rt.state.phrase_for_count(),
+        "4 of 4 selected",
+        "a folder among them makes the files' bytes a partial total, so no size suffix"
+    );
 }
 
 #[test]
@@ -233,6 +305,46 @@ fn shift_arrow_extends_the_selection() {
         rt.state.selection_len(),
         1,
         "a plain arrow collapses back to one row"
+    );
+}
+
+#[test]
+fn revealing_inside_an_archive_names_the_archive_file() {
+    use std::io::Write as _;
+
+    let dir = fixture();
+    let archive = dir.path().join("bundle.zip");
+    {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        writer
+            .start_file("readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"hello\n").unwrap();
+        writer.finish().unwrap();
+    }
+    let mut archived = app(&dir);
+    archived.open_archive(archive.clone());
+    archived.select_id("f:readme.txt");
+    let inner_path = archived
+        .selected_entry()
+        .expect("the archived row is chosen")
+        .path
+        .clone();
+
+    assert!(archived.in_archive());
+    assert_eq!(
+        archived.reveal_target(&inner_path),
+        archive,
+        "Reveal would show the archive file itself, not the path through it that \
+         names nothing on disk"
+    );
+
+    let plain = app(&dir);
+    let file = dir.path().join("notes.md");
+    assert_eq!(
+        plain.reveal_target(&file),
+        file,
+        "outside an archive Reveal still names the row itself"
     );
 }
 

@@ -42,11 +42,11 @@ pub fn page<A: Action, H: KeybindHost<A> + 'static>(
     }
     let saved = match s.keybinds_saved_in() {
         Some(path) => format!(
-            "Click a shortcut and press the keys to use instead. Backspace clears it, Escape \
-             cancels while recording. Saved in {path}."
+            "Click a shortcut and press the keys to use instead. Backspace on its own \
+             clears it, Escape on its own cancels while recording. Saved in {path}."
         ),
-        None => "Click a shortcut and press the keys to use instead. Backspace clears it, Escape \
-                 cancels while recording."
+        None => "Click a shortcut and press the keys to use instead. Backspace on its own \
+                 clears it, Escape on its own cancels while recording."
             .to_owned(),
     };
     let mut page = col()

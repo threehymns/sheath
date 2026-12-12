@@ -25,6 +25,26 @@ fn hidden_entries_stay_out_until_asked_for() {
 }
 
 #[test]
+fn a_selection_with_a_folder_carries_no_file_only_size_suffix() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_all();
+    assert_eq!(
+        app.phrase_for_count(),
+        "4 of 4 selected",
+        "a folder among them makes the files' bytes a partial total, as in the inspector"
+    );
+    app.clear_selection();
+    app.select_id("f:file2.txt");
+    app.listing.toggle("f:notes.md");
+    assert!(
+        app.phrase_for_count().starts_with("2 of 4 selected · "),
+        "files alone still carry their size: {}",
+        app.phrase_for_count()
+    );
+}
+
+#[test]
 fn searching_filters_the_visible_rows() {
     let dir = fixture();
     let mut app = app(&dir);
@@ -750,5 +770,299 @@ fn a_read_that_lands_after_a_click_keeps_the_clicked_row() {
         app.selected().as_deref(),
         Some("f:notes.md"),
         "the read does not take the focus back to the row it started on"
+    );
+}
+
+#[test]
+fn a_reload_during_a_search_keeps_the_stale_matches_until_the_new_index_lands() {
+    let dir = fixture();
+    fs::create_dir_all(dir.path().join("alpha").join("deep")).unwrap();
+    let mut app = app(&dir);
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    assert_eq!(names(&app), ["notes.md"]);
+
+    // The match arrives after the index was built; only a rebuilt index can find it.
+    fs::write(
+        dir.path().join("alpha").join("deep").join("notes-new.md"),
+        "x",
+    )
+    .unwrap();
+    app.reload();
+    app.settle_scan();
+    assert_eq!(
+        names(&app),
+        ["notes.md"],
+        "the stale matches stay on screen while the rebuild runs, not a blank list"
+    );
+
+    app.settle_find();
+    let mut found = names(&app);
+    found.sort();
+    assert_eq!(found, ["notes-new.md", "notes.md"], "the new index lands");
+}
+
+#[test]
+fn hidden_matches_below_show_when_hidden_rows_are_shown() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join(".notes-hidden.md"), "x").unwrap();
+    let mut app = app(&dir);
+    app.toggle_hidden();
+
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    assert!(
+        names(&app).contains(&".notes-hidden.md"),
+        "a hidden match below is found when hidden rows are shown: {:?}",
+        names(&app)
+    );
+
+    app.toggle_hidden();
+    assert!(
+        !names(&app).contains(&".notes-hidden.md"),
+        "and hidden again they stay out, like a plain listing: {:?}",
+        names(&app)
+    );
+}
+
+#[test]
+fn a_gitignored_match_below_shows_when_hidden_rows_are_off() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".gitignore"), "ignored-notes.log\n").unwrap();
+    fs::write(dir.path().join("alpha").join("ignored-notes.log"), "x").unwrap();
+    let mut app = app(&dir);
+    assert!(!app.show_hidden, "hidden rows start off");
+
+    app.search = rune::TextEdit::new("ignored-notes");
+    app.apply_filter();
+    app.settle_find();
+    assert_eq!(
+        names(&app),
+        ["ignored-notes.log"],
+        "an ignored match below surfaces with hidden rows off: {:?}",
+        names(&app)
+    );
+    assert_eq!(
+        app.listing
+            .row(0)
+            .and_then(|entry| entry.relative.as_deref()),
+        Some("alpha"),
+        "the match is listed with the folder it was found in"
+    );
+}
+
+#[test]
+fn a_hidden_match_below_stays_out_until_hidden_rows_are_shown() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join(".notes-hidden.md"), "x").unwrap();
+    let mut app = app(&dir);
+    assert!(!app.show_hidden, "hidden rows start off");
+
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    assert!(
+        names(&app).contains(&"notes.md"),
+        "the visible match is found: {:?}",
+        names(&app)
+    );
+    assert!(
+        !names(&app).contains(&".notes-hidden.md"),
+        "the supplement does not leak hidden rows past the listing's filter: {:?}",
+        names(&app)
+    );
+
+    app.toggle_hidden();
+    assert!(
+        names(&app).contains(&".notes-hidden.md"),
+        "with hidden rows shown the hidden match appears: {:?}",
+        names(&app)
+    );
+}
+
+#[test]
+fn an_ignored_file_that_arrives_late_waits_for_the_reload_that_rebuilds_the_supplement() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".gitignore"), "late-ignored.log\n").unwrap();
+    let mut app = app(&dir);
+
+    app.search = rune::TextEdit::new("late-ignored");
+    app.apply_filter();
+    app.settle_find();
+    assert!(
+        !names(&app).contains(&"late-ignored.log"),
+        "nothing matches yet"
+    );
+
+    // The file arrives after the index and its supplement were built. Searching again matches
+    // the cache beside them, so it does not surface on a keystroke alone.
+    fs::write(dir.path().join("alpha").join("late-ignored.log"), "x").unwrap();
+    app.apply_filter();
+    assert!(
+        !names(&app).contains(&"late-ignored.log"),
+        "the cached supplement is matched, not re-walked: {:?}",
+        names(&app)
+    );
+
+    // A reload keeps serving the stale supplement while the rebuild runs, like the stale
+    // index, and the file surfaces only once the rebuild lands and re-enumerates.
+    app.reload();
+    app.settle_scan();
+    assert!(
+        !names(&app).contains(&"late-ignored.log"),
+        "the stale matches stay while the rebuild runs: {:?}",
+        names(&app)
+    );
+    app.settle_find();
+    assert!(
+        names(&app).contains(&"late-ignored.log"),
+        "the rebuilt supplement finds it: {:?}",
+        names(&app)
+    );
+}
+
+#[test]
+fn an_archive_search_skips_matches_under_hidden_folders_when_hidden_rows_are_off() {
+    use std::io::Write as _;
+
+    let dir = fixture();
+    let archive = dir.path().join("bundle.zip");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        for (inner, body) in [
+            (".config/notes.txt", &b"hidden\n"[..]),
+            ("visible/notes.txt", &b"seen\n"[..]),
+            ("notes.txt", &b"root\n"[..]),
+        ] {
+            writer
+                .start_file(inner, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(body).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    assert!(!app.show_hidden, "hidden rows start off");
+
+    let matching = |app: &crate::app::App| {
+        (0..app.listing.len())
+            .filter_map(|i| app.listing.row(i))
+            .filter(|entry| entry.name == "notes.txt")
+            .map(|entry| entry.relative.as_ref().map(|relative| relative.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    let found = matching(&app);
+    assert_eq!(
+        found.len(),
+        2,
+        "the hidden-folder match stays out: {found:?}"
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|relative| relative.as_deref() == Some(".config")),
+        "no match comes from under .config: {found:?}"
+    );
+
+    app.toggle_hidden();
+    let found = matching(&app);
+    assert!(
+        found
+            .iter()
+            .any(|relative| relative.as_deref() == Some(".config")),
+        "with hidden rows shown the match under .config appears: {found:?}"
+    );
+}
+
+#[test]
+fn a_disk_search_hit_under_a_hidden_folder_stays_out_until_hidden_rows_are_shown() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join(".config")).unwrap();
+    fs::write(dir.path().join(".config").join("notes.txt"), "hidden\n").unwrap();
+    fs::create_dir(dir.path().join("visible")).unwrap();
+    fs::write(dir.path().join("visible").join("notes.txt"), "seen\n").unwrap();
+    let mut app = app(&dir);
+    assert!(!app.show_hidden, "hidden rows start off");
+
+    let matching = |app: &crate::app::App| {
+        (0..app.listing.len())
+            .filter_map(|i| app.listing.row(i))
+            .filter(|entry| entry.name == "notes.txt")
+            .map(|entry| entry.relative.as_ref().map(|relative| relative.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    let found = matching(&app);
+    assert!(
+        found
+            .iter()
+            .any(|relative| relative.as_deref() == Some("visible")),
+        "the visible match is found: {found:?}"
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|relative| relative.as_deref() == Some(".config")),
+        "no match comes from under .config while hidden rows are off: {found:?}"
+    );
+
+    app.toggle_hidden();
+    let found = matching(&app);
+    assert!(
+        found
+            .iter()
+            .any(|relative| relative.as_deref() == Some(".config")),
+        "with hidden rows shown the match under .config appears: {found:?}"
+    );
+}
+
+#[test]
+fn navigation_clears_the_error_banner_of_the_folder_left_behind() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.error = Some("Couldn’t read somewhere: no".to_owned());
+
+    app.navigate(dir.path().join("alpha"));
+    // The banner is cleared by showing the new location, before its read lands.
+    assert_eq!(
+        app.error, None,
+        "leaving a folder takes its error banner with it"
+    );
+    app.settle_scan();
+    assert_eq!(app.error, None, "and the clean read keeps it gone");
+}
+
+#[test]
+fn up_is_available_from_an_archive_root_even_at_the_filesystem_root() {
+    use std::io::Write as _;
+
+    let dir = fixture();
+    let archive = dir.path().join("bundle.zip");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        writer
+            .start_file("notes.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"root\n").unwrap();
+        writer.finish().unwrap();
+    }
+    let mut app = app(&dir);
+    app.cwd = std::path::PathBuf::from("/");
+    assert!(!app.can_up(), "no Up above the filesystem root");
+
+    app.open_archive(archive);
+    app.cwd = std::path::PathBuf::from("/");
+    assert!(
+        app.can_up(),
+        "Up leaves an archive at its root even when the folder around it is /"
     );
 }

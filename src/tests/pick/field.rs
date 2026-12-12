@@ -1,7 +1,7 @@
 //! The footer's field: the selection it mirrors, the text it keeps, and the keys it takes.
 
 use super::support::{markdown, request};
-use crate::app::pick::{Mode, Pick, Request};
+use crate::app::pick::{Ask, Mode, Pick, Request};
 use crate::keybinds::Action;
 use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods};
@@ -474,6 +474,43 @@ fn return_in_the_search_field_does_not_answer_the_dialog() {
 }
 
 #[test]
+fn escape_while_searching_clears_the_search_before_cancelling() {
+    // Called on the picker's keys directly: through the runtime the search widget's own
+    // handler takes Escape first, so this is the layering `pick_key` itself must keep.
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    app.search.focused = true;
+    app.search.text = "notes".to_owned();
+    app.apply_filter();
+    app.settle_find();
+    assert_eq!(names(&app), ["notes.md"], "the search holds the list");
+
+    let escape = KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    };
+    let mut tx = rune::Tx::default();
+    assert!(
+        app.pick_key(&escape, &mut tx),
+        "Escape is spent on the search it focused"
+    );
+    assert!(app.search.text.is_empty(), "and the search is cleared");
+    assert_eq!(app.listing.len(), 4, "the folder's rows are back");
+    assert!(
+        app.pick.as_ref().is_some_and(|pick| pick.ask.is_none()),
+        "the dialog was not asked to cancel"
+    );
+
+    assert!(app.pick_key(&escape, &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.ask),
+        Some(Some(Ask::Cancel)),
+        "the next Escape, the search spent, cancels the dialog"
+    );
+}
+
+#[test]
 fn a_typed_name_that_spells_the_mirror_stays_the_users() {
     let dir = fixture();
     let mut app = app(&dir);
@@ -523,6 +560,145 @@ fn return_on_a_focused_folder_enters_it_in_open_and_save() {
         );
         assert!(rt.state.pick.is_some(), "{mode:?} stays open");
     }
+}
+
+#[test]
+fn a_save_accept_is_live_while_a_folder_is_focused_to_enter() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    click(&mut rt, "f:alpha");
+    rt.frame(0.1);
+    assert!(
+        rt.state.pick_answer().is_empty(),
+        "a folder is no answer a Save can give, only a place to step into"
+    );
+    assert!(
+        rt.state.pick_would_enter(),
+        "Return would step into the focused folder, so Accept must be live too"
+    );
+    let tree = rt.accessibility_tree();
+    let accept = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| (node.author_id() == Some("pick-accept")).then_some(node))
+        .expect("the Accept button is drawn");
+    assert!(!accept.is_disabled(), "and it is drawn enabled");
+}
+
+#[test]
+fn the_filter_sheet_walks_by_page_and_backwards_tab() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let filters: Vec<_> = (0..7)
+        .map(|at| crate::app::pick::Filter {
+            label: format!("Filter {at}"),
+            globs: vec!["*".to_owned()],
+        })
+        .collect();
+    app.pick = Some(Pick::new(&Request {
+        filters,
+        ..request(Mode::Open, false)
+    }));
+    let mut tx = rune::Tx::default();
+    let key = |key: Key, mods: Mods| KeyEvent { key, mods };
+    let plain = Mods::default();
+    let shifted = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+
+    app.pick.as_mut().expect("a picker").menu = true;
+    app.pick.as_mut().expect("a picker").menu_at = 6;
+    assert!(app.pick_menu_key(&key(Key::PageDown, plain), &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.menu_at),
+        Some(7),
+        "PageDown walks five, clamped to the catch-all past the filters"
+    );
+    assert!(app.pick_menu_key(&key(Key::PageUp, plain), &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.menu_at),
+        Some(2),
+        "PageUp walks five back"
+    );
+    assert!(app.pick_menu_key(&key(Key::Tab, shifted), &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.menu_at),
+        Some(1),
+        "Shift+Tab walks back one, as in the completion panel"
+    );
+    assert!(app.pick_menu_key(&key(Key::End, plain), &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.menu_at),
+        Some(7),
+        "End is the last"
+    );
+    assert!(app.pick_menu_key(&key(Key::Home, plain), &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.menu_at),
+        Some(0),
+        "Home is the first"
+    );
+}
+
+#[test]
+fn the_choice_sheet_walks_by_page_and_backwards_tab() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut choice = super::support::encoding();
+    choice.values = (0..8)
+        .map(|at| (format!("v{at}"), format!("Value {at}")))
+        .collect();
+    choice.selected = "v0".to_owned();
+    app.pick = Some(Pick::new(&Request {
+        choices: vec![choice],
+        ..request(Mode::Open, false)
+    }));
+    let mut tx = rune::Tx::default();
+    let key = |key: Key, mods: Mods| KeyEvent { key, mods };
+    let plain = Mods::default();
+    let shifted = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+
+    let pick = app.pick.as_mut().expect("a picker");
+    pick.choice_menu = Some(0);
+    pick.choice_at = 1;
+    assert!(app.pick_choice_key(&key(Key::Tab, shifted), &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.choice_at),
+        Some(0),
+        "Shift+Tab walks back one"
+    );
+    assert!(app.pick_choice_key(&key(Key::PageDown, plain), &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.choice_at),
+        Some(5),
+        "PageDown walks five"
+    );
+    assert!(app.pick_choice_key(&key(Key::PageUp, plain), &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.choice_at),
+        Some(0),
+        "PageUp walks five back, clamped at the first"
+    );
+    assert!(app.pick_choice_key(&key(Key::End, plain), &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.choice_at),
+        Some(7),
+        "End is the last value"
+    );
+    assert!(app.pick_choice_key(&key(Key::Home, plain), &mut tx));
+    assert_eq!(
+        app.pick.as_ref().map(|pick| pick.choice_at),
+        Some(0),
+        "Home is the first value"
+    );
 }
 
 #[test]

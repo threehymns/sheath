@@ -1,4 +1,5 @@
 use super::helpers::*;
+use crate::drives::{Drive, Drives};
 use crate::places::{Places, Section};
 use std::fs;
 
@@ -373,4 +374,488 @@ fn the_sidebar_takes_the_folder_on_screen_as_a_place() {
         .filter(|place| place.path == dir.path().join("alpha"))
         .count();
     assert_eq!(count, 1, "adding it twice leaves one row");
+}
+
+#[test]
+fn a_builtin_missing_at_open_appears_when_its_folder_is_created() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join("places.kdl");
+    // The builtin anchors under the real home folder, so point HOME at an empty one for the
+    // load alone and put it back at once.
+    // SAFETY: the test process owns its environment; the window where HOME differs covers
+    // only this `Places::at` call.
+    let previous = std::env::var_os("HOME");
+    unsafe { std::env::set_var("HOME", home.path()) };
+    let places = Places::at(file);
+    unsafe {
+        match &previous {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    let downloads = places
+        .get("downloads")
+        .expect("the builtin is kept even though its folder was missing at open");
+    assert!(
+        !downloads.is_available(),
+        "and reads as unavailable while the folder is missing"
+    );
+    fs::create_dir(home.path().join("Downloads")).unwrap();
+    assert!(
+        places.get("downloads").unwrap().is_available(),
+        "creating the folder makes the same place available without reopening the list"
+    );
+}
+
+#[test]
+fn a_place_highlights_for_a_folder_inside_it_but_a_closer_place_wins() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let nested = alpha.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let dir_id = format!("folder:{}", dir.path().display());
+    let alpha_id = format!("folder:{}", alpha.display());
+    let file = state.path().join("places.kdl");
+    write_places(
+        &file,
+        &[
+            (dir_id.clone(), dir.path().display().to_string()),
+            (alpha_id.clone(), alpha.display().to_string()),
+        ],
+        "",
+    );
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    app.navigate(nested);
+    app.settle_scan();
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    let selected = |id: &str| {
+        tree.nodes
+            .iter()
+            .find_map(|(_, node)| (node.author_id() == Some(id)).then_some(node.is_selected()))
+            .unwrap_or_else(|| panic!("no sidebar row keyed {id:?}"))
+    };
+    assert_eq!(
+        selected(&format!("place-{alpha_id}")),
+        Some(true),
+        "the innermost place holding the folder on screen is current"
+    );
+    assert_ne!(
+        selected(&format!("place-{dir_id}")),
+        Some(true),
+        "its ancestor place is not also current"
+    );
+}
+
+#[test]
+fn dragging_onto_a_file_place_names_the_folder_it_lands_in() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join("places.kdl");
+    let mut app = app(&dir);
+    app.places = Places::at(file.clone());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // Make notes.md a place the way the file-place test does, then drag a file from a
+    // different folder onto it: the drop lands in notes.md's folder (the fixture root).
+    let notes = dir.path().join("notes.md");
+    let (x0, y0) = name_point(&rt, "f:notes.md");
+    let (section, _) = rt
+        .presented("places-favourites")
+        .expect("the favourites section is drawn");
+    let (x1, y1) = (section[0] + 40.0, section[1] + 12.0);
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+
+    let alpha = dir.path().join("alpha");
+    fs::write(alpha.join("inner.txt"), "inner").unwrap();
+    rt.state.navigate(alpha);
+    rt.state.settle_scan();
+    rt.frame(0.1);
+
+    let (x0, y0) = name_point(&rt, "f:inner.txt");
+    let (x1, y1) = rt
+        .find(&format!("place-file:{}", notes.display()))
+        .expect("the file place is on screen");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    rt.frame(0.05);
+
+    let folder_name = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+    assert_eq!(
+        rt.state.drag_preview().map(|preview| preview.label),
+        Some(format!("Move “inner.txt” to “{folder_name}”")),
+        "the preview names the holding folder, not the file place"
+    );
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+}
+
+#[test]
+fn a_volume_place_with_a_stale_stored_path_shows_and_opens_at_its_drives_mountpoint() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let file = state.path().join("places.kdl");
+    fs::write(
+        &file,
+        "favourites {\n    place \"volume:stick\" name=\"Stick\" path=\"/nonexistent/old-stick\"\n}\n",
+    )
+    .unwrap();
+
+    let mut app = app(&dir);
+    app.places = Places::at(file.clone());
+    app.drives = Drives::fixed(vec![Drive {
+        id: "volume:stick".to_owned(),
+        name: "stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: Some(alpha.clone()),
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let key = "place-volume:stick";
+    assert!(
+        rt.find(key).is_some(),
+        "the place shows although its stored path is gone"
+    );
+    click(&mut rt, key);
+    rt.frame(0.1);
+
+    assert_eq!(
+        rt.state.cwd, alpha,
+        "the place opened at the drive's live mountpoint"
+    );
+    assert_eq!(
+        rt.state.places.get("volume:stick").unwrap().path,
+        alpha,
+        "and its stored path followed the remount"
+    );
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains(&crate::rules::quote(&alpha.display().to_string())),
+        "the file holds the new mountpoint: {text}"
+    );
+}
+
+#[test]
+fn an_unmounted_volume_place_stays_shown_and_its_row_mounts_it() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join("places.kdl");
+    fs::write(
+        &file,
+        "favourites {\n    place \"volume:stick\" name=\"Stick\" path=\"/nonexistent/old-stick\"\n}\n",
+    )
+    .unwrap();
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    app.drives = Drives::fixed(vec![Drive {
+        id: "volume:stick".to_owned(),
+        name: "stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: None,
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let key = "place-volume:stick";
+    assert!(
+        rt.find(key).is_some(),
+        "a listed but unmounted volume keeps its place, like its drive row"
+    );
+    click(&mut rt, key);
+    assert!(
+        rt.state
+            .drives
+            .find("volume:stick")
+            .is_some_and(Drive::is_mounted),
+        "pressing the place mounts the drive"
+    );
+}
+
+#[test]
+fn a_focused_drive_row_opens_its_menu_from_the_keyboard() {
+    use rune::{Key, KeyEvent, Mods};
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.drives = Drives::fixed(vec![Drive {
+        id: "volume:stick".to_owned(),
+        name: "stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: Some(dir.path().join("alpha")),
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // Tab walks into the sidebar's focus group and lands on the drive row. (The row's own
+    // eject button is a Tab stop of its own after the row — see
+    // `tab_reaches_a_mounted_drives_eject_button` — and this menu, which the ContextMenu
+    // key opens on the focused row exactly as a secondary press does, remains the other
+    // keyboard path to ejecting.)
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    rt.frame(0.05);
+    let tree = rt.accessibility_tree();
+    let focused = tree
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == tree.focus).then_some(node.author_id().map(str::to_owned)));
+    assert_eq!(
+        focused,
+        Some(Some("drive-volume:stick".to_owned())),
+        "Tab lands on the drive row"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::ContextMenu,
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state.drive_menu.is_some(),
+        "the ContextMenu key opens the drive menu on the focused row"
+    );
+    assert!(rt.find("drive-menu-item3").is_some(), "Eject is offered");
+}
+
+#[test]
+fn tab_reaches_a_mounted_drives_eject_button() {
+    use rune::{Key, KeyEvent, Mods};
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.drives = Drives::fixed(vec![Drive {
+        id: "volume:stick".to_owned(),
+        name: "stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: Some(dir.path().join("alpha")),
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    fn focused_author_id(rt: &rune::Runtime<crate::app::App>) -> Option<String> {
+        let tree = rt.accessibility_tree();
+        tree.nodes
+            .iter()
+            .find_map(|(id, node)| {
+                (*id == tree.focus).then_some(node.author_id().map(str::to_owned))
+            })
+            .flatten()
+    }
+
+    // Tab walks the window's stops in order: the sidebar group lands on this drive's row,
+    // and the row's trailing eject button is a stop of its own after it, not passed by.
+    let mut visited: Vec<Option<String>> = Vec::new();
+    for _ in 0..8 {
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.05);
+        let focused = focused_author_id(&rt);
+        let done = focused.as_deref() == Some("drive-unmount-volume:stick");
+        visited.push(focused);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        visited
+            .iter()
+            .any(|id| id.as_deref() == Some("drive-volume:stick")),
+        "Tab lands on the drive row on the way: {visited:?}"
+    );
+    assert_eq!(
+        visited.last().and_then(|id| id.as_deref()),
+        Some("drive-unmount-volume:stick"),
+        "Tab reaches the eject button after its row: {visited:?}"
+    );
+
+    // It reads as the button it is, with its label, in the accessible tree.
+    let tree = rt.accessibility_tree();
+    let eject = tree
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| node.author_id() == Some("drive-unmount-volume:stick"))
+        .expect("the eject button has an accessibility node");
+    assert_eq!(eject.role(), rune::accesskit::Role::Button);
+    assert_eq!(eject.label(), Some("Unmount \u{201c}stick\u{201d}"));
+
+    // And it presses from the keyboard, unmounting without opening the drive.
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .drives
+            .find("volume:stick")
+            .is_some_and(|drive| !drive.is_mounted()),
+        "Space on the focused eject button unmounts the drive"
+    );
+}
+
+/// An insert index counts the places on screen, volume-aware: a listed but unmounted
+/// volume holds a visible slot (its stored path is gone), so inserting at the second
+/// visible place lands between the volume and the next folder place, not at the end.
+#[test]
+fn inserting_at_a_visible_index_counts_a_listed_volume() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let second = dir.path().join("second");
+    fs::create_dir(&second).unwrap();
+    let alpha_id = format!("folder:{}", alpha.display());
+    let file = state.path().join("places.kdl");
+    fs::write(
+        &file,
+        format!(
+            "favourites {{\n    place \"volume:stick\" name=\"Stick\" path=\"/nonexistent/old-stick\"\n    place {} name=\"alpha\" path={}\n}}\n",
+            crate::rules::quote(&alpha_id),
+            crate::rules::quote(&alpha.display().to_string()),
+        ),
+    )
+    .unwrap();
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    app.drives = Drives::fixed(vec![Drive {
+        id: "volume:stick".to_owned(),
+        name: "stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: None,
+    }]);
+
+    assert!(app.places.insert(
+        Section::Favourites,
+        1,
+        std::slice::from_ref(&second),
+        &app.drives,
+    ));
+
+    let ids: Vec<&str> = app
+        .places
+        .places(Section::Favourites)
+        .iter()
+        .map(|place| place.id.as_str())
+        .collect();
+    let at = |id: &str| {
+        ids.iter()
+            .position(|held| *held == id)
+            .expect("place listed")
+    };
+    let second_id = format!("folder:{}", second.display());
+    assert_eq!(
+        at(&second_id),
+        at("volume:stick") + 1,
+        "inserted at the second visible place, right after the volume: {ids:?}"
+    );
+    assert!(
+        at(&second_id) < at(&alpha_id),
+        "and before the folder place that was second: {ids:?}"
+    );
+}
+
+/// A picker reads drives but never mounts or unmounts one: a row press on an unmounted
+/// drive or volume place does nothing, eject does nothing, and a mounted drive or volume
+/// still opens its folder for reading.
+#[test]
+fn a_picker_never_mounts_or_unmounts_a_drive() {
+    use crate::app::pick::{Mode, Pick, Request};
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let file = state.path().join("places.kdl");
+    fs::write(
+        &file,
+        "favourites {\n    place \"volume:stick\" name=\"Stick\" path=\"/nonexistent/old-stick\"\n    place \"volume:mounted\" name=\"Mounted\" path=\"/nonexistent/old-mounted\"\n}\n",
+    )
+    .unwrap();
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    app.drives = Drives::fixed(vec![
+        Drive {
+            id: "volume:stick".to_owned(),
+            name: "stick".to_owned(),
+            device: "/dev/stick".to_owned(),
+            mountpoint: None,
+        },
+        Drive {
+            id: "volume:mounted".to_owned(),
+            name: "mounted".to_owned(),
+            device: "/dev/mounted".to_owned(),
+            mountpoint: Some(alpha.clone()),
+        },
+    ]);
+    app.pick = Some(Pick::new(&Request {
+        mode: Mode::Open,
+        multiple: false,
+        modal: true,
+        print0: false,
+        name: String::new(),
+        name_bytes: None,
+        filters: Vec::new(),
+        filter_current: None,
+        filter_out: None,
+        accept_label: None,
+        start: None,
+        title: None,
+        parent_window: None,
+        choices: Vec::new(),
+    }));
+
+    app.open_drive("volume:stick");
+    assert!(
+        app.drives
+            .find("volume:stick")
+            .is_some_and(|drive| !drive.is_mounted()),
+        "pressing an unmounted drive row in a picker does not mount it"
+    );
+    app.open_place_by_id("volume:stick");
+    assert!(
+        app.drives
+            .find("volume:stick")
+            .is_some_and(|drive| !drive.is_mounted()),
+        "pressing an unmounted volume place in a picker does not mount it either"
+    );
+    assert_eq!(app.cwd, dir.path(), "and the window went nowhere");
+
+    app.unmount_drive("volume:mounted");
+    assert!(
+        app.drives
+            .find("volume:mounted")
+            .is_some_and(Drive::is_mounted),
+        "a picker never unmounts, by button or menu"
+    );
+
+    app.open_drive("volume:mounted");
+    assert_eq!(
+        app.cwd, alpha,
+        "a mounted drive still opens in a picker, for reading"
+    );
+    app.navigate(dir.path().to_path_buf());
+    app.open_place_by_id("volume:mounted");
+    assert_eq!(
+        app.cwd, alpha,
+        "and a mounted volume place opens at its mountpoint"
+    );
 }

@@ -1,8 +1,9 @@
 //! The demo's Projects folder, mirrored from GitHub.
 //!
 //! Each repository's tree is fetched the first time its folder is opened, and a file's bytes are
-//! fetched when the app reads it. One attempt per page load: a tree that failed leaves the folder
-//! empty rather than asking GitHub again on every frame that lists it.
+//! fetched when the app reads it. A tree that failed is not marked listed, so the next listing
+//! retries the fetch (in-flight duplicates are suppressed by the pending set), as granted
+//! listings behave.
 
 use super::browser;
 use super::state;
@@ -28,10 +29,13 @@ pub(super) fn repo_for(path: &Path) -> Option<(&'static str, &'static str, &'sta
 }
 
 /// Asks GitHub for one mirrored repository. The tree lands on the next frame; a failure leaves
-/// the folder empty and shows in the app once.
+/// the folder empty, shows once, and marks the root failed (see `Repo::failed`) so listing
+/// reads do not retry it in a loop — explicit Refresh clears the mark and retries.
 pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'static str) {
     let root = PathBuf::from(dir);
-    with(|tree| tree.repo.pending.insert(root.clone()));
+    if !with(|tree| tree.repo.pending.insert(root.clone())) {
+        return;
+    }
     let listed = root.clone();
     browser::tree(repo, branch, move |result| {
         let error = match result {
@@ -75,35 +79,47 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
             }
             Err(error) => Some(error),
         };
-        // One attempt per page load: a tree that failed leaves the folder empty rather than
-        // asking GitHub again on every frame that lists it.
-        with(|tree| {
+        // A tree that failed is NOT marked listed: the listing gate must keep blocking
+        // destructive copies of its seeded shell. It is marked failed instead, so listing
+        // reads do not retry it in a loop (fetch → fail → touched → reload) — only an
+        // explicit Refresh (invalidate) clears the mark and retries, granted parity.
+        // A late failure landing after a duplicate fetch already listed the tree (possible
+        // when invalidate dropped the pending mark mid-flight) must not fail or unlist it.
+        let already_listed = with(|tree| {
             tree.repo.pending.remove(&listed);
-            tree.repo.listed.insert(listed);
+            if error.is_some() && !tree.repo.listed.contains(&listed) {
+                tree.repo.failed.insert(listed.clone());
+            }
+            tree.repo.listed.contains(&listed)
         });
-        if let Some(error) = error {
+        if let Some(error) = error
+            && !already_listed
+        {
             state::fail(error);
         }
         state::touched();
     });
 }
 
-/// Asks GitHub for one file's bytes, once. A failed fetch leaves the file read with no content,
-/// so no frame asks for the same bytes twice.
+/// Asks GitHub for one file's bytes. A failed fetch leaves the file unfetched, at its real
+/// size, so the next read asks again rather than answering with an empty file.
 pub(super) fn request_file(path: PathBuf, repo: &'static str, branch: &'static str, rel: String) {
     if !with(|tree| tree.repo.fetching.insert(path.clone())) {
         return;
     }
     browser::file(repo, branch, &rel, move |bytes| {
+        let failed = bytes.is_none();
         with(|tree| {
             tree.repo.fetching.remove(&path);
-            if let Some(item) = tree.find_mut(&path) {
-                let bytes = bytes.unwrap_or_default();
+            if let (Some(item), Some(bytes)) = (tree.find_mut(&path), bytes) {
                 item.len = bytes.len() as u64;
                 item.content = bytes;
                 item.fetched = true;
             }
         });
+        if failed {
+            state::fail(format!("couldn’t read {}", path.display()));
+        }
         state::touched();
     });
 }

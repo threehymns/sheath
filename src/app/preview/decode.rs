@@ -8,8 +8,10 @@
 use super::{Decoded, Key, apk};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
+use rune::{Image, ImageCache, ImageId};
 use std::borrow::Cow;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
+use std::path::Path;
 
 const MAX_SIDE: u32 = 8_192;
 const MAX_ALLOC: u64 = 256 * 1024 * 1024;
@@ -21,18 +23,32 @@ pub(super) fn decode(key: &Key) -> Decoded {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     // A file inside an archive has no path Rune's cache could read, so even an SVG is decoded
-    // from the bytes that came with the key.
-    if matches!(extension.as_str(), "svg" | "svgz") && key.bytes.is_none() {
+    // from the bytes fetched for the key.
+    if matches!(extension.as_str(), "svg" | "svgz") && key.archive.is_none() {
         return Decoded::ViaRune(key.path.clone());
     }
-    let bytes: Cow<'_, [u8]> = match &key.bytes {
-        Some(bytes) => Cow::Borrowed(&bytes[..]),
+    let bytes: Cow<'_, [u8]> = match &key.archive {
+        // On this worker, after the size the key carries has already refused an entry too
+        // large to fetch. The read itself is capped again inside the archive reader.
+        Some(source) => {
+            if key.size > crate::app::archive::MAX_ARCHIVE_PREVIEW_BYTES {
+                return Decoded::Failed("That picture is too large to preview.".into());
+            }
+            match crate::app::archive::read_entry_bounded(
+                &source.file,
+                &source.source,
+                crate::app::archive::MAX_ARCHIVE_PREVIEW_BYTES,
+            ) {
+                Ok(bytes) => Cow::Owned(bytes),
+                Err(err) => return Decoded::Failed(err),
+            }
+        }
         None => match crate::vfs::read(&key.path) {
             Ok(bytes) => Cow::Owned(bytes),
             Err(err) => return Decoded::Failed(err.to_string()),
         },
     };
-    if key.bytes.is_some() {
+    if key.archive.is_some() {
         return embedded(&bytes, &extension, key);
     }
     let bytes = bytes.as_ref();
@@ -58,10 +74,99 @@ pub(super) fn decode(key: &Key) -> Decoded {
     }
 }
 
-/// A file whose bytes came with the key, as an archive's do: there is no path on disk to hand
-/// to Rune, so every raster is decoded here and an SVG goes to Rune as bytes.
+/// Hand a rewritten file's bytes to Rune under `id`, the key for the identity that rewrote it,
+/// instead of by path: Rune's path-keyed file cache would recall the picture it still holds
+/// for that path. A raster goes as encoded bytes, which Rune decodes exactly as it decodes a
+/// file's bytes; a drawing goes as bytes sized for the preview, as `file` sizes it, because
+/// encoded bytes alone would rasterize at the drawing's own size. `None` is a file that could
+/// not be read within the decoders' allocation limit, and the caller asks by path as before.
+///
+/// This is the worker's second read of the file — the decode that chose `ViaRune` already
+/// sniffed it — paid only for a rewrite Rune's cache is stale for.
+pub(super) fn keyed_image(
+    cache: &ImageCache,
+    path: &Path,
+    id: ImageId,
+    size_pt: f32,
+    scale: f32,
+) -> Option<Image> {
+    let bytes = read_bounded(path).ok()?;
+    let svg_extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| matches!(e.as_str(), "svg" | "svgz"));
+    if svg_extension || is_svg(&bytes) {
+        // An svgz is the drawing gzipped; plain bytes under an .svgz name go as they are,
+        // as the archive path in `embedded` hands them over.
+        let svg = if bytes.starts_with(&[0x1f, 0x8b]) {
+            gunzip(&bytes).ok()?
+        } else {
+            bytes
+        };
+        Some(cache.svg(svg, size_pt, scale))
+    } else {
+        Some(cache.load_keyed(id, bytes))
+    }
+}
+
+/// Whether the bytes are a drawing, by Rune's own tell: gzip, or markup after an optional BOM
+/// and whitespace. No raster format starts with `<`.
+fn is_svg(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return true;
+    }
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<')
+}
+
+/// Read a regular file up to the decoders' allocation limit, refusing anything else before it
+/// is opened so a special file cannot block or grow without bound on the worker.
+fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.len() > MAX_ALLOC {
+        return Err(format!("{}: file is too large", path.display()));
+    }
+    let mut file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.by_ref()
+        .take(MAX_ALLOC + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() as u64 > MAX_ALLOC {
+        return Err(format!("{}: file is too large", path.display()));
+    }
+    Ok(bytes)
+}
+
+/// Gunzip an svgz, capped at the decoders' own allocation limit so a small gzipped file
+/// cannot expand without bound on the worker.
+fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut svg = Vec::new();
+    flate2::read::GzDecoder::new(bytes)
+        .take(MAX_ALLOC + 1)
+        .read_to_end(&mut svg)
+        .map_err(|err| err.to_string())?;
+    if svg.len() as u64 > MAX_ALLOC {
+        return Err("the drawing it holds is too large".into());
+    }
+    Ok(svg)
+}
+
+/// A file whose bytes were fetched for the key, as an archive entry's are: there is no path on
+/// disk to hand to Rune, so every raster is decoded here and an SVG goes to Rune as bytes.
 fn embedded(bytes: &[u8], extension: &str, key: &Key) -> Decoded {
-    if extension == "svg" {
+    if matches!(extension, "svg" | "svgz") {
+        // An svgz is the SVG gzipped. The gzip magic is the tell, with or without the .svgz
+        // name; plain bytes under an .svgz name are handed over as they are.
+        if bytes.starts_with(&[0x1F, 0x8B]) {
+            return match gunzip(bytes) {
+                Ok(svg) => Decoded::Svg(svg),
+                Err(err) => Decoded::Failed(format!("That SVGZ will not open: {err}")),
+            };
+        }
         return Decoded::Svg(bytes.to_vec());
     }
     if extension == "apk" {

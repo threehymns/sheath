@@ -18,6 +18,7 @@
 mod builtin;
 
 use crate::config;
+use crate::drives::Drives;
 use crate::icons;
 use builtin::{BUILTINS, builtin};
 use kdl::{KdlDocument, KdlEntry, KdlNode};
@@ -76,8 +77,41 @@ pub struct Place {
 }
 
 impl Place {
+    // The volume-aware [`is_available_on`](Place::is_available_on) is what the sidebar,
+    // `reorder` and `insert` read; this plainer form remains for callers with no drive list.
+    #[allow(dead_code)]
     pub fn is_available(&self) -> bool {
         !self.hidden && crate::vfs::exists(&self.path)
+    }
+
+    /// A volume place, remembered by its drive's id (`volume:…`) rather than a folder path.
+    pub fn is_volume(&self) -> bool {
+        self.id.starts_with("volume:")
+    }
+
+    /// Whether the row shows, knowing the drives: a listed volume's place mirrors its drive
+    /// row (shown mounted or mountable, so the place menu can mount it), while an unlisted
+    /// one (a probe that found nothing, the web build) falls back to its stored path.
+    pub fn is_available_on(&self, drives: &Drives) -> bool {
+        if self.hidden {
+            return false;
+        }
+        if self.is_volume() && drives.find(&self.id).is_some() {
+            return true;
+        }
+        crate::vfs::exists(&self.path)
+    }
+
+    /// The folder this place opens right now: a volume follows its drive to the drive's
+    /// current mountpoint when the drive is listed and mounted, so a remount elsewhere wins
+    /// over the stored path. Anything else opens where it is stored.
+    pub fn live_path(&self, drives: &Drives) -> PathBuf {
+        if self.is_volume()
+            && let Some(mount) = drives.find(&self.id).and_then(|drive| drive.path())
+        {
+            return mount.to_path_buf();
+        }
+        self.path.clone()
     }
 
     pub fn folder(&self) -> PathBuf {
@@ -133,7 +167,19 @@ impl Places {
         };
         let parsed = match places.state.read() {
             Some(text) => match parse(&text) {
-                Ok(parsed) => parsed,
+                Ok(parsed) => {
+                    // Entries of the wrong type are skipped, not silently reinterpreted
+                    // (`hidden=123` showing the place): say so where a syntax error is said.
+                    if parsed.skipped > 0 {
+                        places.state.fail(&format!(
+                            "{} skipped place entries had a value of the wrong type (an id, \
+                             path or name that is not text, or a hidden that is not true or \
+                             false). The rest of the sidebar’s places still show.",
+                            parsed.skipped
+                        ));
+                    }
+                    parsed
+                }
                 Err(err) => {
                     places
                         .state
@@ -217,7 +263,13 @@ impl Places {
         moved
     }
 
-    pub fn insert(&mut self, section: Section, index: usize, paths: &[PathBuf]) -> bool {
+    pub fn insert(
+        &mut self,
+        section: Section,
+        index: usize,
+        paths: &[PathBuf],
+        drives: &Drives,
+    ) -> bool {
         let mut fresh = Vec::new();
         for path in paths {
             if !crate::vfs::exists(path) || fresh.iter().any(|place: &Place| place.path == *path) {
@@ -246,10 +298,13 @@ impl Places {
             return false;
         }
         let at = {
+            // The index counts the places on screen, which is the volume-aware set `reorder`
+            // and the sidebar both read (`is_available_on`): a listed but unmounted volume
+            // holds a visible slot its stored path alone would not.
             let list = section.list(self);
             list.iter()
                 .enumerate()
-                .filter(|(_, place)| place.is_available())
+                .filter(|(_, place)| place.is_available_on(drives))
                 .map(|(at, _)| at)
                 .nth(index)
                 .unwrap_or(list.len())
@@ -278,7 +333,7 @@ impl Places {
         None
     }
 
-    pub fn reorder(&mut self, section: Section, from: usize, to: usize) -> bool {
+    pub fn reorder(&mut self, section: Section, from: usize, to: usize, drives: &Drives) -> bool {
         if from == to {
             return false;
         }
@@ -286,7 +341,7 @@ impl Places {
         let slots: Vec<usize> = places
             .iter()
             .enumerate()
-            .filter(|(_, place)| place.is_available())
+            .filter(|(_, place)| place.is_available_on(drives))
             .map(|(index, _)| index)
             .collect();
         if from >= slots.len() || to >= slots.len() {
@@ -310,6 +365,7 @@ impl Places {
             mut favourites,
             mut locations,
             extra,
+            skipped: _,
         } = parsed;
         self.extra = extra;
         for section in Section::ALL {
@@ -318,12 +374,13 @@ impl Places {
                 Section::Locations => &mut locations,
             };
             let mut seen = BTreeSet::new();
-            let mut list = Vec::new();
+            let mut list: Vec<Place> = Vec::new();
             for entry in stored.drain(..) {
-                if !seen.insert(entry.id.clone()) {
-                    continue;
-                }
                 if let Some(place) = entry.resolve() {
+                    // A later block wins over an earlier one with the same id, as views
+                    // keep-last does: the hand edit closest to the end is the intent.
+                    seen.insert(place.id.clone());
+                    list.retain(|existing| existing.id != place.id);
                     list.push(place);
                 }
             }
@@ -374,6 +431,8 @@ struct Parsed {
     favourites: Vec<Stored>,
     locations: Vec<Stored>,
     extra: Vec<KdlNode>,
+    /// `place` entries dropped for a value of the wrong type, counted for `open` to report.
+    skipped: usize,
 }
 
 fn parse(text: &str) -> Result<Parsed, String> {
@@ -381,44 +440,78 @@ fn parse(text: &str) -> Result<Parsed, String> {
     let mut parsed = Parsed::default();
     for node in doc.nodes() {
         match node.name().value() {
-            "favourites" => parsed.favourites = stored(node),
-            "locations" => parsed.locations = stored(node),
+            // A second block of the same kind merges into the first rather than replacing
+            // it: hand-edits and merges duplicate blocks, and only the last block's places
+            // showing is corruption wearing a plan.
+            "favourites" => {
+                let (stored_places, skipped) = stored(node);
+                parsed.favourites.extend(stored_places);
+                parsed.skipped += skipped;
+            }
+            "locations" => {
+                let (stored_places, skipped) = stored(node);
+                parsed.locations.extend(stored_places);
+                parsed.skipped += skipped;
+            }
             _ => parsed.extra.push(node.clone()),
         }
     }
     Ok(parsed)
 }
 
-fn stored(node: &KdlNode) -> Vec<Stored> {
-    node.children()
+/// The places a `favourites`/`locations` block names, with how many `place` entries were
+/// dropped instead: an entry whose id, path or name is not text, or whose `hidden` is not a
+/// boolean, is skipped whole rather than read as absent/`false` (which would show a place
+/// the file hid, under a name the file never gave).
+fn stored(node: &KdlNode) -> (Vec<Stored>, usize) {
+    let mut places = Vec::new();
+    let mut skipped = 0;
+    for child in node
+        .children()
         .into_iter()
         .flat_map(|kids| kids.nodes())
         .filter(|child| child.name().value() == "place")
-        .filter_map(|child| {
-            let id = child.get(0).and_then(|entry| entry.as_string())?;
-            let mut path = None;
-            let mut name = None;
-            let mut hidden = false;
-            for entry in child.entries() {
-                let Some(key) = entry.name().map(|name| name.value()) else {
-                    continue;
-                };
-                let value = entry.value().as_string().map(str::to_owned);
-                match key {
-                    "path" => path = value.map(PathBuf::from),
-                    "name" => name = value,
-                    "hidden" => hidden = entry.value().as_bool().unwrap_or(false),
-                    _ => {}
-                }
+    {
+        let Some(id) = child.get(0).and_then(|entry| entry.as_string()) else {
+            skipped += 1;
+            continue;
+        };
+        let mut path = None;
+        let mut name = None;
+        let mut hidden = false;
+        let mut wrong_type = false;
+        for entry in child.entries() {
+            let Some(key) = entry.name().map(|name| name.value()) else {
+                continue;
+            };
+            match key {
+                "path" => match entry.value().as_string() {
+                    Some(value) => path = Some(PathBuf::from(value)),
+                    None => wrong_type = true,
+                },
+                "name" => match entry.value().as_string() {
+                    Some(value) => name = Some(value.to_owned()),
+                    None => wrong_type = true,
+                },
+                "hidden" => match entry.value().as_bool() {
+                    Some(value) => hidden = value,
+                    None => wrong_type = true,
+                },
+                _ => {}
             }
-            Some(Stored {
-                id: id.to_owned(),
-                path,
-                name,
-                hidden,
-            })
-        })
-        .collect()
+        }
+        if wrong_type {
+            skipped += 1;
+            continue;
+        }
+        places.push(Stored {
+            id: id.to_owned(),
+            path,
+            name,
+            hidden,
+        });
+    }
+    (places, skipped)
 }
 
 fn render(places: &Places) -> String {
@@ -473,4 +566,48 @@ fn place_node(place: &Place) -> KdlNode {
         node.push(KdlEntry::new_prop("hidden", true));
     }
     node
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_blocks_merge_and_wrong_typed_entries_are_reported_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            "favourites {\n    place \"folder:/tmp/alpha\" path=\"/tmp/alpha\"\n}\n\
+             favourites {\n    place \"folder:/tmp/beta\" path=\"/tmp/beta\"\n}\n\
+             locations {\n    place \"folder:/tmp/gamma\" path=\"/tmp/gamma\"\n    \
+             place \"folder:/tmp/bad-path\" path=123\n    \
+             place \"folder:/tmp/bad-hidden\" path=\"/tmp/bad-hidden\" hidden=123\n}\n",
+        )
+        .unwrap();
+
+        let places = Places::at(path);
+        assert!(
+            places.get("folder:/tmp/alpha").is_some(),
+            "the first favourites block still shows"
+        );
+        assert!(
+            places.get("folder:/tmp/beta").is_some(),
+            "the second favourites block merged instead of replacing the first"
+        );
+        assert!(places.get("folder:/tmp/gamma").is_some());
+        assert!(
+            places.get("folder:/tmp/bad-path").is_none(),
+            "a numeric path is skipped, not read as no path"
+        );
+        assert!(
+            places.get("folder:/tmp/bad-hidden").is_none(),
+            "a numeric hidden is skipped, not read as visible"
+        );
+        let error = places.error().expect("the skipped entries are reported");
+        assert!(
+            error.contains("2 skipped place entries"),
+            "the report counts and names the skipped entries: {error}"
+        );
+    }
 }

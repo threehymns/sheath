@@ -4,7 +4,6 @@ use rune::{Mods, PointerPress, Tx};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::entry::is_image;
 use super::listing::SelectMode;
 use super::paths::open_external;
 use super::preview::Finished;
@@ -115,9 +114,20 @@ impl App {
         let found = focus
             .as_deref()
             .and_then(|id| self.listing.find(id))
-            .map(|e| (e.path.clone(), e.modified, e.is_dir));
+            .map(|e| {
+                (
+                    e.path.clone(),
+                    e.modified,
+                    e.is_dir,
+                    e.size,
+                    e.is_image,
+                    e.is_apk,
+                )
+            });
         let fresh = match (&found, focus.as_deref()) {
-            (Some((path, _, is_dir)), Some(id)) => self.row_preview(id, path, *is_dir),
+            (Some((path, _, is_dir, _, is_image, is_apk)), Some(id)) => {
+                self.row_preview(id, path, *is_dir, *is_image, *is_apk)
+            }
             _ => None,
         };
         self.preview = match kept {
@@ -126,24 +136,24 @@ impl App {
         };
         self.preview_error = None;
         self.preview_image = match (&self.preview, &found) {
-            (Some(Preview::Image), Some((path, modified, _))) => {
-                let (path, modified) = (path.clone(), *modified);
+            (Some(Preview::Image), Some((path, modified, _, size, _, _))) => {
+                let (path, modified, size) = (path.clone(), *modified, *size);
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     match self.archive_inner(&path) {
-                        Some(inner) => match self.archived_picture(&path, &inner, modified) {
+                        Some(inner) => match self.archived_picture(&path, &inner, modified, size) {
                             Ok(image) => image,
                             Err(error) => {
                                 self.preview_error = Some(error);
                                 None
                             }
                         },
-                        None => self.previews.request(&path, modified),
+                        None => self.previews.request(&path, modified, size),
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    self.previews.request(&path, modified)
+                    self.previews.request(&path, modified, size)
                 }
             }
             _ => {
@@ -156,17 +166,35 @@ impl App {
     /// The preview a row starts with. Reading a folder or a file means touching the disk, and a
     /// drive that has gone to sleep answers that in seconds, so the read is asked for on a worker
     /// and lands in `land_read`; the pane says "Counting…" or "Reading…" until then. An archive's
-    /// entries are already in memory, and a picture's bytes are decoded on the preview worker.
-    fn row_preview(&mut self, id: &str, path: &Path, is_dir: bool) -> Option<Preview> {
+    /// folder counts are already in memory, a picture's bytes are decoded on the preview
+    /// worker, and a text entry is read on the reader worker like a file on disk.
+    fn row_preview(
+        &mut self,
+        id: &str,
+        path: &Path,
+        is_dir: bool,
+        is_image: bool,
+        is_apk: bool,
+    ) -> Option<Preview> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(inner) = self.archive_inner(path) {
-            return self.archived_preview(&inner, is_dir);
+            if is_dir || is_image || is_apk {
+                return self.archived_preview(&inner, is_dir, is_image, is_apk);
+            }
+            return match self.archived_text_source(&inner) {
+                Some((file, source, size)) => {
+                    self.reads.read_archived(id, file, source, size);
+                    Some(Preview::Reading)
+                }
+                None => None,
+            };
         }
         if is_dir {
             self.reads.count(id, path.to_path_buf());
             return Some(Preview::Folder(None));
         }
-        if is_image(path) {
+        // An APK's preview is its launcher icon, decoded like a picture's from its bytes.
+        if is_image || is_apk {
             return Some(Preview::Image);
         }
         self.reads.read(id, path.to_path_buf());
@@ -200,10 +228,15 @@ impl App {
         let Some(finished) = self.previews.take() else {
             return false;
         };
-        if self
-            .selected_entry()
-            .is_none_or(|entry| entry.path != finished.key.path)
-        {
+        // The answer must be for the file now on screen, as it stands now: same path, edit
+        // time and size. A size of 0 is the web build's unknown-size sentinel — the browser's
+        // decoded answers carry no size — so only there is the size left unchecked.
+        let still_current = self.selected_entry().is_some_and(|entry| {
+            entry.path == finished.key.path
+                && entry.modified == finished.key.modified
+                && (finished.key.size == 0 || entry.size == finished.key.size)
+        });
+        if !still_current {
             return false;
         }
         let Finished { key, image, error } = finished;
@@ -381,6 +414,50 @@ impl App {
         self.select_visible(index, mods, tx);
     }
 
+    /// Rows that fit in the viewport at `row_height`, for PageUp and PageDown: a page is
+    /// what is on screen, not a fixed count. Ten rows when the viewport has not been laid
+    /// out yet (its height is still zero), as those keys behaved before.
+    pub fn page_rows(&self, row_height: f32) -> isize {
+        let height = self.rows_view[3];
+        if height > 0.0 && row_height > 0.0 {
+            ((height / row_height).floor() as isize).max(1)
+        } else {
+            10
+        }
+    }
+
+    /// Moves the focused tile by visual rows and columns in the grid. Left and Right stay
+    /// in their row rather than wrapping to the row above or below; Up and Down — and
+    /// paging, which moves whole rows — keep their column, settling on the nearest tile
+    /// that exists in the row they land in, because the last row may be short and there
+    /// is no tile past its end to clamp straight to.
+    pub fn move_selection_grid(&mut self, drow: isize, dcol: isize, mods: Mods, tx: &mut Tx) {
+        if self.listing.is_empty() {
+            return;
+        }
+        let columns = self.grid_columns().max(1) as isize;
+        let len = self.listing.len() as isize;
+        let Some(index) = self.selected_index() else {
+            // Nothing focused yet: moving down or right lands on the first tile, moving
+            // up or left on the last, as a list's first arrow key does.
+            let index = if drow < 0 || (drow == 0 && dcol < 0) {
+                (len - 1) as usize
+            } else {
+                0
+            };
+            self.select_visible(index, mods, tx);
+            return;
+        };
+        let index = index as isize;
+        let last_row = (len - 1) / columns;
+        let row = (index / columns + drow).clamp(0, last_row);
+        let col = (index % columns + dcol).clamp(0, columns - 1);
+        let start = row * columns;
+        let in_row = columns.min(len - start);
+        let index = (start + col.min(in_row - 1)) as usize;
+        self.select_visible(index, mods, tx);
+    }
+
     pub fn select_edge(&mut self, last: bool, mods: Mods, tx: &mut Tx) {
         if self.listing.is_empty() {
             return;
@@ -456,6 +533,17 @@ impl App {
         self.open_id(id);
     }
 
+    /// Where Reveal points: inside an archive a row's path names nothing on disk, so the
+    /// archive file itself is revealed (the path Copy Path carries for the row) instead of
+    /// the fabricated path through it.
+    pub(crate) fn reveal_target(&self, path: &Path) -> PathBuf {
+        if self.in_archive() {
+            self.copied_path(path)
+        } else {
+            path.to_path_buf()
+        }
+    }
+
     pub fn reveal_selected(&mut self) {
         let Some(id) = self.listing.focused().map(str::to_owned) else {
             return;
@@ -463,6 +551,13 @@ impl App {
         let Some((path, _, _)) = self.entry_snapshot(&id) else {
             return;
         };
+        if self.in_archive() {
+            let target = self.reveal_target(&path);
+            if let Err(err) = super::paths::reveal_external(&target) {
+                self.error = Some(err);
+            }
+            return;
+        }
         if let Err(err) = super::paths::reveal_external(&path) {
             self.error = Some(err);
         }

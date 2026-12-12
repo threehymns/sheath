@@ -25,6 +25,16 @@ impl Terminal {
         None
     }
 
+    /// Whether the shell sits at an empty, marked prompt a follow-up `cd` may be typed
+    /// into (see `follow`). Syncs the prompt state first, like a follow would.
+    pub fn at_prompt(&mut self) -> bool {
+        #[cfg(has_engine)]
+        if let Some(engine) = self.engine.as_mut() {
+            return engine.at_prompt();
+        }
+        false
+    }
+
     /// Notifications the shell addressed to the desktop (OSC 9, OSC 777), handed to the app's
     /// toasts on the next poll.
     pub fn take_notifications(&mut self) -> Vec<(String, String)> {

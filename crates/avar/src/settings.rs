@@ -277,7 +277,7 @@ fn appearance_page(s: &Window, k: &Kit, menus: &mut Vec<El>) -> El {
         .on_toggle(|s: &mut Window| s.set_top_bar(!s.top_bar()))
         .build(k)
         .key("top-bar");
-    let page = col()
+    let mut page = col()
         .w_full()
         .gap(24.0)
         .child(settings_section(
@@ -339,18 +339,32 @@ fn appearance_page(s: &Window, k: &Kit, menus: &mut Vec<El>) -> El {
         ));
     // Only macOS leaves the titlebar to the app, so the bar has nowhere to apply elsewhere.
     #[cfg(target_os = "macos")]
-    let page = page.child(settings_section(
-        k,
-        "appearance-window",
-        "Window",
-        vec![settings_row(
+    {
+        page = page.child(settings_section(
             k,
-            &rune_kit::glyphs::DASH,
-            "Top bar",
-            Some("Show a slim bar with the tab's name above the panes."),
-            top_bar,
-        )],
-    ));
+            "appearance-window",
+            "Window",
+            vec![settings_row(
+                k,
+                &rune_kit::glyphs::DASH,
+                "Top bar",
+                Some("Show a slim bar with the tab's name above the panes."),
+                top_bar,
+            )],
+        ));
+    }
+    // The settings file's last problem, in the danger colour the shortcuts page gives the
+    // keybinds file's: the switches above only look saved while this stands.
+    if let Some(error) = s.prefs_error() {
+        page = page.child(
+            text(error)
+                .key("prefs-error")
+                .font(k.ty.small_medium)
+                .color(k.c.danger.fg)
+                .mx(actions_ui::settings::ROW_INSET)
+                .wrap(),
+        );
+    }
     page
 }
 

@@ -190,6 +190,32 @@ fn unix_keeps_shell_and_bin_sh() {
     );
 }
 
+/// The quoting family is only ever what the spawn path detects: `sh`/`bash`/`zsh` take POSIX
+/// quoting and fish its own; elvish and every other shell stay unknown, so a follow-up `cd`
+/// declines into them rather than mistyping.
+#[test]
+fn only_the_detected_shells_claim_a_quoting_family() {
+    for shell in ["/bin/sh", "/usr/bin/bash", "/usr/bin/zsh"] {
+        assert_eq!(
+            family_of(Path::new(shell)),
+            ShellFamily::Posix,
+            "{shell} quotes POSIX-style"
+        );
+    }
+    assert_eq!(
+        family_of(Path::new("/usr/bin/fish")),
+        ShellFamily::Fish,
+        "fish quotes its own way"
+    );
+    for shell in ["/usr/bin/elvish", "/usr/bin/nu", "/bin/dash", "pwsh.exe"] {
+        assert_eq!(
+            family_of(Path::new(shell)),
+            ShellFamily::Other,
+            "{shell} is not guessed at"
+        );
+    }
+}
+
 #[test]
 fn the_queue_gives_one_budget_at_a_time_and_keeps_the_rest() {
     let incoming = Incoming::new();

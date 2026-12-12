@@ -5,49 +5,58 @@ use std::time::SystemTime;
 
 pub(crate) const PREVIEW_LIMIT: u64 = 24 * 1024;
 
-/// Escapes one part of a row id: `/` becomes the `:` separator, and a literal `:` or `\`
-/// in a name is backslash-escaped, so two different (folder, name) pairs — `a:b` in the
-/// folder on screen against `b` in folder `a:` — never build the same id.
-fn escape_id_part(text: &str, out: &mut String) {
-    for ch in text.chars() {
+/// One id component escaped for a row id: `%`, `:`, `/` and `\` become `%XX`, so a name
+/// carrying a colon (`a:b.txt`) can never collide with a search hit's folder-plus-name
+/// (`a`/`b.txt`), and a literal `%3A` in a name cannot impersonate an escaped colon.
+pub(super) fn escape_id_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
         match ch {
-            '/' => out.push(':'),
-            '\\' => out.push_str("\\\\"),
-            ':' => out.push_str("\\:"),
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            '/' => out.push_str("%2F"),
+            '\\' => out.push_str("%5C"),
             other => out.push(other),
         }
     }
+    out
+}
+
+/// A relative folder as the folder part of a search row's id: each component escaped, joined
+/// with the `:` separator the id format uses between folder and name.
+pub(super) fn escape_id_relative(relative: &str) -> String {
+    // `/` separates components in archive relatives on every platform; a `\` only
+    // separates in a Windows path (on Unix it is data a name can carry, and
+    // `escape_id_component` escapes it as such).
+    relative
+        .split(|ch| ch == '/' || (cfg!(windows) && ch == '\\'))
+        .map(escape_id_component)
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 /// The id of the row named `name`, in `relative` below the folder on screen when a search
-/// reached it from there. The one construction every row id goes through.
+/// reached it from there. The one construction every row id goes through: the folder and
+/// the name are each escaped (`%XX` for `%`, `:`, `/` and `\`), so two different
+/// (folder, name) pairs — `a:b` in the folder on screen against `b` in folder `a:` —
+/// never build the same id, and a literal `%3A` in a name cannot impersonate an escaped
+/// colon either.
 pub(super) fn row_id(relative: Option<&str>, name: &str) -> String {
-    let mut id = String::from("f:");
-    if let Some(relative) = relative.filter(|relative| !relative.is_empty()) {
-        escape_id_part(relative, &mut id);
-        id.push(':');
+    match relative.filter(|relative| !relative.is_empty()) {
+        Some(relative) => format!(
+            "f:{}:{}",
+            escape_id_relative(relative),
+            escape_id_component(name)
+        ),
+        None => format!("f:{}", escape_id_component(name)),
     }
-    escape_id_part(name, &mut id);
-    id
 }
 
 /// Whether `id` is a search row's id — a folder below the one on screen rides in it, marked
-/// by an unescaped `:` separator after `f:` (a colon in a plain name is escaped).
+/// by a literal `:` separator after `f:` (a colon inside a folder component or a plain
+/// name is escaped to `%3A`, so it never reads as that separator).
 pub(super) fn is_search_id(id: &str) -> bool {
-    let Some(rest) = id.strip_prefix("f:") else {
-        return false;
-    };
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => {
-                chars.next();
-            }
-            ':' => return true,
-            _ => {}
-        }
-    }
-    false
+    id.strip_prefix("f:").is_some_and(|rest| rest.contains(':'))
 }
 
 pub struct Entry {
@@ -152,6 +161,7 @@ impl Entry {
     ) -> Entry {
         let kind = crate::format::kind(&name, is_dir, false);
         let is_image = !is_dir && is_image(&path);
+        let is_apk = !is_dir && is_apk(&path);
         // A search hit from below carries its folder in its id, as Entry::at does on disk: a
         // name is only unique within its own folder.
         let id = row_id(relative.as_deref(), &name);
@@ -164,7 +174,7 @@ impl Entry {
             is_dir,
             is_symlink: false,
             is_image,
-            is_apk: false,
+            is_apk,
             relative,
             size: if is_dir { 0 } else { size },
             modified,
@@ -175,7 +185,15 @@ impl Entry {
     }
 
     pub fn hidden(&self) -> bool {
+        // A search hit under a hidden folder is hidden itself, however plain its leaf
+        // name reads: the folder part of its id (`relative`) carries the folders it was
+        // found under, and any dot component among them hides the row.
         self.name.starts_with('.')
+            || self.relative.as_deref().is_some_and(|relative| {
+                relative
+                    .split(['/', '\\'])
+                    .any(|part| part.starts_with('.') && part != "." && part != "..")
+            })
     }
 
     pub fn kind(&self) -> &str {
@@ -232,7 +250,7 @@ impl Entry {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn is_apk(path: &Path) -> bool {
+pub(super) fn is_apk(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("apk"))
 }
@@ -281,8 +299,13 @@ pub(super) fn read_preview(path: &Path) -> Option<Preview> {
     Some(preview_bytes(&bytes))
 }
 
-/// The preview a file's bytes make: text when they decode, otherwise a binary note.
+/// The preview a file's bytes make: text when they decode, otherwise a binary note. The full
+/// text is returned; the callers bound what they read (`PREVIEW_LIMIT`), and the pane is the
+/// one that shows only a first slice of it.
 pub(super) fn preview_bytes(bytes: &[u8]) -> Preview {
+    if let Some(text) = utf16_bom_text(bytes) {
+        return Preview::Text(text);
+    }
     if bytes.contains(&0) {
         return Preview::Binary;
     }
@@ -292,9 +315,135 @@ pub(super) fn preview_bytes(bytes: &[u8]) -> Preview {
     }
 }
 
+/// A UTF-16LE or BE text with a byte-order mark, decoded. Without a BOM these bytes are
+/// indistinguishable from binary, so only a marked file is read this way. An unpaired surrogate
+/// and a dangling odd byte each become one replacement character, the lossy reading a partly
+/// broken UTF-16 file still deserves instead of no preview at all. A UTF-32 BOM is not this.
+fn utf16_bom_text(bytes: &[u8]) -> Option<String> {
+    let little = if bytes.starts_with(&[0xFF, 0xFE]) {
+        if bytes.starts_with(&[0xFF, 0xFE, 0, 0]) {
+            return None;
+        }
+        true
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        false
+    } else {
+        return None;
+    };
+    let rest = &bytes[2..];
+    let units: Vec<u16> = rest
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            if little {
+                u16::from_le_bytes(*pair)
+            } else {
+                u16::from_be_bytes(*pair)
+            }
+        })
+        .collect();
+    let mut text = String::from_utf16_lossy(&units);
+    if rest.len() % 2 == 1 {
+        text.push('\u{fffd}');
+    }
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn utf16(text: &str, little: bool) -> Vec<u8> {
+        let mut bytes = if little {
+            vec![0xFF, 0xFE]
+        } else {
+            vec![0xFE, 0xFF]
+        };
+        for unit in text.encode_utf16() {
+            let pair = if little {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            };
+            bytes.extend_from_slice(&pair);
+        }
+        bytes
+    }
+
+    #[test]
+    fn utf16le_with_a_bom_previews_as_text_not_binary() {
+        let bytes = utf16("héllo preview\n", true);
+        assert!(bytes.contains(&0), "UTF-16 ASCII is full of NUL bytes");
+        assert!(matches!(preview_bytes(&bytes), Preview::Text(text) if text == "héllo preview\n"));
+    }
+
+    #[test]
+    fn utf16be_with_a_bom_previews_as_text_not_binary() {
+        let bytes = utf16("héllo preview\n", false);
+        assert!(matches!(preview_bytes(&bytes), Preview::Text(text) if text == "héllo preview\n"));
+    }
+
+    #[test]
+    fn a_dangling_odd_byte_in_utf16_becomes_a_replacement_character() {
+        let mut bytes = utf16("hi", true);
+        bytes.push(0x41);
+        assert!(matches!(preview_bytes(&bytes), Preview::Text(text) if text == "hi\u{fffd}"));
+    }
+
+    #[test]
+    fn id_components_escape_the_separator_and_the_escape_character() {
+        assert_eq!(escape_id_component("a:b.txt"), "a%3Ab.txt");
+        assert_eq!(escape_id_component("a%3Ab"), "a%253Ab");
+        assert_eq!(escape_id_component("a/b\\c"), "a%2Fb%5Cc");
+        assert_eq!(escape_id_component("plain.txt"), "plain.txt");
+        assert_eq!(escape_id_relative("a:b/c"), "a%3Ab:c");
+        assert_eq!(escape_id_relative("src/deep"), "src:deep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_colon_in_a_root_name_never_collides_with_a_hit_below() {
+        let dir = std::env::temp_dir().join(format!("sheath-colon-{}", std::process::id()));
+        let sub = dir.join("a");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("a:b.txt"), "root").unwrap();
+        std::fs::write(sub.join("b.txt"), "below").unwrap();
+        let root = Entry::at(dir.join("a:b.txt"), None).expect("the root row");
+        let below = Entry::at(sub.join("b.txt"), Some("a".to_owned())).expect("the hit below");
+        // '%' itself escapes, so a name that spells an escape cannot impersonate one either.
+        let percent = Entry::archived(
+            dir.join("a%3Ab.txt"),
+            "a%3Ab.txt".into(),
+            false,
+            1,
+            None,
+            None,
+        );
+        assert_ne!(root.id, below.id, "{} vs {}", root.id, below.id);
+        assert_ne!(percent.id, root.id);
+        assert_ne!(percent.id, below.id);
+        let archived_below = Entry::archived(
+            dir.join("a").join("b.txt"),
+            "b.txt".into(),
+            false,
+            1,
+            None,
+            Some("a".into()),
+        );
+        assert_eq!(archived_below.id, below.id);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn plain_text_and_binary_are_unchanged() {
+        assert!(matches!(preview_bytes(b"hello\n"), Preview::Text(text) if text == "hello\n"));
+        assert!(matches!(preview_bytes(b"a\0b"), Preview::Binary));
+        assert!(matches!(
+            preview_bytes(&[0xFF, 0xFE, 0, 0, b'a', 0, 0, 0]),
+            Preview::Binary
+        ));
+    }
 
     #[test]
     fn distinct_paths_never_share_a_row_id() {
@@ -310,7 +459,7 @@ mod tests {
     fn only_folder_carrying_ids_read_as_search_ids() {
         assert!(is_search_id("f:src:deep:notes.md"));
         assert!(!is_search_id("f:notes.md"));
-        assert!(!is_search_id(r"f:a\:b"));
+        assert!(!is_search_id("f:a%3Ab"));
         assert!(!is_search_id("other"));
     }
 }

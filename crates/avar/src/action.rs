@@ -1,7 +1,8 @@
 //! Avar's commands. The enum and its metadata live in one declaration; `Window::run` is the
 //! exhaustive match that decides what each one does.
 
-use rune::Icon;
+use actions::Keybinds;
+use rune::{Icon, KeyEvent};
 use rune_kit::{Kit, glyphs};
 use rune_theme_opencode as theme;
 
@@ -74,9 +75,38 @@ impl Action {
         }
     }
 
-    /// Whether the chord reaches the window while a shell has the keyboard. Copy, paste and
-    /// select-all belong to the shell then: its own Ctrl/Cmd chords are what a terminal user
-    /// expects, so the window's shifted pair is the one it sends to the pane instead.
+    /// Whether the chord is the focused pane's own: copy, paste and select-all act on the pane's
+    /// selection and clipboard, so while a pane has the keyboard they are checked before the
+    /// shell sees the key — the way Sheath checks its terminal's chords upfront — instead of
+    /// being typed into the PTY. Which physical chord that is stays the keybinds' decision.
+    pub fn pane_chord(self) -> bool {
+        match self {
+            Action::Copy | Action::Paste | Action::SelectAll => true,
+            Action::CommandBar
+            | Action::OpenSettings
+            | Action::NewTab
+            | Action::CloseTab
+            | Action::NextTab
+            | Action::PrevTab
+            | Action::SplitRight
+            | Action::SplitDown
+            | Action::ZoomPane
+            | Action::BalancePanes
+            | Action::ClosePane
+            | Action::FocusLeft
+            | Action::FocusRight
+            | Action::FocusUp
+            | Action::FocusDown
+            | Action::ResizeLeft
+            | Action::ResizeRight
+            | Action::ResizeUp
+            | Action::ResizeDown => false,
+        }
+    }
+
+    /// Whether the chord is one of the window's own, reaching it while a shell has the keyboard
+    /// as a window command. Pane chords reach the window too then, but as pane commands:
+    /// [`routed_action`] checks them first.
     pub fn window_chord(self) -> bool {
         match self {
             Action::Copy | Action::Paste | Action::SelectAll => false,
@@ -100,5 +130,123 @@ impl Action {
             | Action::ResizeUp
             | Action::ResizeDown => true,
         }
+    }
+}
+
+/// The action a key event routes to, or `None` when the key is the shell's to type. This is the
+/// whole of `on_key`'s routing decision, factored out so it can be tested without a window:
+/// while a pane has the keyboard (`typing`) the pane's own bound chords are checked first, then
+/// the window's own, and everything else falls through to the PTY. Matching always goes through
+/// `binds`, so a rebound copy chord intercepts and the default platform chord stops doing so.
+/// When no pane has the keyboard every action routes, pane chords included.
+pub(crate) fn routed_action(
+    binds: &Keybinds<Action>,
+    typing: bool,
+    event: &KeyEvent,
+) -> Option<Action> {
+    if typing {
+        for action in Action::ALL
+            .iter()
+            .copied()
+            .filter(|action| action.pane_chord())
+        {
+            if binds.matches(action, event) {
+                return Some(action);
+            }
+        }
+    }
+    Action::ALL
+        .iter()
+        .copied()
+        .filter(|action| !typing || action.window_chord())
+        .find(|action| binds.matches(*action, event))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Key, Mods, Shortcut};
+
+    /// The event a press of `action`'s bound chord produces: its letter under its modifiers.
+    fn press(binds: &Keybinds<Action>, action: Action, key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: binds
+                .chord(action)
+                .expect("the action is bound")
+                .modifiers(),
+        }
+    }
+
+    #[test]
+    fn pane_chords_route_locally_while_a_shell_is_typing() {
+        let binds = Keybinds::<Action>::defaults();
+        for (action, key) in [
+            (Action::Copy, Key::Command('c')),
+            (Action::Paste, Key::Command('v')),
+            (Action::SelectAll, Key::Command('a')),
+        ] {
+            assert!(action.pane_chord() && !action.window_chord(), "{action:?}");
+            let event = press(&binds, action, key);
+            assert_eq!(
+                routed_action(&binds, true, &event),
+                Some(action),
+                "{action:?} while typing: handled locally, not typed into the PTY"
+            );
+            assert_eq!(
+                routed_action(&binds, false, &event),
+                Some(action),
+                "{action:?} unfocused still runs"
+            );
+        }
+    }
+
+    #[test]
+    fn typing_keeps_window_chords_and_the_shells_own_keys() {
+        let binds = Keybinds::<Action>::defaults();
+        let new_tab = press(&binds, Action::NewTab, Key::Command('t'));
+        assert_eq!(
+            routed_action(&binds, true, &new_tab),
+            Some(Action::NewTab),
+            "a window chord still reaches the window while typing"
+        );
+
+        // A bare Ctrl-C is the shell's interrupt, and a plain letter is typed text: neither is
+        // a copy chord (the defaults ask for Shift with the platform command key), so both
+        // fall through to the pane.
+        let interrupt = KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        assert_eq!(routed_action(&binds, true, &interrupt), None);
+        let plain = KeyEvent {
+            key: Key::Text("c".to_owned()),
+            mods: Mods::default(),
+        };
+        assert_eq!(routed_action(&binds, true, &plain), None);
+    }
+
+    #[test]
+    fn a_rebound_pane_chord_routes_and_the_old_default_does_not() {
+        let mut binds = Keybinds::<Action>::defaults();
+        let old_default = press(&binds, Action::Copy, Key::Command('c'));
+        let custom: Shortcut = "ctrl+alt+c".parse().expect("the custom chord parses");
+        binds
+            .set(Action::Copy, Some(&custom))
+            .expect("the custom chord is free");
+        let rebound = press(&binds, Action::Copy, Key::Command('c'));
+        assert_eq!(
+            routed_action(&binds, true, &rebound),
+            Some(Action::Copy),
+            "routing follows the binding, not a hardcoded letter"
+        );
+        assert_eq!(
+            routed_action(&binds, true, &old_default),
+            None,
+            "the replaced default chord goes back to the shell"
+        );
     }
 }

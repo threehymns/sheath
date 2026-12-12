@@ -21,6 +21,15 @@ fn png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
     bytes
 }
 
+fn set_modified(path: &std::path::Path, when: std::time::SystemTime) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(when))
+        .unwrap();
+}
+
 fn app_with_image() -> (tempfile::TempDir, crate::app::App) {
     let dir = fixture();
     write_png(&dir.path().join("photo.png"), 64, 48);
@@ -195,10 +204,10 @@ fn only_the_window_pictures_are_asked_for() {
     let entry = app
         .listing
         .find("f:zzz.png")
-        .map(|entry| (entry.path.clone(), entry.modified))
+        .map(|entry| (entry.path.clone(), entry.modified, entry.size))
         .unwrap();
     assert!(
-        app.thumbnail_at(&entry.0, entry.1).is_some(),
+        app.thumbnail_at(&entry.0, entry.1, entry.2).is_some(),
         "once it is in the window, it decodes"
     );
 }
@@ -216,7 +225,12 @@ fn the_window_keeps_its_thumbnails_past_the_offscreen_cache_limit() {
 
     let missing: Vec<&str> = (0..app.listing.len())
         .filter_map(|i| app.listing.row(i))
-        .filter(|entry| entry.is_image && app.thumbnail_at(&entry.path, entry.modified).is_none())
+        .filter(|entry| {
+            entry.is_image
+                && app
+                    .thumbnail_at(&entry.path, entry.modified, entry.size)
+                    .is_none()
+        })
         .map(|entry| entry.name.as_str())
         .collect();
     assert!(
@@ -229,7 +243,12 @@ fn the_window_keeps_its_thumbnails_past_the_offscreen_cache_limit() {
     app.settle_thumbs();
     let missing: Vec<&str> = (0..app.listing.len())
         .filter_map(|i| app.listing.row(i))
-        .filter(|entry| entry.is_image && app.thumbnail_at(&entry.path, entry.modified).is_none())
+        .filter(|entry| {
+            entry.is_image
+                && app
+                    .thumbnail_at(&entry.path, entry.modified, entry.size)
+                    .is_none()
+        })
         .map(|entry| entry.name.as_str())
         .collect();
     assert!(missing.is_empty(), "still kept: {missing:?}");
@@ -274,4 +293,110 @@ fn turning_thumbnails_off_takes_the_picture_out_of_the_list() {
         rt.find("thumb-f:photo.png").is_none(),
         "with thumbnails off, the row goes back to its file icon"
     );
+}
+
+#[test]
+fn a_same_time_size_change_redecodes_the_thumbnail() {
+    // A picture large enough to be decoded here rather than handed to Rune's path-keyed file
+    // cache, so a re-decode is visible in the thumbnail's own size.
+    let dir = fixture();
+    let path = dir.path().join("photo.png");
+    write_png(&path, 512, 384);
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.settle_thumbs();
+    let (path, modified, size) = {
+        let entry = app.listing.find("f:photo.png").unwrap();
+        assert_eq!(
+            app.thumbnail(entry).unwrap().size(),
+            Some([96, 72]),
+            "the first picture is the thumbnail"
+        );
+        (entry.path.clone(), entry.modified.unwrap(), entry.size)
+    };
+
+    // A rewrite at a new size, stamped with the very same edit time.
+    write_png(&path, 384, 512);
+    assert_ne!(
+        fs::metadata(&path).unwrap().len(),
+        size,
+        "the rewrite really is a different size"
+    );
+    set_modified(&path, modified);
+
+    app.refresh();
+    app.settle_scan();
+    app.settle_thumbs();
+    let entry = app.listing.find("f:photo.png").unwrap();
+    assert_eq!(entry.modified, Some(modified), "and the same edit time");
+    assert_ne!(entry.size, size, "but a new size");
+    assert_eq!(
+        app.thumbnail(entry)
+            .expect("the resized picture re-decoded")
+            .size(),
+        Some([72, 96]),
+        "the new thumbnail is the new picture, not the kept render"
+    );
+}
+
+#[test]
+fn a_failed_picture_is_retried_after_a_same_time_size_change() {
+    let dir = fixture();
+    fs::write(dir.path().join("broken.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.settle_thumbs();
+    let (path, modified) = {
+        let entry = app.listing.find("f:broken.png").unwrap();
+        assert!(app.thumbnail(entry).is_none(), "it will not decode");
+        (entry.path.clone(), entry.modified.unwrap())
+    };
+
+    write_png(&path, 16, 16);
+    set_modified(&path, modified);
+    app.refresh();
+    app.settle_scan();
+    app.settle_thumbs();
+    let entry = app.listing.find("f:broken.png").unwrap();
+    assert!(
+        app.thumbnail(entry).is_some(),
+        "the failure was remembered under the old size, so the new file is asked for"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_apk_previews_as_a_picture_in_the_inspector() {
+    use crate::app::Preview;
+    use std::io::Write;
+    let dir = fixture();
+    let small = png_bytes(16, 16, [200, 40, 40, 255]);
+    let large = png_bytes(96, 96, [40, 90, 200, 255]);
+    {
+        let mut package =
+            zip::ZipWriter::new(fs::File::create(dir.path().join("app.apk")).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, picture) in [
+            ("res/mipmap-mdpi/ic_launcher.png", &small),
+            ("res/mipmap-xxxhdpi/ic_launcher.png", &large),
+        ] {
+            package.start_file(name, options).unwrap();
+            package.write_all(picture).unwrap();
+        }
+        package.finish().unwrap();
+    }
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.select_id("f:app.apk");
+    assert!(
+        matches!(app.preview, Some(Preview::Image)),
+        "an APK opens as a picture, like its thumbnail does"
+    );
+    app.settle_preview();
+    assert!(app.preview_error.is_none(), "{:?}", app.preview_error);
+    let image = app
+        .preview_image
+        .as_ref()
+        .expect("the launcher icon decoded");
+    assert_eq!(image.size(), Some([96, 96]), "the densest launcher icon");
 }

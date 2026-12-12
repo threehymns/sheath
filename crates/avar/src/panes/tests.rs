@@ -516,3 +516,149 @@ fn a_cut_swaps_the_whole_tab_in_one_frame() {
         }
     }
 }
+
+/// While a pane has the keyboard, its bound copy/paste/select-all chords are handled locally
+/// instead of being typed into the shell. No shell is polled in a test, so the pane has no
+/// engine and a key typed into it is declined: `on_key` answering `true` for a chord is the
+/// local handling, and `false` for the shell's own keys is the fallthrough.
+#[test]
+fn pane_chords_are_handled_locally_while_a_pane_has_the_keyboard() {
+    use actions::Keybinds;
+    use rune::{Key, KeyEvent, Mods, Tx};
+
+    use crate::action::Action;
+
+    let mut window = crate::Window::start();
+    window.tabs = crate::tabs::Tabs::new(std::env::temp_dir());
+    window.keybinds = Keybinds::defaults();
+    window.palette = None;
+    window.settings = None;
+    window.tabs.focused_mut().expect("the pane").set_focus(true);
+
+    let mut tx = Tx::default();
+    for (action, key) in [
+        (Action::Copy, Key::Command('c')),
+        (Action::Paste, Key::Command('v')),
+        (Action::SelectAll, Key::Command('a')),
+    ] {
+        let event = KeyEvent {
+            key,
+            mods: window
+                .keybinds
+                .chord(action)
+                .expect("the action is bound")
+                .modifiers(),
+        };
+        assert!(
+            crate::on_key(&mut window, &event, &mut tx),
+            "{action:?}'s chord is handled locally, not typed into the shell"
+        );
+    }
+
+    // The shell keeps its interrupt and its plain letters.
+    let interrupt = KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    };
+    assert!(
+        !crate::on_key(&mut window, &interrupt, &mut tx),
+        "a bare Ctrl-C is the shell's"
+    );
+    let plain = KeyEvent {
+        key: Key::Text("x".to_owned()),
+        mods: Mods::default(),
+    };
+    assert!(
+        !crate::on_key(&mut window, &plain, &mut tx),
+        "a plain letter is typed"
+    );
+}
+
+/// A files drop types each path quoted for a POSIX shell, joined by spaces with a trailing
+/// one: plain paths stay plain, a space or a quote single-quotes the way POSIX escapes it.
+#[test]
+fn dropped_files_quote_the_posix_way() {
+    use super::view::{quoted_paths, shell_quote};
+    use std::path::PathBuf;
+
+    assert_eq!(shell_quote("/tmp/plain-dir_1"), "/tmp/plain-dir_1");
+    assert_eq!(shell_quote("/tmp/a b"), "'/tmp/a b'");
+    assert_eq!(shell_quote("/tmp/a'b"), "'/tmp/a'\\''b'");
+    assert_eq!(
+        quoted_paths(&[PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/plain")]),
+        "'/tmp/a b' /tmp/plain "
+    );
+    assert_eq!(quoted_paths(&[]), "", "no files, no typed line");
+}
+
+/// The header's progress word: a percent when the program reports one, else its state.
+#[test]
+fn progress_labels_read_as_the_header_says_them() {
+    use rune_tty::{Progress, ProgressKind};
+
+    use super::view::progress_label;
+
+    let report = |kind, percent| Progress { kind, percent };
+    assert_eq!(progress_label(report(ProgressKind::Set, Some(42))), "42%");
+    assert_eq!(progress_label(report(ProgressKind::Set, None)), "Working…");
+    assert_eq!(
+        progress_label(report(ProgressKind::Indeterminate, None)),
+        "Working…"
+    );
+    assert_eq!(progress_label(report(ProgressKind::Pause, None)), "Paused");
+    assert_eq!(progress_label(report(ProgressKind::Error, None)), "Failed");
+}
+
+/// A text or files drop on a grid lands in that pane: the drop gives the pane the keyboard
+/// (and pastes into its shell, which a test pane has none of, so focus is the observable).
+#[test]
+fn a_drop_on_a_grid_gives_that_pane_the_keyboard() {
+    use rune::text::TextSystem;
+    use rune::{Env, Runtime};
+
+    let mut window = crate::Window::start();
+    window.tabs = crate::tabs::Tabs::new(std::env::temp_dir());
+    window.tabs.split(Side::Right);
+    window.horizontal = false;
+    window.headers = true;
+    window.top_bar = false;
+    window.palette = None;
+    window.settings = None;
+
+    let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
+    let mut rt = Runtime::with_text(
+        window,
+        crate::frame::view,
+        (1000.0, 700.0),
+        Env::new(true, 1.0),
+        text,
+    );
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let second = rt.state.tabs.panes_mut(1).expect("the tab").focus_id();
+    assert_ne!(second, 1, "the split gave the new pane the keyboard");
+
+    let (x, y) = rt.find("grid-1").expect("the first pane's grid");
+    rt.drop_text("hello", Some((x, y)));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.tabs.panes_mut(1).expect("the tab").focus_id(),
+        1,
+        "a text drop on the first pane focused it"
+    );
+
+    rt.state.tabs.focus_block(1, second);
+    let (x, y) = rt
+        .find(&format!("grid-{second}"))
+        .expect("the second pane's grid");
+    rt.drop_files(vec![std::path::PathBuf::from("/tmp/a b")], Some((x, y)));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.tabs.panes_mut(1).expect("the tab").focus_id(),
+        second,
+        "a files drop on the second pane focused it"
+    );
+}

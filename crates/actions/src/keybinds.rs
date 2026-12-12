@@ -18,7 +18,10 @@ impl<A: Action> Keybinds<A> {
         }
     }
 
-    /// The defaults with `entries` applied: a chord overrides, `None` clears.
+    /// The defaults with `entries` applied: a chord overrides, `None` clears. A chord two
+    /// actions claim goes to the first of them in declaration order (`A::ALL`); the later
+    /// duplicates are dropped unbound, so loading a file cannot create the conflict `set`
+    /// refuses.
     pub fn from_entries(entries: impl IntoIterator<Item = (A, Option<Shortcut>)>) -> Keybinds<A> {
         let mut binds = Keybinds::defaults();
         for (action, chord) in entries {
@@ -28,6 +31,16 @@ impl<A: Action> Keybinds<A> {
                 }
                 None => {
                     binds.chords.remove(&action);
+                }
+            }
+        }
+        let mut claimed: Vec<Shortcut> = Vec::new();
+        for &action in A::ALL {
+            if let Some(chord) = binds.chords.get(&action).cloned() {
+                if claimed.contains(&chord) {
+                    binds.chords.remove(&action);
+                } else {
+                    claimed.push(chord);
                 }
             }
         }
@@ -92,10 +105,23 @@ impl<A: Action> Keybinds<A> {
         self.chords.get(&action) != default_shortcut(action).as_ref()
     }
 
+    /// Restores the default chord, unless another action holds it now: resetting must not
+    /// silently steal a chord the way `set` refuses to.
     pub fn reset(&mut self, action: A) {
         match default_shortcut(action) {
-            Some(chord) => self.chords.insert(action, chord),
-            None => self.chords.remove(&action),
+            Some(chord) => {
+                if self
+                    .chords
+                    .iter()
+                    .any(|(other, bound)| *other != action && *bound == chord)
+                {
+                    return;
+                }
+                self.chords.insert(action, chord);
+            }
+            None => {
+                self.chords.remove(&action);
+            }
         };
     }
 }
@@ -137,22 +163,22 @@ fn matches(chord: &Shortcut, event: &KeyEvent, ignore_shift: bool) -> bool {
     {
         return false;
     }
-    physical(&event.key) == Some(chord.physical_key())
+    physical(&event.key, event.mods.shift) == Some(chord.physical_key())
 }
 
 // Rune matches accelerators by physical position, so the logical key an event carries is mapped
 // back to it.
-fn physical(key: &Key) -> Option<PhysicalKeyCode> {
+fn physical(key: &Key, shift: bool) -> Option<PhysicalKeyCode> {
     use PhysicalKeyCode as Code;
     Some(match key {
-        Key::Command(c) => char_key(*c)?,
+        Key::Command(c) => char_key(*c, shift)?,
         Key::Text(text) => {
             let mut chars = text.chars();
             let c = chars.next()?;
             if chars.next().is_some() {
                 return None;
             }
-            char_key(c)?
+            char_key(c, shift)?
         }
         Key::Enter => Code::Enter,
         Key::Backspace => Code::Backspace,
@@ -165,6 +191,8 @@ fn physical(key: &Key) -> Option<PhysicalKeyCode> {
         Key::End => Code::End,
         Key::PageUp => Code::PageUp,
         Key::PageDown => Code::PageDown,
+        Key::Insert => Code::Insert,
+        Key::PrintScreen => Code::PrintScreen,
         Key::Escape => Code::Escape,
         Key::Tab => Code::Tab,
         Key::Function(n) => function_key(*n)?,
@@ -172,7 +200,43 @@ fn physical(key: &Key) -> Option<PhysicalKeyCode> {
     })
 }
 
-fn char_key(c: char) -> Option<PhysicalKeyCode> {
+fn char_key(c: char, shift: bool) -> Option<PhysicalKeyCode> {
+    use PhysicalKeyCode as Code;
+    // A shifted glyph names the US key it is shifted from (`>` is Shift+Period, so the shipped
+    // Shift+Ctrl+Period chord fires on the `>` the event carries). Only with Shift held: the
+    // same glyph from another layer is not that key. The recorder needs no matching table: it
+    // records the physical key and the held modifiers, which is this same pair.
+    if shift {
+        let shifted = match c {
+            '!' => Code::Digit1,
+            '@' => Code::Digit2,
+            '#' => Code::Digit3,
+            '$' => Code::Digit4,
+            '%' => Code::Digit5,
+            '^' => Code::Digit6,
+            '&' => Code::Digit7,
+            '*' => Code::Digit8,
+            '(' => Code::Digit9,
+            ')' => Code::Digit0,
+            '_' => Code::Minus,
+            '+' => Code::Equal,
+            '{' => Code::BracketLeft,
+            '}' => Code::BracketRight,
+            '|' => Code::Backslash,
+            ':' => Code::Semicolon,
+            '"' => Code::Quote,
+            '<' => Code::Comma,
+            '>' => Code::Period,
+            '?' => Code::Slash,
+            '~' => Code::Backquote,
+            _ => return char_key_unshifted(c),
+        };
+        return Some(shifted);
+    }
+    char_key_unshifted(c)
+}
+
+fn char_key_unshifted(c: char) -> Option<PhysicalKeyCode> {
     use PhysicalKeyCode as Code;
     Some(match c.to_ascii_lowercase() {
         'a' => Code::KeyA,
@@ -223,6 +287,23 @@ fn char_key(c: char) -> Option<PhysicalKeyCode> {
         '\\' => Code::Backslash,
         '`' => Code::Backquote,
         ' ' => Code::Space,
+        // Glyphs only one common layout family produces, so each names that family's key
+        // whatever layer (AltGr, Shift) produced it: `€` is AltGr+E and `µ` AltGr+M on the
+        // German-style layouts, `£` is Shift+3 on the UK one, `¡`/`¿` are Shift+1/0 on the
+        // Spanish one, and the yen key sits where US Backslash does on a Japanese board.
+        // Glyphs whose key varies by layout (`§`, `°`, `±`, `©`, `®`, `¸`, `¼`, `½`, `¾`,
+        // `«`, `»`) and composed or dead-key letters (`é`) stay unmapped rather than guessed:
+        // a wrong guess would steal a chord on layouts the guess does not describe.
+        '€' => Code::KeyE,
+        '£' => Code::Digit3,
+        '·' => Code::Digit3,
+        '¥' => Code::Backslash,
+        'µ' => Code::KeyM,
+        '¶' => Code::KeyP,
+        '²' => Code::Digit2,
+        '³' => Code::Digit3,
+        '¡' => Code::Digit1,
+        '¿' => Code::Digit0,
         _ => return None,
     })
 }
@@ -254,6 +335,7 @@ fn function_key(n: u8) -> Option<PhysicalKeyCode> {
         22 => Code::F22,
         23 => Code::F23,
         24 => Code::F24,
+        25 => Code::F25,
         _ => return None,
     })
 }

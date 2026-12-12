@@ -67,15 +67,19 @@ names that fit, a shortlist rather than the folder's whole list. A name that beg
 completes once its dot is typed, whether or not hidden files are shown; otherwise the folder's
 hidden names stay out until Show Hidden Files is on. Escape closes the completion panel
 before it reaches the replace question. The dialog answers the browser's view shortcuts — Select
-All, Show Hidden Files, Back, Forward, Refresh and New Folder — and none of the other commands
+All, Deselect All, Invert Selection, Show Hidden Files, Back, Forward, Enclosing Folder, Refresh,
+New Folder, List/Grid and the Inspector toggle — and none of the other commands
 that would change a file: no rename or trash reaches the rows it shows. A letter typed over the
 rows jumps to the name it starts, as the browser does. A Save over a file that is already there
 asks first, and Escape closes that question before the dialog.
 
 On Linux the picker can be the desktop's own file dialog. `sheath portal install` writes the
-user-local portal and D-Bus service files (both inert until asked for) and prints the line that
-opts in, under `$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf` (`~/.config` when that is
-unset):
+portal and D-Bus service files (both inert until asked for) and prints the line that opts in,
+for the `portals.conf` the session reads — `$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf`
+(`~/.config` when that is unset), or the one in `$XDG_DESKTOP_PORTAL_DIR` when the session sets
+it: that variable replaces both folders, so a session using it scans only its own folder for
+backends and reads only its own `portals.conf`, and install puts the portal file there and names
+that file:
 
 ```ini
 [preferred]
@@ -86,9 +90,9 @@ The key is the portal interface's own name, like the `Secret` and `Access` lines
 `FileChooser=sheath` looks reasonable but is not a key xdg-desktop-portal knows, so the
 interface quietly falls back to the `default=` backends.
 
-User-local backend definitions are read by xdg-desktop-portal 1.20.1 and later, and only when
-`XDG_DESKTOP_PORTAL_DIR` is unset. Restart `xdg-desktop-portal` (or log out and back in) after
-installing: it reads both files at startup.
+A backend in the data folder is read by xdg-desktop-portal 1.20.1 and later; one in
+`XDG_DESKTOP_PORTAL_DIR` is the older arrangement those sessions already use. Restart
+`xdg-desktop-portal` (or log out and back in) after installing: it reads both files at startup.
 
 ```sh
 sheath portal uninstall   # removes both files again

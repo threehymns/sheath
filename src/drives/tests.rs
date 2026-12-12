@@ -179,3 +179,120 @@ fn a_failed_mount_clears_the_spinner_and_says_why() {
         "a failed mount leaves the drive as it was"
     );
 }
+
+/// Starts a mount worker for `drive` that waits at a gate, and returns the sender that lets
+/// it go. The gate is reached before this returns, so the job is in flight and held.
+fn gated_mount(drives: &mut Drives, drive: Drive, path: PathBuf) -> mpsc::Sender<()> {
+    let (release_tx, release_rx) = mpsc::channel();
+    let (started_tx, started_rx) = mpsc::channel();
+    drives
+        .start_with(&drive.id.clone(), drive, DriveAction::Mount, move |_| {
+            started_tx.send(()).expect("the test is still waiting");
+            release_rx.recv().expect("the test releases the worker");
+            Ok(Some(path))
+        })
+        .expect("the worker starts");
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the worker reaches its gate");
+    release_tx
+}
+
+fn mounted_drive(name: &str, mountpoint: PathBuf) -> Drive {
+    Drive {
+        id: format!("volume:{name}"),
+        name: name.to_owned(),
+        device: format!("/dev/{name}"),
+        mountpoint: Some(mountpoint),
+    }
+}
+
+/// A probe landing while a mount is in flight still lands for every other drive — a
+/// remount elsewhere is reported gone-and-back this frame — but the busy drive's row is
+/// exempt from the probe's list: its own job is the newest word on it, and lands after.
+#[test]
+fn a_probe_landing_during_a_job_leaves_the_busy_drive_to_its_job() {
+    let other_old = PathBuf::from("/run/media/me/Other");
+    let other_new = PathBuf::from("/run/media/me/Other-1");
+    let worker_path = PathBuf::from("/run/media/me/Stick");
+    let mut drives = Drives {
+        drives: vec![stick(), mounted_drive("other", other_old.clone())],
+        checked: Some(Instant::now()),
+        active: true,
+        ..Drives::default()
+    };
+    let release = gated_mount(&mut drives, stick(), worker_path.clone());
+    assert_eq!(drives.busy("volume:stick"), Some(DriveAction::Mount));
+
+    // The probe read the machine mid-command: the stick already mounted at a folder the
+    // worker will not report, and the other drive remounted elsewhere.
+    let probe_stick = mounted_drive("stick", PathBuf::from("/probe/stale-stick"));
+    let probe_other = mounted_drive("other", other_new.clone());
+    drives
+        .probe
+        .request((), move |()| Ok(vec![probe_stick, probe_other]));
+    let polled = probed(&mut drives);
+
+    assert_eq!(
+        polled.gone_mounts,
+        vec![(other_old, Some(other_new.clone()))],
+        "the non-busy drive's remount lands during the job"
+    );
+    assert!(
+        drives
+            .find("volume:stick")
+            .is_some_and(|drive| !drive.is_mounted()),
+        "the busy drive keeps its row; the probe's stale mount does not overwrite it"
+    );
+    assert_eq!(
+        drives.find("volume:other").and_then(Drive::path),
+        Some(other_new.as_path()),
+        "the other drive moved to the probed mountpoint"
+    );
+    assert_eq!(
+        drives.busy("volume:stick"),
+        Some(DriveAction::Mount),
+        "the job is still running after the probe landed"
+    );
+
+    release.send(()).expect("the test releases the worker");
+    landed(&mut drives);
+    assert_eq!(
+        drives.find("volume:stick").and_then(Drive::path),
+        Some(worker_path.as_path()),
+        "the job's own answer patches the busy drive"
+    );
+}
+
+/// The probe cadence does not stall on a job: `next_refresh` still schedules the next probe
+/// and a due `poll` starts one, so discovery keeps up while a long command runs.
+#[test]
+fn probes_keep_their_cadence_while_a_job_runs() {
+    let mut drives = Drives {
+        drives: vec![stick()],
+        checked: Some(Instant::now()),
+        active: true,
+        ..Drives::default()
+    };
+    let release = gated_mount(&mut drives, stick(), PathBuf::from("/run/media/me/Stick"));
+    assert!(
+        drives.next_refresh().is_some(),
+        "a job in flight does not stall the probe timer"
+    );
+
+    drives.checked = Some(
+        Instant::now()
+            .checked_sub(REFRESH_EVERY)
+            .expect("the test clock has run long enough"),
+    );
+    drives.poll();
+    assert!(
+        drives.probe.is_pending(),
+        "a due poll starts a probe while the job runs"
+    );
+    drives.probe.cancel();
+
+    release.send(()).expect("the test releases the worker");
+    let polled = landed(&mut drives);
+    assert_eq!(polled.finished.len(), 1, "the held mount still lands");
+}

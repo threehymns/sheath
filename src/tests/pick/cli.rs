@@ -1,6 +1,6 @@
 //! The command line, its globs, and the name a Save answers with.
 
-use super::support::{documents, request};
+use super::support::{documents, markdown, request};
 use crate::app::pick::{self, Filter, Mode};
 use std::path::PathBuf;
 
@@ -144,8 +144,134 @@ fn a_title_and_parent_window_are_read_from_the_command_line() {
 }
 
 #[test]
+fn picker_options_without_pick_are_refused_not_stripped() {
+    for args in [
+        vec!["--in".to_owned(), "/tmp".to_owned()],
+        vec!["--multiple".to_owned()],
+        vec!["--name=report.pdf".to_owned()],
+        // A `--pick` spelled as an option's value is the value, not the flag: the
+        // option before it is still an orphan.
+        vec!["--name".to_owned(), "--pick".to_owned()],
+    ] {
+        let error = pick::parse(&args).unwrap_err();
+        assert!(
+            error.contains("needs --pick"),
+            "{args:?} names the missing flag: {error}"
+        );
+    }
+    // The same options with `--pick` later on the line are the dialog's, as they were
+    // before: the folder is named before the dialog and still opens it there.
+    let request = pick::parse(&[
+        "--in".to_owned(),
+        std::env::temp_dir().display().to_string(),
+        "--pick".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert!(request.start.is_some());
+}
+
+#[test]
+fn a_trailer_command_takes_exactly_its_words() {
+    use crate::cli::{Trailer, classify_trailer};
+    let words = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        classify_trailer(&words(&["portal", "install"])),
+        Some(Ok(Trailer::Install))
+    );
+    assert_eq!(
+        classify_trailer(&words(&["portal", "uninstall"])),
+        Some(Ok(Trailer::Uninstall))
+    );
+    assert_eq!(
+        classify_trailer(&words(&["--portal"])),
+        Some(Ok(Trailer::Serve))
+    );
+    assert_eq!(
+        classify_trailer(&words(&["--version"])),
+        Some(Ok(Trailer::Version)),
+        "standalone --version is answered before any window"
+    );
+    for args in [
+        words(&["portal"]),
+        words(&["portal", "install", "extra"]),
+        words(&["portal", "bogus"]),
+        words(&["--portal", "extra"]),
+        words(&["--version", "extra"]),
+    ] {
+        assert_eq!(
+            classify_trailer(&args),
+            Some(Err(())),
+            "trailing or missing words are a usage error: {args:?}"
+        );
+    }
+    assert_eq!(
+        classify_trailer(&words(&["/tmp"])),
+        None,
+        "a folder is no trailer"
+    );
+    assert_eq!(classify_trailer(&words(&["--pick"])), None);
+    assert_eq!(classify_trailer(&[]), None);
+}
+
+#[test]
 fn a_flag_without_its_value_is_refused() {
     assert!(pick::parse(&["--pick".to_owned(), "--name".to_owned()]).is_err());
+}
+
+#[test]
+fn a_switch_given_a_value_is_refused() {
+    for flag in [
+        "--multiple=false",
+        "--multiple=true",
+        "--non-modal=false",
+        "--print0=1",
+    ] {
+        let name = flag.split('=').next().unwrap_or(flag);
+        let error = pick::parse(&["--pick".to_owned(), flag.to_owned()]).unwrap_err();
+        assert_eq!(
+            error,
+            format!("{name} takes no value"),
+            "`{flag}` is a switch spelled as though it were a value"
+        );
+    }
+}
+
+#[test]
+fn a_filter_current_past_the_filters_lands_on_the_last_real_filter() {
+    let mut request = request(Mode::Open, false);
+    request.filters = vec![documents(), markdown()];
+    request.filter_current = Some(99);
+    let pick = pick::Pick::new(&request);
+    assert_eq!(
+        pick.filter, 1,
+        "a stale index starts on the last filter, not the catch-all past them"
+    );
+    assert_eq!(
+        pick.filter().map(|filter| filter.label.as_str()),
+        Some("Markdown")
+    );
+
+    request.filter_current = Some(1);
+    assert_eq!(
+        pick::Pick::new(&request).filter,
+        1,
+        "an in-range index is kept"
+    );
+
+    request.filters.clear();
+    request.filter_current = Some(99);
+    let pick = pick::Pick::new(&request);
+    assert_eq!(
+        pick.filter, 0,
+        "with no filters there is no filter to land on"
+    );
+    assert!(pick.filter().is_none());
 }
 
 #[test]

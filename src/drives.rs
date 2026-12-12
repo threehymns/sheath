@@ -85,11 +85,18 @@ impl Drive {
 
 /// A finished mount or unmount, ready for the app to act on.
 pub struct Finished {
+    /// The drive the command ran for, so the app can check the list still resolves it to
+    /// `path` before opening it.
+    pub id: String,
     pub action: DriveAction,
     /// The folder to open after mounting, or the folder to leave after unmounting.
     pub path: Option<PathBuf>,
     /// Why the command failed, when it did.
     pub error: Option<String>,
+    /// The folder the window was in when opening this drive was asked for, for a mount a
+    /// worker started. A mount that lands after the window moved elsewhere must not yank it
+    /// back; `None` when no opening was asked for (or the job is not a mount).
+    pub open_from: Option<PathBuf>,
 }
 
 /// What a frame's drive poll found.
@@ -98,6 +105,12 @@ pub struct DrivesPoll {
     /// Whether the sidebar's list or one of its rows changed.
     pub changed: bool,
     pub finished: Vec<Finished>,
+    /// Mounts that vanished or moved between the previous list and this probe's: each old
+    /// mountpoint, with the drive's new mountpoint when the same drive id remounted elsewhere
+    /// and `None` when it is gone or unmounted. The watcher alone misses a drive pulled out
+    /// from under its mountpoint (the empty folder a Linux mount leaves behind still looks
+    /// present), so this diff is the reliable signal that the window is on a gone drive.
+    pub gone_mounts: Vec<(PathBuf, Option<PathBuf>)>,
     /// Why the probe failed, when it failed for a new reason. A machine that cannot list its
     /// drives looks the same as one with none, so the app is told once rather than every probe.
     pub error: Option<String>,
@@ -110,7 +123,27 @@ struct Job {
     name: String,
     /// The folder the drive was mounted at when an unmount started.
     mountpoint: Option<PathBuf>,
+    /// The folder the window was in when opening this drive was asked for. Set by
+    /// `remember_open_from` once the mount worker is running, so it lands in `Finished`
+    /// with the job that carries it and needs no state of its own in the app.
+    open_from: Option<PathBuf>,
     result: Receiver<Result<Option<PathBuf>, String>>,
+}
+
+/// The mounts `old` had that `new` no longer has at the same place: a drive that disappeared
+/// or unmounted, or the same drive id remounted at a new mountpoint. A drive that was never
+/// mounted has nothing to leave, so it never appears here.
+pub(crate) fn gone_mounts(old: &[Drive], new: &[Drive]) -> Vec<(PathBuf, Option<PathBuf>)> {
+    old.iter()
+        .filter_map(|drive| {
+            let was = drive.mountpoint.as_ref()?;
+            let now = new
+                .iter()
+                .find(|candidate| candidate.id == drive.id)
+                .and_then(|candidate| candidate.mountpoint.as_ref());
+            (now != Some(was)).then(|| (was.clone(), now.cloned()))
+        })
+        .collect()
 }
 
 /// Why a platform command failed: its stderr when it wrote one, its stdout otherwise.
@@ -146,9 +179,12 @@ pub struct Drives {
     active: bool,
     // Mount and unmount commands in flight, by drive id. One at a time per drive.
     jobs: HashMap<String, Job>,
-    // At most one probe runs at a time, and none runs while a command is in flight. On
-    // `Latest`, so no frame waits for `lsblk` or `diskutil`, and a probe still queued when a
-    // command starts is dropped instead of landing the old list after it.
+    // At most one probe runs at a time. It does run while a command is in flight — a drive
+    // plugged in or pulled out mid-mount must still land for the drives no command owns —
+    // but a landing probe never overwrites a busy drive's row: that drive's own job result is
+    // the newest word on it (`start` cancels any probe queued before the command started, and
+    // `poll` exempts ids with a job in flight from a later probe's list). On `Latest`, so no
+    // frame waits for `lsblk` or `diskutil`.
     probe: Latest<Result<Vec<Drive>, String>>,
     // The last probe's failure, until a probe works again. Kept so a repeated failure is
     // reported once.
@@ -233,8 +269,43 @@ impl Drives {
             match result {
                 Ok(found) => {
                     poll.cleared = self.error.take().is_some();
-                    if found != self.drives {
-                        self.drives = found;
+                    // A drive with a mount or unmount in flight keeps the row the command
+                    // started from: the probe may have read the machine before the command
+                    // changed it, and the job landing just below patches that drive itself.
+                    // Every other drive lands as probed, gone mounts included, so a drive
+                    // pulled out while another mounts is still reported this frame.
+                    let busy: std::collections::HashSet<&str> =
+                        self.jobs.keys().map(String::as_str).collect();
+                    #[cfg(test)]
+                    let busy: std::collections::HashSet<&str> = busy
+                        .union(&self.busy.keys().map(String::as_str).collect())
+                        .copied()
+                        .collect();
+                    let mut landed_list: Vec<Drive> = found
+                        .into_iter()
+                        .map(|drive| {
+                            if busy.contains(drive.id.as_str())
+                                && let Some(current) =
+                                    self.drives.iter().find(|held| held.id == drive.id)
+                            {
+                                current.clone()
+                            } else {
+                                drive
+                            }
+                        })
+                        .collect();
+                    // A busy drive the probe no longer lists at all keeps its row too,
+                    // until its own job lands and the next probe drops it for real.
+                    for held in &self.drives {
+                        if busy.contains(held.id.as_str())
+                            && !landed_list.iter().any(|drive| drive.id == held.id)
+                        {
+                            landed_list.push(held.clone());
+                        }
+                    }
+                    if landed_list != self.drives {
+                        poll.gone_mounts = gone_mounts(&self.drives, &landed_list);
+                        self.drives = landed_list;
                         poll.changed = true;
                     }
                 }
@@ -268,6 +339,11 @@ impl Drives {
             // paints the result either way.
             poll.changed = true;
             self.checked = Some(Instant::now());
+            // A probe started while this command ran may have read the machine before the
+            // command changed it. The job's own answer (patched below) is newer than that
+            // reading, so the probe is dropped rather than landing over the patch in a
+            // later poll, now that its drive is no longer exempt as busy.
+            self.probe.cancel();
             let result = answer.unwrap_or_else(|| {
                 Err(format!(
                     "Could not {} “{}”: the command stopped unexpectedly.",
@@ -302,23 +378,29 @@ impl Drives {
                 (DriveAction::Unmount, Err(error)) => (None, Some(error)),
             };
             poll.finished.push(Finished {
+                id,
                 action: job.action,
                 path,
                 error,
+                open_from: job.open_from,
             });
         }
 
         let due = self
             .checked
             .is_none_or(|checked| checked.elapsed() >= REFRESH_EVERY);
-        if due && !self.probe.is_pending() && self.jobs.is_empty() {
+        // A probe is due on its own cadence, jobs or no: landing one exempts the busy ids
+        // (above), so a long mount no longer stalls discovery of every other drive.
+        if due && !self.probe.is_pending() {
             self.start_probe();
         }
         poll
     }
 
     /// How long until the next probe should run, or `None` when this list never probes or a
-    /// worker in flight will wake the window itself.
+    /// probe in flight will wake the window itself. A mount or unmount in flight does not
+    /// stall the cadence: its own waker wakes the window when it lands, and the probe timer
+    /// still fires for every other drive meanwhile.
     ///
     /// A resting window paints nothing, so nothing would call `poll` when a refresh comes due.
     /// The poll hook passes this to `Tx::wake_after`, and the frame it asks for starts the probe.
@@ -327,12 +409,26 @@ impl Drives {
         if self.fixed {
             return None;
         }
-        if !self.active || self.probe.is_pending() || !self.jobs.is_empty() {
+        if !self.active || self.probe.is_pending() {
             return None;
         }
         Some(self.checked.map_or(Duration::ZERO, |checked| {
             REFRESH_EVERY.saturating_sub(checked.elapsed())
         }))
+    }
+
+    /// Records that opening this drive was asked for from `cwd`, for the mount worker already
+    /// in flight for it. The app calls this when `mount` starts that worker (or finds it
+    /// busy): the folder rides the job into `Finished`, where the app can tell a mount that
+    /// lands after the window moved elsewhere from one that lands where it was asked for.
+    /// A job that is not a mount, or none in flight (the drive was already mounted and opened
+    /// at once), takes nothing.
+    pub fn remember_open_from(&mut self, id: &str, cwd: &Path) {
+        if let Some(job) = self.jobs.get_mut(id)
+            && job.action == DriveAction::Mount
+        {
+            job.open_from = Some(cwd.to_path_buf());
+        }
     }
 
     /// Mounts a drive if it is not mounted. A mounted drive answers with its folder at once;
@@ -437,6 +533,7 @@ impl Drives {
                 action,
                 name,
                 mountpoint,
+                open_from: None,
                 result: rx,
             },
         );

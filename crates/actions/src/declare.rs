@@ -17,6 +17,10 @@
 //! those, so a new command cannot be added without deciding what it does.
 //!
 //! `chord(windows, macos)` names the two defaults; `unbound` starts the action with no chord.
+//!
+//! A label is any expression of type `&'static str` — a literal in the usual case, but a
+//! conditional when what a command does differs by platform, e.g.
+//! `if cfg!(target_arch = "wasm32") { "Delete Permanently" } else { "Move to Trash" }`.
 
 /// Declares an app's action enum and the metadata the shared keymap needs.
 #[macro_export]
@@ -25,7 +29,7 @@ macro_rules! declare_actions {
         $(#[$meta:meta])*
         $vis:vis enum $name:ident {
             $(
-                $variant:ident = $id:literal, $label:literal,
+                $variant:ident = $id:literal, $label:expr,
                     $chord:ident $(($($chord_arg:literal),+))?
             ),* $(,)?
         }
@@ -101,4 +105,39 @@ macro_rules! declare_actions {
     (@chord unbound) => {
         None
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Action;
+
+    crate::declare_actions! {
+        enum Example {
+            Plain = "plain", "Plain", unbound,
+            Conditional = "conditional",
+                if cfg!(target_arch = "wasm32") {
+                    "On Web"
+                } else {
+                    "On Desktop"
+                },
+                chord("ctrl+c", "super+c"),
+        }
+    }
+
+    #[test]
+    fn literal_and_conditional_labels_both_declare() {
+        assert_eq!(Example::Plain.label(), "Plain");
+        assert_eq!(Example::Plain.id(), "plain");
+        let expected = if cfg!(target_arch = "wasm32") {
+            "On Web"
+        } else {
+            "On Desktop"
+        };
+        assert_eq!(Example::Conditional.label(), expected);
+        assert_eq!(<Example as Action>::label(Example::Conditional), expected);
+        assert!(
+            crate::matching::<Example>(expected).contains(&Example::Conditional),
+            "the palette search finds a command by its platform label"
+        );
+    }
 }

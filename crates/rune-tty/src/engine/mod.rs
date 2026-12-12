@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use buffers::Buffers;
 use find::SEARCH_BUDGET;
 use pty::Incoming;
-pub use pty::ShellKind;
+pub use pty::{ShellFamily, ShellKind};
 pub use stats::Stats;
 
 use ghostty_vt::key::{Encoder as KeyEncoder, Event as EncoderEvent};
@@ -150,8 +150,24 @@ pub struct Engine {
     /// or `None` when it is not holding it.
     hold: Option<Instant>,
     /// The directory the running program reported (OSC 7), for the header to fall back to when
-    /// the program sets no title.
+    /// the program sets no title. Seeded with the spawn folder, which is only a guess once the
+    /// user `cd`s by hand: a shell that never reports OSC 7 keeps the seed stale, so
+    /// [`reported`](Engine::pwd_reported) says whether a report ever replaced it.
     pwd: Option<PathBuf>,
+    /// Whether the running program has ever reported its directory (OSC 7, absorbed in
+    /// `parse`). The seeded `pwd` counts as reported nowhere a follow-up `cd` decides: an
+    /// unreported seed falling through the equality shortcut in `follow` is what lets a manual
+    /// `cd` in an OSC 7-less shell be seen, by declining into a fresh shell instead.
+    reported: bool,
+    /// The quoting family of the shell that was started, for a follow-up `cd`.
+    family: ShellFamily,
+    /// Whether libghostty last reported the cursor at an OSC 133 prompt or input area.
+    prompt_marked: bool,
+    /// Whether input was written since that prompt began, through [`write`](Engine::write) or
+    /// a key in `send_key`: a half-typed command the follow-up `cd` must not append itself to.
+    input_since_prompt: bool,
+    /// Whether the cursor line holds typed input cells, as last read off the screen.
+    line_has_input: bool,
     /// The search over the screen and its history, while the pane's search field is open.
     find: Option<ghostty_vt::search::Search>,
     /// Whether that search has more of the scrollback to walk through.
@@ -280,6 +296,11 @@ impl Engine {
             // The shell starts in `dir`, so that is its folder until an OSC 7 says otherwise:
             // the header and a later "open here" follow from a known place, not a guess.
             pwd: Some(dir.to_path_buf()),
+            reported: false,
+            family: session.family,
+            prompt_marked: false,
+            input_since_prompt: false,
+            line_has_input: false,
             find: None,
             search_pending: false,
             placements: ghostty_vt::kitty::graphics::PlacementIterator::new().ok(),
@@ -337,6 +358,9 @@ impl Engine {
             self.keys_stale = true;
             self.history = self.vt.scrollback_rows().unwrap_or(self.history);
             self.tracking = self.vt.is_mouse_tracking().unwrap_or(false);
+            // The prompt mark moves with the bytes too (OSC 133): sampled here, between
+            // chunks of output, so a command's C/D and the next prompt's A are each seen.
+            self.sync_prompt();
         }
         // Bytes left over from the budget, and bytes that arrived while this drain ran, get the
         // next frame, not the one after. The wake is not recorded as pending: one sent from
@@ -411,6 +435,14 @@ impl Engine {
         self.pwd.as_deref()
     }
 
+    /// Whether the running program has ever reported its directory (OSC 7). Until it has,
+    /// [`pwd`](Engine::pwd) is the folder the shell was spawned in, kept because the header and
+    /// a new pane's starting folder need a best guess — but a follow-up `cd` must not treat the
+    /// guess as where the shell is.
+    pub fn pwd_reported(&self) -> bool {
+        self.reported
+    }
+
     /// Writes VT bytes straight into the parser, without the PTY, and applies what they raised
     /// the way the parse loop would. Tests use it to put an exact screen in front of the render
     /// path, and an exact clipboard, title or progress report in front of the app.
@@ -418,6 +450,7 @@ impl Engine {
         self.vt.vt_write(bytes);
         let mut replies = Vec::new();
         self.absorb_all(&mut replies);
+        self.sync_prompt();
         // The parse loop refreshes the history count from the same place, and a test that scrolls
         // the viewport needs it to have moved with the bytes it fed.
         self.history = self.vt.scrollback_rows().unwrap_or(self.history);
@@ -426,11 +459,34 @@ impl Engine {
         replies
     }
 
+    /// Writes user input to the shell and remembers that it did: input at a prompt means the
+    /// line is no longer empty, so a follow-up `cd` must not append itself to what was typed.
+    /// Keystrokes mark the same flag in `send_key` (see `input`), and the screen's own input
+    /// cells cover what still echoes back, read in `sync_prompt`.
     pub fn write(&mut self, bytes: &[u8]) {
+        self.write_inner(bytes, true);
+    }
+
+    /// Writes the pane's own follow-up `cd`, which is not user input: typing it must not by
+    /// itself take the shell off its prompt (the next prompt cycle resets the mark either way,
+    /// and the command's own C/D marks end it).
+    pub fn write_follow(&mut self, bytes: &[u8]) {
+        self.write_inner(bytes, false);
+    }
+
+    fn write_inner(&mut self, bytes: &[u8], user_input: bool) {
+        if user_input && !bytes.is_empty() {
+            self.input_since_prompt = true;
+        }
         if let Some(writer) = self.writer.as_mut() {
             let _ = writer.write_all(bytes);
             let _ = writer.flush();
         }
+    }
+
+    /// The quoting family of the shell that was started.
+    pub fn shell_family(&self) -> ShellFamily {
+        self.family
     }
 
     /// Applies the theme the app is drawing in, for a switch between light and dark while the
@@ -490,3 +546,63 @@ impl Engine {
 
 // The report parsers live with the parse loop; the tests reach them through here.
 pub use parse::{directory, progress_of, scheme, trim_trailing};
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use rune::{Key, KeyEvent, Mods};
+
+    fn spawned(dir: &Path) -> Engine {
+        let wake: Waker = Arc::new(|| {});
+        Engine::spawn(dir, 40, 10, (8.0, 16.0), 2.0, crate::theme(true), wake)
+            .expect("a shell on a pty")
+    }
+
+    fn key(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods::default(),
+        }
+    }
+
+    /// The spawn folder seeds `pwd` for the header and a new pane's guess, but it is not a
+    /// report: only an OSC 7 the shell actually sends marks the directory reported, which is
+    /// what a follow-up `cd` trusts.
+    #[test]
+    fn the_seeded_pwd_is_unreported_until_osc7_says_so() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        assert_eq!(engine.pwd(), Some(dir.as_path()), "seeded at spawn");
+        assert!(!engine.pwd_reported(), "a seed is not a report");
+
+        let other = dir.join("elsewhere");
+        engine.feed(format!("\x1b]7;file://{}\x07", other.display()).as_bytes());
+        assert_eq!(engine.pwd(), Some(other.as_path()));
+        assert!(engine.pwd_reported(), "OSC 7 replaced the seed");
+        engine.kill();
+    }
+
+    /// A key typed at the prompt marks input since the prompt began, before any echo comes
+    /// back: letters and Enter (and arrows, which encode non-empty too) close the prompt gate
+    /// a follow-up `cd` is typed through, until the next prompt cycle.
+    #[test]
+    fn send_key_marks_input_since_the_prompt() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(engine.at_prompt(), "an empty marked prompt is followable");
+
+        assert!(engine.send_key(&key(Key::Text("x".to_owned()))));
+        assert!(
+            !engine.at_prompt(),
+            "a typed letter closes the gate at once, echo or no echo"
+        );
+
+        engine.feed(b"\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(engine.at_prompt(), "the next empty prompt reopens it");
+        assert!(engine.send_key(&key(Key::Enter)));
+        assert!(!engine.at_prompt(), "Enter counts as input too");
+        engine.kill();
+    }
+}

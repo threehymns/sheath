@@ -41,6 +41,46 @@ fn take_left_global() -> Vec<PathBuf> {
     DROP_LEFT.with(|left| std::mem::take(&mut *left.borrow_mut()))
 }
 
+// The paths the own drag-out currently leaving this process carries, shared across
+// windows like `DROP_LEFT`: a drag that began in window A is over window B, which never
+// set its own `own_drag_out`/`own_drag_pressed`, so B can only recognise it as Sheath's
+// own — insert-a-place edges, the drive-copy rule — by matching the incoming paths
+// against this record. It is published when the drag leaves its source window and
+// cleared when that drag ends (see `clear_own_drop_left` and `finish_external_drag`),
+// so an unrelated external drag never inherits it. The record names the publishing
+// window: the clearing hooks run in every window (a press or a navigation in a sibling
+// window must not end a drag it never started), so only the source window clears it.
+thread_local! {
+    static OWN_DRAG: std::cell::RefCell<(usize, Vec<PathBuf>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+fn record_own_drag_global(owner: usize, paths: &[PathBuf]) {
+    OWN_DRAG.with(|own| *own.borrow_mut() = (owner, paths.to_vec()));
+}
+
+fn clear_own_drag_global(owner: usize) {
+    OWN_DRAG.with(|own| {
+        let mut own = own.borrow_mut();
+        if own.0 == owner {
+            own.1.clear();
+        }
+    });
+}
+
+/// Whether `paths` is the drag this process's own drag-out is carrying: every path in it
+/// is one the source window published, spelled however the platform carried it.
+fn own_drag_global_matches(paths: &[PathBuf]) -> bool {
+    !paths.is_empty()
+        && OWN_DRAG.with(|own| {
+            let own = own.borrow();
+            !own.1.is_empty()
+                && paths
+                    .iter()
+                    .all(|path| own.1.iter().any(|own| super::files::same_folder(own, path)))
+        })
+}
+
 // The export a drag-out payload was built from, recorded when Rune asks for the payload
 // (the drag threshold) because the drag-start action runs later, after queued actions
 // may already have changed the selection. Thread-local, like `DROP_LEFT`, for the same
@@ -219,6 +259,12 @@ impl App {
         drag.insert = None;
         drag.target_name = None;
         drag.op = Transfer::Move;
+        // The folder on screen is a target only under the copy key: a move there lands
+        // nothing, a copy duplicates its items (numbered, as `copy_selection_into` lands them).
+        #[cfg(target_os = "macos")]
+        let copy_held = drag.mods.alt;
+        #[cfg(not(target_os = "macos"))]
+        let copy_held = drag.mods.ctrl;
         let (x, y) = drag.pointer;
         // A mounted drive is a drop target like a place, except it is never an insert point:
         // the whole row takes the drop, and the default there is a copy, because a drive is
@@ -228,7 +274,7 @@ impl App {
             && self.drives.busy(id).is_none()
             // A rect from before a remount names a folder the drive is no longer at.
             && self.drives.find(id).and_then(|drive| drive.path()) == Some(path.as_path())
-            && !super::files::same_folder(path, &self.cwd)
+            && (!super::files::same_folder(path, &self.cwd) || copy_held)
         {
             drag.place = Some(path.clone());
             drag.drive = Some(id.clone());
@@ -239,10 +285,18 @@ impl App {
         if let Some((id, at)) = self.place_at(x, y) {
             let edge = PLACE_EDGE_BAND;
             if (edge..=at.rect[3] - edge).contains(&(y - at.rect[1])) {
-                if at.path != self.cwd {
+                if !super::files::same_folder(&at.path, &self.cwd) || copy_held {
                     drag.place = Some(at.path.clone());
                     drag.place_id = Some(id.clone());
-                    drag.target_name = self.places.get(id).map(|place| place.name.clone());
+                    // `at.path` is the place's folder — a file place's holding folder — so a
+                    // file place is named by that folder here, as the drop lands there.
+                    drag.target_name = self.places.get(id).map(|place| {
+                        if place.folder() == place.path {
+                            place.name.clone()
+                        } else {
+                            crumb_name(&place.folder())
+                        }
+                    });
                     drag.op = self.resolve_transfer(drag, &at.path.clone(), false);
                 }
             } else {
@@ -270,7 +324,7 @@ impl App {
             .iter()
             .find(|(path, rect)| inside(**rect, x, y) && self.cwd.starts_with(path))
         {
-            if !super::files::same_folder(path, &self.cwd) {
+            if !super::files::same_folder(path, &self.cwd) || copy_held {
                 drag.place = Some(path.clone());
                 drag.crumb = Some(path.clone());
                 drag.target_name = Some(crumb_name(path));
@@ -579,15 +633,18 @@ impl App {
         })
     }
 
-    /// Copies the selection into `destination`, keeping each item's name. A collision refuses
-    /// the whole drop before anything is copied, as a move does: no half-copied batch and no
-    /// silent numbering under the pointer.
+    /// Copies the selection into `destination`, keeping each item's name there. A collision
+    /// elsewhere refuses the whole drop before anything is copied, as a move does: no
+    /// half-copied batch and no silent numbering under the pointer. Into the folder an item
+    /// already sits in — its own parent, wherever the window's folder is: a search hit dropped
+    /// on its own folder, or the copy-drag onto a current-folder place, crumb or drive — its
+    /// name is its own collision, so that copy numbers like a paste in place instead.
     pub fn copy_selection_into(&mut self, destination: &Path) -> bool {
         if self.archive_read_only() {
             return false;
         }
         let targets = self.selected_ids();
-        if targets.is_empty() || super::files::same_folder(destination, &self.cwd) {
+        if targets.is_empty() {
             return false;
         }
         let items: Vec<(PathBuf, String, bool)> = targets
@@ -597,11 +654,21 @@ impl App {
         if items.is_empty() {
             return false;
         }
+        // A folder and something inside it chosen together copy once, under the folder.
+        let items = super::files::without_descendants(
+            &items,
+            |(path, _, _)| path.as_path(),
+            |(_, _, is_dir)| *is_dir,
+        );
         let many = items.len() > 1;
         // Names are planned against the batch as well as the disk: two same-named hits from a
-        // search would otherwise overwrite (or, for folders, half-delete) each other.
+        // search would otherwise overwrite (or, for folders, half-delete) each other. The
+        // target claims are folded names, as a paste's are.
         let mut planned: Vec<String> = Vec::new();
-        for (path, name, _) in &items {
+        let mut planned_targets: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut plan: Vec<(PathBuf, String, String)> = Vec::new();
+        for (path, name, is_dir) in &items {
             if super::files::into_itself(path, destination) {
                 self.error = Some(if many {
                     format!("The folder “{name}” can’t copy into itself or one of its folders.")
@@ -610,8 +677,11 @@ impl App {
                 });
                 return false;
             }
+            let own_folder = path
+                .parent()
+                .is_some_and(|dir| super::files::same_folder(dir, destination));
             let folded = super::files::folded_name(name);
-            if crate::vfs::lexists(&destination.join(name)) {
+            if !own_folder && crate::vfs::lexists(&destination.join(name)) {
                 self.error = Some(format!(
                     "An item named “{name}” already exists in “{}”.",
                     destination.display()
@@ -626,10 +696,26 @@ impl App {
                 return false;
             }
             planned.push(folded);
+            let target_name = if own_folder {
+                super::files::paste_name_claimed(destination, name, *is_dir, &planned_targets)
+            } else {
+                name.clone()
+            };
+            let folded_target = super::files::folded_name(&target_name);
+            if planned_targets.contains(&folded_target) {
+                self.error = Some(format!(
+                    "Two items named “{name}” can’t both land in “{}”.",
+                    destination.display()
+                ));
+                return false;
+            }
+            planned_targets.insert(folded_target);
+            plan.push((path.clone(), name.clone(), target_name));
         }
+        let total = plan.len();
         let mut made: Vec<PathBuf> = Vec::new();
-        for (path, name, _) in &items {
-            let target = destination.join(name);
+        for (path, name, target_name) in &plan {
+            let target = destination.join(target_name);
             match super::files::copy_entry(path, &target) {
                 Ok(()) => made.push(target),
                 Err(err) => {
@@ -643,7 +729,7 @@ impl App {
                         .contains("could not remove the partial copy")
                         && crate::vfs::lexists(&target)
                     {
-                        stuck.push(name.clone());
+                        stuck.push(target_name.clone());
                     }
                     stuck.extend(
                         made.iter()
@@ -655,7 +741,7 @@ impl App {
                                     .unwrap_or_else(|| target.display().to_string())
                             }),
                     );
-                    let message = if stuck.is_empty() {
+                    let failure = if stuck.is_empty() {
                         format!("Couldn’t copy “{name}”: {err}")
                     } else {
                         format!(
@@ -663,6 +749,11 @@ impl App {
                             stuck.join(", ")
                         )
                     };
+                    // The count names only the copies still standing: the rest of the
+                    // batch was rolled back above, so saying they copied would lie.
+                    let standing = stuck.len();
+                    let message =
+                        super::sheets::batch_failure(standing, total, "Copied", "", failure);
                     self.error = Some(message.clone());
                     // The error is deferred only when a reload starts (so it survives
                     // that read landing); with nothing left behind, it simply shows.
@@ -732,7 +823,7 @@ impl App {
         if !self.ext_drag_ok() {
             return DropFeedback::none();
         }
-        let operation = if self.own_session() {
+        let operation = if self.own_session_for(info.paths()) {
             #[cfg(target_os = "macos")]
             let (copy_key, move_key) = (info.mods().alt, info.mods().cmd);
             #[cfg(not(target_os = "macos"))]
@@ -755,8 +846,10 @@ impl App {
         } else {
             info.default_operation()
         };
-        // Every carried item already sits in this folder: a move there is a no-op, so it
-        // is refused — but a copy there still lands, as a numbered duplicate.
+        // Every carried item already sits in this folder: a move there lands nothing, and
+        // offering one would negotiate a transfer that then no-ops, so it is refused —
+        // but a copy there still lands, as a numbered duplicate, its arrivals numbering
+        // downstream in `transfer_paths` as a paste in place does.
         if operation == Some(DragOperation::Move)
             && !info.paths().is_empty()
             && info.paths().iter().all(|p| {
@@ -921,6 +1014,14 @@ impl App {
         self.own_drag_out && self.own_drag_pressed.is_some()
     }
 
+    /// Whether the drag carrying `paths` is this process's own drag-out, from this
+    /// window (`own_session`) or from a sibling window (the published paths match):
+    /// either way Sheath's own operation resolution and place edges apply, never the
+    /// platform default an alien drag gets.
+    pub fn own_session_for(&self, paths: &[PathBuf]) -> bool {
+        self.own_session() || own_drag_global_matches(paths)
+    }
+
     /// Remembers paths a drop in this window left standing, for the moved cleanup.
     pub fn record_drop_left(&mut self, paths: &[PathBuf]) {
         self.own_drop_left.extend(paths.iter().cloned());
@@ -930,6 +1031,39 @@ impl App {
     pub fn clear_own_drop_left(&mut self) {
         self.own_drop_left.clear();
         take_left_global();
+        // The drag-out handle sets `own_drag_out`/`own_drag_pressed` and then calls
+        // this (`on_drag_start` in the table), so an active session here is a drag
+        // beginning: publish the paths it carries for the other windows. Every other
+        // caller — a fresh press, a navigation — has already cleared the flags, so
+        // it ends this window's record instead (a sibling window's clear leaves a
+        // record it did not publish standing).
+        let owner = self as *const Self as usize;
+        if self.own_session() {
+            let paths = self
+                .own_drag_pressed
+                .as_deref()
+                .and_then(|pressed| self.drag_out_paths(pressed));
+            match paths {
+                Some(paths) => record_own_drag_global(owner, &paths),
+                None => clear_own_drag_global(owner),
+            }
+        } else {
+            clear_own_drag_global(owner);
+        }
+    }
+
+    /// Adds `paths` as places at `index`: a sibling window's own-session edge drop,
+    /// whose listing may hold none of the dragged rows (`add_places` reads ids off
+    /// this window's listing), so the insertion is by path and saved as usual.
+    pub fn add_places_by_paths(&mut self, section: Section, index: usize, paths: &[PathBuf]) {
+        if self.pick.is_some() {
+            return;
+        }
+        if self.places.insert(section, index, paths, &self.drives) {
+            self.places.save();
+            let error = self.places.error().map(str::to_owned);
+            self.report_state(crate::places::FILE, error);
+        }
     }
 
     /// Starts an own drag-out: the exported set is fixed now, with each path's file
@@ -965,6 +1099,9 @@ impl App {
         if expected.as_deref() != Some(pressed) {
             return;
         }
+        // This drag-out is over, wherever it landed: the cross-window record goes
+        // with it, so no later alien drag of the same paths borrows its semantics.
+        clear_own_drag_global(self as *const Self as usize);
         if outcome != DragOutcome::Moved {
             return;
         }
@@ -979,6 +1116,7 @@ impl App {
             },
         };
         let mut removed = false;
+        let mut failures: Vec<String> = Vec::new();
         for (path, identity) in &items {
             if left.contains(path) {
                 continue;
@@ -994,9 +1132,22 @@ impl App {
                 continue;
             }
             if crate::vfs::lexists(path) {
-                let _ = super::files::remove_entry(path);
-                removed = true;
+                match super::files::remove_entry_checked(path) {
+                    Ok(()) => removed = true,
+                    Err(err) => {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        failures.push(format!("Couldn’t remove “{name}”: {err}"));
+                    }
+                }
             }
+        }
+        if !failures.is_empty() {
+            let message = format!("{}.", failures.join("; "));
+            self.deferred_error = Some((self.cwd.clone(), message.clone()));
+            self.error = Some(message);
         }
         if removed {
             self.reload();
@@ -1019,8 +1170,9 @@ impl App {
     }
 
     /// Files dropped from another app into `destination`, moving or copying as the drag's
-    /// operation says. A name already taken there numbers the arrival, as a paste does:
-    /// nothing is overwritten and the user is not asked mid-drag.
+    /// operation says. A copy whose name is already taken there numbers the arrival, as a
+    /// paste does; a move refuses the whole batch on any such name, as an internal move
+    /// does. Nothing is overwritten and the user is not asked mid-drag.
     pub fn external_drop_into(&mut self, sources: &[PathBuf], destination: &Path, tx: &Tx) {
         if !self.ext_drag_ok() {
             return;
@@ -1029,33 +1181,114 @@ impl App {
             Some(DragOperation::Move) => Transfer::Move,
             _ => Transfer::Copy,
         };
+        // Dropped back by design: Rune reads `set_drop_operation` only during hover/move
+        // (and `finish_drop` completes only a pending Ask), this handler holds `&Tx`, and
+        // a landed drop has no channel back to its source to report failure on — so
+        // `transfer_paths` refuses before anything moves instead of after.
         self.transfer_paths(sources, destination, op);
     }
 
     fn transfer_paths(&mut self, sources: &[PathBuf], destination: &Path, op: Transfer) -> bool {
         // Everything this call does not actually move is remembered for the source-side
         // moved cleanup, so a refused or no-op own drop can never delete its originals.
-        let refuse_all = |this: &mut Self| {
+        let refuse = |this: &mut Self, message: String| -> bool {
             this.record_drop_left(sources);
+            this.deferred_error = Some((this.cwd.clone(), message.clone()));
+            this.error = Some(message);
+            false
         };
         if !crate::vfs::is_dir(destination) {
-            self.error = Some(format!("“{}” isn’t a folder.", destination.display()));
-            refuse_all(self);
-            return false;
+            return refuse(self, format!("“{}” isn’t a folder.", destination.display()));
         }
+        if crate::vfs::metadata(destination).is_ok_and(|meta| meta.permissions().readonly()) {
+            return refuse(self, format!("“{}” isn’t writable.", destination.display()));
+        }
+        // Preflight every source before anything moves, so no partial transfer is dressed
+        // up as success: each must still stand, none may swallow the destination, and a
+        // move's every target name must be free on the disk and within the batch — the
+        // same refusal an internal move makes. A copy numbers a taken name below, as a
+        // paste does, and a move of an item already in the destination is the no-op the
+        // source-side cleanup already guards, not a collision with itself.
+        let mut missing: Vec<String> = Vec::new();
+        let mut colliding: Vec<String> = Vec::new();
+        let mut planned: Vec<String> = Vec::new();
         for source in sources {
-            if crate::vfs::lexists(source) && super::files::into_itself(source, destination) {
-                self.error =
-                    Some("A folder can’t land inside itself or one of its folders.".into());
-                refuse_all(self);
-                return false;
+            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if !crate::vfs::lexists(source) {
+                missing.push(name);
+                continue;
             }
+            if super::files::into_itself(source, destination) {
+                return refuse(
+                    self,
+                    "A folder can’t land inside itself or one of its folders.".into(),
+                );
+            }
+            if op == Transfer::Move
+                && !source
+                    .parent()
+                    .is_some_and(|dir| super::files::same_folder(dir, destination))
+            {
+                let folded = super::files::folded_name(&name);
+                if (crate::vfs::lexists(&destination.join(&name)) || planned.contains(&folded))
+                    && !colliding.contains(&name)
+                {
+                    colliding.push(name);
+                }
+                planned.push(folded);
+            }
+        }
+        if !missing.is_empty() || !colliding.is_empty() {
+            let quoted = |names: &[String]| {
+                names
+                    .iter()
+                    .map(|name| format!("“{name}”"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut parts = Vec::new();
+            if !missing.is_empty() {
+                parts.push(format!(
+                    "{} no longer {}.",
+                    quoted(&missing),
+                    if missing.len() == 1 {
+                        "exists"
+                    } else {
+                        "exist"
+                    }
+                ));
+            }
+            if !colliding.is_empty() {
+                parts.push(if colliding.len() == 1 {
+                    format!(
+                        "An item named {} already exists in “{}”.",
+                        quoted(&colliding),
+                        destination.display()
+                    )
+                } else {
+                    format!(
+                        "Items named {} already exist in “{}”.",
+                        quoted(&colliding),
+                        destination.display()
+                    )
+                });
+            }
+            return refuse(self, parts.join(" "));
         }
         let mut made: Vec<String> = Vec::new();
         let mut error = None;
         for (index, source) in sources.iter().enumerate() {
-            if !crate::vfs::lexists(source) {
+            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
+            };
+            if !crate::vfs::lexists(source) {
+                // Standing at preflight and gone by its turn: the batch stops here and
+                // reports it, rather than landing the rest as a success.
+                error = Some(format!("“{name}” no longer exists."));
+                self.record_drop_left(&sources[index..]);
+                break;
             }
             if op == Transfer::Move
                 && source

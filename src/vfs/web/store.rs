@@ -5,6 +5,7 @@
 //! back out to the browser.
 
 use super::browser;
+use super::state;
 use super::{CONFIG_DIR, STATE_DIR, with};
 use std::path::Path;
 
@@ -52,13 +53,13 @@ pub(super) fn persist(path: &Path, content: &[u8]) {
         return;
     };
     if let Ok(text) = std::str::from_utf8(content) {
-        browser::save(&name, text);
+        browser::save(&name, text, state::opfs_done);
     }
 }
 
 /// Drops the saved copy of a file the tree no longer holds.
 pub(super) fn forget(path: &Path) {
     if let Some(name) = opfs_name(path) {
-        browser::remove(&name);
+        browser::remove(&name, state::opfs_done);
     }
 }

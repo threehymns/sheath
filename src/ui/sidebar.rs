@@ -8,6 +8,7 @@ use rune_kit::{
     ControlSize, IconButton, IconButtonVariant, Kit, Sidebar, SidebarRow, SidebarSection, Spinner,
 };
 use rune_theme_opencode as theme;
+use std::path::{Path, PathBuf};
 
 pub(super) fn sidebar(s: &App, k: &'static Kit) -> El {
     let mut sidebar = Sidebar::new()
@@ -30,9 +31,35 @@ fn settings_button(s: &App, k: &'static Kit) -> El {
         .label("Settings")
         .help("Settings")
         .shortcut(s.keybinds.accelerator(Action::OpenSettings))
+        // A dialog has no settings way in: the command is out of the picker's palette and
+        // menu alike, and the sidebar's button is no side door.
+        .disabled(s.pick.is_some())
         .on_press(|s: &mut App| s.open_settings())
         .build(k)
         .key("open-settings")
+}
+
+/// The folder among `folders` that contains `cwd` most closely: the longest one `cwd` starts
+/// with, so nested places highlight the innermost rather than every ancestor.
+fn closest_ancestor<'a>(
+    cwd: &Path,
+    folders: impl IntoIterator<Item = &'a Path>,
+) -> Option<&'a Path> {
+    folders
+        .into_iter()
+        .filter(|folder| cwd.starts_with(folder))
+        .max_by_key(|folder| folder.components().count())
+}
+
+/// The folder a path opens: itself when it is a folder, else the folder holding it (a place
+/// that is a file opens its folder).
+fn folder_of(path: &Path) -> PathBuf {
+    if crate::vfs::is_dir(path) {
+        return path.to_path_buf();
+    }
+    path.parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn place_section(s: &App, k: &'static Kit, section: Section) -> El {
@@ -40,12 +67,24 @@ fn place_section(s: &App, k: &'static Kit, section: Section) -> El {
         .places
         .places(section)
         .iter()
-        .filter(|place| place.is_available())
+        .filter(|place| s.place_visible(place))
         .collect();
+    // Every shown place competes, across both sections: a place is current when the folder on
+    // screen is inside it and no other place is a closer ancestor of that folder. A volume
+    // competes at its drive's mountpoint, not its stored path.
+    let folders: Vec<PathBuf> = Section::ALL
+        .iter()
+        .flat_map(|section| s.places.places(*section))
+        .filter(|place| s.place_visible(place))
+        .map(|place| folder_of(&s.place_live_path(place)))
+        .collect();
+    let current = closest_ancestor(&s.cwd, folders.iter().map(PathBuf::as_path));
     let count = shown.len();
     let mut rows = SidebarSection::new(section.title());
     for (index, place) in shown.into_iter().enumerate() {
-        rows = rows.row(place_row(s, k, section, index, count, place));
+        let live_folder = folder_of(&s.place_live_path(place));
+        let is_current = current.is_some_and(|folder| folder == live_folder.as_path());
+        rows = rows.row(place_row(s, k, section, index, count, place, is_current));
     }
     rows.build(k)
         .key(format!("places-{}", section.key()))
@@ -60,17 +99,24 @@ fn place_section(s: &App, k: &'static Kit, section: Section) -> El {
 /// The drives the machine reports, mounted or not. They are not places, so this section has no
 /// reorder and no entry in `places.kdl`.
 fn drives_section(s: &App, k: &'static Kit) -> El {
+    // A drive is current the same way a place is: the folder on screen inside its mountpoint,
+    // with no other mounted drive mounted closer to it.
+    let current = closest_ancestor(
+        &s.cwd,
+        s.drives.drives().iter().filter_map(|drive| drive.path()),
+    );
     let mut rows = SidebarSection::new("Drives");
     for drive in s.drives.drives() {
-        rows = rows.row(drive_row(s, k, drive));
+        let is_current = current.is_some_and(|mount| drive.path() == Some(mount));
+        rows = rows.row(drive_row(s, k, drive, is_current));
     }
     rows.build(k).key("places-drives")
 }
 
-fn drive_row(s: &App, k: &'static Kit, drive: &Drive) -> El {
+fn drive_row(s: &App, k: &'static Kit, drive: &Drive, is_current: bool) -> El {
     let id = drive.id.clone();
     let open = id.clone();
-    let selected = drive.path().is_some_and(|path| s.cwd == path);
+    let selected = is_current;
     let busy = s.drives.busy(&drive.id);
     let mut row = SidebarRow::new(drive.name.clone());
     row = if let Some(action) = busy {
@@ -79,9 +125,16 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive) -> El {
         row.avatar(busy_indicator(k, &drive.id, action, &drive.name))
             .detail(format!("{}…", action.verb()))
     } else if drive.is_mounted() {
-        // The unmount button takes the row's leading slot, so a mounted drive's row has it on
-        // the left as asked; an unmounted one keeps the drive icon.
-        row.avatar(unmount_button(k, id.clone(), drive.name.clone()))
+        // The unmount button sits in the row's trailing slot, at its end: the kit holds that
+        // slot outside its hidden leading slot, so the button is a Tab stop of its own.
+        let row = row.icon(&crate::icons::DRIVE);
+        // A picker changes nothing: the menus hide eject there, and the row button
+        // (guarded to a no-op under pick) is not offered as a Tab stop either.
+        if s.pick.is_some() {
+            row
+        } else {
+            row.trailing(unmount_button(k, id.clone(), drive.name.clone()))
+        }
     } else {
         row.icon(&crate::icons::DRIVE)
     };
@@ -89,11 +142,15 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive) -> El {
         || s.ext_drop_drive.as_deref() == Some(drive.id.as_str());
     let mountpoint = drive.mountpoint.clone();
     let layout_id = drive.id.clone();
+    let menu_id = drive.id.clone();
     let mut built = row
         .selected(selected || highlight)
         .on_select(move |s: &mut App, _| s.open_drive(&open))
         .build(k)
         .key(format!("drive-{id}"))
+        .on_secondary_press(move |s: &mut App, press, _: &mut Tx| {
+            s.open_drive_menu(menu_id.clone(), press);
+        })
         .on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
             // The drop aim reads this; a report that moved nothing skips the view.
             if !s.set_drive_at(layout_id.clone(), rect, mountpoint.clone()) {
@@ -142,7 +199,10 @@ fn unmount_button(k: &'static Kit, id: String, name: String) -> El {
     .role("button")
     .label(tip.clone())
     .help(tip)
-    .focusable(false)
+    // A Tab stop of its own: the kit's trailing slot is not hidden from the accessible tree
+    // as its avatar slot is, and a control inside a focus-group row is no group item, so Tab
+    // visits the button after its row.
+    .focusable(true)
     .on_press(move |s: &mut App| s.unmount_drive(&id))
     .key(key)
 }
@@ -154,15 +214,17 @@ fn place_row(
     index: usize,
     count: usize,
     place: &Place,
+    is_current: bool,
 ) -> El {
-    let path = place.path.clone();
-    // A place that is a file opens its folder, and a drop on it lands there too.
-    let target = place.folder();
+    // A volume opens at its drive's mountpoint, not its stored path; a place that is a file
+    // opens its folder, and a drop on it lands there too.
+    let live = s.place_live_path(place);
+    let target = folder_of(&live);
     let id = place.id.clone();
+    let open_id = id.clone();
     let menu_id = place.id.clone();
     let highlight = s.drop_place() == Some(place.id.as_str())
         || s.ext_drop_place.as_deref() == Some(place.id.as_str());
-    let opens = place.folder();
     let (drag, access) = match section {
         Section::Favourites => (
             &s.favourites_drag,
@@ -175,7 +237,7 @@ fn place_row(
     };
     let mut row = SidebarRow::new(place.name.clone())
         .icon(place.icon)
-        .selected(s.cwd == opens || highlight);
+        .selected(is_current || highlight);
     row = match s.place_rename.as_ref().filter(|rename| rename.id == id) {
         Some(rename) => row.renaming(
             &rename.edit,
@@ -184,14 +246,24 @@ fn place_row(
             |s: &mut App, _: &mut Tx| s.cancel_place_rename(),
         ),
         None => row
-            .on_select(move |s: &mut App, _| s.open_place(path.clone()))
+            .on_select(move |s: &mut App, _| s.open_place_by_id(&open_id))
             .reorder(drag, index, count, access, move |s: &mut App, from, to| {
                 s.move_place(section, from, to);
             }),
     };
     let dest = target.clone();
     let feedback_dest = dest.clone();
-    let dest_name = place.name.clone();
+    // A drop on a file place lands in the folder holding it, so the feedback names that
+    // folder, not the file place.
+    let dest_name = if target == live {
+        place.name.clone()
+    } else {
+        target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| target.display().to_string())
+    };
     let hover_id = place.id.clone();
     let drop_id = hover_id.clone();
     row.build(k)
@@ -206,10 +278,11 @@ fn place_row(
             }
         })
         // Files dropped from another app land in the place's folder; the row's edges still
-        // insert a place for a drag that starts inside this window — an icon drag-out
-        // landing on an edge inserts the dragged rows there, as the internal drag does.
+        // insert a place for this app's own icon drag-out — from this window, or from a
+        // sibling window whose published paths match — landing on an edge inserts the
+        // dragged rows there, as the internal drag does.
         .on_drop_files(move |s: &mut App, files, tx| {
-            if s.own_session()
+            if s.own_session_for(files)
                 && let Some(point) = tx.drop_point()
                 && let Some(at) = s.places_at.get(&drop_id).cloned()
             {
@@ -220,15 +293,24 @@ fn place_row(
                     } else {
                         at.index + 1
                     };
-                    let ids = s.own_drag_ids();
-                    // Nothing was transferred: the moved cleanup must leave the dragged
-                    // originals standing, or inserting the place deletes them.
-                    if let Some(pressed) = s.own_drag_pressed.clone()
-                        && let Some(paths) = s.drag_out_paths(&pressed)
-                    {
-                        s.record_drop_left(&paths);
+                    if s.own_session() {
+                        let ids = s.own_drag_ids();
+                        // Nothing was transferred: the moved cleanup must leave the dragged
+                        // originals standing, or inserting the place deletes them.
+                        if let Some(pressed) = s.own_drag_pressed.clone()
+                            && let Some(paths) = s.drag_out_paths(&pressed)
+                        {
+                            s.record_drop_left(&paths);
+                        }
+                        s.add_places(at.section, index, &ids);
+                    } else {
+                        // The drag began in another window: its rows are not in this
+                        // listing, so the place is inserted by the dropped paths, and
+                        // recording them left is what spares the originals in the
+                        // source window's moved cleanup.
+                        s.record_drop_left(files);
+                        s.add_places_by_paths(at.section, index, files);
                     }
-                    s.add_places(at.section, index, &ids);
                     return;
                 }
             }

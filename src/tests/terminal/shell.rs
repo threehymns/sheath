@@ -162,10 +162,12 @@ fn opening_the_pane_for_another_folder_takes_the_shell_there() {
     app.term.open(dir.path().to_path_buf());
     let mut rt = runtime(app);
     rt.frame(1.0 / 60.0);
+    // Past the seeded directory: the follow into `here` is only typed once the shell has
+    // marked its first prompt, so wait until that prompt is drawn, not just spawned.
     let mut spawned = false;
     for _ in 0..240 {
         rt.frame(1.0 / 60.0);
-        if rt.state.term.pwd() == Some(dir.path().to_path_buf()) {
+        if rt.state.term.pwd() == Some(dir.path().to_path_buf()) && rt.state.term.at_prompt() {
             spawned = true;
             break;
         }
@@ -178,6 +180,8 @@ fn opening_the_pane_for_another_folder_takes_the_shell_there() {
         rt.state.term.error,
         rt.state.term.is_open()
     );
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
 
     // The follow types only at an empty prompt, so wait until the shell shows one.
     let mut ready = false;
@@ -192,6 +196,13 @@ fn opening_the_pane_for_another_folder_takes_the_shell_there() {
     assert!(ready, "the shell reached an empty prompt");
 
     rt.state.term.open(here.clone());
+    // Bracketed paste (fish asks for it) inserts a trailing newline literally instead of
+    // submitting the line, so the command is pasted whole and Return is sent as a key.
+    rt.state.term.paste("echo WHERE:$PWD");
+    rt.state.term.key(&rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
     // The shell reports the folder the `cd` took it to (OSC 7), as it reported the folder
     // it started in above.
     let mut there = false;
@@ -206,6 +217,109 @@ fn opening_the_pane_for_another_folder_takes_the_shell_there() {
     assert!(
         there,
         "the shell followed the pane to the folder it was opened in"
+    );
+    rt.state.term.close();
+}
+
+/// The prompt gate a follow-up `cd` is typed through: no OSC 133 mark, no follow; a mark
+/// with an empty line, follow; a typed character — echoed into the line or written straight
+/// to the PTY — or a running command, no follow until the next empty prompt.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_prompt_gate_opens_on_a_mark_and_closes_on_typed_input() {
+    use rune_tty::engine::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    let mut engine = Engine::spawn(
+        dir.path(),
+        40,
+        10,
+        (8.0, 16.0),
+        2.0,
+        rune_tty::theme(true),
+        wake,
+    )
+    .expect("a shell on a pty");
+    assert!(
+        !engine.at_prompt(),
+        "a shell that has marked no prompt is never followed into"
+    );
+
+    engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert!(
+        engine.at_prompt(),
+        "the prompt mark with an empty line is followable"
+    );
+
+    engine.feed(b"x");
+    assert!(
+        !engine.at_prompt(),
+        "a character echoed at the prompt closes the gate"
+    );
+
+    engine.feed(b"\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+    assert!(
+        !engine.at_prompt(),
+        "a running (here, just-finished) command is not a prompt"
+    );
+
+    engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert!(
+        engine.at_prompt(),
+        "the next empty prompt opens the gate again"
+    );
+
+    engine.write(b"y");
+    assert!(
+        !engine.at_prompt(),
+        "input written to the PTY closes the gate before its echo arrives"
+    );
+}
+
+/// Navigating the window to a folder takes a shell at its empty prompt there with it: the
+/// shell's own directory report answers from the new folder, with no explicit open.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn navigating_to_a_folder_takes_an_idle_shell_there() {
+    use crate::tests::helpers::*;
+    let dir = fixture();
+    let here = dir.path().join("alpha");
+    let mut app = app(&dir);
+    crate::app::setup(&mut app, std::sync::Arc::new(|| {}) as rune::Waker);
+    app.term.open(dir.path().to_path_buf());
+    let mut rt = runtime(app);
+    rt.frame(1.0 / 60.0);
+    // The seeded directory reads right at spawn, before the first prompt: wait until the
+    // prompt itself has been drawn (and with it, parsed and synced), or the navigation's
+    // follow would decline into a shell that has marked nothing yet.
+    let mut spawned = false;
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if rt.state.term.pwd() == Some(dir.path().to_path_buf()) && rt.state.term.at_prompt() {
+            spawned = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(spawned, "the shell started in the folder it was opened in");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    rt.state.navigate(here.clone());
+    let mut there = false;
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if rt.state.term.pwd() == Some(here.clone()) {
+            there = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        there,
+        "navigating took the idle shell to the folder: pwd={:?} cwd={:?}",
+        rt.state.term.pwd(),
+        rt.state.cwd
     );
     rt.state.term.close();
 }

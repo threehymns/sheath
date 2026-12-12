@@ -1,4 +1,4 @@
-use crate::app::{App, FILES};
+use crate::app::{App, FILES, GRID_ROW_HEIGHT, ROW_HEIGHT};
 use crate::keybinds::Action;
 use actions_ui::PaletteHost;
 use rune::{Key, KeyEvent, Tx};
@@ -17,8 +17,18 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.rule_picker.is_some() {
         match event.key {
             Key::Escape => s.close_rule_picker(),
-            Key::Down => s.rule_picker_move(1),
-            Key::Up => s.rule_picker_move(-1),
+            Key::Down => s.rule_picker_move(1, tx),
+            Key::Up => s.rule_picker_move(-1, tx),
+            Key::PageDown => s.rule_picker_move(5, tx),
+            Key::PageUp => s.rule_picker_move(-5, tx),
+            Key::Home => {
+                let count = s.rules.rules.len() as isize;
+                s.rule_picker_move(-count, tx);
+            }
+            Key::End => {
+                let count = s.rules.rules.len() as isize;
+                s.rule_picker_move(count, tx);
+            }
             Key::Enter => s.confirm_rule_picker(),
             _ => return false,
         }
@@ -29,6 +39,7 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         || s.empty_menu.is_some()
         || s.header_menu.is_some()
         || s.place_menu.is_some()
+        || s.drive_menu.is_some()
         || s.settings.is_some()
     {
         return false;
@@ -120,11 +131,17 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, Key::Escape) {
         if s.selection_len() > 1 {
             s.collapse_selection();
+            if s.clipboard.as_ref().is_some_and(|held| held.cut) {
+                s.clipboard = None;
+            }
             return true;
         }
         if !s.search.text.is_empty() {
             s.search.clear();
             s.apply_filter();
+            if s.clipboard.as_ref().is_some_and(|held| held.cut) {
+                s.clipboard = None;
+            }
             return true;
         }
     }
@@ -175,6 +192,9 @@ pub fn list_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, Key::Escape) {
         if s.selection_len() > 1 {
             s.collapse_selection();
+            if s.clipboard.as_ref().is_some_and(|held| held.cut) {
+                s.clipboard = None;
+            }
             return true;
         }
         return false;
@@ -182,14 +202,20 @@ pub fn list_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if mods.cmd || mods.ctrl || mods.alt {
         return false;
     }
-    let columns = s.grid_columns() as isize;
-    let step = if s.is_grid() { columns } else { 1 };
-    let page = step * 10;
+    // The grid walks by sight — rows and columns of tiles, clamped to the row a tile is
+    // in — while the list walks by line. A page is the rows that fit the viewport either
+    // way, at that layout's own row height.
+    let grid = s.is_grid();
+    let page = s.page_rows(if grid { GRID_ROW_HEIGHT } else { ROW_HEIGHT });
     match event.key {
-        Key::Up => s.move_selection(-step, mods, tx),
-        Key::Down => s.move_selection(step, mods, tx),
-        Key::Left if s.is_grid() => s.move_selection(-1, mods, tx),
-        Key::Right if s.is_grid() => s.move_selection(1, mods, tx),
+        Key::Up if grid => s.move_selection_grid(-1, 0, mods, tx),
+        Key::Down if grid => s.move_selection_grid(1, 0, mods, tx),
+        Key::Left if grid => s.move_selection_grid(0, -1, mods, tx),
+        Key::Right if grid => s.move_selection_grid(0, 1, mods, tx),
+        Key::PageUp if grid => s.move_selection_grid(-page, 0, mods, tx),
+        Key::PageDown if grid => s.move_selection_grid(page, 0, mods, tx),
+        Key::Up => s.move_selection(-1, mods, tx),
+        Key::Down => s.move_selection(1, mods, tx),
         Key::PageUp => s.move_selection(-page, mods, tx),
         Key::PageDown => s.move_selection(page, mods, tx),
         Key::Home => s.select_edge(false, mods, tx),

@@ -8,7 +8,34 @@ use super::meta::{DirEntry, Metadata, ReadDir};
 use super::repo::{repo_for, request_file as request_repo_file, request_repo};
 use super::{missing, normalize, with};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Drops the cached listing of a shared folder and everything below it, so the next read asks
+/// the browser again. The folder's own row stays; its children go until the fresh listing
+/// lands. For a mirrored repository it clears the folder's listed/pending marks instead, so
+/// an explicit Refresh retries a tree fetch that failed earlier (the rows stay until the
+/// retry lands). Paths in neither have no cached listing to drop.
+pub fn invalidate(path: &Path) {
+    let path = normalize(path);
+    let granted = grant_for(&path).is_some();
+    let repo_dir = repo_for(&path).map(|(dir, ..)| PathBuf::from(dir));
+    if !granted && repo_dir.is_none() {
+        return;
+    }
+    with(|tree| {
+        if granted {
+            tree.listed
+                .retain(|listed| listed != &path && !listed.starts_with(&path));
+            tree.items
+                .retain(|item| item.path == path || !item.path.starts_with(&path));
+        }
+        if let Some(dir) = repo_dir {
+            tree.repo.listed.remove(&dir);
+            tree.repo.pending.remove(&dir);
+            tree.repo.failed.remove(&dir);
+        }
+    });
+}
 
 pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
     let path = normalize(path);
@@ -33,7 +60,9 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
     }
     // Each mirrored Projects folder lists itself from its repository the first time it is opened.
     if let Some((dir, repo, branch, _)) = repo_for(&path)
-        && !with(|tree| tree.repo.listed.contains(Path::new(dir)))
+        && !with(|tree| {
+            tree.repo.listed.contains(Path::new(dir)) || tree.repo.failed.contains(Path::new(dir))
+        })
     {
         if !with(|tree| tree.repo.pending.contains(Path::new(dir))) {
             request_repo(dir, repo, branch);
@@ -63,6 +92,72 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
             .collect();
         Ok(ReadDir { items, at: 0 })
     })
+}
+
+/// The folders in `gated` whose listing has not landed yet, in the order given. Each pair
+/// is a folder that has a listing to wait for — a shared folder or a mirrored repository's —
+/// and whether that listing has landed; demo folders are complete in memory and never gated.
+fn unlisted_dirs(gated: &[(PathBuf, bool)]) -> Vec<PathBuf> {
+    gated
+        .iter()
+        .filter(|(_, listed)| !listed)
+        .map(|(dir, _)| dir.clone())
+        .collect()
+}
+
+/// Asks the browser to list every folder at or below `path` that it has not listed yet and
+/// reports `WouldBlock` while any is missing, so a caller that is about to act on the whole
+/// subtree (copy it, or copy-then-remove it) runs only on a tree whose shape is fully known.
+/// Browsing keeps `read_dir`'s empty-while-pending answer instead, so no folder opening flashes
+/// an error; this gate is for the mutations that would otherwise read an unlisted folder as an
+/// empty one.
+pub fn require_listed_subtree(path: &Path) -> io::Result<()> {
+    let gated = with(|tree| {
+        let mut dirs: Vec<PathBuf> = tree
+            .items
+            .iter()
+            .filter(|item| item.is_dir && (item.path == path || item.path.starts_with(path)))
+            .map(|item| item.path.clone())
+            .collect();
+        // Only granted folders and mirrored repositories have a listing to wait for: the
+        // demo tree is complete in memory, so gating it here would WouldBlock a demo copy
+        // forever. A repository's subfolders list with its root's tree, so they count as
+        // listed once the root lands in `tree.repo.listed`; until then the seeded shell
+        // folder would copy as an empty one.
+        dirs.retain(|dir| grant_for(dir).is_some() || repo_for(dir).is_some());
+        dirs.sort_by(|a, b| {
+            a.components()
+                .count()
+                .cmp(&b.components().count())
+                .then_with(|| a.cmp(b))
+        });
+        dirs.into_iter()
+            .map(|dir| {
+                let listed = if grant_for(&dir).is_some() {
+                    tree.listed.contains(&dir)
+                } else if let Some((root, ..)) = repo_for(&dir) {
+                    tree.repo.listed.contains(Path::new(root))
+                } else {
+                    true
+                };
+                (dir, listed)
+            })
+            .collect::<Vec<(PathBuf, bool)>>()
+    });
+    let unlisted = unlisted_dirs(&gated);
+    if let Some(first) = unlisted.first() {
+        for dir in &unlisted {
+            let _ = read_dir(dir);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "{}: the browser is still listing that folder",
+                first.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub fn metadata(path: &Path) -> io::Result<Metadata> {
@@ -142,4 +237,34 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
 pub fn read_to_string(path: &Path) -> io::Result<String> {
     String::from_utf8(read(path)?)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the file is not text"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlisted_dirs_are_the_ones_whose_listing_has_not_landed() {
+        // The caller pairs each gated folder with whether its listing landed: a granted
+        // folder in `tree.listed`, a mirrored folder whose repo root is in
+        // `tree.repo.listed`. Demo folders never reach this list.
+        let gated = vec![
+            (PathBuf::from("/granted/a"), true),
+            (PathBuf::from("/granted/a/b"), false),
+            (PathBuf::from("/home/you/Projects/sheath/src"), false),
+            (PathBuf::from("/home/you/Projects/np"), true),
+        ];
+        assert_eq!(
+            unlisted_dirs(&gated),
+            vec![
+                PathBuf::from("/granted/a/b"),
+                PathBuf::from("/home/you/Projects/sheath/src"),
+            ],
+            "only the unlisted folders gate a subtree copy, in tree order"
+        );
+        let all_landed: Vec<(PathBuf, bool)> =
+            gated.into_iter().map(|(dir, _)| (dir, true)).collect();
+        assert!(unlisted_dirs(&all_landed).is_empty());
+        assert!(unlisted_dirs(&[]).is_empty());
+    }
 }

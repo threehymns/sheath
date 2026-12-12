@@ -30,6 +30,9 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .key(format!("settings-tab-{}", category.id()))
             .role("button")
             .label(category.label())
+            .focusable(true)
+            .press_on_return()
+            .checked(selected)
             .w_full()
             .h(28.0)
             .px(6.0)
@@ -116,6 +119,22 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         size: DONE_SIZE,
         gap: DONE_GAP,
     };
+    // Done is the default button only while no rule form is open: while one is, its Save
+    // is the default instead, so Return does not close the settings over a draft.
+    let done_button = done
+        .place(
+            Button::new("Done")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut App| s.close_settings())
+                .build(k),
+        )
+        .key("close-settings");
+    let done_button = if s.rule_edit.is_none() {
+        done_button.default_button()
+    } else {
+        done_button
+    };
     let dialog = k.elevate(
         row()
             .key("settings-dialog")
@@ -131,21 +150,13 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .child(sidebar)
             .child(panel)
             .child(done.backdrop(k.c.bg_deep, k.c.border_weak))
-            .child(
-                done.place(
-                    Button::new("Done")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut App| s.close_settings())
-                        .build(k),
-                )
-                .key("close-settings")
-                .default_button(),
-            ),
+            .child(done_button),
         &k.elevation.overlay,
     );
     layers.push(
-        scrim("settings-scrim", |s: &mut App| s.close_settings()).fill(k.alpha(k.c.black, 0.32)),
+        // The scrim dismisses as Escape does: over a rule form it discards the form and
+        // keeps the settings, instead of closing everything around the draft.
+        scrim("settings-scrim", |s: &mut App| s.dismiss_settings()).fill(k.alpha(k.c.black, 0.32)),
     );
     layers.push(
         col()
@@ -302,9 +313,13 @@ fn setting_label(setting: Setting) -> &'static str {
 
 fn setting_help(setting: Setting) -> Option<&'static str> {
     match setting {
-        Setting::ShowHidden => Some("Also list names that start with a dot."),
+        Setting::ShowHidden => {
+            Some("Also list names that start with a dot, unless a folder rule says otherwise.")
+        }
         Setting::Inspector => Some("The details and preview pane beside the table."),
-        Setting::GridLayout => Some("Show the folder as tiles instead of a table of rows."),
+        Setting::GridLayout => Some(
+            "Show folders as tiles instead of a table of rows, unless a folder rule says otherwise.",
+        ),
         Setting::ZebraStripes => Some("Alternate row backgrounds in the list layout."),
         Setting::ShowThumbnails => {
             Some("Show a small picture for each image, in the list and the grid.")

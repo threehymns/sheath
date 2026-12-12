@@ -318,10 +318,12 @@ impl Pick {
         // The field takes the keyboard as the dialog opens, as the desktop pickers do: a name the
         // request carried is there already, selected, so typing replaces it.
         name.focused = true;
+        // An index past the filters lands on the last real one, not the catch-all past them:
+        // `All files` is a row the user picks, not a silent answer to a stale index.
         let filter = request
             .filter_current
             .unwrap_or(0)
-            .min(request.filters.len());
+            .min(request.filters.len().saturating_sub(1));
         Pick {
             mode: request.mode,
             multiple: request.multiple,

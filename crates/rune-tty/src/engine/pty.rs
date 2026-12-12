@@ -50,6 +50,29 @@ fn shell_kind(shell: &OsStr) -> ShellKind {
     }
 }
 
+/// How the shell the pane started quotes a path: POSIX single-quoting for `sh`, `bash` and
+/// `zsh`, fish's single-quoting for fish, and anything else — elvish, `nu`, a Windows shell —
+/// left unknown, so a follow-up `cd` declines rather than mistype into a syntax it does not know
+/// (the kinds above name the shells with a known navigation syntax of their own, so the
+/// follow checks those first and only the POSIX-kind remainder falls back to this).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShellFamily {
+    Posix,
+    Fish,
+    #[default]
+    Other,
+}
+
+/// The family of `shell`, by the same names [`integration`] recognises (plus `sh`, the Unix
+/// fallback [`shell`] names): only what the spawn path already detects is claimed.
+fn family_of(shell: &Path) -> ShellFamily {
+    match shell.file_name().and_then(|name| name.to_str()) {
+        Some("sh" | "bash" | "zsh") => ShellFamily::Posix,
+        Some("fish") => ShellFamily::Fish,
+        _ => ShellFamily::Other,
+    }
+}
+
 /// The shell and the two ends of its PTY, with the queue the reader thread fills.
 pub struct Session {
     pub kind: ShellKind,
@@ -60,6 +83,8 @@ pub struct Session {
     pub incoming: Arc<Incoming>,
     /// Set while a frame is pending, so a burst of output asks for one frame and not one each.
     pub pending: Arc<AtomicBool>,
+    /// The quoting family of the shell that was started, for a follow-up `cd`.
+    pub family: ShellFamily,
 }
 
 /// The screen's inbox: bytes the shell wrote and the app has not parsed yet, and the room the
@@ -376,6 +401,7 @@ pub fn spawn(
         child,
         incoming,
         pending,
+        family: family_of(Path::new(&shell)),
     })
 }
 

@@ -204,6 +204,39 @@ fn a_drag_over_the_preview_pushes_the_preview_not_the_list() {
 }
 
 #[test]
+fn a_narrower_window_reveals_the_focused_tile_under_the_new_columns() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.1);
+    let columns = rt.state.grid_columns();
+    rt.state.select_id("f:file59.txt");
+    rt.frame(0.1);
+    assert_eq!(scroll_offset(&rt), 0.0, "the viewport starts at the top");
+
+    rt.set_viewport((640.0, 760.0), 2.0);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert_ne!(
+        rt.state.grid_columns(),
+        columns,
+        "the narrower window reflows the grid"
+    );
+    assert_eq!(rt.state.listing.focused(), Some("f:file59.txt"));
+    assert!(
+        scroll_offset(&rt) > 0.0,
+        "the width change scrolled to the focused tile's new row"
+    );
+    assert!(
+        rt.find("f:file59.txt").is_some(),
+        "the width change reveals the focused tile at its new row"
+    );
+}
+
+#[test]
 fn without_overscroll_an_end_is_hard() {
     let dir = long_folder(60);
     let mut rt = runtime(app(&dir));

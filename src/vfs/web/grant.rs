@@ -9,6 +9,7 @@ use super::state;
 pub(super) use super::state::grant_for;
 use super::tree::Tree;
 use super::{GRANT_ROOT, with};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Whether `path` is inside a folder the user shared with this tab.
@@ -40,27 +41,44 @@ pub(super) fn mount(picked: Picked) -> PathBuf {
     root
 }
 
-/// The browser writes a demo folder moving into a shared one needs: every row below `from`,
-/// in path order, with the shared path it lands at.
-pub(super) fn push_to_grant(
-    tree: &Tree,
-    from: &Path,
-    to: &Path,
-) -> Vec<(u32, String, bool, Vec<u8>)> {
-    let mut rows: Vec<(PathBuf, bool, Vec<u8>)> = tree
+/// The browser writes a demo folder moving into a shared one needs: each row's shared
+/// folder and path inside it, whether it is a folder, and a file's bytes.
+type GrantWrites = Vec<(u32, String, bool, Vec<u8>)>;
+
+/// Every row below `from`, in path order, with the shared path it lands at.
+pub(super) fn push_to_grant(tree: &Tree, from: &Path, to: &Path) -> io::Result<GrantWrites> {
+    let mut rows: Vec<(PathBuf, bool, Vec<u8>, bool)> = tree
         .items
         .iter()
         .filter(|item| item.path == from || item.path.starts_with(from))
-        .map(|item| (item.path.clone(), item.is_dir, item.content.clone()))
+        .map(|item| {
+            (
+                item.path.clone(),
+                item.is_dir,
+                item.content.clone(),
+                item.fetched,
+            )
+        })
         .collect();
     rows.sort_by_key(|(path, ..)| path.components().count());
-    rows.into_iter()
-        .filter_map(|(path, is_dir, content)| {
-            let rest = path.strip_prefix(from).unwrap_or(Path::new(""));
-            let target = to.join(rest);
-            state::grant_for(&target).map(|(id, rel)| (id, rel, is_dir, content))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (path, is_dir, content, fetched) in rows {
+        // An unfetched file's cloned content is empty (a mirrored repository's row carries
+        // only its size until it is read); writing it out would land an empty file in the
+        // shared folder. Refuse, so the caller asks for the bytes first and retries.
+        if !is_dir && !fetched {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{}: the browser is still reading that file", path.display()),
+            ));
+        }
+        let rest = path.strip_prefix(from).unwrap_or(Path::new(""));
+        let target = to.join(rest);
+        if let Some((id, rel)) = state::grant_for(&target) {
+            out.push((id, rel, is_dir, content));
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn request_listing(path: PathBuf, id: u32, rel: String) {
@@ -71,17 +89,26 @@ pub(super) fn request_listing(path: PathBuf, id: u32, rel: String) {
         let error = match listing {
             Listing::Entries(entries) => {
                 with(|tree| {
+                    let seen: Vec<PathBuf> =
+                        entries.iter().map(|entry| path.join(&entry.name)).collect();
                     for entry in entries {
                         tree.land(&path, entry);
                     }
+                    tree.prune_absent(&path, &seen);
                 });
                 None
             }
             Listing::Failed(error) => Some(error),
         };
+        // Only a listing that landed marks the folder listed: a failed one leaves the folder
+        // unlisted, so the next read asks the browser again instead of trusting an empty
+        // answer forever.
+        let landed = error.is_none();
         with(|tree| {
             tree.pending.remove(&path);
-            tree.listed.insert(path);
+            if landed {
+                tree.listed.insert(path);
+            }
         });
         if let Some(error) = error {
             state::fail(error);
@@ -95,6 +122,7 @@ pub(super) fn request_file(path: PathBuf, id: u32, rel: String) {
         return;
     }
     browser::read(id, &rel, move |bytes| {
+        let failed = bytes.is_none();
         with(|tree| {
             tree.pending.remove(&path);
             if let Some(item) = tree.find_mut(&path)
@@ -105,6 +133,9 @@ pub(super) fn request_file(path: PathBuf, id: u32, rel: String) {
                 item.fetched = true;
             }
         });
+        if failed {
+            state::fail(format!("couldn’t read {}", path.display()));
+        }
         state::touched();
     });
 }

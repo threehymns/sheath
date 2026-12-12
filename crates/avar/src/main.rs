@@ -27,8 +27,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use action::Action;
-use actions::{Keybinds, Outcome, Recorder};
+use action::{Action, routed_action};
+use actions::{Keybinds, Outcome, Recorder, default_shortcut};
 use actions_ui::{KeybindHost, Palette, PaletteHost};
 use motion::{TabDirection, TabTiming, TabTransition};
 use rune::{El, Key, KeyEvent, PhysicalInput, Shortcut, ShortcutError, Tx, Waker, col};
@@ -187,6 +187,13 @@ impl Window {
         self.top_bar
     }
 
+    /// The settings file's last problem, for the appearance page to show as the shortcuts
+    /// page shows the keybinds file's: a settings file that will not parse or will not
+    /// write must not fail silently while the switches look saved.
+    pub(crate) fn prefs_error(&self) -> Option<String> {
+        self.prefs.error().map(str::to_owned)
+    }
+
     /// Shows the top bar, or takes it away, and writes the choice down so the next window opens
     /// the same way.
     #[cfg(target_os = "macos")]
@@ -231,9 +238,19 @@ impl Window {
 
     fn reset_binding(&mut self, action: Action) {
         self.keybinds.reset(action);
-        self.store
-            .edit(|doc| actions_kdl::keybinds::set(doc, &self.keybinds, action));
-        self.recorders.insert(action, Recorder::default());
+        // Resetting refuses when another action holds the default chord now: the binding
+        // stays custom and is not written, and the recorder says why instead of the undo
+        // quietly doing nothing every time it is clicked (Sheath's `reset_binding`).
+        let refused = self.keybinds.is_custom(action);
+        if !refused {
+            self.store
+                .edit(|doc| actions_kdl::keybinds::set(doc, &self.keybinds, action));
+        }
+        let recorder = self.recorders.entry(action).or_default();
+        *recorder = Recorder::default();
+        if refused {
+            recorder.finish(default_shortcut(action), Err(ShortcutError::Conflict));
+        }
     }
 }
 
@@ -312,18 +329,14 @@ pub fn on_key(s: &mut Window, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    // A shell with the keyboard keeps every key it can use, Ctrl-C and Escape included. Only the
-    // window's own chords reach it while the shell has focus; everything else is typed.
+    // A shell with the keyboard keeps every key it can use, Ctrl-C and Escape included. While it
+    // has focus only the pane's own chords — copy, paste and select-all, checked first as
+    // Sheath checks its terminal's chords upfront — and the window's own chords reach the
+    // window; everything else is typed into the shell.
     let typing = s.tabs.focused().is_some_and(|term| term.focus);
-    for action in Action::ALL
-        .iter()
-        .copied()
-        .filter(|action| !typing || action.window_chord())
-    {
-        if s.keybinds.matches(action, event) {
-            s.run(action, tx);
-            return true;
-        }
+    if let Some(action) = routed_action(&s.keybinds, typing, event) {
+        s.run(action, tx);
+        return true;
     }
     let Some(term) = s.tabs.focused_mut() else {
         return false;
@@ -446,6 +459,22 @@ impl scroll::Host for Window {
 }
 
 fn main() {
+    // `--version`, as every launcher answers it: standalone it prints and leaves, no
+    // window; anywhere else before `--` (after a folder, say) it is a usage error
+    // rather than a flag silently ignored on the way into the GUI.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let before_dd: Vec<&std::ffi::OsString> = argv
+        .iter()
+        .take_while(|arg| arg.as_os_str() != "--")
+        .collect();
+    if before_dd.iter().any(|arg| arg.as_os_str() == "--version") {
+        if argv.len() == 1 {
+            println!("avar {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        eprintln!("usage: avar [FOLDER|FILE]");
+        std::process::exit(2);
+    }
     rune::set_app_id("dev.sheath.Avar");
     let (fonts, families) = rune_tty::fonts::spec();
     rune::run(rune::AppSpec {

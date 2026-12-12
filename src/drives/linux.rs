@@ -44,10 +44,15 @@ pub(super) fn mount(drive: &Drive) -> Result<Option<PathBuf>, String> {
             detail(&output)
         ));
     }
-    Ok(mount_point(
-        &String::from_utf8_lossy(&output.stdout),
-        &drive.device,
-    ))
+    let parsed = mount_point(&String::from_utf8_lossy(&output.stdout), &drive.device);
+    // A locale that translates `udisksctl`'s sentence leaves nothing to parse, though the
+    // mount worked. Ask the machine where this device landed instead, as macOS re-queries
+    // `diskutil info` after mounting; a probe that finds nothing leaves `None`, and the
+    // caller reports the folder could not be found as it always has.
+    Ok(parsed.or_else(|| match probe() {
+        Ok(found) => mount_point_from(&found, &drive.device),
+        Err(_) => None,
+    }))
 }
 
 pub(super) fn unmount(drive: &Drive) -> Result<(), String> {
@@ -76,6 +81,15 @@ fn mount_point(text: &str, device: &str) -> Option<PathBuf> {
     // then prints twice, so only the last one goes.
     let path = path.strip_suffix('.').unwrap_or(path);
     (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Where `device` is mounted in a fresh listing, for when `udisksctl`'s output could not be
+/// parsed: the same device node the mount command was given, matched exactly.
+fn mount_point_from(drives: &[Drive], device: &str) -> Option<PathBuf> {
+    drives
+        .iter()
+        .find(|drive| drive.device == device)
+        .and_then(|drive| drive.mountpoint.clone())
 }
 
 fn parse(text: &str) -> Vec<Drive> {
@@ -324,6 +338,33 @@ mod tests {
             Some(PathBuf::from("/run/media/me/Backup."))
         );
         assert_eq!(mount_point("something else\n", "/dev/sdb1"), None);
+    }
+
+    #[test]
+    fn a_translated_mount_message_falls_back_to_the_listing_by_device() {
+        // A locale that translates `udisksctl`'s sentence leaves `mount_point` nothing to
+        // read, but the mount worked: the fresh listing still says where the device landed.
+        assert_eq!(
+            mount_point("Monté /dev/sdb1 sur /run/media/me/Backup.\n", "/dev/sdb1"),
+            None,
+            "the translated sentence does not parse as English"
+        );
+        let text = concat!(
+            "NAME=\"sdb\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"\" RM=\"1\" TRAN=\"usb\" TYPE=\"disk\" FSTYPE=\"\"\n",
+            "NAME=\"sdb1\" PKNAME=\"sdb\" LABEL=\"Backup\" UUID=\"1A2B-3C4D\" MOUNTPOINT=\"/run/media/me/Backup\" RM=\"1\" TRAN=\"\" TYPE=\"part\" FSTYPE=\"exfat\"\n",
+            "NAME=\"sdc1\" PKNAME=\"sdb\" LABEL=\"Stick\" UUID=\"\" MOUNTPOINT=\"\" RM=\"1\" TRAN=\"\" TYPE=\"part\" FSTYPE=\"vfat\"\n",
+        );
+        let drives = parse(text);
+        assert_eq!(
+            mount_point_from(&drives, "/dev/sdb1"),
+            Some(PathBuf::from("/run/media/me/Backup"))
+        );
+        assert_eq!(
+            mount_point_from(&drives, "/dev/sdc1"),
+            None,
+            "a device the listing has unmounted has no folder to open"
+        );
+        assert_eq!(mount_point_from(&drives, "/dev/sdz9"), None);
     }
 
     #[test]
