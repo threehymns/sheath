@@ -38,7 +38,7 @@ scroll = { path = "crates/scroll", version = "0.1.0" }
 # Pinned to Rune's dev head: apps pin dev revs, as the framework's guidance recommends. One pin
 # for the whole workspace, so the pane and the app are never built against two different Runes.
 rune = { git = "https://github.com/anomalyco/rune", rev = "6b701db513379058491ffe1b9631b938acaa10c2", default-features = false }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6b701db513379058491ffe1b9631b938acaa10c2" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6b701db513379058491ffe1b9631b938acaa10c2", default-features = false }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "6b701db513379058491ffe1b9631b938acaa10c2" }
 # The config files the app and its codecs read and write.
 kdl = { version = "6.7.1", default-features = false }
