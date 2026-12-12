@@ -155,7 +155,6 @@ impl App {
         }
     }
 
-
     // The read sorted as asked; a sort change since then reorders the rows here. A search's
     // matches keep the order the search ranked them in, so the folder's parked rows are the ones
     // a header sort reorders: clearing the field then finds the order the header shows. A big

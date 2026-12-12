@@ -73,8 +73,7 @@ impl App {
                 match Archive::open(file.clone(), inner.clone()) {
                     Ok(opened) => self.archive = Some(opened),
                     Err(error) => {
-                        self.error =
-                            Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                        self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
                         return;
                     }
                 }

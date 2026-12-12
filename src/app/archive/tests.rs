@@ -190,10 +190,7 @@ fn perf_archive_reparse_20k() {
             archive.refresh_unless_fresh().unwrap();
             assert_eq!(archive.listing().len(), 10_000);
         }
-        let label = if path
-            .extension()
-            .is_some_and(|extension| extension == "gz")
-        {
+        let label = if path.extension().is_some_and(|extension| extension == "gz") {
             "reparse tar.gz 20k"
         } else {
             "reparse zip 20k"

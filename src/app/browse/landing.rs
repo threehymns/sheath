@@ -1,5 +1,5 @@
-use super::super::scan::Scan;
 use super::super::App;
+use super::super::scan::Scan;
 
 impl App {
     pub(crate) fn land_scan(&mut self) -> bool {

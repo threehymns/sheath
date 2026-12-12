@@ -421,7 +421,12 @@ pub(super) fn stream_zip_matches(
     Ok(())
 }
 
-pub(super) fn stream_zip_entry(file: &Path, name: &str, to: &Path, exclusive: bool) -> Result<(), String> {
+pub(super) fn stream_zip_entry(
+    file: &Path,
+    name: &str,
+    to: &Path,
+    exclusive: bool,
+) -> Result<(), String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
     let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
