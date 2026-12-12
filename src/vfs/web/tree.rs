@@ -531,7 +531,11 @@ mod tests {
             }
             (bytes, items)
         };
-        assert_eq!(subtree(), (9_490_500, 19_019), "warmup: whole fixture walked");
+        assert_eq!(
+            subtree(),
+            (9_490_500, 19_019),
+            "warmup: whole fixture walked"
+        );
         let mut durations = Vec::new();
         for _ in 0..REPS {
             let started = Instant::now();
