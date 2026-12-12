@@ -791,11 +791,15 @@ mod tests {
 
     /// Perf bench (print-only): the wall time one `Store::edit` toggle takes on
     /// documents holding 0, 100 and 1,000 entry rules — a settings flip through
-    /// `Settings::write`, as `save_setting` drives it per click, plus an
-    /// empty-closure variant that isolates the fixed per-edit overhead (clone,
-    /// serialize, write, stamp) from the setting's own write. Every iteration
-    /// times a full edit (the file really is rewritten, as on the UI thread)
-    /// and keeps the `Result` observable. Run with:
+    /// `Settings::write`, as `save_setting` drives it per click, plus no-op
+    /// variants (an empty closure, and clearing a setting the file does not
+    /// name, as a reset of an already-default setting does) that isolate the
+    /// fixed per-edit overhead (serialize, write, stamp) from the setting's
+    /// own write. The toggle really rewrites the file every iteration, as on
+    /// the UI thread; the no-op arms must leave the file's mtime and content
+    /// alone, which is checked across both and asserted only after every
+    /// size has printed, so a baseline run still reports all its medians
+    /// before it fails. Run with:
     /// `cargo test --release perf_config_edit -- --ignored --nocapture --test-threads=1`
     #[test]
     #[ignore = "perf bench: cargo test --release perf_config_edit -- --ignored --nocapture --test-threads=1"]
@@ -813,6 +817,9 @@ mod tests {
         }
 
         const ITERATIONS: usize = 200;
+        // Checked after every size has printed (see the doc comment), so a
+        // baseline run reports all its medians before failing this.
+        let mut noop_left_file_alone = true;
         for rules in [0usize, 100, 1000] {
             let dir = tempfile::tempdir().expect("a tempdir for the bench config");
             let mut text = String::from("settings {\n    show-hidden #false\n}\n");
@@ -849,6 +856,15 @@ mod tests {
                 .map(|i| toggle_one(&mut store, i % 2 == 0))
                 .collect();
 
+            // The no-op arms below must not touch the file: capture it whole
+            // (content and mtime) before them and compare after both.
+            let path = dir.path().join(CONFIG);
+            let before_text =
+                std::fs::read_to_string(&path).expect("the bench config reads back");
+            let before_modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok();
+
             let mut empty_one = |store: &mut Store| {
                 let started = Instant::now();
                 let result = store.edit(CONFIG, |_| {});
@@ -861,14 +877,46 @@ mod tests {
             }
             let mut empty_ms: Vec<f64> = (0..ITERATIONS).map(|_| empty_one(&mut store)).collect();
 
+            // Clearing a setting the fixture never names (only `show-hidden`
+            // is in it) is the reset-of-an-already-default path: it changes
+            // no node, so it too must leave the file alone.
+            let mut clear_one = |store: &mut Store| {
+                let started = Instant::now();
+                let result = store.edit(CONFIG, |doc| {
+                    Settings::clear(doc, Setting::GridLayout)
+                });
+                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                black_box(result).expect("the bench clear edit writes");
+                elapsed
+            };
+            for _ in 0..5 {
+                clear_one(&mut store);
+            }
+            let mut clear_ms: Vec<f64> = (0..ITERATIONS).map(|_| clear_one(&mut store)).collect();
+
+            let after_text =
+                std::fs::read_to_string(&path).expect("the bench config reads back");
+            let after_modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok();
+            let noop_unchanged = after_text == before_text && after_modified == before_modified;
+            noop_left_file_alone &= noop_unchanged;
+
             let (toggle_median, toggle_p95) = median_p95(&mut toggle_ms);
             let (empty_median, empty_p95) = median_p95(&mut empty_ms);
+            let (clear_median, clear_p95) = median_p95(&mut clear_ms);
             eprintln!(
                 "perf_config_edit rules={rules} bytes={} toggle_median_ms={toggle_median:.3} \
                  toggle_p95_ms={toggle_p95:.3} empty_median_ms={empty_median:.3} \
-                 empty_p95_ms={empty_p95:.3} iterations={ITERATIONS}",
+                 empty_p95_ms={empty_p95:.3} clear_median_ms={clear_median:.3} \
+                 clear_p95_ms={clear_p95:.3} noop_unchanged={noop_unchanged} \
+                 iterations={ITERATIONS}",
                 text.len()
             );
         }
+        assert!(
+            noop_left_file_alone,
+            "a no-op edit rewrote the config file (its mtime or content changed)"
+        );
     }
 }
