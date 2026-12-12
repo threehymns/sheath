@@ -605,4 +605,73 @@ mod tests {
         assert!(!engine.at_prompt(), "Enter counts as input too");
         engine.kill();
     }
+
+    /// Fractional-scrollback edge reads at a fullscreened grid, for before/after
+    /// numbers. Run with `cargo test --release -p rune-tty
+    /// perf_terminal_read_edge -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_terminal_read_edge() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir();
+        let wake: Waker = Arc::new(|| {});
+        let (cols, rows) = (200u16, 35u16);
+        let mut engine = Engine::spawn(
+            &dir,
+            cols,
+            rows,
+            (8.0, 16.0),
+            2.0,
+            crate::theme(true),
+            wake,
+        )
+        .expect("a shell on a pty");
+        let body = "the quick brown fox jumps over the lazy dog compiling sheath v0.1.0 ";
+        let mut screen = String::new();
+        for row in 0..60 {
+            let text: String = format!("{row:>4} {}", body.repeat(4))
+                .chars()
+                .take(cols as usize)
+                .collect();
+            screen.push_str(&text);
+            screen.push_str("\r\n");
+        }
+        engine.feed(screen.as_bytes());
+        engine.set_scroll(20);
+        assert!(
+            engine.scrollback() >= 20,
+            "60 lines at {rows} rows leave scrollback to scroll into"
+        );
+        for _ in 0..5 {
+            black_box(engine.read_edge(true));
+            engine.fetch_edges();
+        }
+        let mut edge = Vec::new();
+        for _ in 0..200 {
+            let at = Instant::now();
+            black_box(engine.read_edge(true));
+            edge.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        edge.sort_by(f64::total_cmp);
+        println!(
+            "read_edge(true) {cols}x{rows} scrolled 20: median {:.3} ms, p95 {:.3} ms",
+            edge[edge.len() / 2],
+            edge[(edge.len() as f64 * 0.95) as usize]
+        );
+        let mut edges = Vec::new();
+        for _ in 0..200 {
+            let at = Instant::now();
+            engine.fetch_edges();
+            edges.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        edges.sort_by(f64::total_cmp);
+        println!(
+            "fetch_edges {cols}x{rows} scrolled 20: median {:.3} ms, p95 {:.3} ms",
+            edges[edges.len() / 2],
+            edges[(edges.len() as f64 * 0.95) as usize]
+        );
+        engine.kill();
+    }
 }
