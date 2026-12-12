@@ -296,3 +296,46 @@ fn probes_keep_their_cadence_while_a_job_runs() {
     let polled = landed(&mut drives);
     assert_eq!(polled.finished.len(), 1, "the held mount still lands");
 }
+
+/// Perf bench (print-only): the wall time one platform probe takes through the poll path a
+/// frame drives — backdate `checked` so a probe is due, start timing, poll until the landing
+/// restamps `checked`. Run with:
+/// `cargo test --release perf_drives_probe -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "perf bench: cargo test --release perf_drives_probe -- --ignored --nocapture --test-threads=1"]
+fn perf_drives_probe() {
+    let mut drives = Drives {
+        active: true,
+        checked: Some(Instant::now()),
+        ..Drives::default()
+    };
+    let mut probe_once = |drives: &mut Drives| -> f64 {
+        drives.checked = Some(
+            Instant::now()
+                .checked_sub(REFRESH_EVERY + Duration::from_secs(1))
+                .expect("the test clock has run long enough"),
+        );
+        let before = drives.checked;
+        let started = Instant::now();
+        loop {
+            drives.poll();
+            if drives.checked != before {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        started.elapsed().as_secs_f64() * 1_000.0
+    };
+    for _ in 0..3 {
+        probe_once(&mut drives);
+    }
+    let mut samples_ms: Vec<f64> = (0..15).map(|_| probe_once(&mut drives)).collect();
+    samples_ms.sort_by(|a, b| a.partial_cmp(b).expect("probe durations are finite"));
+    let median_ms = samples_ms[samples_ms.len() / 2];
+    eprintln!(
+        "perf_drives_probe median_ms={median_ms:.3} min_ms={:.3} max_ms={:.3} n={}",
+        samples_ms[0],
+        samples_ms[samples_ms.len() - 1],
+        samples_ms.len()
+    );
+}
