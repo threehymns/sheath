@@ -121,7 +121,8 @@ fn perf_texture_compose() {
 }
 
 /// Preloading one screen at forty sizes, for before/after numbers on how much of the atlas a
-/// drag-resize leaves behind. Run with
+/// font-size, DPR or display-scale transition leaves behind. A window drag-resize is not one:
+/// it changes only the rect, hence cols and rows, and leaves the cell size unchanged. Run with
 /// `cargo test --release perf_atlas_many_sizes -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
@@ -164,7 +165,7 @@ fn perf_atlas_many_sizes() {
     let bands: Vec<usize> = (0..usize::from(rows) + 2).collect();
     let sizes: Vec<u32> = (8..48).collect();
     let mut samples = Vec::new();
-    let mut sizes_at_end = (0, 0, 0, 0, 0);
+    let mut sizes_at_end = (0, 0, 0, 0, 0, 0, 0);
     for _ in 0..5 {
         let mut atlas = Atlas::new();
         let at = Instant::now();
@@ -176,14 +177,16 @@ fn perf_atlas_many_sizes() {
         black_box(&atlas);
     }
     samples.sort_by(f64::total_cmp);
-    let (live, len, images, placed, ascii_sets) = sizes_at_end;
+    let (live, len, images, placed, ascii_sets, drawn, pixel_bytes) = sizes_at_end;
     println!(
-        "atlas many sizes: median {:.3} ms, slots_live={} slots_len={} images={} placed={} ascii_sets={}",
+        "atlas many sizes: median {:.3} ms, slots_live={} slots_len={} images={} placed={} ascii_sets={} drawn={} pixel_bytes={}",
         samples[samples.len() / 2],
         live,
         len,
         images,
         placed,
-        ascii_sets
+        ascii_sets,
+        drawn,
+        pixel_bytes
     );
 }
