@@ -213,15 +213,22 @@ impl Atlas {
     }
 
     /// Cache sizes for the ignored many-sizes bench: live slots, slot list length, image
-    /// entries, distinct placed clusters and ASCII sets.
+    /// entries, distinct placed clusters, ASCII sets, drawn cluster/size/weights, and summed
+    /// glyph pixel bytes.
     #[cfg(test)]
-    pub(crate) fn cache_sizes(&self) -> (usize, usize, usize, usize, usize) {
+    pub(crate) fn cache_sizes(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
         (
             self.slots.iter().filter(|slot| slot.is_some()).count(),
             self.slots.len(),
             self.images.len(),
             self.placed.len(),
             self.ascii.len(),
+            self.placed.values().map(|drawn| drawn.len()).sum(),
+            self.slots
+                .iter()
+                .flatten()
+                .map(|glyph| glyph.pixels.len())
+                .sum(),
         )
     }
 
