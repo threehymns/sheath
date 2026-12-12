@@ -567,6 +567,77 @@ fn perf_listing_scan() {
     );
 }
 
+// The command bar on every keystroke: opening it lists every action in the palette at the
+// empty query, and each typed or erased letter re-filters that list and rebuilds the rows the
+// panel shows. `rt.key` queues the event, so the frame after it is the one that pays, the
+// same path `perf_typeahead` times. The script types two words letter by letter and erases
+// each, so the samples cover the full action count at the empty query as well as the short
+// filtered lists; each step reports its own median so a reader can see the cost by query.
+#[test]
+#[ignore]
+fn perf_palette_keystroke() {
+    let (_dir, mut rt) = list_runtime(200);
+    rt.state.open_palette();
+    rt.invalidate();
+    rt.frame(0.1);
+    let full = rt.state.palette_actions().len();
+    println!("perf_palette_keystroke: {full} actions at the empty query");
+    let mut steps: Vec<(String, Key)> = Vec::new();
+    for word in ["rename", "toggle"] {
+        let mut query = String::new();
+        for ch in word.chars() {
+            query.push(ch);
+            steps.push((format!("type `{query}`"), Key::Text(ch.to_string())));
+        }
+        while !query.is_empty() {
+            query.pop();
+            steps.push((format!("erase to `{query}`"), Key::Backspace));
+        }
+    }
+    let send = |rt: &mut Runtime<App>, key: &Key| {
+        rt.key(KeyEvent {
+            key: key.clone(),
+            mods: Mods::default(),
+        });
+    };
+    for _ in 0..5 {
+        for (_, key) in &steps {
+            send(&mut rt, key);
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    let reps = 25;
+    let mut samples: Vec<Vec<f64>> = vec![Vec::with_capacity(reps); steps.len()];
+    let mut all: Vec<f64> = Vec::with_capacity(reps * steps.len());
+    for _ in 0..reps {
+        for (index, (_, key)) in steps.iter().enumerate() {
+            send(&mut rt, key);
+            let at = Instant::now();
+            rt.frame(1.0 / 60.0);
+            let ms = at.elapsed().as_secs_f64() * 1e3;
+            samples[index].push(ms);
+            all.push(ms);
+        }
+    }
+    let median = |values: &mut [f64]| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    for ((label, _), values) in steps.iter().zip(samples.iter_mut()) {
+        println!(
+            "perf_palette_keystroke {label:<16} {:.3} ms median over {} keystrokes",
+            median(values),
+            values.len()
+        );
+    }
+    println!(
+        "perf_palette_keystroke overall: {:.3} ms median over {} keystrokes ({} actions at the empty query)",
+        median(&mut all),
+        all.len(),
+        full
+    );
+}
+
 // Typeahead: the letters of a name, matched against every row of the folder in the frame that
 // takes the key. `rt.key` queues the event, so the frame after it is the one that pays. A match
 // also selects the row and reads its preview, which is why the whole frame is timed.
