@@ -194,4 +194,7 @@ js-sys = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+# `Tx::requested`, so the wake bench can read what a poll asked for. Test-only:
+# the feature adds no production code path to the shipped build.
+rune = { workspace = true, features = ["test-support"] }
 
