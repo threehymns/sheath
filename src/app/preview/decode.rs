@@ -338,7 +338,10 @@ fn extra_raster(format: ImageFormat) -> bool {
 /// Decode a JPEG with the smallest DCT scale that still covers the preview, so a large photo
 /// never becomes a full-resolution RGBA buffer. A picture too small for a half-size decode is
 /// handed to Rune: decoding whole is faster in its decoder, and needs no rewrite.
-fn jpeg<R>(reader: R, key: &Key) -> Decoded where R: BufRead + Seek {
+fn jpeg<R>(reader: R, key: &Key) -> Decoded
+where
+    R: BufRead + Seek,
+{
     match scaled_jpeg(reader, key.pixels) {
         Ok(Some((width, height, pixels))) => Decoded::Rgba {
             width,
@@ -500,7 +503,10 @@ fn fit(width: u32, height: u32, max: u32) -> (u32, u32) {
 
 /// EXIF orientation from the container's header only; the pixels still come from the scaled
 /// JPEG decode, which does not read EXIF itself.
-fn orientation_of<R>(reader: &mut R) -> Orientation where R: BufRead + Seek {
+fn orientation_of<R>(reader: &mut R) -> Orientation
+where
+    R: BufRead + Seek,
+{
     ImageReader::new(&mut *reader)
         .with_guessed_format()
         .ok()
