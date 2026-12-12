@@ -1836,7 +1836,10 @@ fn perf_watch_reconcile() {
         let at = Instant::now();
         rt.state.navigate(target);
         quiescent(rt);
-        (rt.state.scan_landings() - before, at.elapsed().as_secs_f64() * 1e3)
+        (
+            rt.state.scan_landings() - before,
+            at.elapsed().as_secs_f64() * 1e3,
+        )
     };
     // An untimed first switch warms both folders' caches (and the watcher respawn).
     measure_rep(&mut rt, dir_b.path().to_path_buf());
