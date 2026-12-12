@@ -394,11 +394,20 @@ fn resolve_transfer_reads_the_first_selected_row_not_the_first_row() {
     let other_home = dir.path().join("other.txt");
     fs::write(&other_home, "other").unwrap();
     // A source on another volume than the destination folder: on unix /dev/null
-    // lives on its own device; a D: root is another volume by spelling.
+    // lives on its own device; on windows a root on another drive letter than
+    // the destination's is another volume by spelling.
     #[cfg(unix)]
     let foreign = PathBuf::from("/dev/null");
     #[cfg(windows)]
-    let foreign = PathBuf::from("D:\\foreign.txt");
+    let foreign = {
+        let dest = dir.path().to_string_lossy();
+        let drive = if dest.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("D:")) {
+            "C"
+        } else {
+            "D"
+        };
+        PathBuf::from(format!(r"{drive}:\foreign.txt"))
+    };
     #[cfg(not(any(unix, windows)))]
     let foreign = PathBuf::from("foreign/home.txt");
     let row = |name: &str, path: PathBuf| {
