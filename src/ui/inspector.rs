@@ -1,4 +1,4 @@
-use crate::app::{App, PREVIEW_LIMIT, Preview};
+use crate::app::{App, PREVIEW_LIMIT, Preview, Sheet};
 use crate::format;
 use rune::{Align, El, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, file_icon, glyphs};
@@ -188,14 +188,13 @@ fn selection_size_label(folders: usize, files: usize, size: u64) -> String {
     }
 }
 
-pub(super) fn selection_names(s: &App, ids: &[String], k: &Kit) -> El {
-    let names: Vec<&str> = ids.iter().filter_map(|id| s.entry_name(id)).collect();
-    let shown = names.len().min(5);
-    let mut list = names[..shown].join("\n");
-    if names.len() > shown {
-        list.push_str(&format!("\nand {} more", names.len() - shown));
-    }
-    text(list).font(k.ty.caption()).color(k.c.text_muted).wrap()
+/// The names a trash or delete sheet lists for its batch: taken once when the sheet
+/// opened (see `Sheet::names`), so painting the sheet only clones that short text.
+pub(super) fn selection_names(sheet: &Sheet, k: &Kit) -> El {
+    text(sheet.names.clone())
+        .font(k.ty.caption())
+        .color(k.c.text_muted)
+        .wrap()
 }
 
 fn rule(k: &Kit) -> El {

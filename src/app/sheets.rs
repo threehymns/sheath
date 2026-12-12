@@ -22,6 +22,10 @@ pub struct Sheet {
     pub kind: SheetKind,
     pub targets: Vec<String>,
     pub name: String,
+    // The names a many-item sheet lists, taken when the sheet opened: the first five
+    // selected names and a count of the rest, already joined. A reload under the open
+    // sheet does not rewrite them; they are the names the user confirmed.
+    pub names: String,
     pub edit: TextEdit,
     pub error: Option<String>,
 }
@@ -133,6 +137,7 @@ impl App {
                 kind: SheetKind::RenameMany,
                 targets: ids,
                 name: String::new(),
+                names: String::new(),
                 edit,
                 error: None,
             });
@@ -158,6 +163,7 @@ impl App {
             kind: SheetKind::Rename,
             targets: vec![id.clone()],
             name,
+            names: String::new(),
             edit,
             error: None,
         });
@@ -188,6 +194,7 @@ impl App {
                 kind: SheetKind::Extract,
                 targets,
                 name,
+                names: String::new(),
                 edit,
                 error: None,
             });
@@ -228,6 +235,7 @@ impl App {
             kind: SheetKind::Move,
             targets,
             name,
+            names: String::new(),
             edit,
             error: None,
         });
@@ -247,10 +255,12 @@ impl App {
             }
             return;
         }
+        let names = self.sheet_names(&targets);
         self.sheet = Some(Sheet {
             kind: SheetKind::Trash,
             targets,
             name,
+            names,
             edit: TextEdit::new(""),
             error: None,
         });
@@ -270,10 +280,12 @@ impl App {
             }
             return;
         }
+        let names = self.sheet_names(&targets);
         self.sheet = Some(Sheet {
             kind: SheetKind::Delete,
             targets,
             name,
+            names,
             edit: TextEdit::new(""),
             error: None,
         });
@@ -287,6 +299,7 @@ impl App {
             kind: SheetKind::Navigate,
             targets: Vec::new(),
             name: String::new(),
+            names: String::new(),
             edit,
             error: None,
         });
@@ -297,6 +310,17 @@ impl App {
             [] => None,
             [id] => self.entry_name(id).map(str::to_owned),
             many => Some(format!("{} items", many.len())),
+        }
+    }
+
+    // The names a many-item sheet lists, taken from the selection the sheet's targets
+    // were just snapshotted from: one walk of the shown rows, here at open time, instead
+    // of a listing scan per target on every paint. A single target lists no names.
+    fn sheet_names(&self, targets: &[String]) -> String {
+        if targets.len() > 1 {
+            self.listing.selected_names_snapshot()
+        } else {
+            String::new()
         }
     }
 

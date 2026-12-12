@@ -236,6 +236,7 @@ impl App {
             kind: SheetKind::RenamePlace,
             targets: vec![menu.id],
             name,
+            names: String::new(),
             edit,
             error: None,
         });
