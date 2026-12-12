@@ -268,7 +268,7 @@ impl App {
         sort: (String, SortDir),
         folders_first: bool,
     ) -> Option<Scan> {
-        let began = std::time::Instant::now();
+        let began = rune::time::Instant::now();
         let path = self.cwd.clone();
         let archive = self.archive.as_mut()?;
         let error = archive.refresh_unless_fresh().err();
