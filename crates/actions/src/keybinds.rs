@@ -88,6 +88,37 @@ impl<A: Action> Keybinds<A> {
         Ok(())
     }
 
+    /// Binds `action` to `shortcut`, moving the action that held the chord to the shortcut
+    /// `action` had, or to no shortcut when it had none. Returns the action that moved, so the
+    /// caller can save both lines.
+    pub fn swap(&mut self, action: A, shortcut: Option<&Shortcut>) -> Option<A> {
+        let displaced = shortcut.and_then(|chord| {
+            self.chords
+                .iter()
+                .find(|(other, bound)| **other != action && *bound == chord)
+                .map(|(other, _)| *other)
+        });
+        if let Some(other) = displaced {
+            match self.chords.get(&action).cloned() {
+                Some(held) => {
+                    self.chords.insert(other, held);
+                }
+                None => {
+                    self.chords.remove(&other);
+                }
+            }
+        }
+        match shortcut {
+            Some(chord) => {
+                self.chords.insert(action, chord.clone());
+            }
+            None => {
+                self.chords.remove(&action);
+            }
+        }
+        displaced
+    }
+
     pub fn is_custom(&self, action: A) -> bool {
         self.chords.get(&action) != default_shortcut(action).as_ref()
     }
