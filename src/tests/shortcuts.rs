@@ -1,8 +1,31 @@
 use super::helpers::*;
 use crate::app::{SettingsTab, SheetKind};
 use crate::keybinds::{Action, Keybinds};
-use rune::{Key, KeyEvent, Mods, ShortcutError, Tx};
+use actions_ui::KeybindHost;
+use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, ShortcutError, Tx};
 use std::fs;
+
+/// One press of a physical key with the modifiers held for it.
+fn typed(key: PhysicalKeyCode, mods: Mods) -> PhysicalInput {
+    PhysicalInput::Key {
+        key,
+        mods,
+        pressed: true,
+        repeat: false,
+        text: None,
+        consumed_mods: Mods::default(),
+    }
+}
+
+/// The keycap labels a row's field draws.
+fn drawn_keycaps(rt: &rune::Runtime<crate::app::App>, action: Action) -> Vec<String> {
+    let tray = format!("/record-{}-keys/", action.id());
+    rt.elements()
+        .iter()
+        .filter(|e| e.path.contains(&tray) && e.path.ends_with("/cap/face/label"))
+        .filter_map(|e| e.text.clone())
+        .collect()
+}
 
 #[test]
 fn the_default_shortcuts_run_their_commands() {
@@ -76,6 +99,156 @@ fn a_chord_another_command_uses_is_refused() {
         Err(ShortcutError::Conflict)
     );
     assert_eq!(app.keybinds.chord(Action::Back), Some(&back));
+}
+
+#[test]
+fn a_taken_chord_moves_to_the_edited_command_and_its_holder_takes_the_old_one() {
+    let dir = fixture();
+    let (mut app, path) = app_in_config_dir(&dir);
+    let refresh = app.keybinds.chord(Action::Refresh).cloned().unwrap();
+    let f5: rune::Shortcut = "f5".parse().unwrap();
+    app.set_binding(Action::Rename, Some(&f5)).unwrap();
+
+    app.begin_recording(Action::Rename);
+    assert!(app.record_key(
+        Action::Rename,
+        &typed(PhysicalKeyCode::KeyR, refresh.modifiers())
+    ));
+
+    assert!(
+        app.recorders[&Action::Rename].error().is_none(),
+        "the field shows no error"
+    );
+    assert!(!app.recorders[&Action::Rename].is_recording());
+    assert_eq!(app.keybinds.chord(Action::Rename), Some(&refresh));
+    assert_eq!(app.keybinds.chord(Action::Refresh), Some(&f5));
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(&format!("rename \"{refresh}\"")), "{text}");
+    assert!(text.contains(&format!("refresh \"{f5}\"")), "{text}");
+    let saved = saved_keybinds(&dir);
+    assert_eq!(saved.chord(Action::Rename), Some(&refresh));
+    assert_eq!(saved.chord(Action::Refresh), Some(&f5));
+
+    // The keys that moved run the edited command, and no longer run the one that held them.
+    let mut tx = Tx::default();
+    app.select_id("f:notes.md");
+    let now = KeyEvent {
+        key: Key::Command('r'),
+        mods: refresh.modifiers(),
+    };
+    assert!(app.keybinds.matches(Action::Rename, &now));
+    assert!(!app.keybinds.matches(Action::Refresh, &now));
+    assert!(crate::app::on_key(&mut app, &now, &mut tx));
+    assert_eq!(app.sheet.as_ref().map(|s| s.kind), Some(SheetKind::Rename));
+}
+
+#[test]
+fn a_command_whose_chord_moves_to_an_unbound_command_loses_its_shortcut() {
+    let dir = fixture();
+    let (mut app, path) = app_in_config_dir(&dir);
+    let refresh = app.keybinds.chord(Action::Refresh).cloned().unwrap();
+    assert_eq!(app.keybinds.chord(Action::InvertSelection), None);
+
+    app.begin_recording(Action::InvertSelection);
+    app.record_key(
+        Action::InvertSelection,
+        &typed(PhysicalKeyCode::KeyR, refresh.modifiers()),
+    );
+
+    assert!(
+        app.recorders[&Action::InvertSelection].error().is_none(),
+        "the field shows no error"
+    );
+    assert_eq!(app.keybinds.chord(Action::InvertSelection), Some(&refresh));
+    assert_eq!(app.keybinds.chord(Action::Refresh), None);
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("refresh \"\""),
+        "a lost shortcut is an empty line: {text}"
+    );
+    assert!(
+        text.contains(&format!("invert-selection \"{refresh}\"")),
+        "{text}"
+    );
+    let saved = saved_keybinds(&dir);
+    assert_eq!(saved.chord(Action::Refresh), None);
+    assert_eq!(saved.chord(Action::InvertSelection), Some(&refresh));
+}
+
+#[test]
+fn a_command_put_back_on_its_default_has_no_line_in_the_file() {
+    let dir = fixture();
+    let (mut app, path) = app_in_config_dir(&dir);
+    let refresh = app.keybinds.chord(Action::Refresh).cloned().unwrap();
+    let f5: rune::Shortcut = "f5".parse().unwrap();
+    // Refresh leaves its default behind, and Rename takes the chord it left free.
+    app.set_binding(Action::Refresh, Some(&f5)).unwrap();
+    app.set_binding(Action::Rename, Some(&refresh)).unwrap();
+
+    app.begin_recording(Action::Rename);
+    app.record_key(Action::Rename, &typed(PhysicalKeyCode::F5, Mods::default()));
+
+    assert_eq!(app.keybinds.chord(Action::Rename), Some(&f5));
+    assert_eq!(app.keybinds.chord(Action::Refresh), Some(&refresh));
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("refresh"),
+        "a chord back on its default has no line: {text}"
+    );
+    assert!(text.contains(&format!("rename \"{f5}\"")), "{text}");
+    let saved = saved_keybinds(&dir);
+    assert_eq!(saved.chord(Action::Refresh), Some(&refresh));
+    assert_eq!(saved.chord(Action::Rename), Some(&f5));
+}
+
+#[test]
+fn a_moved_chord_shows_in_both_fields_at_once_and_never_errors() {
+    let dir = fixture();
+    let (app, _path) = app_in_config_dir(&dir);
+    let refresh = app.keybinds.chord(Action::Refresh).cloned().unwrap();
+    let f5: rune::Shortcut = "f5".parse().unwrap();
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.state.set_binding(Action::Rename, Some(&f5)).unwrap();
+
+    click(&mut rt, "open-settings");
+    click(&mut rt, "settings-tab-keybinds");
+    click(&mut rt, "record-rename-field");
+    assert!(rt.state.recorders[&Action::Rename].is_recording());
+
+    rt.physical_input(PhysicalInput::Modifiers(refresh.modifiers()));
+    for pressed in [true, false] {
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyR,
+            mods: refresh.modifiers(),
+            pressed,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.1);
+    }
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(0.1);
+
+    assert_eq!(rt.state.keybinds.chord(Action::Rename), Some(&refresh));
+    assert_eq!(rt.state.keybinds.chord(Action::Refresh), Some(&f5));
+    assert!(
+        rt.state.recorders[&Action::Rename].error().is_none(),
+        "the field shows no error"
+    );
+    assert_eq!(
+        drawn_keycaps(&rt, Action::Rename),
+        rt.state.keybinds.keycaps(Action::Rename),
+        "the edited row shows the chord it took"
+    );
+    assert_eq!(
+        drawn_keycaps(&rt, Action::Refresh),
+        rt.state.keybinds.keycaps(Action::Refresh),
+        "the other row shows the chord it gave up in the same frame"
+    );
 }
 
 #[test]
