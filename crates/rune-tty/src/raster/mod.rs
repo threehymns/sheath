@@ -35,7 +35,7 @@ use rune::color::srgb_encode;
 
 use crate::grid::{Frame, Line, Placement};
 
-use compose::{Geometry, Pass, Raster, band_rects};
+use compose::{Geometry, Pass, Raster, band_rects, placement_bands};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
@@ -85,9 +85,8 @@ pub(crate) struct Cache {
     rows: Vec<Line>,
     lead: Option<Line>,
     trail: Option<Line>,
-    /// The kitty graphics placements the image holds. A frame whose placements are these same
-    /// images in the same places leaves them in the pixels: only the bands whose text changed are
-    /// painted again, with the image composited under or over them.
+    /// The kitty graphics placements the image holds. A frame carrying these same images leaves
+    /// them in the pixels; a changed one repaints only the bands its old and new boxes cover.
     placements: Vec<Placement>,
     /// The frame's generation the image was painted at: the engine bumps it on every readback,
     /// so an equal one means no row can have changed since.
@@ -170,19 +169,18 @@ impl Cache {
             && cache.width == width
             && cache.height == height
             && cache.rows.len() == usize::from(frame.rows);
-        // A placement that did not move and whose pixels did not change is already in the image:
-        // the video frame of a program that only redraws its own overlay must not scale and blit
-        // the whole picture again. The engine keeps one `Arc` per image generation, so comparing
-        // the pointers tells a new frame from the one already composited.
+        // A placement that did not move and whose pixels did not change is already in the image.
+        // The engine keeps one `Arc` per image generation, so comparing pointers tells a new
+        // frame from the one already composited; a changed one repaints only the bands its old
+        // and new boxes cover, below.
         let placements_same = same_placements(&cache.placements, &frame.images);
         let has_images = !frame.images.is_empty() || !cache.placements.is_empty();
         // An equal generation says this is the frame the image was painted from: the engine
         // bumps it on every readback, so no row can have changed. A test's composed frame has
         // generation zero and is always diffed.
         let settled = geometry_same && frame.generation > 0 && cache.generation == frame.generation;
-        // A changed placement spans rows, so that frame is painted whole; the rest are only ever
-        // painted where they changed.
-        let full = !geometry_same || !placements_same;
+        // Only a geometry or palette change is painted whole.
+        let full = !geometry_same;
         let bands_total = usize::from(frame.rows) + 2;
         let row_bytes = width as usize * line_px as usize * 4;
         let mut bands: Vec<usize> = Vec::new();
@@ -221,7 +219,21 @@ impl Cache {
                 shifted = true;
             }
         }
+        if !full && !placements_same {
+            // A changed placement (a sprite move, one video frame) repaints the bands its old
+            // and new boxes cover, on top of any text bands above; offscreen boxes cover none.
+            // `has_images` kept a stepped scroll out above, so these bands never shift.
+            placement_bands(&cache.placements, scale, width, height, line_px, &mut bands);
+            placement_bands(&frame.images, scale, width, height, line_px, &mut bands);
+            bands.sort_unstable();
+            bands.dedup();
+        }
         if bands.is_empty() {
+            // Even when nothing is painted (an offscreen placement), remember the placements
+            // the image now holds, or every later frame would re-diff this change.
+            if !placements_same {
+                cache.placements.clone_from(&frame.images);
+            }
             cache.generation = frame.generation;
             return Some(cache.pixels.clone());
         }
@@ -274,9 +286,9 @@ impl Cache {
         cache.generation = frame.generation;
         if full {
             // Hand the painted buffer to the image and take back the one it held, sized for
-            // the next compose: a resize, a new palette or a moved placement is whole anyway,
-            // and the spare keeps its allocation. Its bands are the previous image's, so the
-            // retained buffer is not the diff master until a stepped scroll restores it.
+            // the next compose, and the spare keeps its allocation. Its bands are the previous
+            // image's, so the retained buffer is not the diff master until a stepped scroll
+            // restores it; a partial repaint zeroes its bands before painting them.
             let mut spare = cache
                 .pixels
                 .replace(width, height, std::mem::take(&mut cache.rgba));
