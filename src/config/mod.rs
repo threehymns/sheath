@@ -414,7 +414,8 @@ impl Store {
         // stays cached in the file's `text`, so a failed write or a panicking
         // closure restores the stored document exactly as it was — the file on
         // disk is untouched either way (the closure runs before any write, and
-        // `write_atomic` leaves the old file whole on failure).
+        // `write_atomic` leaves the old file whole on failure) — and so an edit
+        // that serializes back to that text is recognized below as a no-op.
         let Some(mut doc) = self.files.get_mut(name).and_then(|file| file.doc.take()) else {
             let error = format!(
                 "{} has not been read, so nothing is written to it",
@@ -430,6 +431,20 @@ impl Store {
             std::panic::resume_unwind(payload);
         }
         let text = doc.to_string();
+        // A closure that changed nothing (an empty edit, clearing a setting the
+        // file never named, resetting a keybind to the default it already has)
+        // serializes back to the cached pristine text. Reinstall the taken
+        // document and stop: no temp write, rename, stamp or hash — the stamp
+        // and text already on record describe exactly this text, and no write
+        // is counted, so a read already in flight stays valid. Like any
+        // successful edit, it clears the last write error.
+        if self.files.get(name).and_then(|file| file.text.as_deref()) == Some(text.as_str()) {
+            self.write_error = None;
+            if let Some(file) = self.files.get_mut(name) {
+                file.doc = Some(doc);
+            }
+            return Ok(());
+        }
         if let Err(err) = write_atomic(&path, &text) {
             self.write_error = Some(err.clone());
             self.restore_taken(name, doc);
@@ -756,7 +771,7 @@ mod tests {
         );
         store
             .edit(CONFIG, |_| {})
-            .expect("a later edit still writes");
+            .expect("a later edit still succeeds");
     }
 
     /// A failed write restores the stored document as it was: callers re-derive
@@ -787,6 +802,79 @@ mod tests {
             original,
             "the stored document is as it was, not the unwritten edit"
         );
+    }
+
+    /// An edit that changes nothing must not rewrite the file: clearing a
+    /// setting the file does not name (a reset of an already-default setting)
+    /// and an empty closure both serialize back to the cached pristine text,
+    /// so the store reinstalls the taken document without writing, stamping
+    /// or counting a write — while a real change still lands on disk.
+    #[test]
+    fn an_edit_that_changes_nothing_leaves_the_file_alone() {
+        use crate::settings::{Setting, Settings};
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = "settings {\n    show-hidden #false\n}\n";
+        let path = dir.path().join(CONFIG);
+        std::fs::write(&path, original).unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+        let modified = std::fs::metadata(&path)
+            .expect("the fixture file")
+            .modified()
+            .expect("its mtime");
+        let stamp = store
+            .files
+            .get(CONFIG)
+            .and_then(|file| file.stamp)
+            .expect("the read fixture is stamped");
+        store.write_error = Some("an earlier problem".to_owned());
+
+        store
+            .edit(CONFIG, |doc| Settings::clear(doc, Setting::GridLayout))
+            .expect("clearing an absent setting is a successful no-op");
+        store
+            .edit(CONFIG, |_| {})
+            .expect("an empty edit is a successful no-op");
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "the file's content is untouched"
+        );
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("the fixture file")
+                .modified()
+                .expect("its mtime"),
+            modified,
+            "and so is its mtime: nothing was rewritten"
+        );
+        assert_eq!(
+            store.files.get(CONFIG).and_then(|file| file.stamp),
+            Some(stamp),
+            "the stamp still describes the text on disk"
+        );
+        assert_eq!(store.writes, 0, "no write was counted");
+        assert!(
+            store.write_error.is_none(),
+            "a successful no-op clears the last error like any successful edit"
+        );
+        assert!(store.writable(CONFIG), "the taken document was put back");
+        assert_eq!(
+            store.doc(CONFIG).expect("the stored document").to_string(),
+            original,
+            "the stored document is as it was"
+        );
+
+        store
+            .edit(CONFIG, |doc| doc.nodes_mut().clear())
+            .expect("a real change still writes");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "",
+            "the real change reached the disk"
+        );
+        assert_eq!(store.writes, 1, "and is counted as the write it is");
     }
 
     /// Perf bench (print-only): the wall time one `Store::edit` toggle takes on
