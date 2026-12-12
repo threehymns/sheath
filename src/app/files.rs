@@ -961,15 +961,19 @@ impl App {
     }
 
     pub fn copy_names(&mut self, tx: &mut Tx) {
-        let names: Vec<String> = self
-            .selected_ids()
-            .iter()
-            .filter_map(|id| self.entry_name(id).map(str::to_owned))
-            .collect();
-        if names.is_empty() {
+        let mut text = String::new();
+        let mut first = true;
+        for entry in self.listing.selected_rows() {
+            if !first {
+                text.push('\n');
+            }
+            first = false;
+            text.push_str(&entry.name);
+        }
+        if first {
             return;
         }
-        tx.copy(names.join("\n"));
+        tx.copy(text);
         self.clear_error();
     }
 
@@ -989,16 +993,20 @@ impl App {
     }
 
     pub fn copy_paths(&mut self, tx: &mut Tx) {
-        let paths: Vec<String> = self
-            .selected_ids()
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .map(|(path, _, _)| copy_path(&self.copied_path(&path)))
-            .collect();
-        if paths.is_empty() {
+        let mut text = String::new();
+        let mut first = true;
+        for entry in self.listing.selected_rows() {
+            if !first {
+                text.push('\n');
+            }
+            first = false;
+            let path = self.copied_path(&entry.path);
+            text.push_str(&copy_path(&path));
+        }
+        if first {
             return;
         }
-        tx.copy(paths.join("\n"));
+        tx.copy(text);
         self.clear_error();
     }
     pub fn new_folder(&mut self, tx: &mut Tx) {
@@ -1065,11 +1073,11 @@ impl App {
 
     // A single chosen folder takes the paste; anything else lands in the folder on screen.
     fn paste_destination(&self) -> PathBuf {
-        let ids = self.selected_ids();
-        if let [id] = ids.as_slice()
-            && let Some((path, _, true)) = self.entry_snapshot(id)
+        if self.selection_len() == 1
+            && let Some(entry) = self.listing.selected_rows().next()
+            && entry.is_dir
         {
-            return path;
+            return entry.path.clone();
         }
         self.cwd.clone()
     }
