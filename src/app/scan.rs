@@ -163,6 +163,141 @@ pub(super) fn enumerate_below(root: &Path) -> Found {
     search_below(root, "", SUPPLEMENT_LIMIT)
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::{SEARCH_LIMIT, contains_folded, enumerate_below, search_below};
+    use std::fs;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    /// Native proxy for the web build's search walk, and a lower bound on its cost there.
+    ///
+    /// The wasm `Finder::find` walks the whole tree again on every keystroke
+    /// (`search_below` per keystroke); below, that shape is `search_below` once per query.
+    /// Its replacement enumerates the tree once (`enumerate_below`) and matches each query
+    /// against the cached names in memory with `contains_folded`, the shape the desktop
+    /// supplement already uses. On native hardware the walk's per-entry `read_dir`/`stat`
+    /// is cheaper than the web tree's per-folder full-list `children()` scan plus its
+    /// linear `find` per entry metadata read, so native before-times understate the web
+    /// cost; the in-memory matching half runs the same code on both targets.
+    ///
+    /// Operation counts on the web tree (N items, D folders walked, T entries visited,
+    /// k keystrokes, M matches per keystroke): before ≈ k·(D+T)·N path compares — each
+    /// folder's `children()` scan and each entry's metadata lookup are linear in N.
+    /// After ≈ (D+T)·N compares for the one enumeration, then k·T in-memory folded-name
+    /// compares and k·M linear finds from rebuilding each match's row (`Entry::at`), with
+    /// k−1 of the (D+T)·N walks eliminated. Timings print both shapes' medians.
+    #[test]
+    #[ignore]
+    fn perf_wasm_search_rewalks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dirs = 100usize;
+        let per_dir = 20usize;
+        for d in 0..dirs {
+            let folder = if d == 0 {
+                root.to_path_buf()
+            } else {
+                let folder = root.join(format!("sub-{d:03}"));
+                fs::create_dir_all(&folder).unwrap();
+                folder
+            };
+            for i in 0..per_dir {
+                let name = if i < 5 {
+                    format!("notes-{i}.md")
+                } else {
+                    format!("file-{i:02}.txt")
+                };
+                fs::write(folder.join(name), "x").unwrap();
+            }
+        }
+        // Entries the walk visits: every file plus each subfolder as a row of its parent.
+        let total = dirs * per_dir + (dirs - 1);
+        let queries = ["n", "no", "not", "note"];
+        let k = queries.len();
+
+        // The cached enumeration matches the per-keystroke walk row for row.
+        let enumerated = enumerate_below(root);
+        assert!(!enumerated.truncated, "the fixture fits under the cap");
+        for query in queries {
+            let walked = search_below(root, query, SEARCH_LIMIT);
+            let key = |entries: &crate::app::Entry| {
+                format!(
+                    "{}:{}",
+                    entries.relative.as_deref().unwrap_or(""),
+                    entries.name
+                )
+            };
+            let mut walked_keys: Vec<String> = walked.entries.iter().map(key).collect();
+            walked_keys.sort();
+            let mut cached_keys: Vec<String> = enumerated
+                .entries
+                .iter()
+                .filter(|entry| contains_folded(&entry.name, query))
+                .map(key)
+                .collect();
+            cached_keys.sort();
+            assert_eq!(walked_keys, cached_keys, "query {query}");
+            assert!(!walked.truncated);
+        }
+        let matches = enumerated
+            .entries
+            .iter()
+            .filter(|entry| contains_folded(&entry.name, "note"))
+            .count();
+
+        let median = |mut samples: Vec<f64>| {
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        };
+        let _ = search_below(root, "note", SEARCH_LIMIT);
+
+        // Before: one full walk per keystroke.
+        let mut before = Vec::new();
+        for _ in 0..5 {
+            let at = Instant::now();
+            for query in queries {
+                black_box(search_below(root, query, SEARCH_LIMIT).entries.len());
+            }
+            before.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        // After: one enumeration, then in-memory matches per keystroke.
+        let mut after = Vec::new();
+        for _ in 0..5 {
+            let at = Instant::now();
+            let cached = enumerate_below(root);
+            for query in queries {
+                let hits = cached
+                    .entries
+                    .iter()
+                    .filter(|entry| contains_folded(&entry.name, query))
+                    .count();
+                black_box(hits);
+            }
+            after.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        let before_ms = median(before);
+        let after_ms = median(after);
+        let walks = k * (dirs + total) * total;
+        println!(
+            "perf_wasm_search_rewalks native-proxy lower bound: D={dirs} T={total} N={total} \
+             k={k} matches={matches}"
+        );
+        println!(
+            "before_ms={before_ms:.3} after_ms={after_ms:.3} \
+             speedup={:.2}x (native proxy; wasm before-cost is higher, see bench doc)",
+            before_ms / after_ms
+        );
+        println!(
+            "tree compares: before ~{walks} (k*(D+T)*N), after ~{} one enumeration + \
+             per-keystroke in-memory name compares (k*T={}) + per-match row finds (k*M*N={})",
+            (dirs + total) * total,
+            k * total,
+            k * matches * total,
+        );
+    }
+}
+
 impl Scan {
     pub(super) fn read(
         path: PathBuf,
