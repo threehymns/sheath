@@ -246,15 +246,33 @@ fn perf_listing_apply() {
             .map(|i| Entry::fixture(&format!("file{i:05}.txt"), false))
             .collect()
     };
+    // Fixture paths are the bare names, so the pattern names them directly; a `~/file*`
+    // pattern would match none of them and the ruled arm would time non-matching rows.
     let doc: kdl::KdlDocument =
-        "entry-rule \"bench\" {\n    match path=\"~/file*\"\n    hidden #true\n}\n"
+        "entry-rule \"bench\" {\n    match path=\"file*\"\n    hidden #true\n}\n"
             .parse()
             .expect("the bench rule parses");
     let ruled = Rules::parse(&doc).expect("the bench rule parses");
     let none = Rules::default();
-    for (label, rules) in [("entry path-rule", &ruled), ("no rules", &none)] {
+    for (label, rules, expected) in [
+        ("entry path-rule", &ruled, 0usize),
+        ("no rules", &none, 20_000),
+    ] {
         let mut listing = Listing::default();
         listing.adopt(make_rows());
+        listing.apply("", None, rules, false);
+        assert_eq!(
+            listing.len(),
+            expected,
+            "perf_listing_apply {label}: the bench rule must match every fixture row \
+             before its cost is timed"
+        );
+        assert_eq!(
+            listing.total(),
+            expected,
+            "perf_listing_apply {label}: the unhidden count must match the shown rows \
+             before the recount cost is timed"
+        );
         for _ in 0..3 {
             listing.apply("", None, rules, false);
         }
