@@ -1564,6 +1564,93 @@ fn perf_sidebar_places() {
     eprintln!("sidebar_places per-place slope: {slope:.4} ms/place");
 }
 
+// Search-mode watcher flips: entering a search upgrades the folder watcher to recursive
+// and clearing it downgrades, each respawning the worker and re-registering the whole
+// subtree (notify walks it adding a watch per folder), so on the first keystroke that
+// walk competes with the search index build. Times flip-to-search and flip-to-plain
+// (`apply_filter` plus the settle that lands the watcher) alternating over a tree of
+// 1,000 subfolders, after a pre-warm that builds the finder index and opens the
+// recursive watcher; raw navigate settles are the path-change baseline a mode flip
+// should not have to pay. Every settle asserts one watcher is open, so no sample
+// times a flip that has not landed.
+//
+// Run with:
+// cargo test --release perf_watch_retarget -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_watch_retarget() {
+    let dir = TempDir::new().unwrap();
+    for sub in 0..1_000 {
+        let folder = dir.path().join(format!("sub{sub:04}"));
+        std::fs::create_dir(&folder).unwrap();
+        for i in 0..3 {
+            std::fs::write(folder.join(format!("notes-{i}.txt")), "x").unwrap();
+        }
+    }
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    app.settle_scan();
+    assert_eq!(app.watchers(), 1, "the folder starts watched");
+    // Pre-warm, untimed: the finder index is built and the watcher upgraded recursive.
+    app.search = TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    app.settle_scan();
+    assert_eq!(app.watchers(), 1, "the search watcher is open");
+    assert!(
+        app.listing.len() > 100,
+        "the pre-warm search found the deep notes files"
+    );
+    let settle = |app: &mut App| {
+        app.settle_find();
+        app.settle_scan();
+        assert_eq!(app.watchers(), 1, "each flip's watcher has landed");
+    };
+    let mut to_search = Vec::with_capacity(20);
+    let mut to_plain = Vec::with_capacity(20);
+    for _ in 0..20 {
+        app.search.clear();
+        let at = Instant::now();
+        app.apply_filter();
+        settle(&mut app);
+        to_plain.push(at.elapsed().as_secs_f64() * 1e3);
+        app.search = TextEdit::new("notes");
+        let at = Instant::now();
+        app.apply_filter();
+        settle(&mut app);
+        to_search.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    app.search.clear();
+    app.apply_filter();
+    settle(&mut app);
+    let sub = dir.path().join("sub0500");
+    let root = dir.path().to_path_buf();
+    let mut navigate = Vec::with_capacity(20);
+    for i in 0..20 {
+        let target = if i % 2 == 0 {
+            sub.clone()
+        } else {
+            root.clone()
+        };
+        let at = Instant::now();
+        app.navigate(target);
+        settle(&mut app);
+        navigate.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    for (label, samples) in [
+        ("flip_to_search", &mut to_search),
+        ("flip_to_plain", &mut to_plain),
+        ("navigate", &mut navigate),
+    ] {
+        eprintln!(
+            "perf_watch_retarget {label}: median {:.3} ms ({} samples)",
+            median(samples),
+            samples.len()
+        );
+    }
+}
+
 // A column drag lands at display rate with sub-pixel deltas: `Phase::Move` stores the raw
 // float width, so a 100/101pt wobble changed the memo key of every materialized row. The
 // resize runs inside a drag handler in the app, which marks state changed; `invalidate`
