@@ -116,7 +116,7 @@ pub(super) fn paste_name_claimed(
 /// is a component prefix, so `foo/bar` sits under `foo` but `foobar` does not. `is_dir` says
 /// which items can be ancestors: a file is never one. Archive entries pass their virtual inner
 /// paths the same way, so extraction shares the rule.
-pub(super) fn without_descendants<T>(
+pub(crate) fn without_descendants<T>(
     items: &[T],
     path: impl Fn(&T) -> &Path,
     is_dir: impl Fn(&T) -> bool,
