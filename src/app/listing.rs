@@ -217,9 +217,7 @@ impl Listing {
         needs_path: bool,
     ) -> usize {
         rows.iter()
-            .filter(|entry| {
-                !Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path)
-            })
+            .filter(|entry| !Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path))
             .count()
     }
 
