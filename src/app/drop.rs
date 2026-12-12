@@ -7,6 +7,7 @@ use rune::{
     DropInfo, Icon, Tx,
 };
 use rune_kit::glyphs;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -51,33 +52,71 @@ fn take_left_global() -> Vec<PathBuf> {
 // window: the clearing hooks run in every window (a press or a navigation in a sibling
 // window must not end a drag it never started), so only the source window clears it.
 thread_local! {
-    static OWN_DRAG: std::cell::RefCell<(usize, Vec<PathBuf>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
+    static OWN_DRAG: std::cell::RefCell<(usize, HashSet<PathBuf>)> =
+        const { std::cell::RefCell::new((0, HashSet::new())) };
+}
+
+// Monotonic version of the published record above: bumped whenever it is published or
+// cleared by its owner, so a memo keyed on the version knows the record changed under it
+// without re-matching (see the feedback memo in `drop_feedback`).
+thread_local! {
+    static OWN_DRAG_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn own_drag_generation() -> u64 {
+    OWN_DRAG_GEN.with(|gen| gen.get())
+}
+
+fn bump_own_drag_generation() {
+    OWN_DRAG_GEN.with(|gen| gen.set(gen.get().wrapping_add(1)));
 }
 
 fn record_own_drag_global(owner: usize, paths: &[PathBuf]) {
-    OWN_DRAG.with(|own| *own.borrow_mut() = (owner, paths.to_vec()));
+    // Canonicalized once, here at publish (drag start), never per pointer move: the set
+    // carries each path in its published spelling and its canonical one, so matching an
+    // incoming path spelled either way is a hash probe, not a pairwise canonicalize of
+    // both sides — at 1,000 carried paths that pairing cost up to a million
+    // canonicalizations per move.
+    let mut carried = HashSet::with_capacity(paths.len() * 2);
+    for path in paths {
+        carried.insert(path.clone());
+        if let Ok(canon) = crate::vfs::canonicalize(path) {
+            carried.insert(canon);
+        }
+    }
+    OWN_DRAG.with(|own| *own.borrow_mut() = (owner, carried));
+    bump_own_drag_generation();
 }
 
 fn clear_own_drag_global(owner: usize) {
-    OWN_DRAG.with(|own| {
+    let cleared = OWN_DRAG.with(|own| {
         let mut own = own.borrow_mut();
         if own.0 == owner {
             own.1.clear();
+            true
+        } else {
+            false
         }
     });
+    if cleared {
+        bump_own_drag_generation();
+    }
 }
 
 /// Whether `paths` is the drag this process's own drag-out is carrying: every path in it
-/// is one the source window published, spelled however the platform carried it.
+/// is one the source window published, spelled however the platform carried it — the
+/// published spellings and their canonical forms sit in one hash set, so an incoming path
+/// is a probe (canonicalizing it once only when its own spelling misses).
 fn own_drag_global_matches(paths: &[PathBuf]) -> bool {
     !paths.is_empty()
         && OWN_DRAG.with(|own| {
             let own = own.borrow();
             !own.1.is_empty()
-                && paths
-                    .iter()
-                    .all(|path| own.1.iter().any(|own| super::files::same_folder(own, path)))
+                && paths.iter().all(|path| {
+                    own.1.contains(path)
+                        || crate::vfs::canonicalize(path)
+                            .is_ok_and(|canon| own.1.contains(&canon))
+                })
         })
 }
 
