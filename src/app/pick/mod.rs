@@ -30,10 +30,12 @@
 use rune::TextEdit;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::SystemTime;
 
 mod answer;
 mod args;
 mod cli;
+mod glob;
 mod keys;
 mod name;
 mod suggest;
@@ -41,7 +43,8 @@ mod suggest;
 pub use args::{command_line, rune_args, unknown_flag};
 #[cfg(test)]
 pub(crate) use args::{split, unknown};
-pub use cli::{glob_matches, parse, save_name};
+pub use cli::{parse, save_name};
+pub use glob::glob_matches;
 
 /// The picker request the command line asks for, when it asks for one.
 pub fn request() -> Option<Request> {
@@ -144,6 +147,57 @@ impl Mode {
 pub struct Filter {
     pub label: String,
     pub globs: Vec<String>,
+    /// Each glob compiled once, parallel to `globs`: matching a name must not re-tokenise the
+    /// patterns for every row of every view build.
+    pub(crate) compiled: Vec<glob::CompiledGlob>,
+}
+
+impl Filter {
+    /// A filter from its label and globs, compiling each glob for matching.
+    pub fn new(label: impl Into<String>, globs: Vec<String>) -> Self {
+        let compiled = globs
+            .iter()
+            .map(|pattern| glob::CompiledGlob::compile(pattern))
+            .collect();
+        Self {
+            label: label.into(),
+            globs,
+            compiled,
+        }
+    }
+
+    /// Whether a name passes any of this filter's globs, ignoring case. An empty glob list
+    /// accepts everything, as it always has. `globs` is public, so a caller that changes how
+    /// many globs it holds (which desyncs `compiled`) falls back to the strings as written.
+    pub(crate) fn matches_name(&self, name: &str) -> bool {
+        if self.globs.is_empty() {
+            return true;
+        }
+        if self.compiled.len() != self.globs.len() {
+            return self.globs.iter().any(|glob| glob_matches(glob, name));
+        }
+        if name.is_ascii() {
+            // An ASCII-compiled glob matches byte-wise with no allocation. A non-ASCII glob
+            // against an ASCII name goes through the string matcher, which lowers by char.
+            self.compiled
+                .iter()
+                .zip(&self.globs)
+                .any(|(glob, pattern)| {
+                    if glob.is_ascii() {
+                        glob.matches(name)
+                    } else {
+                        glob_matches(pattern, name)
+                    }
+                })
+        } else {
+            // Lower the name once for every glob, not once per glob: lowering can expand a
+            // char, and a non-ASCII char can lower to ASCII, so no glob is skipped here.
+            let lowered: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+            self.compiled
+                .iter()
+                .any(|glob| glob.matches_lowered(&lowered))
+        }
+    }
 }
 
 /// One control the portal's frontend asked the dialog for: a check button when `values` is
@@ -199,6 +253,28 @@ pub struct Suggestion {
     pub name: String,
     /// Whether the name is a folder.
     pub dir: bool,
+}
+
+/// One name of the folder listing completion filters in memory: the raw name (a name the field
+/// cannot spell as UTF-8 is never cached, as it was never offered), its lowercase taken once
+/// when the folder was read, whether it is a folder, and whether it is a symlink — a link's
+/// folder-ness is settled where it matches, as a fresh read settled it.
+pub(crate) struct CachedName {
+    pub(super) name: String,
+    pub(super) lower: String,
+    pub(super) dir: bool,
+    pub(super) link: bool,
+}
+
+/// The last folder listing completion read, keyed by the folder and its modification time: a
+/// keystroke that changes only the typed prefix filters these names instead of reading the
+/// folder again, and a folder changed on disk reads afresh. The panel is advisory — Accept
+/// re-validates the path it answers — so a change a coarse modification time misses for a
+/// moment costs a stale suggestion, never a wrong answer.
+pub(crate) struct ListingCache {
+    pub(super) dir: PathBuf,
+    pub(super) mtime: Option<SystemTime>,
+    pub(super) names: Vec<CachedName>,
 }
 
 /// What the picker's closing decision is, taken in a handler and carried out in `poll` where a
@@ -260,6 +336,8 @@ pub struct Pick {
     pub(super) suggested_in: PathBuf,
     /// Whether hidden names were shown when the list was built: showing them changes it.
     pub(super) suggested_hidden: bool,
+    /// The folder listing the names are filtered from, read once per folder version.
+    pub(super) cached_listing: ListingCache,
     /// Whether typing has asked for completion. A row's name or a finished file turns it off.
     pub(super) suggesting: bool,
     /// Whether Up or Down moved through the list, so Return takes the row rather than answering
@@ -351,6 +429,11 @@ impl Pick {
             suggested_for: String::new(),
             suggested_in: PathBuf::new(),
             suggested_hidden: false,
+            cached_listing: ListingCache {
+                dir: PathBuf::new(),
+                mtime: None,
+                names: Vec::new(),
+            },
             suggesting: false,
             suggestion_moved: false,
             titled: false,
