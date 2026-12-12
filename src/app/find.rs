@@ -44,16 +44,13 @@ pub(super) struct Finder {
     // keeps serving it until the new one lands: a reload must not blank the matches on screen.
     #[cfg(not(target_arch = "wasm32"))]
     stale: bool,
-    // An invalidation landed while a build for the same folder was already running. That build
-    // is not cancelled — it may be nearly done — but it walked a folder already changed, so
-    // `land` asks for one more walk behind it.
+    // An invalidation landed mid-build: that walk covered a changed folder, so `land` asks
+    // for one more behind it.
     #[cfg(not(target_arch = "wasm32"))]
     dirty: bool,
-    // The paths below the served index's folder that fff's walker never visits — hidden and
-    // ignored names — enumerated once per index generation and matched in memory per keystroke.
-    // It follows the index's lifecycle: a different folder drops it with the index, the same
-    // folder keeps serving it while a reload rebuilds in the background, and the rebuild landing
-    // clean clears it so the next search re-enumerates beside the new generation.
+    // The paths below the served index's folder that fff's walker never visits (hidden and
+    // ignored names), enumerated once per index generation and matched in memory per
+    // keystroke. A different folder drops it with the index; a clean rebuild clears it.
     #[cfg(not(target_arch = "wasm32"))]
     supplement: Option<Supplement>,
 }
@@ -110,11 +107,9 @@ impl Finder {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let Some(index) = self.jobs.take() else {
-                // Nothing to land. A build still running is simply not ready yet, but a
-                // build whose worker vanished (a panic on the pool takes its answer with
-                // it) is neither pending nor landable: clear it and mark the served index
-                // stale, so the next `find` rebuilds instead of waiting on a walk that
-                // will never land. Any old index stays served meanwhile.
+                // Nothing to land. A build whose worker vanished (a pool panic takes its
+                // answer) is neither pending nor landable: clear it and mark the served
+                // index stale, so the next `find` rebuilds instead of waiting forever.
                 if !self.jobs.is_pending() && self.building.is_some() {
                     self.building = None;
                     self.stale = true;
@@ -209,11 +204,9 @@ impl Finder {
         self.jobs.request(folder, Index::read);
     }
 
-    /// The cached supplement's candidates named like `query`. Built lazily on first need beside
-    /// a ready index, then matched in memory: one walk per index generation, not one per
-    /// keystroke. While the index is stale its rebuild runs behind it, so the supplement
-    /// enumerated beside it keeps being served; a missing one is enumerated only for a current
-    /// index, never ahead of it.
+    /// The cached supplement's candidates named like `query`: built lazily beside a ready
+    /// index, then matched in memory — one walk per index generation, not per keystroke. A
+    /// missing supplement is enumerated only for a current index, never ahead of it.
     #[cfg(not(target_arch = "wasm32"))]
     fn supplement_matches(&mut self, root: &Path, query: &str, limit: usize) -> Found {
         let cached = matches!(&self.supplement, Some(supplement) if supplement.root == root);
@@ -290,14 +283,10 @@ impl Index {
     }
 }
 
-/// One path the supplement enumerated below a folder, with the name and folder it was found
-/// under, so a query matches it in memory and only a match is read back into a row.
+/// One path the supplement enumerated below a folder: a query matches it in memory and only
+/// a match is read back into a row.
 #[cfg(not(target_arch = "wasm32"))]
-struct Candidate {
-    path: PathBuf,
-    name: String,
-    relative: Option<String>,
-}
+type Candidate = super::scan::BelowEntry;
 
 /// The paths below a folder that fff's walker never visits — hidden and ignored names —
 /// enumerated once beside an index generation.
@@ -315,15 +304,7 @@ impl Supplement {
         let found = super::scan::enumerate_below(root);
         Supplement {
             root: root.to_path_buf(),
-            candidates: found
-                .entries
-                .into_iter()
-                .map(|entry| Candidate {
-                    path: entry.path,
-                    name: entry.name,
-                    relative: entry.relative,
-                })
-                .collect(),
+            candidates: found.entries,
             truncated: found.truncated,
         }
     }
@@ -349,8 +330,7 @@ impl Supplement {
     }
 }
 
-/// Adds the supplement's entries to the ranked search, by path: the ranked order leads and the
-/// supplement only contributes the paths the ranked search never visited, cut to `limit`.
+/// Adds the supplement's entries to the ranked search, by path, cut to `limit`.
 #[cfg(not(target_arch = "wasm32"))]
 fn merge_found(primary: Found, supplement: Found, limit: usize) -> Found {
     let mut seen: HashSet<PathBuf> = primary
