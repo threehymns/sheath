@@ -3,7 +3,7 @@ use crate::vfs as fs;
 use rune_kit::SortDir;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use super::entry::compare_time;
 
@@ -43,6 +43,10 @@ pub(super) struct Scan {
     pub(super) keep: Option<String>,
     pub(super) sort: (String, SortDir),
     pub(super) folders_first: bool,
+    // When this read began on its worker, before the folder was opened: a watcher reconcile
+    // is owed only when no landed read began at or after the watcher registered, so this
+    // stamps the read itself, not the request that queued it.
+    pub(super) began: Instant,
     // Whether `entries` were sorted by `sort` before landing. An archive's are not: they land
     // in directory order and `apply_scan` routes them through `sort_entries` like a header
     // click, so a big archive's name sort runs on the worker instead of the frame.
@@ -453,6 +457,7 @@ impl Scan {
         sort: (String, SortDir),
         folders_first: bool,
     ) -> Scan {
+        let began = Instant::now();
         let mut entries = Vec::new();
         let mut error = None;
         match fs::read_dir(&path) {
@@ -472,6 +477,7 @@ impl Scan {
             path,
             entries,
             error,
+            began,
             archived: false,
             keep,
             sort,

@@ -248,6 +248,10 @@ pub struct App {
     // A watcher that opened while a search parked the rows or an archive owned the list: the
     // one read it asks for still waits for a frame that shows the folder itself.
     reconcile_owed: bool,
+    // When the last scan landed for the folder on screen began its read: a watcher that
+    // registered at or before that instant already had its gap covered by that read, so it
+    // owes no reconcile read of its own.
+    last_scan_began: Option<Instant>,
     // When a watcher change is due its one coalesced reload, and when the first change of
     // the current storm arrived: the reload waits for a quiet spell, but never past about
     // a second from that first change, so ceaseless churn cannot starve the refresh.
@@ -508,6 +512,7 @@ impl App {
             sorter: sort::Sorter::default(),
             watch: Watch::default(),
             reconcile_owed: false,
+            last_scan_began: None,
             watch_reload_due: None,
             watch_reload_first: None,
             stalls: Stalls::default(),

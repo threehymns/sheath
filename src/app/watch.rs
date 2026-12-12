@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// What a frame's watch poll found.
 #[derive(Default)]
@@ -19,6 +21,9 @@ pub(super) struct WatchPoll {
     /// A watcher just opened: the folder was listed before it existed, so one more read
     /// covers changes made meanwhile that no event reported.
     pub(super) installed: bool,
+    /// When a just-installed watcher registered itself, reported with `installed`: a scan
+    /// whose read began at or after this instant already covers the opening gap.
+    pub(super) opened_at: Option<std::time::Instant>,
     /// The folder was removed/moved, or its watcher ended while still wanted: the frame
     /// must check whether it is still there.
     pub(super) gone: bool,
@@ -36,9 +41,11 @@ enum Change {
     Gone,
 }
 
-/// A worker's answer: the watched folder and its changes, or why opening failed.
+/// A worker's answer: the watched folder, its changes and the instant it registered at, or
+/// why opening failed.
 #[cfg(not(target_arch = "wasm32"))]
-type Opened = Result<(PathBuf, Receiver<Change>, Arc<AtomicBool>, Arc<AtomicBool>), String>;
+type Opened =
+    Result<(PathBuf, Receiver<Change>, Arc<AtomicBool>, Arc<AtomicBool>, Instant), String>;
 
 #[derive(Default)]
 pub(super) struct Watch {
@@ -81,6 +88,9 @@ pub(super) struct Watch {
     // path owes the reconciliation read.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pending_install: bool,
+    // The registration instant a settled install left for its pending poll to report.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pending_opened_at: Option<Instant>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -187,9 +197,12 @@ impl Watch {
                     )));
                     return;
                 }
+                // Registration is complete at this instant: a scan read that began at or
+                // after it already covers whatever landed in the opening gap.
+                let opened_at = Instant::now();
                 // Hand changes over, then hold the watcher here until told to stop.
                 if opened_tx
-                    .send(Ok((watched, changes, changed_pending, gone_pending)))
+                    .send(Ok((watched, changes, changed_pending, gone_pending, opened_at)))
                     .is_err()
                 {
                     return;
@@ -220,41 +233,48 @@ impl Watch {
         self.opened = None;
         self.stopped = None;
         self.pending_error = None;
+        #[cfg(test)]
+        {
+            self.pending_install = false;
+            self.pending_opened_at = None;
+        }
     }
 
     /// Lands a worker-opened watcher (dropping one for a folder already left) and reports
-    /// why opening failed. A landed watcher asks for one more read: the folder was listed
-    /// before it existed, so changes meanwhile were never seen; the caller turns that into
+    /// why opening failed, with the instant a landed watcher registered at. A landed
+    /// watcher asks for one more read unless a landed scan's read began at or after that
+    /// instant, which already covers the gap: the folder was listed before the watcher
+    /// existed, so changes meanwhile were never seen. The caller turns an owed read into
     /// `reload`, deferring it for an archive/search. Keeps `want`: the same ask is not
     /// retried, but leaving and returning asks afresh.
-    fn install(&mut self) -> (bool, Option<String>) {
+    fn install(&mut self) -> (Option<Instant>, Option<String>) {
         let Some(opened) = self.opened.take() else {
-            return (false, None);
+            return (None, None);
         };
         match opened.try_recv() {
-            Ok(Ok((path, changes, changed_pending, gone_pending))) => {
+            Ok(Ok((path, changes, changed_pending, gone_pending, opened_at))) => {
                 if self.want.as_deref() != Some(path.as_path()) {
                     // Left while opening: dropping the stop channel closes the watcher.
                     self.stop();
-                    return (false, None);
+                    return (None, None);
                 }
                 self.want = None;
                 self.path = Some(path);
                 self.changes = Some(changes);
                 self.changed_pending = Some(changed_pending);
                 self.gone_pending = Some(gone_pending);
-                (true, None)
+                (Some(opened_at), None)
             }
             Ok(Err(error)) => {
                 // Report once via the caller. `want` stays, so the ask is not retried
                 // (a filter sync must not respawn a doomed watcher) until re-entered.
                 let error = self.want.is_some().then_some(error);
                 self.stopped = None;
-                (false, error)
+                (None, error)
             }
             Err(TryRecvError::Empty) => {
                 self.opened = Some(opened);
-                (false, None)
+                (None, None)
             }
             // Worker ended without answering (open failures report above): still wanted,
             // that is a failure to report, not to give up on in silence.
@@ -266,7 +286,7 @@ impl Watch {
                     )
                 });
                 self.stopped = None;
-                (false, error)
+                (None, error)
             }
         }
     }
@@ -285,6 +305,7 @@ impl Watch {
             let result = self.poll();
             if result.installed {
                 self.pending_install = true;
+                self.pending_opened_at = result.opened_at;
             }
             // Failures collected here are the frame's to report, not ours to swallow.
             if self.pending_error.is_none() {
@@ -299,9 +320,15 @@ impl Watch {
         let settled = std::mem::take(&mut self.pending_install);
         #[cfg(not(test))]
         let settled = false;
-        let (installed, error) = self.install();
+        #[cfg(test)]
+        let settled_at = self.pending_opened_at.take();
+        #[cfg(not(test))]
+        let settled_at = None;
+        let (opened_at, error) = self.install();
+        let installed = settled | opened_at.is_some();
         let mut poll = WatchPoll {
-            installed: settled | installed,
+            opened_at: settled_at.or(opened_at),
+            installed,
             error: error.or_else(|| self.pending_error.take()),
             ..WatchPoll::default()
         };
@@ -393,103 +420,4 @@ pub(crate) fn gone_event(event: &notify::Event, dir: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_landed_watcher_asks_for_one_reconciliation() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut watch = Watch::default();
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let counted = wakes.clone();
-        let wake: Waker = Arc::new(move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-        });
-        watch.start(dir.path(), wake);
-
-        let mut installed = 0;
-        for _ in 0..400 {
-            if watch.poll().installed {
-                installed += 1;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(installed, 1, "a watcher that opens asks for one read");
-        assert_eq!(watch.watchers(), 1, "the watcher is open");
-        // No folder event happened, so any wake came from the open landing its read.
-        for _ in 0..100 {
-            if wakes.load(Ordering::SeqCst) > 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert!(
-            wakes.load(Ordering::SeqCst) > 0,
-            "the open watcher wakes the window instead of waiting for a click"
-        );
-        for _ in 0..5 {
-            assert!(
-                !watch.poll().installed,
-                "the reconciliation is asked for once, not every frame"
-            );
-        }
-    }
-
-    #[test]
-    fn recursive_changes_reach_below_but_the_folders_own_events_are_still_gone() {
-        use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind, RemoveKind};
-        use notify::{Event, EventKind};
-        use std::path::Path;
-
-        let dir = Path::new("/tmp/photos/album");
-        let deep = dir.join("sub").join("deep").join("notes.md");
-        let written = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
-            .add_path(deep.clone());
-        assert!(
-            changed_in(&written, dir, true),
-            "in recursive mode a change two folders down reaches the search"
-        );
-        assert!(
-            !changed(&written, dir),
-            "in a plain listing only direct children are changes"
-        );
-
-        let opened =
-            Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any))).add_path(deep.clone());
-        assert!(
-            !changed_in(&opened, dir, true),
-            "opening a deep file to read it is still not a change"
-        );
-
-        let removed = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(dir.to_path_buf());
-        assert!(
-            gone_event(&removed, dir),
-            "the folder itself removed is gone"
-        );
-        assert!(
-            !changed_in(&removed, dir, true),
-            "and never a recursive change, so it cannot mask the gone"
-        );
-
-        let deep_removed = Event::new(EventKind::Remove(RemoveKind::File)).add_path(deep);
-        assert!(
-            !gone_event(&deep_removed, dir),
-            "a deep file removed is not the watched folder gone"
-        );
-        assert!(
-            changed_in(&deep_removed, dir, true),
-            "and is a change a showing search must hear about"
-        );
-
-        let sibling = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
-            .add_path(Path::new("/tmp/photos/album2/notes.md").to_path_buf());
-        assert!(
-            !changed_in(&sibling, dir, true),
-            "a sibling whose name extends the folder's is not below it"
-        );
-    }
-}
+mod tests;

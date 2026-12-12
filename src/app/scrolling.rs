@@ -251,12 +251,19 @@ impl App {
             redraw |= self.leave_gone_folder();
         } else {
             // A watcher that opens asks for one read: the folder was listed before it existed,
-            // so a change in between was never seen. An archive's listing is re-read on this
-            // thread and a search's rows are parked, so the request waits for the first frame
-            // that is neither rather than being dropped. A change to the folder still
-            // refreshes it in both cases.
+            // so a change in between was never seen. A landed scan whose read began at or
+            // after the watcher registered already covers that gap, so it asks for none.
+            // An archive's listing is re-read on this thread and a search's rows are parked,
+            // so an owed request waits for the first frame that is neither rather than
+            // being dropped. A change to the folder still refreshes it in both cases.
             if watch.installed {
-                self.reconcile_owed = true;
+                let covered = matches!(
+                    (watch.opened_at, self.last_scan_began),
+                    (Some(opened), Some(began)) if began >= opened
+                );
+                if !covered {
+                    self.reconcile_owed = true;
+                }
                 // The reconcile read is deferred while a search shows, but the
                 // hit rows cached across the opening gap must not be cloned
                 // until it lands: drop them so the next find re-stats its hits.

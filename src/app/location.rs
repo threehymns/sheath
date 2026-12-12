@@ -191,6 +191,7 @@ impl App {
         self.pending_reveal = None;
         self.error = None;
         self.reconcile_owed = false;
+        self.last_scan_began = None;
         self.watch_reload_due = None;
         self.watch_reload_first = None;
         // A paste error owed by the folder being left must not land in this one.
@@ -267,6 +268,7 @@ impl App {
         sort: (String, SortDir),
         folders_first: bool,
     ) -> Option<Scan> {
+        let began = std::time::Instant::now();
         let path = self.cwd.clone();
         let archive = self.archive.as_mut()?;
         let error = archive.refresh_unless_fresh().err();
@@ -278,6 +280,7 @@ impl App {
             path,
             entries,
             error: error.map(|error| format!("Couldn’t re-read “{file}”: {error}")),
+            began,
             archived: true,
             keep,
             sort,
