@@ -1342,3 +1342,55 @@ fn perf_column_drag() {
     }
     print(&reports);
 }
+
+// Copy and drag-out with every row selected: resolving each selected id with a linear
+// find over the listing makes both quadratic in the row count.
+//
+// Run with:
+// cargo test --release perf_copy_selection_large -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_copy_selection_large() {
+    let (_dir, mut rt) = list_runtime(20_000);
+    rt.state.listing.select_all();
+    assert_eq!(rt.state.listing.len(), 20_000);
+    assert_eq!(rt.state.listing.selection_len(), 20_000);
+    let pressed = rt
+        .state
+        .listing
+        .row_id(0)
+        .expect("the first row")
+        .to_owned();
+    let mut tx = rune::Tx::default();
+    for _ in 0..2 {
+        rt.state.copy_selection(false, &mut tx);
+        black_box(rt.state.drag_out_item(&pressed));
+    }
+    assert_eq!(
+        rt.state.clipboard.as_ref().map(|c| c.paths.len()),
+        Some(20_000),
+        "copy_selection carries every selected row"
+    );
+    let mut samples = Vec::with_capacity(9);
+    for _ in 0..9 {
+        let at = Instant::now();
+        rt.state.copy_selection(false, &mut tx);
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "perf_copy_selection_large copy_selection 20000 selected: {:.3} ms (median of 9)",
+        samples[samples.len() / 2]
+    );
+    let mut samples = Vec::with_capacity(9);
+    for _ in 0..9 {
+        let at = Instant::now();
+        black_box(rt.state.drag_out_item(&pressed));
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "perf_copy_selection_large drag_out_item 20000 selected: {:.3} ms (median of 9)",
+        samples[samples.len() / 2]
+    );
+}
