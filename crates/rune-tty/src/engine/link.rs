@@ -7,9 +7,10 @@ use super::Engine;
 
 impl Engine {
     /// The cells a link covers on its row: the hovered cell's link, walked out while the URI
-    /// stays the same. Steps compare the URI bytes through one reused buffer, so a walk
-    /// allocates nothing per step and no String at all; the row is the worst case, and the
-    /// pane only asks when the pointer moves to another cell.
+    /// stays the same. The call allocates its two URI buffers (256 bytes each, grown only
+    /// when a URI needs more) and every step then reuses the second one to compare URI
+    /// bytes, so steps past that allocate nothing and build no String; the row is the
+    /// worst case, and the pane only asks when the pointer moves to another cell.
     pub fn hyperlink_span(&self, at: (u16, u16)) -> Option<(u16, u16)> {
         let mut uri = vec![0u8; 256];
         let len = self.hyperlink_bytes(at, &mut uri)?;
