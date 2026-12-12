@@ -18,7 +18,7 @@ use super::entry::preview_bytes;
 use super::{App, Entry, Location, PREVIEW_LIMIT, Preview};
 use crate::vfs as fs;
 use rune::Image;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -65,6 +65,51 @@ pub(super) struct Archive {
     /// The folder inside the archive on screen, empty at its root.
     pub(super) inner: String,
     items: Vec<Item>,
+    // Per-folder counts derived from `items`, rebuilt whenever they are: how many
+    // immediate children a folder holds, and the bytes and item count below it.
+    stats: HashMap<String, DirStat>,
+}
+
+#[derive(Default)]
+struct DirStat {
+    children: usize,
+    bytes: u64,
+    items: usize,
+}
+
+/// The per-folder counts for `items`, keyed by the folder's inner path (the root is "").
+fn dir_stats(items: &[Item]) -> HashMap<String, DirStat> {
+    let mut stats: HashMap<String, DirStat> = HashMap::new();
+    for item in items {
+        let parent = match item.inner.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+        stats.entry(parent.to_owned()).or_default().children += 1;
+        let mut ancestors: Vec<&str> = vec![""];
+        for (index, byte) in item.inner.bytes().enumerate() {
+            if byte == b'/' {
+                ancestors.push(&item.inner[..index]);
+            }
+        }
+        for ancestor in ancestors {
+            let stat = stats.entry(ancestor.to_owned()).or_default();
+            stat.items += 1;
+            if !item.is_dir {
+                stat.bytes += item.size;
+            }
+        }
+    }
+    stats
+}
+
+/// `items` comes out of a BTreeMap keyed by inner path, so it is sorted by `inner`:
+/// the binary searches and prefix ranges below rely on it.
+fn debug_assert_sorted(items: &[Item]) {
+    debug_assert!(
+        items.windows(2).all(|pair| pair[0].inner < pair[1].inner),
+        "archive items are sorted by inner"
+    );
 }
 
 struct Item {
@@ -100,18 +145,58 @@ struct Item {
 impl Archive {
     pub(super) fn open(file: PathBuf, inner: String) -> Result<Archive, String> {
         let items = read_items(&file)?;
+        debug_assert_sorted(&items);
+        let stats = dir_stats(&items);
         let inner = normalize(&inner);
-        Ok(Archive { file, inner, items })
+        Ok(Archive {
+            file,
+            inner,
+            items,
+            stats,
+        })
     }
 
     /// Reads the archive again, keeping the folder on screen when it is still there. This is what
     /// Refresh does, so an archive that changed under the window shows its new entries.
     pub(super) fn refresh(&mut self) -> Result<(), String> {
-        self.items = read_items(&self.file)?;
-        if !self.inner.is_empty() && !self.items.iter().any(|item| item.inner == self.inner) {
+        let items = read_items(&self.file)?;
+        debug_assert_sorted(&items);
+        let inner_gone = !self.inner.is_empty()
+            && items
+                .binary_search_by(|item| item.inner.as_str().cmp(self.inner.as_str()))
+                .is_err();
+        self.stats = dir_stats(&items);
+        self.items = items;
+        if inner_gone {
             self.inner.clear();
         }
         Ok(())
+    }
+
+    /// The item at `inner`, by binary search over the sorted items.
+    fn item(&self, inner: &str) -> Option<&Item> {
+        self.items
+            .binary_search_by(|item| item.inner.as_str().cmp(inner))
+            .ok()
+            .map(|index| &self.items[index])
+    }
+
+    /// The item at `inner` when it is a file there, as the lookups that read an entry's
+    /// bytes or size have always required.
+    fn file_item(&self, inner: &str) -> Option<&Item> {
+        self.item(inner).filter(|item| !item.is_dir)
+    }
+
+    /// The items under `prefix`: one contiguous range of the sorted items, found by two
+    /// binary searches instead of a scan of every entry.
+    fn prefix_range(&self, prefix: &str) -> &[Item] {
+        let lo = self
+            .items
+            .partition_point(|item| item.inner.as_str() < prefix);
+        let hi = self
+            .items
+            .partition_point(|item| item.inner.as_str() < prefix || item.inner.starts_with(prefix));
+        &self.items[lo..hi]
     }
 
     /// The folder above the one on screen, or None at the archive's root.
@@ -132,7 +217,7 @@ impl Archive {
         } else {
             format!("{}/", self.inner)
         };
-        self.items
+        self.prefix_range(&prefix)
             .iter()
             .filter_map(|item| {
                 let rest = item.inner.strip_prefix(&prefix)?;
@@ -167,11 +252,11 @@ impl Archive {
         };
         let mut entries = Vec::new();
         let mut truncated = false;
-        for item in &self.items {
+        for item in self.prefix_range(&prefix) {
             let Some(rest) = item.inner.strip_prefix(&prefix) else {
                 continue;
             };
-            if rest.is_empty() || !item.name.to_lowercase().contains(query) {
+            if rest.is_empty() || !super::scan::contains_folded(&item.name, query) {
                 continue;
             }
             // A match under a hidden folder is hidden itself, however plain its leaf name
@@ -206,59 +291,27 @@ impl Archive {
 
     /// How many items the folder holds, for the inspector's folder preview.
     pub(super) fn children(&self, inner: &str) -> usize {
-        let prefix = if inner.is_empty() {
-            String::new()
-        } else {
-            format!("{inner}/")
-        };
-        self.items
-            .iter()
-            .filter(|item| {
-                item.inner
-                    .strip_prefix(&prefix)
-                    .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
-            })
-            .count()
+        self.stats.get(inner).map_or(0, |stat| stat.children)
     }
 
     /// The entry's uncompressed size, or None when the name is not a file in here.
     fn size_of(&self, inner: &str) -> Option<u64> {
-        self.items
-            .iter()
-            .find(|item| item.inner == inner && !item.is_dir)
-            .map(|item| item.size)
+        self.file_item(inner).map(|item| item.size)
     }
 
     /// The name the archive itself stored the entry under, for a read by name on a worker.
     /// Looking it up here touches only the entries already in memory; the bytes are fetched
     /// where the lookup's answer is used, off the frame thread.
     pub(super) fn source_of(&self, inner: &str) -> Option<String> {
-        self.items
-            .iter()
-            .find(|item| item.inner == inner && !item.is_dir)
-            .map(|item| item.source.clone())
+        self.file_item(inner).map(|item| item.source.clone())
     }
 
     /// Every file below `inner`, as a folder's size reads: their bytes, and how many items
     /// (folders and files) it took to hold them.
     pub(super) fn total(&self, inner: &str) -> (u64, usize) {
-        let prefix = if inner.is_empty() {
-            String::new()
-        } else {
-            format!("{inner}/")
-        };
-        let mut bytes = 0;
-        let mut items = 0;
-        for item in &self.items {
-            if !item.inner.starts_with(&prefix) || item.inner == inner {
-                continue;
-            }
-            items += 1;
-            if !item.is_dir {
-                bytes += item.size;
-            }
-        }
-        (bytes, items)
+        self.stats
+            .get(inner)
+            .map_or((0, 0), |stat| (stat.bytes, stat.items))
     }
 
     /// Writes the entry at `inner` out to `to`: the file itself, or for a folder the folder
@@ -291,9 +344,7 @@ impl Archive {
     /// [`write_entry`](Self::write_entry)'s work, returning how many links were skipped.
     fn write_entry_inner(&self, inner: &str, to: &Path) -> Result<usize, String> {
         let item = self
-            .items
-            .iter()
-            .find(|item| item.inner == inner)
+            .item(inner)
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
         if archive_path_unsafe(inner) {
             return Err(format!(
@@ -335,7 +386,7 @@ impl Archive {
         // written: one unsafe or conflicting member refuses the folder whole.
         let prefix = format!("{inner}/");
         let subs: Vec<(&Item, String)> = self
-            .items
+            .prefix_range(&prefix)
             .iter()
             .filter_map(|sub| {
                 let rel = sub.inner.strip_prefix(&prefix)?;
@@ -586,11 +637,8 @@ impl App {
     /// listing carries. Looking them up touches only the entries already in memory.
     pub(super) fn archived_text_source(&self, inner: &str) -> Option<(PathBuf, String, u64)> {
         let archive = self.archive.as_ref()?;
-        Some((
-            archive.file.clone(),
-            archive.source_of(inner)?,
-            archive.size_of(inner)?,
-        ))
+        let item = archive.file_item(inner)?;
+        Some((archive.file.clone(), item.source.clone(), item.size))
     }
 
     /// Asks the preview worker for an archived picture: the key names the archive file and
