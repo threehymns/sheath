@@ -33,9 +33,7 @@ use action::{Action, routed_action};
 use actions::{Keybinds, Outcome, Recorder, default_shortcut};
 use actions_ui::{KeybindHost, Palette, PaletteHost};
 use motion::{TabDirection, TabTiming, TabTransition};
-use rune::{
-    El, Key, KeyEvent, PhysicalInput, Shortcut, ShortcutError, Tx, WakeKey, Waker, col,
-};
+use rune::{El, Key, KeyEvent, PhysicalInput, Shortcut, ShortcutError, Tx, WakeKey, Waker, col};
 
 /// The blink timer's replaceable wake token: re-asking each poll replaces the one
 /// pending entry instead of stacking one per frame.
