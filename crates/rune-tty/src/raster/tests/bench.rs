@@ -123,7 +123,7 @@ fn perf_texture_compose() {
 /// Preloading one screen at forty sizes, for before/after numbers on how much of the atlas a
 /// font-size, DPR or display-scale transition leaves behind. A window drag-resize is not one:
 /// it changes only the rect, hence cols and rows, and leaves the cell size unchanged. Run with
-/// `cargo test --release perf_atlas_many_sizes -- --ignored --nocapture`.
+/// `cargo test --release -p rune-tty perf_atlas_many_sizes -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_atlas_many_sizes() {
