@@ -404,6 +404,9 @@ fn perf_supplement_walk() {
             .unwrap();
         }
     }
+    let deep = dir.path().join("sub000").join("nested").join("inner");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("notes-deep.txt"), "x").unwrap();
     #[cfg(unix)]
     {
         let first = dir.path().join("sub000");
@@ -414,7 +417,26 @@ fn perf_supplement_walk() {
         std::os::unix::fs::symlink(dir.path().join("sub001"), first.join("notes-dir-link"))
             .unwrap();
     }
-    let mut expected: Option<Vec<String>> = None;
+    // Unsorted (relative, name, path) triples: names alone would miss a row landing in the
+    // wrong folder, under the wrong path, or in a different order on a later find.
+    let triples = |app: &App| -> Vec<(Option<String>, String, std::path::PathBuf)> {
+        (0..app.listing.len())
+            .filter_map(|i| app.listing.row(i))
+            .map(|entry| {
+                (
+                    entry.relative.clone(),
+                    entry.name.clone(),
+                    entry.path.clone(),
+                )
+            })
+            .collect()
+    };
+    let deep_relative = format!(
+        "sub000{}nested{}inner",
+        std::path::MAIN_SEPARATOR,
+        std::path::MAIN_SEPARATOR
+    );
+    let mut expected: Option<Vec<(Option<String>, String, std::path::PathBuf)>> = None;
     let mut cold = Vec::with_capacity(5);
     let mut settled = None;
     for _ in 0..5 {
@@ -427,13 +449,19 @@ fn perf_supplement_walk() {
         app.apply_filter();
         cold.push(at.elapsed().as_secs_f64() * 1e3);
         std::hint::black_box(app.listing.len());
-        let mut got: Vec<String> = names(&app).iter().map(|name| (*name).to_owned()).collect();
-        got.sort();
+        let got = triples(&app);
         match &expected {
             None => {
                 assert!(
                     !got.is_empty(),
                     "the first find beside the index finds the notes files"
+                );
+                assert!(
+                    got.iter().any(|(relative, name, _)| {
+                        relative.as_deref() == Some(deep_relative.as_str())
+                            && name == "notes-deep.txt"
+                    }),
+                    "the sub-subfolder entry is found under its nested folder"
                 );
                 expected = Some(got);
             }
@@ -449,11 +477,7 @@ fn perf_supplement_walk() {
         warm.push(at.elapsed().as_secs_f64() * 1e3);
         std::hint::black_box(settled.listing.len());
     }
-    let mut got: Vec<String> = names(&settled)
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
-    got.sort();
+    let got = triples(&settled);
     assert_eq!(
         Some(&got),
         expected.as_ref(),
