@@ -376,3 +376,89 @@ fn perf_typeahead() {
         );
     }
 }
+
+fn median(samples: &mut [f64]) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+// A pointer press on a row name, left held: the file drag exists but is not travelling, which
+// is all `drop_row` and `resolve_transfer` read. The caller rewrites the drag's public row
+// fields to stage the aim it times.
+fn pressed_drag(rt: &mut Runtime<App>) {
+    let (x, y) = name_point(rt, "f:file00.txt");
+    rt.pointer_down(x, y);
+    rt.frame(0.05);
+}
+
+// Mid-drag, a reload reorders the rows under the cached index: `drop_row` rescans the whole
+// listing for the aimed path, and every visible row's version and body ask it again. The aim
+// is staged on the last of 20k rows with the cached index at 0, so each call scans all 20k.
+#[test]
+#[ignore]
+fn perf_drop_row_stale() {
+    let (_dir, mut rt) = list_runtime(20_000);
+    pressed_drag(&mut rt);
+    let last = rt.state.listing.len() - 1;
+    let path = rt
+        .state
+        .listing
+        .row(last)
+        .expect("the last row")
+        .path
+        .clone();
+    let drag = rt
+        .state
+        .file_drag
+        .as_mut()
+        .expect("the press starts a drag");
+    drag.row = Some(0);
+    drag.row_path = Some(path);
+    for _ in 0..10 {
+        black_box(rt.state.drop_row());
+    }
+    let mut samples = Vec::new();
+    for _ in 0..15 {
+        let at = Instant::now();
+        for _ in 0..1_000 {
+            black_box(rt.state.drop_row());
+        }
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "drop_row stale index, 20000 rows: {:.3} ms per 1000 calls (median of 15)",
+        median(&mut samples)
+    );
+}
+
+// `resolve_transfer` runs on every pointer move while dragging: it only needs the first
+// selected row's path, to ask whether the drop stays on this volume. With all 20k rows
+// selected, collecting every selected id just to take the first shows up in full.
+#[test]
+#[ignore]
+fn perf_resolve_transfer_first() {
+    let (dir, mut rt) = list_runtime(20_000);
+    pressed_drag(&mut rt);
+    rt.state.listing.select_all();
+    let destination = dir.path().to_path_buf();
+    let drag = rt
+        .state
+        .file_drag
+        .as_ref()
+        .expect("the press starts a drag");
+    for _ in 0..10 {
+        black_box(rt.state.resolve_transfer(drag, &destination, false));
+    }
+    let mut samples = Vec::new();
+    for _ in 0..15 {
+        let at = Instant::now();
+        for _ in 0..1_000 {
+            black_box(rt.state.resolve_transfer(drag, &destination, false));
+        }
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "resolve_transfer first selected, 20000 rows: {:.3} ms per 1000 calls (median of 15)",
+        median(&mut samples)
+    );
+}

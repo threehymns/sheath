@@ -366,7 +366,7 @@ impl App {
     /// elsewhere is checked as its platform's copy key) copies, the platform's move key moves —
     /// then a drive copies, then the volumes decide: the same volume moves, another copies,
     /// as Finder and Explorer have always read a drag.
-    pub(super) fn resolve_transfer(
+    pub(crate) fn resolve_transfer(
         &self,
         drag: &FileDrag,
         destination: &Path,
