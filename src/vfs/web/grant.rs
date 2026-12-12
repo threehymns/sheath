@@ -89,12 +89,7 @@ pub(super) fn request_listing(path: PathBuf, id: u32, rel: String) {
         let error = match listing {
             Listing::Entries(entries) => {
                 with(|tree| {
-                    let seen: Vec<PathBuf> =
-                        entries.iter().map(|entry| path.join(&entry.name)).collect();
-                    for entry in entries {
-                        tree.land(&path, entry);
-                    }
-                    tree.prune_absent(&path, &seen);
+                    tree.land_listing(&path, entries);
                 });
                 None
             }

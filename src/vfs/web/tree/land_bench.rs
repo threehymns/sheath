@@ -96,11 +96,7 @@ fn listing_entries() -> Vec<EntryInfo> {
 
 /// Lands a listing the way the browser callback in `grant.rs` does.
 fn apply_listing(tree: &mut Tree, dir: &Path, entries: Vec<EntryInfo>) {
-    let seen: Vec<PathBuf> = entries.iter().map(|entry| dir.join(&entry.name)).collect();
-    for entry in entries {
-        tree.land(dir, entry);
-    }
-    tree.prune_absent(dir, &seen);
+    tree.land_listing(dir, entries);
 }
 
 /// Perf bench (ignored; no wasm test runner in repo — CI only
@@ -123,9 +119,11 @@ fn apply_listing(tree: &mut Tree, dir: &Path, entries: Vec<EntryInfo>) {
 ///   root — ~N·(absent + turned) compares (fixture: ~30_000_000 compares
 ///   for 501 absent and 1_000 turned roots over 20_546 items).
 ///
-/// Total on the old path: ~5×10^7 path compares for one landing. The fix
-/// replaces them with one O(N) index build, O(1) hash lookups per entry,
-/// and a single-pass prune keyed by each item's direct-child ancestor.
+/// Total on the old path: ~5×10^7 path compares for one landing. After
+/// the fix: one O(N) index build (20_046 inserts), one dir lookup, O(1)
+/// hash lookups per entry, and a single-pass prune whose only hash
+/// lookups are per direct child or per granted-subtree item — ~2×10^4
+/// cheap path checks and ~10^3 hash lookups per landing.
 #[test]
 #[ignore = "perf bench: wasm-only tree, no wasm test runner in repo"]
 fn perf_web_listing_land() {

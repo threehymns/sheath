@@ -4,7 +4,7 @@
 //! its listing arrives, a mirrored repository as its tree arrives, and Sheath's own KDL files are
 //! put in place before the window opens.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -161,16 +161,62 @@ impl Tree {
     pub(super) fn land(&mut self, dir: &Path, info: super::browser::EntryInfo) {
         // A listing for a folder that has gone since it was asked for lands nowhere, rather
         // than resurrecting the folder's children under a parent that is no longer there.
+        // Single-row landings build the index per call; a whole listing goes through
+        // `land_listing`, which builds it once.
         if !self.find(dir).is_some_and(|item| item.is_dir) {
             return;
         }
         let path = dir.join(&info.name);
+        let mut index = self.index();
+        self.apply(path, info, &mut index);
+    }
+
+    /// Lands a whole listing for `dir`: one index build and one dir lookup serve
+    /// every row, then rows the listing no longer shows are pruned. A listing for
+    /// a folder that has gone still prunes, as the per-row loop did before.
+    pub(super) fn land_listing(&mut self, dir: &Path, entries: Vec<super::browser::EntryInfo>) {
+        let present = self.find(dir).is_some_and(|item| item.is_dir);
+        let mut index = if present {
+            self.index()
+        } else {
+            HashMap::new()
+        };
+        let mut seen: HashSet<PathBuf> = HashSet::with_capacity(entries.len());
+        for entry in entries {
+            let path = dir.join(&entry.name);
+            seen.insert(path.clone());
+            if present {
+                self.apply(path, entry, &mut index);
+            }
+        }
+        self.prune_absent(dir, &seen);
+    }
+
+    /// Path to slot for every item, first row winning when a path repeats, as
+    /// `find` would return it.
+    fn index(&self) -> HashMap<PathBuf, usize> {
+        let mut index = HashMap::with_capacity(self.items.len());
+        for (slot, item) in self.items.iter().enumerate() {
+            index.entry(item.path.clone()).or_insert(slot);
+        }
+        index
+    }
+
+    /// Upserts one landed row at its indexed slot, or appends it and indexes
+    /// the new slot.
+    fn apply(
+        &mut self,
+        path: PathBuf,
+        info: super::browser::EntryInfo,
+        index: &mut HashMap<PathBuf, usize>,
+    ) {
         let modified = info
             .modified
             .map(|millis| SystemTime::UNIX_EPOCH + Duration::from_millis(millis as u64));
         // A re-listing upserts (size/time/kind may have changed); fetched bytes stay
         // when the listing carries none and neither size nor modified time changed.
-        if let Some(item) = self.find_mut(&path) {
+        if let Some(&slot) = index.get(&path) {
+            let item = &mut self.items[slot];
             let same_len = item.len == info.size;
             let modified_changed = modified.is_some_and(|when| when != item.modified);
             item.is_dir = info.dir;
@@ -191,6 +237,7 @@ impl Tree {
             }
             return;
         }
+        index.insert(path.clone(), self.items.len());
         let fetched = info.dir || info.text.is_some();
         self.items.push(Item {
             path,
@@ -205,39 +252,47 @@ impl Tree {
 
     /// Drops absent direct children (and below them) and their listings; a child now
     /// listed as a file keeps no descendants either.
-    pub(super) fn prune_absent(&mut self, dir: &Path, seen: &[PathBuf]) {
-        let absent: Vec<PathBuf> = self
-            .items
-            .iter()
-            .filter(|item| item.path.parent() == Some(dir) && !seen.contains(&item.path))
-            .map(|item| item.path.clone())
-            .collect();
-        let turned_file: Vec<PathBuf> = self
-            .items
-            .iter()
-            .filter(|item| {
-                item.path.parent() == Some(dir) && seen.contains(&item.path) && !item.is_dir
-            })
-            .map(|item| item.path.clone())
-            .collect();
+    pub(super) fn prune_absent(&mut self, dir: &Path, seen: &HashSet<PathBuf>) {
+        let mut absent: HashSet<PathBuf> = HashSet::new();
+        let mut turned_file: HashSet<PathBuf> = HashSet::new();
+        for item in &self.items {
+            if item.path.parent() != Some(dir) {
+                continue;
+            }
+            if seen.contains(&item.path) {
+                if !item.is_dir {
+                    turned_file.insert(item.path.clone());
+                }
+            } else {
+                absent.insert(item.path.clone());
+            }
+        }
         if absent.is_empty() && turned_file.is_empty() {
             return;
         }
+        // The direct child of `dir` at or above `path`, if `path` is in `dir` at all.
+        fn child_of<'a>(dir: &Path, path: &'a Path) -> Option<&'a Path> {
+            path.ancestors()
+                .find(|ancestor| ancestor.parent() == Some(dir))
+        }
         self.items.retain(|item| {
-            !absent
-                .iter()
-                .any(|root| item.path == *root || item.path.starts_with(root))
-                && !turned_file
-                    .iter()
-                    .any(|root| item.path != *root && item.path.starts_with(root))
+            if item.path.parent() == Some(dir) {
+                // A direct child is dropped when absent; a turned file keeps itself.
+                return seen.contains(&item.path);
+            }
+            if let Some(child) = child_of(dir, &item.path) {
+                !absent.contains(child) && !turned_file.contains(child)
+            } else {
+                true
+            }
         });
-        let gone = |path: &PathBuf| {
-            absent
-                .iter()
-                .chain(&turned_file)
-                .any(|root| path == root || path.starts_with(root))
-        };
-        self.listed.retain(|path| !gone(path));
+        self.listed.retain(|path| {
+            if let Some(child) = child_of(dir, path) {
+                !absent.contains(child) && !turned_file.contains(child)
+            } else {
+                true
+            }
+        });
     }
 }
 

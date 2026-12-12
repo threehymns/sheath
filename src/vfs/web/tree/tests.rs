@@ -25,6 +25,16 @@ fn entry(modified_seconds: u64, text: Option<&str>) -> EntryInfo {
     }
 }
 
+fn named_entry(name: &str, is_dir: bool, size: u64) -> EntryInfo {
+    EntryInfo {
+        name: name.to_owned(),
+        dir: is_dir,
+        size,
+        modified: None,
+        text: None,
+    }
+}
+
 #[test]
 fn relisting_with_a_new_modified_time_drops_fetched_bytes() {
     let mut tree = tree_with_fetched_file();
@@ -57,6 +67,94 @@ fn relisting_with_text_keeps_the_new_bytes_despite_a_new_modified_time() {
         .expect("row survives");
     assert!(item.fetched);
     assert_eq!(item.content, b"new");
+}
+
+#[test]
+fn landing_a_listing_prunes_absent_rows_and_turned_file_descendants() {
+    let mut tree = seed();
+    tree.items
+        .push(bench_item(PathBuf::from("/granted/keep.txt"), false, 3));
+    tree.items
+        .push(bench_item(PathBuf::from("/granted/gone.txt"), false, 3));
+    tree.items
+        .push(bench_item(PathBuf::from("/granted/gone_dir"), true, 0));
+    tree.items.push(bench_item(
+        PathBuf::from("/granted/gone_dir/inner.txt"),
+        false,
+        1,
+    ));
+    tree.items.push(bench_item(
+        PathBuf::from("/granted/keep.txt/child"),
+        false,
+        1,
+    ));
+    tree.items
+        .push(bench_item(PathBuf::from("/granted/keep_dir"), true, 0));
+    tree.items.push(bench_item(
+        PathBuf::from("/granted/keep_dir/inner.txt"),
+        false,
+        1,
+    ));
+    tree.listed.insert(PathBuf::from("/granted/gone_dir"));
+    tree.listed.insert(PathBuf::from("/granted/keep.txt"));
+    tree.listed.insert(PathBuf::from("/granted/keep_dir"));
+    let entries = vec![
+        named_entry("keep.txt", false, 3),
+        named_entry("keep_dir", true, 0),
+        named_entry("new.txt", false, 1),
+    ];
+    tree.land_listing(Path::new("/granted"), entries);
+    assert!(tree.find(Path::new("/granted/keep.txt")).is_some());
+    assert!(tree.find(Path::new("/granted/new.txt")).is_some());
+    assert!(tree.find(Path::new("/granted/gone.txt")).is_none());
+    assert!(tree.find(Path::new("/granted/gone_dir")).is_none());
+    assert!(
+        tree.find(Path::new("/granted/gone_dir/inner.txt"))
+            .is_none()
+    );
+    assert!(tree.find(Path::new("/granted/keep.txt/child")).is_none());
+    assert!(
+        tree.find(Path::new("/granted/keep_dir/inner.txt"))
+            .is_some()
+    );
+    assert!(tree.listed.contains(Path::new("/granted/keep_dir")));
+    assert!(!tree.listed.contains(Path::new("/granted/gone_dir")));
+    assert!(!tree.listed.contains(Path::new("/granted/keep.txt")));
+}
+
+#[test]
+fn landing_for_a_gone_folder_prunes_but_lands_nowhere() {
+    let mut tree = seed();
+    tree.items.push(bench_item(
+        PathBuf::from("/granted/missing/orphan.txt"),
+        false,
+        1,
+    ));
+    tree.items.push(bench_item(
+        PathBuf::from("/granted/missing/orphan.txt/child"),
+        false,
+        1,
+    ));
+    tree.listed.insert(PathBuf::from("/granted/missing"));
+    tree.listed
+        .insert(PathBuf::from("/granted/missing/orphan.txt"));
+    let entries = vec![named_entry("other.txt", false, 1)];
+    tree.land_listing(Path::new("/granted/missing"), entries);
+    assert!(tree.find(Path::new("/granted/missing/other.txt")).is_none());
+    assert!(
+        tree.find(Path::new("/granted/missing/orphan.txt"))
+            .is_none()
+    );
+    assert!(
+        tree.find(Path::new("/granted/missing/orphan.txt/child"))
+            .is_none()
+    );
+    assert!(tree.listed.contains(Path::new("/granted/missing")));
+    assert!(
+        !tree
+            .listed
+            .contains(Path::new("/granted/missing/orphan.txt"))
+    );
 }
 
 fn bench_item(path: PathBuf, is_dir: bool, len: u64) -> Item {
