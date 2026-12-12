@@ -422,10 +422,138 @@ fn the_version_changes_with_the_rows_not_the_selection() {
     let mut listing = listing(&["alpha", "bravo"]);
     let before = listing.version();
     filter(&mut listing, "", false);
-    let after = listing.version();
-    assert!(after > before, "the filter rebuilt the shown rows");
+    assert_eq!(
+        listing.version(),
+        before,
+        "a refilter showing the same rows keeps the version Rune keys rows by"
+    );
 
     listing.select_only("f:alpha");
     listing.toggle("f:bravo");
-    assert_eq!(listing.version(), after, "selection alone redraws no rows");
+    assert_eq!(listing.version(), before, "selection alone redraws no rows");
+
+    filter(&mut listing, "alpha", false);
+    assert_ne!(
+        listing.version(),
+        before,
+        "a filter showing other rows changes the version"
+    );
+}
+
+#[test]
+fn a_query_edit_that_keeps_the_matches_keeps_the_version() {
+    let mut listing = listing(&["alpha", "alphabet", "bravo"]);
+    filter(&mut listing, "alp", false);
+    let before = listing.version();
+
+    filter(&mut listing, "alph", false);
+    assert_eq!(
+        listing.version(),
+        before,
+        "a longer query matching the same rows changes no shown id"
+    );
+    filter(&mut listing, "alpha", false);
+    assert_eq!(listing.version(), before);
+
+    filter(&mut listing, "alphabet", false);
+    assert_ne!(
+        listing.version(),
+        before,
+        "a query narrowing the matches changes the version"
+    );
+}
+
+#[test]
+fn a_refilter_with_the_same_matches_keeps_the_version() {
+    let rules = Rules::default();
+    let mut listing = listing(&["alpha", "notes.md", "other.txt"]);
+    listing.apply("notes", Some(found(&["notes.md"], false)), &rules, false);
+    let before = listing.version();
+
+    // A later search landing with the same matches in the same order.
+    listing.apply("notes", Some(found(&["notes.md"], false)), &rules, false);
+    assert_eq!(
+        listing.version(),
+        before,
+        "the same search results keep the version, rows swapped or not"
+    );
+
+    listing.apply("", None, &rules, false);
+    let cleared = listing.version();
+    assert_ne!(
+        cleared,
+        before,
+        "clearing back to the folder shows other rows"
+    );
+
+    // An identical relist, contents and all: the ids are the version's whole business.
+    listing.adopt(rows(&["alpha", "notes.md", "other.txt"]));
+    assert_eq!(listing.version(), cleared, "an identical relist keeps it");
+    let mut grown = rows(&["alpha", "notes.md", "other.txt"]);
+    grown[1].size = 99;
+    listing.adopt(grown);
+    assert_eq!(
+        listing.version(),
+        cleared,
+        "a changed size repaints through the row version, not the listing's"
+    );
+    filter(&mut listing, "", false);
+    assert_eq!(listing.version(), cleared, "and the refilter after it does too");
+}
+
+#[test]
+fn a_sort_that_keeps_the_order_keeps_the_version() {
+    let mut listing = listing(&["alpha", "bravo", "charlie"]);
+    filter(&mut listing, "", false);
+    let before = listing.version();
+
+    listing.sort(&("name".to_owned(), rune_kit::SortDir::Ascending), false);
+    assert_eq!(
+        listing.version(),
+        before,
+        "sorting rows already in name order changes no shown id"
+    );
+
+    listing.sort(&("name".to_owned(), rune_kit::SortDir::Descending), false);
+    assert_ne!(
+        listing.version(),
+        before,
+        "reversing the shown order changes the version"
+    );
+}
+
+#[test]
+fn sorting_the_parked_rows_keeps_the_shown_version() {
+    let rules = Rules::default();
+    let mut listing = listing(&["file10.txt", "file2.txt"]);
+    listing.apply("2", Some(found(&["file2.txt"], false)), &rules, false);
+    let before = listing.version();
+
+    listing.sort(&("name".to_owned(), rune_kit::SortDir::Ascending), false);
+    assert_eq!(
+        listing.version(),
+        before,
+        "the search rows on screen never moved"
+    );
+
+    listing.apply("", None, &rules, false);
+    assert_eq!(
+        names(&listing),
+        ["file2.txt", "file10.txt"],
+        "the parked rows still sort for the clear"
+    );
+    assert_ne!(listing.version(), before);
+}
+
+#[test]
+fn resetting_an_empty_listing_keeps_the_empty_version() {
+    let mut listing = Listing::default();
+    assert_eq!(listing.version(), 0);
+    listing.reset();
+    assert_eq!(listing.version(), 0);
+
+    let mut listing = listing(&["alpha"]);
+    listing.reset();
+    assert_eq!(listing.version(), 0, "nothing shows after a reset");
+    assert_eq!(listing.len(), 0);
 }

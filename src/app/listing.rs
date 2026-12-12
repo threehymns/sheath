@@ -29,7 +29,7 @@ pub(crate) struct Listing {
     total: usize,
     // The walk stopped before the folders ran out, so the match count is a floor.
     truncated: bool,
-    // Bumped whenever the shown rows or their order change.
+    // Shown-id fingerprint Rune keys rows by (0 when nothing shows).
     version: u64,
     // The folder's own rows while a recursive search below it replaces the shown set.
     parked: Option<Vec<Entry>>,
@@ -140,7 +140,7 @@ impl Listing {
         self.total = self.rows.len();
         self.truncated = false;
         self.prune();
-        self.version = self.version.wrapping_add(1);
+        self.version = shown_version(&self.order, &self.rows);
     }
 
     pub(crate) fn reset(&mut self) {
@@ -152,7 +152,7 @@ impl Listing {
         self.selection.clear();
         self.focused = None;
         self.anchor = None;
-        self.version = self.version.wrapping_add(1);
+        self.version = 0;
     }
 
     // Rebuilds the shown set from the query. `Some(found)` is a recursive search; the folder's
@@ -186,6 +186,8 @@ impl Listing {
         // would re-run every row's rule checks for a number already known here. While
         // searching the count is the parked folder's, which this pass never sees.
         let mut unhidden = 0;
+        // Mixed in-pass: the same shown sequence keeps the same version.
+        let mut version = 0xcbf2_9ce4_8422_2325u64;
         for (index, entry) in self.rows.iter().enumerate() {
             if Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path) {
                 continue;
@@ -193,8 +195,11 @@ impl Listing {
             unhidden += 1;
             if query.is_empty() || searching || contains_folded(&entry.name, query) {
                 order.push(index);
+                version = fnv_mix(fnv_mix(version, entry.id.as_bytes()), &[0xff]);
             }
         }
+        version = fnv_mix(version, &(order.len() as u64).to_le_bytes());
+        self.version = if order.is_empty() { 0 } else { version };
         self.order = order;
         self.total = if searching {
             Self::count_unhidden_rows(
@@ -208,7 +213,6 @@ impl Listing {
             unhidden
         };
         self.prune();
-        self.version = self.version.wrapping_add(1);
     }
 
     fn count_unhidden_rows(
@@ -225,14 +229,14 @@ impl Listing {
 
     // A sort reorders every row; the caller's next `apply` rebuilds the shown order. While a
     // search shows, the rows are its ranked results and the next `apply` replaces them outright,
-    // so only the parked rows sort: clearing the query then shows the order the window asks for.
+    // so only the parked rows sort: clearing the query then shows the order asked for.
     pub(crate) fn sort(&mut self, sort: &(String, SortDir), folders_first: bool) {
         if let Some(parked) = &mut self.parked {
             sort_rows(parked, &sort.0, sort.1, folders_first);
         } else {
             sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
+            self.version = shown_version(&self.order, &self.rows);
         }
-        self.version = self.version.wrapping_add(1);
     }
 
     /// Every row the read produced, in the order it arrived: the worker sort snapshots these
@@ -259,7 +263,11 @@ impl Listing {
     /// length, an index out of range, or an index twice — so a stale or corrupt answer can
     /// never half-shuffle the listing; the caller sorts synchronously instead.
     pub(crate) fn reorder_rows(&mut self, permutation: &[usize]) -> bool {
-        permute(&mut self.rows, permutation)
+        let reordered = permute(&mut self.rows, permutation);
+        if reordered {
+            self.version = shown_version(&self.order, &self.rows);
+        }
+        reordered
     }
 
     /// `reorder_rows` for the parked folder rows.
@@ -274,31 +282,23 @@ impl Listing {
     /// snapshot still names the rows on screen when its permutation lands. Equal rows give
     /// an equal fingerprint, and a permutation computed for equal rows sorts these too.
     pub(crate) fn fingerprint(rows: &[Entry]) -> u64 {
-        // FNV-1a over the compared fields; cheap, allocation-free, and only ever compared
-        // against a fingerprint taken the same way in this process.
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        let mut mix = |bytes: &[u8]| {
-            for &byte in bytes {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
-        mix(&(rows.len() as u64).to_le_bytes());
+        // FNV-1a over the compared fields, compared only within this process.
+        let mut hash = fnv_mix(0xcbf2_9ce4_8422_2325u64, &(rows.len() as u64).to_le_bytes());
         for row in rows {
-            mix(row.name.as_bytes());
-            mix(&[0xff]);
-            mix(row.kind().as_bytes());
-            mix(&[0xff, u8::from(row.is_dir)]);
-            mix(&row.size.to_le_bytes());
+            hash = fnv_mix(hash, row.name.as_bytes());
+            hash = fnv_mix(hash, &[0xff]);
+            hash = fnv_mix(hash, row.kind().as_bytes());
+            hash = fnv_mix(hash, &[0xff, u8::from(row.is_dir)]);
+            hash = fnv_mix(hash, &row.size.to_le_bytes());
             match row
                 .modified
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             {
                 Some(during) => {
-                    mix(&during.as_secs().to_le_bytes());
-                    mix(&during.subsec_nanos().to_le_bytes());
+                    hash = fnv_mix(hash, &during.as_secs().to_le_bytes());
+                    hash = fnv_mix(hash, &during.subsec_nanos().to_le_bytes());
                 }
-                None => mix(&[0xff]),
+                None => hash = fnv_mix(hash, &[0xff]),
             }
         }
         hash
@@ -515,6 +515,26 @@ impl Listing {
         }
         !show_hidden && entry.hidden()
     }
+}
+
+pub(super) fn fnv_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The shown ids' fingerprint, 0 when nothing shows.
+fn shown_version(order: &[usize], rows: &[Entry]) -> u64 {
+    if order.is_empty() {
+        return 0;
+    }
+    let mut version = 0xcbf2_9ce4_8422_2325u64;
+    for &row in order {
+        version = fnv_mix(fnv_mix(version, rows[row].id.as_bytes()), &[0xff]);
+    }
+    fnv_mix(version, &(order.len() as u64).to_le_bytes())
 }
 
 /// Reorders `rows` so the row at each new position is the one `permutation` names from the
