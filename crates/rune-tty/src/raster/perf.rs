@@ -186,7 +186,7 @@ fn perf_texture_video() {
 }
 
 /// A keystroke's echo: one row rewritten on a screen that is otherwise the same.
-/// Run with `cargo test --release perf_texture_picture -- --ignored --nocapture`.
+/// Run with `cargo test --release -p rune-tty perf_texture_picture -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_texture_picture() {
@@ -254,5 +254,35 @@ fn perf_texture_picture() {
         "image copy {:.1} MiB: median {:.3} ms",
         len as f64 / (1024.0 * 1024.0),
         copy[copy.len() / 2]
+    );
+    // The fullscreened grid: the same one-row echo at 274x72, where the whole image the copy
+    // hands the runtime is tens of MiB and the band being repainted is one row of it.
+    let (cols, rows) = (274u16, 72u16);
+    let mut frame = screen(rows, cols);
+    let image = picture(&frame, 7.6, 16.5, 2.0, palette()).expect("an image");
+    let (width, height) = image.size();
+    for index in 0..20 {
+        let last = frame.lines.len() - 1;
+        frame.lines[last].text = format!("{index:>4} compiled sheath in 1.2s");
+        frame.lines[last].runs[0].end = frame.lines[last].text.len();
+        frame.generation = frame.generation.wrapping_add(1);
+        black_box(picture(&frame, 7.6, 16.5, 2.0, palette()));
+    }
+    let mut samples = Vec::new();
+    for index in 0..200 {
+        let last = frame.lines.len() - 1;
+        frame.lines[last].text = format!("{index:>4} compiled sheath in 1.2s");
+        frame.lines[last].runs[0].end = frame.lines[last].text.len();
+        frame.generation = frame.generation.wrapping_add(1);
+        let at = Instant::now();
+        black_box(picture(&frame, 7.6, 16.5, 2.0, palette()));
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "picture {cols}x{rows} at 2x, one row changed: median {:.3} ms, p95 {:.3} ms ({:.1} MiB image)",
+        samples[samples.len() / 2],
+        samples[(samples.len() as f64 * 0.95) as usize],
+        f64::from(width * height * 4) / (1024.0 * 1024.0)
     );
 }
