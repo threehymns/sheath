@@ -63,8 +63,10 @@ pub(crate) fn absolute(path: PathBuf) -> PathBuf {
 
 /// The closest folder at or above `path` that exists now.
 pub(crate) fn nearest_folder(path: &Path) -> Option<PathBuf> {
+    // One stat decides the path itself: the loop would only stat it a second time
+    // to keep it.
     let mut candidate = if vfs::is_dir(path) {
-        Some(path)
+        return Some(path.to_path_buf());
     } else {
         path.parent()
     };

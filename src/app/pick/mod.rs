@@ -29,6 +29,7 @@
 
 use rune::TextEdit;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::SystemTime;
 
@@ -48,9 +49,16 @@ pub use cli::{parse, save_name};
 pub use filter::Filter;
 pub use glob::glob_matches;
 
+/// The picker request the command line asks for, worked out once: the launch reads it
+/// for the window, `requested` reads it for the failure report, and the app reads it to
+/// open — and working it out each time re-parsed the line and recompiled every glob.
+static REQUEST: OnceLock<Option<Request>> = OnceLock::new();
+
 /// The picker request the command line asks for, when it asks for one.
 pub fn request() -> Option<Request> {
-    Some(settle_start(parse(command_line()).ok().flatten()?))
+    REQUEST
+        .get_or_init(|| parse(command_line()).ok().flatten().map(settle_start))
+        .clone()
 }
 
 /// A request's start must be a folder that exists now: a frontend can remember one that has
