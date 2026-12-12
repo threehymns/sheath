@@ -52,13 +52,17 @@ impl scroll::Host for App {
     fn record_area(&mut self, key: &'static str, rect: [f32; 4]) -> bool {
         let sized = key == FILES && self.rows_view != rect;
         if key == FILES {
-            // A new width reflows the grid's columns around the focused tile, so reveal it
+            // A new column count reflows the grid around the focused tile, so reveal it
             // again under the new columns instead of leaving the old offset pointing at a
-            // different row. The width before this rect is the stored `rows_view`'s.
-            if self.is_grid() && self.rows_view[2] > 0.0 && rect[2] != self.rows_view[2] {
+            // different row. A width that keeps the count reflows nothing — the tile's row
+            // is unchanged — so no reveal is owed and its whole-listing scan is skipped.
+            // The count before this rect is the stored `rows_view`'s.
+            let columns = self.grid_columns();
+            let had_width = self.rows_view[2] > 0.0;
+            self.rows_view = rect;
+            if self.is_grid() && had_width && self.grid_columns() != columns {
                 self.reveal_focused();
             }
-            self.rows_view = rect;
         }
         self.areas.set_region(key, rect);
         sized
@@ -160,6 +164,8 @@ impl App {
         let owed_reveal = self.pending_reveal.clone();
         #[cfg(test)]
         self.settle_scan();
+        #[cfg(test)]
+        self.settle_sort();
         // Everything this frame does on the main thread is timed from here to the view's end.
         self.frame_begins();
         // A toast slides in and out on the kit's transition. A poll's commit is one no input
@@ -172,6 +178,7 @@ impl App {
             .map(|entry| entry.id)
             .collect();
         let mut redraw = self.land_scan();
+        redraw |= self.land_sort();
         redraw |= self.land_pick(tx);
         redraw |= self.sync_pick_name();
         redraw |= self.sync_pick_suggestions();
@@ -250,6 +257,10 @@ impl App {
             // refreshes it in both cases.
             if watch.installed {
                 self.reconcile_owed = true;
+                // The reconcile read is deferred while a search shows, but the
+                // hit rows cached across the opening gap must not be cloned
+                // until it lands: drop them so the next find re-stats its hits.
+                self.finder.clear_hits();
             }
             let reconcile =
                 self.reconcile_owed && !self.in_archive() && !self.listing.is_searching();

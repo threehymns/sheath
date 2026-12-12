@@ -2,7 +2,7 @@
 //! rows of the bands that changed, on this thread or split across the cores. The cache in the
 //! parent module decides which bands a frame needs; this module only turns a pass into pixels.
 
-use crate::grid::{Frame, ImageLayer, Line};
+use crate::grid::{Frame, ImageLayer, Line, Placement};
 
 use super::atlas::Atlas;
 use super::image::{Canvas, paint_image};
@@ -32,6 +32,38 @@ fn paint_image_bands(
             .filter(|placement| (placement.layer == ImageLayer::AboveText) == above)
         {
             paint_image(rgba, canvas, placement, bg, (top, bottom));
+        }
+    }
+}
+
+/// The bands these placements cover, mirroring `paint_image`'s clipping: the overscan row
+/// shifts them down one band, and a placement wholly outside the image covers no band.
+pub(super) fn placement_bands(
+    placements: &[Placement],
+    scale: f32,
+    width: u32,
+    height: u32,
+    line_px: u32,
+    bands: &mut Vec<usize>,
+) {
+    let line_px = line_px as i32;
+    for placement in placements {
+        if placement.data.width == 0 || placement.data.height == 0 {
+            continue;
+        }
+        let x0 = (placement.x * scale).round() as i32;
+        let w = (placement.w * scale).round().max(1.0) as i32;
+        if x0.max(0) >= (x0 + w).min(width as i32) {
+            continue;
+        }
+        let y0 = (placement.y * scale).round() as i32 + line_px;
+        let h = (placement.h * scale).round().max(1.0) as i32;
+        let start = y0.max(0);
+        let end = (y0 + h).min(height as i32);
+        if start < end {
+            let first = (start / line_px) as usize;
+            let last = ((end - 1) / line_px) as usize;
+            bands.extend(first..=last);
         }
     }
 }
@@ -72,6 +104,22 @@ impl Raster {
         Raster {
             atlas: Atlas::new(),
         }
+    }
+
+    /// Bounds the atlas's caches at a frame boundary, before [`Raster::paint`] preloads the
+    /// bands being painted (see `Atlas::clear_if_over_cap`).
+    pub(super) fn trim_atlas(&mut self) {
+        self.atlas.clear_if_over_cap();
+    }
+
+    /// Atlas cache sizes, for the ignored cold-clusters bench: glyph slots held,
+    /// shaped clusters remembered, placed clusters and rasterized images. The slots,
+    /// placed and images come from [`Atlas::cache_sizes`], whose longer tuple the
+    /// many-sizes bench reads; shapes are reported separately there.
+    #[cfg(test)]
+    pub(super) fn atlas_cache_sizes(&self) -> (usize, usize, usize, usize) {
+        let (_, slots, images, placed, _, _, _) = self.atlas.cache_sizes();
+        (slots, self.atlas.shaped_clusters(), placed, images)
     }
 
     /// Composes the whole frame into a fresh image, for a test that reads the pixels back.

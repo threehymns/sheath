@@ -1041,6 +1041,50 @@ fn a_drag_out_carries_the_selection_or_the_pressed_row_alone() {
 }
 
 #[test]
+fn begin_external_drag_publishes_the_payload_snapshot_not_the_current_selection() {
+    // The payload fixes the exported set when Rune asks for it (the drag threshold);
+    // queued actions may change the selection before the drag-start action runs, so
+    // `begin_external_drag` must publish that snapshot to sibling windows, not a
+    // fresh resolution of whatever is selected by then.
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.listing.toggle("f:notes.md");
+    app.sync_focus();
+
+    let snapshot = app
+        .drag_out_item("f:file2.txt")
+        .expect("a selected row offers a drag")
+        .paths()
+        .to_vec();
+    assert_eq!(
+        snapshot.len(),
+        2,
+        "set A is the pressed row and its selection"
+    );
+
+    // A sibling window never started this drag: it can only recognise the drag
+    // through the published own-drag record.
+    let sibling = app(&dir);
+    assert!(!sibling.own_session());
+
+    // The selection moves on to set B before the drag-start action runs.
+    app.select_id("f:file10.txt");
+    app.begin_external_drag("f:file2.txt");
+
+    assert!(
+        sibling.own_session_for(&snapshot),
+        "the sibling recognises the payload snapshot's paths"
+    );
+    assert!(
+        !sibling.own_session_for(&[dir.path().join("file10.txt")]),
+        "the sibling does not recognise the later selection"
+    );
+
+    app.finish_external_drag("f:file2.txt", rune::DragOutcome::Copied);
+}
+
+#[test]
 fn a_moved_drag_out_removes_the_originals_a_copy_leaves_them() {
     let dir = fixture();
     let mut app = app(&dir);

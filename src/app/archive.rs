@@ -18,7 +18,7 @@ use super::entry::preview_bytes;
 use super::{App, Entry, Location, PREVIEW_LIMIT, Preview};
 use crate::vfs as fs;
 use rune::Image;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -65,12 +65,69 @@ pub(super) struct Archive {
     /// The folder inside the archive on screen, empty at its root.
     pub(super) inner: String,
     items: Vec<Item>,
+    // Per-folder counts derived from `items`, rebuilt whenever they are: how many
+    // immediate children a folder holds, and the bytes and item count below it.
+    stats: HashMap<String, DirStat>,
     /// Whether `items` were just read by [`open`](Self::open) and no read has answered
     /// from them yet: the read `show` runs right after opening would only parse the same
     /// archive again, so that first read takes the items as they are. A re-read asked
     /// for on purpose (Refresh, a watcher change) clears it through `mark_stale` first,
     /// and every later read re-reads as it always did.
     fresh: bool,
+}
+
+#[derive(Default)]
+struct DirStat {
+    children: usize,
+    bytes: u64,
+    items: usize,
+}
+
+/// The stat for `key`, inserting it on first use. The borrowed lookup runs first, so a key
+/// already present costs no owned `String` on this rebuild's hot path.
+fn stat_for<'a>(stats: &'a mut HashMap<String, DirStat>, key: &str) -> &'a mut DirStat {
+    if !stats.contains_key(key) {
+        stats.insert(key.to_owned(), DirStat::default());
+    }
+    stats
+        .get_mut(key)
+        .expect("just inserted or already present")
+}
+
+/// The per-folder counts for `items`, keyed by the folder's inner path (the root is "").
+/// Ancestors are visited in place from `item.inner`'s own slices, so rebuilding on every
+/// open/refresh allocates a key only for a folder seen for the first time.
+fn dir_stats(items: &[Item]) -> HashMap<String, DirStat> {
+    let mut stats: HashMap<String, DirStat> = HashMap::new();
+    for item in items {
+        let parent = match item.inner.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+        stat_for(&mut stats, parent).children += 1;
+        for ancestor in std::iter::once("").chain(
+            item.inner
+                .bytes()
+                .enumerate()
+                .filter_map(|(index, byte)| (byte == b'/').then_some(&item.inner[..index])),
+        ) {
+            let stat = stat_for(&mut stats, ancestor);
+            stat.items += 1;
+            if !item.is_dir {
+                stat.bytes += item.size;
+            }
+        }
+    }
+    stats
+}
+
+/// `items` comes out of a BTreeMap keyed by inner path, so it is sorted by `inner`:
+/// the binary searches and prefix ranges below rely on it.
+fn debug_assert_sorted(items: &[Item]) {
+    debug_assert!(
+        items.windows(2).all(|pair| pair[0].inner < pair[1].inner),
+        "archive items are sorted by inner"
+    );
 }
 
 struct Item {
@@ -111,11 +168,14 @@ struct Item {
 impl Archive {
     pub(super) fn open(file: PathBuf, inner: String) -> Result<Archive, String> {
         let items = read_items(&file)?;
+        debug_assert_sorted(&items);
+        let stats = dir_stats(&items);
         let inner = normalize(&inner);
         Ok(Archive {
             file,
             inner,
             items,
+            stats,
             fresh: true,
         })
     }
@@ -131,7 +191,10 @@ impl Archive {
     /// Refresh does, so an archive that changed under the window shows its new entries.
     pub(super) fn refresh(&mut self) -> Result<(), String> {
         self.fresh = false;
-        self.items = read_items(&self.file)?;
+        let items = read_items(&self.file)?;
+        debug_assert_sorted(&items);
+        self.stats = dir_stats(&items);
+        self.items = items;
         self.drop_missing_inner();
         Ok(())
     }
@@ -158,9 +221,35 @@ impl Archive {
     /// Drops the folder on screen back to the archive's root when the items in memory
     /// no longer hold it.
     fn drop_missing_inner(&mut self) {
-        if !self.inner.is_empty() && !self.items.iter().any(|item| item.inner == self.inner) {
+        if !self.inner.is_empty() && self.item(&self.inner).is_none() {
             self.inner.clear();
         }
+    }
+
+    /// The item at `inner`, by binary search over the sorted items.
+    fn item(&self, inner: &str) -> Option<&Item> {
+        self.items
+            .binary_search_by(|item| item.inner.as_str().cmp(inner))
+            .ok()
+            .map(|index| &self.items[index])
+    }
+
+    /// The item at `inner` when it is a file there, as the lookups that read an entry's
+    /// bytes or size have always required.
+    fn file_item(&self, inner: &str) -> Option<&Item> {
+        self.item(inner).filter(|item| !item.is_dir)
+    }
+
+    /// The items under `prefix`: one contiguous range of the sorted items, found by two
+    /// binary searches instead of a scan of every entry.
+    fn prefix_range(&self, prefix: &str) -> &[Item] {
+        let lo = self
+            .items
+            .partition_point(|item| item.inner.as_str() < prefix);
+        let hi = self
+            .items
+            .partition_point(|item| item.inner.as_str() < prefix || item.inner.starts_with(prefix));
+        &self.items[lo..hi]
     }
 
     /// The folder above the one on screen, or None at the archive's root.
@@ -181,7 +270,7 @@ impl Archive {
         } else {
             format!("{}/", self.inner)
         };
-        self.items
+        self.prefix_range(&prefix)
             .iter()
             .filter_map(|item| {
                 let rest = item.inner.strip_prefix(&prefix)?;
@@ -216,11 +305,11 @@ impl Archive {
         };
         let mut entries = Vec::new();
         let mut truncated = false;
-        for item in &self.items {
+        for item in self.prefix_range(&prefix) {
             let Some(rest) = item.inner.strip_prefix(&prefix) else {
                 continue;
             };
-            if rest.is_empty() || !item.name.to_lowercase().contains(query) {
+            if rest.is_empty() || !super::scan::contains_folded(&item.name, query) {
                 continue;
             }
             // A match under a hidden folder is hidden itself, however plain its leaf name
@@ -255,59 +344,27 @@ impl Archive {
 
     /// How many items the folder holds, for the inspector's folder preview.
     pub(super) fn children(&self, inner: &str) -> usize {
-        let prefix = if inner.is_empty() {
-            String::new()
-        } else {
-            format!("{inner}/")
-        };
-        self.items
-            .iter()
-            .filter(|item| {
-                item.inner
-                    .strip_prefix(&prefix)
-                    .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
-            })
-            .count()
+        self.stats.get(inner).map_or(0, |stat| stat.children)
     }
 
     /// The entry's uncompressed size, or None when the name is not a file in here.
     fn size_of(&self, inner: &str) -> Option<u64> {
-        self.items
-            .iter()
-            .find(|item| item.inner == inner && !item.is_dir)
-            .map(|item| item.size)
+        self.file_item(inner).map(|item| item.size)
     }
 
     /// The name the archive itself stored the entry under, for a read by name on a worker.
     /// Looking it up here touches only the entries already in memory; the bytes are fetched
     /// where the lookup's answer is used, off the frame thread.
     pub(super) fn source_of(&self, inner: &str) -> Option<String> {
-        self.items
-            .iter()
-            .find(|item| item.inner == inner && !item.is_dir)
-            .map(|item| item.source.clone())
+        self.file_item(inner).map(|item| item.source.clone())
     }
 
     /// Every file below `inner`, as a folder's size reads: their bytes, and how many items
     /// (folders and files) it took to hold them.
     pub(super) fn total(&self, inner: &str) -> (u64, usize) {
-        let prefix = if inner.is_empty() {
-            String::new()
-        } else {
-            format!("{inner}/")
-        };
-        let mut bytes = 0;
-        let mut items = 0;
-        for item in &self.items {
-            if !item.inner.starts_with(&prefix) || item.inner == inner {
-                continue;
-            }
-            items += 1;
-            if !item.is_dir {
-                bytes += item.size;
-            }
-        }
-        (bytes, items)
+        self.stats
+            .get(inner)
+            .map_or((0, 0), |stat| (stat.bytes, stat.items))
     }
 
     /// Writes the entry at `inner` out to `to`: the file itself, or for a folder the folder
@@ -340,9 +397,7 @@ impl Archive {
     /// [`write_entry`](Self::write_entry)'s work, returning how many links were skipped.
     fn write_entry_inner(&self, inner: &str, to: &Path) -> Result<usize, String> {
         let item = self
-            .items
-            .iter()
-            .find(|item| item.inner == inner)
+            .item(inner)
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
         if archive_path_unsafe(inner) {
             return Err(format!(
@@ -384,7 +439,7 @@ impl Archive {
         // written: one unsafe or conflicting member refuses the folder whole.
         let prefix = format!("{inner}/");
         let subs: Vec<(&Item, String)> = self
-            .items
+            .prefix_range(&prefix)
             .iter()
             .filter_map(|sub| {
                 let rel = sub.inner.strip_prefix(&prefix)?;
@@ -649,11 +704,8 @@ impl App {
     /// listing carries. Looking them up touches only the entries already in memory.
     pub(super) fn archived_text_source(&self, inner: &str) -> Option<(PathBuf, String, u64)> {
         let archive = self.archive.as_ref()?;
-        Some((
-            archive.file.clone(),
-            archive.source_of(inner)?,
-            archive.size_of(inner)?,
-        ))
+        let item = archive.file_item(inner)?;
+        Some((archive.file.clone(), item.source.clone(), item.size))
     }
 
     /// Asks the preview worker for an archived picture: the key names the archive file and
@@ -1425,6 +1477,92 @@ mod tests {
             "an entry that is no longer there previews nothing"
         );
         std::fs::remove_file(&zip_path).ok();
+    }
+
+    // Benchmarks for the archive index scans. Fixtures are built before any timing, and
+    // nothing asserts here: run `--release` and compare the printed medians.
+    //
+    // cargo test --release perf_archive_children_20k \
+    //   perf_archive_search_nomatch_100k perf_archive_lookup_tail_100k \
+    //   -- --ignored --nocapture --test-threads=1
+
+    fn bench_zip(name: &str, names: impl Iterator<Item = String>) -> PathBuf {
+        let path = temp(name);
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for entry in names {
+            writer.start_file(entry, options).unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer.finish().unwrap();
+        path
+    }
+
+    fn bench_median(label: &str, calls: usize, samples: usize, mut each: impl FnMut() -> usize) {
+        std::hint::black_box(each());
+        let mut ms: Vec<f64> = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let at = std::time::Instant::now();
+            let mut total = 0usize;
+            for _ in 0..calls {
+                total += each();
+            }
+            std::hint::black_box(total);
+            ms.push(at.elapsed().as_secs_f64() * 1e3 / calls as f64);
+        }
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "perf_archive {label:<28} median {:.4} ms/call (n={samples}, {calls} calls/sample)",
+            ms[ms.len() / 2]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_archive_children_20k() {
+        // 200 folders of 100 files: the folder asked about holds 100 of the 20k entries.
+        let path = bench_zip(
+            "bench-children.zip",
+            (0..200).flat_map(|folder| {
+                (0..100).map(move |file| format!("d{folder:03}/f{file:03}.txt"))
+            }),
+        );
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        assert_eq!(archive.children("d000"), 100);
+        bench_median("children(d000) of 20k", 50, 7, || archive.children("d000"));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_archive_search_nomatch_100k() {
+        let path = bench_zip(
+            "bench-search.zip",
+            (0..100_000).map(|index| format!("f{index:06}.txt")),
+        );
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        assert!(archive.search("zzzznomatch", 10, true).entries.is_empty());
+        bench_median("search nomatch of 100k", 5, 7, || {
+            archive.search("zzzznomatch", 10, true).entries.len()
+        });
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_archive_lookup_tail_100k() {
+        let path = bench_zip(
+            "bench-lookup.zip",
+            (0..100_000).map(|index| format!("f{index:06}.txt")),
+        );
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        let tail = "f099999.txt";
+        assert_eq!(archive.size_of(tail), Some(1));
+        bench_median("lookup tail of 100k", 200, 7, || {
+            archive.source_of(tail).map_or(0, |source| source.len())
+                + archive.size_of(tail).map_or(0, |size| size as usize)
+        });
+        std::fs::remove_file(&path).ok();
     }
 
     /// Times `write_entry` for one folder of 20,000 tiny entries in the archive

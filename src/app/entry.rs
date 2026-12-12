@@ -61,6 +61,7 @@ pub(super) fn is_search_id(id: &str) -> bool {
     id.strip_prefix("f:").is_some_and(|rest| rest.contains(':'))
 }
 
+#[derive(Clone)]
 pub struct Entry {
     pub id: String,
     // The row's name element key, built once so a scrolling frame need not format it.
@@ -126,7 +127,6 @@ impl Entry {
 
     /// The row for a path a search found below the folder on screen. `relative` is the folder it
     /// was found in, empty for the folder's own entries.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn at(path: PathBuf, relative: Option<String>) -> Option<Entry> {
         let name = path.file_name()?.to_string_lossy().into_owned();
         // A path-only caller has no `DirEntry` to read a free `file_type` from, so the
