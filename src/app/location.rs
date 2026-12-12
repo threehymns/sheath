@@ -145,29 +145,41 @@ impl App {
         let archive = match &location {
             Location::Folder(_) => None,
             Location::Archive { file, inner } => {
-                match super::archive::Archive::open(file.clone(), inner.clone()) {
-                    Ok(archive) => Some(archive),
-                    Err(error) => {
-                        self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
-                        // The location failed to open, so it is no step of the window's
-                        // walk: drop it from the history and leave the cursor on the
-                        // location still on screen, wherever that now sits.
-                        if self.history.get(self.at) == Some(&location) {
-                            self.history.remove(self.at);
-                            let nearest = self
-                                .history
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, step)| **step == shown)
-                                .min_by_key(|(index, _)| index.abs_diff(self.at))
-                                .map(|(index, _)| index);
-                            self.at = match nearest {
-                                Some(index) => index,
-                                None if self.history.is_empty() => 0,
-                                None => self.at.min(self.history.len() - 1),
-                            };
+                // An archive `show_archive_location` just opened for this step is
+                // parked in `self.archive`: take it instead of parsing the file a
+                // second time for the same showing.
+                if self
+                    .archive
+                    .as_ref()
+                    .is_some_and(|opened| opened.is_showing(file, inner))
+                {
+                    self.archive.take()
+                } else {
+                    match super::archive::Archive::open(file.clone(), inner.clone()) {
+                        Ok(archive) => Some(archive),
+                        Err(error) => {
+                            self.error =
+                                Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                            // The location failed to open, so it is no step of the window's
+                            // walk: drop it from the history and leave the cursor on the
+                            // location still on screen, wherever that now sits.
+                            if self.history.get(self.at) == Some(&location) {
+                                self.history.remove(self.at);
+                                let nearest = self
+                                    .history
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, step)| **step == shown)
+                                    .min_by_key(|(index, _)| index.abs_diff(self.at))
+                                    .map(|(index, _)| index);
+                                self.at = match nearest {
+                                    Some(index) => index,
+                                    None if self.history.is_empty() => 0,
+                                    None => self.at.min(self.history.len() - 1),
+                                };
+                            }
+                            return;
                         }
-                        return;
                     }
                 }
             }
@@ -241,8 +253,9 @@ impl App {
         self.reload();
     }
 
-    /// Lists the open archive's folder on this thread: its entries were read when the archive
-    /// opened, so picking the children out of memory is the whole read.
+    /// Lists the open archive's folder on this thread. The read `show` runs right after
+    /// opening is answered from the entries that opening just read; every later read
+    /// re-reads the archive, so a change on disk surfaces here as it does for a folder.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn read_archive(
         &mut self,
@@ -252,7 +265,7 @@ impl App {
     ) -> Option<Scan> {
         let path = self.cwd.clone();
         let archive = self.archive.as_mut()?;
-        let error = archive.refresh().err();
+        let error = archive.refresh_unless_fresh().err();
         let file = archive.file.display().to_string();
         let mut entries = archive.listing();
         sort_rows(&mut entries, &sort.0, sort.1, folders_first);

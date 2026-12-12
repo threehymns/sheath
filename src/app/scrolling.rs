@@ -254,6 +254,12 @@ impl App {
                 self.reconcile_owed = false;
             }
             if watch.changed || reconcile {
+                // A watcher change reached the folder holding the archive (or the
+                // archive file itself): the next read parses it afresh, as Refresh does.
+                #[cfg(not(target_arch = "wasm32"))]
+                if watch.changed && let Some(archive) = &mut self.archive {
+                    archive.mark_stale();
+                }
                 self.reload();
                 redraw = true;
             }

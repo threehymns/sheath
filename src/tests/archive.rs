@@ -1107,6 +1107,20 @@ fn a_failed_archive_open_leaves_the_history_where_it_was() {
     assert_eq!(app.cwd, alpha);
 }
 
+#[test]
+fn refreshing_an_archive_shows_the_entries_it_changed_to() {
+    let dir = fixture();
+    let archive = zip_with(&dir, "bundle.zip", &[("a.txt", b"a\n")]);
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    assert_eq!(names(&app), ["a.txt"]);
+
+    // The archive file changes under the window, then Refresh re-reads it.
+    zip_with(&dir, "bundle.zip", &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
+    app.refresh();
+    assert_eq!(names(&app), ["a.txt", "b.txt"]);
+}
+
 /// Manual benchmark: navigating inside an archive. Times alternating `open_id`/`up`
 /// navigations between two large folders in a 50k-entry ZIP and a 20k-entry tar.gz,
 /// each built once outside the timed region, so the cost of parsing the archive on
