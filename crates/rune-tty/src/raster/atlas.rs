@@ -109,6 +109,9 @@ pub struct Atlas {
     /// Printable ASCII glyphs by byte, at the sizes and weights they were drawn at: ordinary
     /// terminal text, read with an index instead of a hash of a one-character string.
     ascii: Vec<AsciiGlyphs>,
+    /// The one size the images, placed clusters and ASCII sets above are held at: `None`
+    /// until the first preload.
+    held_size: Option<u32>,
 }
 
 impl Atlas {
@@ -123,6 +126,7 @@ impl Atlas {
             slots: Vec::new(),
             placed: HashMap::new(),
             ascii: Vec::new(),
+            held_size: None,
         };
         // The colour emoji face before the Nerd Font: an emoji is drawn by the font made for
         // it, and the private-use icons a prompt prints by the font patched for them.
@@ -142,6 +146,7 @@ impl Atlas {
     /// blank cell has no glyph, and a cluster of only format characters rasterizes to nothing
     /// anyway.
     pub fn preload(&mut self, frame: &Frame, size: u32, bands: &[usize]) {
+        self.drop_other_sizes(size);
         for &band in bands {
             let Some(line) = super::band_line(frame, band) else {
                 continue;
@@ -154,6 +159,71 @@ impl Atlas {
                 }
                 for cluster in text.graphemes(true) {
                     self.load(cluster, size, run.pen.bold);
+                }
+            }
+        }
+    }
+
+    /// Drops every image, placed cluster and ASCII set drawn at a size other than `size`, and
+    /// compacts `slots` to the retained images, remapping slots. A drag-resize walks
+    /// through a new size on nearly every frame, so without this each size's rasterizations
+    /// are held until a font generation change rebuilds the cache; a dropped size is drawn
+    /// again if a resize returns to it. Shapes carry no size and stay.
+    fn drop_other_sizes(&mut self, size: u32) {
+        if self.held_size == Some(size) {
+            return;
+        }
+        self.held_size = Some(size);
+        self.images.retain(|key, _| key.2 == size);
+        self.ascii.retain(|set| set.size == size);
+        self.placed.retain(|_, drawn| {
+            drawn.retain(|drawn| drawn.size == size);
+            !drawn.is_empty()
+        });
+        // Every slot a placed cluster or an ASCII set points at came from `image`, so the
+        // retained images name every live slot.
+        let mut live = vec![false; self.slots.len()];
+        for slot in self.images.values() {
+            if let Some(slot) = slot
+                && *slot < live.len()
+            {
+                live[*slot] = true;
+            }
+        }
+        let mut remap = vec![usize::MAX; self.slots.len()];
+        let mut slots = Vec::new();
+        for (old, slot) in self.slots.iter_mut().enumerate() {
+            if live[old] && slot.is_some() {
+                remap[old] = slots.len();
+                slots.push(slot.take());
+            }
+        }
+        self.slots = slots;
+        for slot in self.images.values_mut() {
+            if let Some(old) = slot
+                && *old < remap.len()
+            {
+                *slot = (remap[*old] != usize::MAX).then_some(remap[*old]);
+            }
+        }
+        for drawn in self.placed.values_mut() {
+            for drawn in drawn {
+                for placed in &mut drawn.placed {
+                    if placed.slot < remap.len() && remap[placed.slot] != usize::MAX {
+                        placed.slot = remap[placed.slot];
+                    }
+                }
+            }
+        }
+        for set in &mut self.ascii {
+            for slot in &mut set.slots {
+                let old = *slot as usize;
+                if *slot != ASCII_UNLOADED
+                    && *slot != ASCII_MISSING
+                    && old < remap.len()
+                    && remap[old] != usize::MAX
+                {
+                    *slot = remap[old] as u32;
                 }
             }
         }
