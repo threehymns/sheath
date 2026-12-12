@@ -369,6 +369,12 @@ fn perf_listing_scan() {
     }
     let mut app = app(&dir);
     let rows = app.listing.folder_len();
+    let expected_rows = if cfg!(unix) { 20_000 } else { 10_000 };
+    let contents = if cfg!(unix) {
+        "10000 files + 10000 symlinks"
+    } else {
+        "10000 files"
+    };
     for _ in 0..20 {
         app.reload();
         app.settle_scan();
@@ -378,14 +384,14 @@ fn perf_listing_scan() {
         let at = Instant::now();
         app.reload();
         app.settle_scan();
-        black_box(app.listing.folder_len());
+        assert_eq!(app.listing.folder_len(), expected_rows);
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
     samples.sort_by(f64::total_cmp);
     let median = samples[samples.len() / 2];
     let p95 = samples[(samples.len() as f64 * 0.95) as usize];
     eprintln!(
-        "perf_listing_scan {rows} rows (10000 files + 10000 symlinks): \
+        "perf_listing_scan {rows} rows ({contents}): \
          median {:.3} ms, p95 {:.3} ms per scan",
         median, p95
     );
