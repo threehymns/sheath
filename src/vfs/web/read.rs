@@ -51,9 +51,7 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
         let items = with(|tree| {
             tree.children(&path)
                 .into_iter()
-                .map(|item| DirEntry {
-                    path: item.path.clone(),
-                })
+                .map(DirEntry::from_item)
                 .collect()
         });
         return Ok(ReadDir { items, at: 0 });
@@ -86,9 +84,7 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
         let items = tree
             .children(&path)
             .into_iter()
-            .map(|item| DirEntry {
-                path: item.path.clone(),
-            })
+            .map(DirEntry::from_item)
             .collect();
         Ok(ReadDir { items, at: 0 })
     })

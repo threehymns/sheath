@@ -64,13 +64,13 @@ impl Tree {
     }
 
     pub(super) fn children(&self, path: &Path) -> Vec<&Item> {
-        let mut children: Vec<&Item> = self
-            .items
+        // Insertion order, unsorted: every caller sorts (display rows, search
+        // results), only counts/sums, or only checks emptiness, so the old
+        // by-full-path sort here was discarded work on every `read_dir`.
+        self.items
             .iter()
             .filter(|item| item.path != path && item.path.parent() == Some(path))
-            .collect();
-        children.sort_by(|a, b| a.path.cmp(&b.path));
-        children
+            .collect()
     }
 
     pub(super) fn stamp(&mut self) -> SystemTime {
