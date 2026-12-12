@@ -75,6 +75,7 @@ impl FileType {
     }
 }
 
+#[derive(Clone)]
 pub struct DirEntry {
     pub(super) path: PathBuf,
     // Metadata snapshot taken from the item in `read_dir`, so `metadata()` and
@@ -139,12 +140,6 @@ impl Iterator for ReadDir {
     fn next(&mut self) -> Option<Self::Item> {
         let item = self.items.get(self.at)?;
         self.at += 1;
-        Some(Ok(DirEntry {
-            path: item.path.clone(),
-            is_dir: item.is_dir,
-            len: item.len,
-            modified: item.modified,
-            readonly: item.readonly,
-        }))
+        Some(Ok(item.clone()))
     }
 }
