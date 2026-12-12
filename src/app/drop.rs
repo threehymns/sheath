@@ -386,11 +386,10 @@ impl App {
             return Transfer::Copy;
         }
         let source = self
-            .selected_ids()
-            .into_iter()
+            .listing
+            .selected_rows()
             .next()
-            .and_then(|id| self.entry_snapshot(&id))
-            .map(|(path, _, _)| path);
+            .map(|entry| entry.path.clone());
         match source {
             Some(source) if !crate::vfs::same_volume_from_link(&source, destination) => {
                 Transfer::Copy
