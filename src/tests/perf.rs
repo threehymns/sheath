@@ -341,6 +341,61 @@ fn perf_coast() {
     print(&reports);
 }
 
+// Recursive search on every keystroke: the fff index and supplement are warm (via
+// `settle_find`), then the query types forward n -> no -> not -> note, so each keystroke
+// re-finds largely the same paths. Before the fix every hit on both the ranked and the
+// supplement path paid an `Entry::at` stat per keystroke; after it, surviving hits clone
+// the row cached for the search session.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_search_entry_at() {
+    let dir = TempDir::new().unwrap();
+    for sub in 0..100 {
+        let folder = dir.path().join(format!("sub{sub:03}"));
+        std::fs::create_dir(&folder).unwrap();
+        for i in 0..150 {
+            std::fs::write(folder.join(format!("zz-{sub:03}-{i:03}.txt")), "x").unwrap();
+        }
+        for i in 0..25 {
+            std::fs::write(folder.join(format!("notes-{sub:03}-{i:02}.txt")), "x").unwrap();
+        }
+        for i in 0..25 {
+            std::fs::write(
+                folder.join(format!(".notes-hidden-{sub:03}-{i:02}.txt")),
+                "x",
+            )
+            .unwrap();
+        }
+    }
+    let mut app = app(&dir);
+    app.show_hidden = true;
+    for query in ["n", "no", "not", "note"] {
+        app.search = TextEdit::new(query);
+        app.apply_filter();
+        app.settle_find();
+        let got: Vec<String> = names(&app).iter().map(|name| (*name).to_owned()).collect();
+        assert!(!got.is_empty(), "typing `{query}` finds the notes files");
+        for _ in 0..5 {
+            app.apply_filter();
+            std::hint::black_box(app.listing.len());
+        }
+        let mut samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let at = Instant::now();
+            app.apply_filter();
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box(app.listing.len());
+        }
+        samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "perf_search_entry_at `{query}` 20000 files: {:.3} ms median, {:.3} ms p95 per apply_filter ({} rows)",
+            samples[samples.len() / 2],
+            samples[(samples.len() as f64 * 0.95) as usize],
+            app.listing.len()
+        );
+    }
+}
+
 // Typeahead: the letters of a name, matched against every row of the folder in the frame that
 // takes the key. `rt.key` queues the event, so the frame after it is the one that pays. A match
 // also selects the row and reads its preview, which is why the whole frame is timed.
