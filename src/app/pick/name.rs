@@ -2,6 +2,7 @@
 //! path a typed name resolves to, and the exact paths the current answer is made of.
 
 use super::cli::expand;
+use super::memo::{path_is_dir, typed_stat};
 use super::save_name;
 use super::{Mode, Pick};
 use crate::app::{App, Entry};
@@ -51,10 +52,25 @@ impl App {
             .collect()
     }
 
+    /// The names the footer mirrors now, from the memo when the state it was computed
+    /// for still stands.
+    fn pick_mirror_name(&self) -> String {
+        if let Some(memo) = self.pick_memo()
+            && let Some(name) = memo.as_ref().and_then(|entry| entry.mirror_name.as_ref())
+        {
+            return name.clone();
+        }
+        let name = self.pick_mirror_name_fresh();
+        if let Some(mut memo) = self.pick_memo() && let Some(entry) = memo.as_mut() {
+            entry.mirror_name = Some(name.clone());
+        }
+        name
+    }
+
     /// The names the footer mirrors: every name the choice would return, in the list's order
     /// and joined with commas, or the one row a click chose. Only `open` answers a set, so only
     /// there does the field ever hold a list.
-    fn pick_mirror_name(&self) -> String {
+    fn pick_mirror_name_fresh(&self) -> String {
         let Some(pick) = &self.pick else {
             return String::new();
         };
@@ -98,13 +114,11 @@ impl App {
     /// and stops the moment the field is the user's: from the first keystroke it is theirs, and
     /// a name that happens to spell the mirror again is still the path they typed.
     pub(crate) fn sync_pick_name(&mut self) -> bool {
-        let name = self.pick_mirror_name();
-        let Some(pick) = &mut self.pick else {
-            return false;
-        };
-        // The same rule the answer uses: text the footer wrote is pristine and still spells the
-        // mirror, while a typed field is the user's from the first keystroke on.
-        if pick.typed_now() {
+        // The typed gate stands above the mirror: a typed field costs none of it.
+        if self.pick.as_ref().is_some_and(|pick| pick.typed_now()) {
+            let Some(pick) = &mut self.pick else {
+                return false;
+            };
             pick.typed = true;
             // The request's exact bytes stood for the name as it was given. Text the field now
             // reads differently is the name it spells, so the bytes stop applying and an edit
@@ -114,25 +128,27 @@ impl App {
             }
             return false;
         }
+        if self.pick.is_none() {
+            return false;
+        }
+        // Untyped, the field spells the mirror: a memo holding that mirror is a hit.
+        if let Some(memo) = self.pick_memo()
+            && let Some(entry) = memo.as_ref()
+            && let Some(name) = &entry.mirror_name
+            && self.pick.as_ref().is_some_and(|pick| pick.name.text == *name)
+        {
+            return false;
+        }
+        let name = self.pick_mirror_name();
+        let Some(pick) = &mut self.pick else {
+            return false;
+        };
         if pick.name.text == name {
             pick.mirror = name;
             return false;
         }
         pick.show_name(name);
         true
-    }
-
-    /// The path the footer's field names, resolved against the folder on screen. `~` expands as
-    /// it does elsewhere in the app, and a bare name is looked for here first.
-    pub(super) fn pick_typed(&self) -> Option<PathBuf> {
-        let pick = self.pick.as_ref()?;
-        // Only spaces name nothing here; any other text is the path itself, spaces and all,
-        // because a folder's name may begin or end with one.
-        if pick.name.text.trim().is_empty() {
-            return None;
-        }
-        let path = typed_path(&self.cwd, &pick.name.text);
-        crate::vfs::exists(&path).then_some(path)
     }
 
     /// Whether a path the field names passes the filter. The dropdown's globs apply to a name
@@ -154,9 +170,27 @@ impl App {
         filter.matches_name(&name)
     }
 
-    /// The paths an accept would print right now. The footer's count and its disabled state read
-    /// this, so the button can neither promise a choice nor accept one the answer does not hold.
+    /// The paths an accept would print right now, from the memo when the state it was
+    /// computed for still stands. The footer's count and its disabled state read this,
+    /// so the button can neither promise a choice nor accept one the answer does not hold.
     pub fn pick_answer(&self) -> Vec<PathBuf> {
+        if self.pick.is_none() {
+            return Vec::new();
+        }
+        if let Some(memo) = self.pick_memo()
+            && let Some(answer) = memo.as_ref().and_then(|entry| entry.answer.as_ref())
+        {
+            return answer.clone();
+        }
+        let answer = self.pick_answer_fresh();
+        if let Some(mut memo) = self.pick_memo() && let Some(entry) = memo.as_mut() {
+            entry.answer = Some(answer.clone());
+        }
+        answer
+    }
+
+    /// The paths an accept would print right now, computed afresh.
+    fn pick_answer_fresh(&self) -> Vec<PathBuf> {
         let Some(pick) = &self.pick else {
             return Vec::new();
         };
@@ -170,12 +204,17 @@ impl App {
     /// An open answers the name or path typed in the field, or else the rows chosen.
     fn pick_open_answer(&self, pick: &Pick) -> Vec<PathBuf> {
         if pick.typed_now() {
-            return self
-                .pick_typed()
-                .filter(|path| crate::vfs::is_file(path))
-                .filter(|path| self.pick_typed_matches(path))
-                .map(|path| vec![path])
-                .unwrap_or_default();
+            // Only spaces name nothing here; any other text is the path itself, spaces
+            // and all, because a folder's name may begin or end with one.
+            if pick.name.text.trim().is_empty() {
+                return Vec::new();
+            }
+            let stat = typed_stat(&self.cwd, &pick.name.text);
+            return if stat.is_file && self.pick_typed_matches(&stat.path) {
+                vec![stat.path]
+            } else {
+                Vec::new()
+            };
         }
         self.pick_selection()
     }
@@ -198,10 +237,15 @@ impl App {
                 return folders;
             }
         }
-        self.pick_typed()
-            .filter(|path| crate::vfs::is_dir(path))
-            .map(|path| vec![path])
-            .unwrap_or_else(|| vec![self.cwd.clone()])
+        if pick.name.text.trim().is_empty() {
+            return vec![self.cwd.clone()];
+        }
+        let stat = typed_stat(&self.cwd, &pick.name.text);
+        if stat.is_dir {
+            vec![stat.path]
+        } else {
+            vec![self.cwd.clone()]
+        }
     }
 
     /// A save answers the request's own name by its bytes, the row it mirrors by its own path,
@@ -221,8 +265,8 @@ impl App {
                 self.cwd.join(name)
             };
             let path = normalize(path);
-            let folder = path.parent().is_some_and(crate::vfs::is_dir);
-            return if folder && !crate::vfs::is_dir(&path) {
+            let folder = path.parent().is_some_and(path_is_dir);
+            return if folder && !path_is_dir(&path) {
                 vec![path]
             } else {
                 Vec::new()
@@ -238,27 +282,33 @@ impl App {
         {
             return vec![entry.path.clone()];
         }
+        // One stat of the named path settles the next two questions, and the last
+        // too when the filter adds no extension.
+        let mut named = (!pick.name.text.trim().is_empty())
+            .then(|| typed_stat(&self.cwd, &pick.name.text));
         // A folder the field names is entered, not saved over: an extension a filter would add
         // must not turn `alpha` into `alpha.pdf` before the folder is seen.
-        let path = typed_path(&self.cwd, &pick.name.text);
-        if !pick.name.text.trim().is_empty() && crate::vfs::is_dir(&path) {
+        if named.as_ref().is_some_and(|stat| stat.is_dir) {
             return Vec::new();
         }
         // A name typed in full that is a file already there is that file, whatever extension a
         // filter adds to a new name: completing `Makefile` must not answer `Makefile.pdf`.
-        if typed && crate::vfs::is_file(&path) {
-            return vec![path];
+        if typed && let Some(stat) = &named && stat.is_file {
+            return vec![stat.path.clone()];
         }
         let name = save_name(&pick.name.text, pick.filter());
         if name.is_empty() {
             return Vec::new();
         }
-        let path = typed_path(&self.cwd, &name);
+        let stat = match (name == pick.name.text, named.take()) {
+            (true, Some(stat)) => stat,
+            _ => typed_stat(&self.cwd, &name),
+        };
         // A Save names a file in a folder that is already there. A path below a folder that is
         // not there is one the program that asked could never create.
-        let folder = path.parent().is_some_and(crate::vfs::is_dir);
-        if folder && !crate::vfs::is_dir(&path) {
-            vec![path]
+        let folder = stat.path.parent().is_some_and(path_is_dir);
+        if folder && !stat.is_dir {
+            vec![stat.path]
         } else {
             Vec::new()
         }

@@ -153,7 +153,8 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     let accept = s.pick_accept_label(chosen, replacing.is_some());
     // An Open with a folder in front of it has no file to answer, but Accept still steps into
     // the folder, as Return does; only a mode with nothing to do keeps the button disabled.
-    let enters = s.pick_would_enter();
+    // Asked only when the answer is empty, so a chosen file costs no second stat.
+    let enters = chosen == 0 && s.pick_would_enter_in(&answer);
     let right = row()
         .gap(8.0)
         .center_y()

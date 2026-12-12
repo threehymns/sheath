@@ -39,6 +39,7 @@ mod cli;
 mod filter;
 mod glob;
 mod keys;
+mod memo;
 mod name;
 mod suggest;
 
@@ -265,6 +266,10 @@ pub struct Pick {
     /// when the request carried a name, and a keystroke makes it true even when the text spells
     /// the mirror again; only adopting a row hands the field back.
     typed: bool,
+    /// The memoized answer, mirror and typed-folder reading for the state they were
+    /// computed in; see `memo::PickMemo`. Interior, because the footer reads the
+    /// answer through `&App` every frame.
+    memo: std::cell::RefCell<Option<memo::PickMemo>>,
     /// The exact bytes of `name`, when the request's name could not be spelled as UTF-8.
     name_bytes: Option<PathBuf>,
     pub ask: Option<Ask>,
@@ -369,6 +374,7 @@ impl Pick {
             name,
             mirror: request.name.clone(),
             typed: !request.name.is_empty(),
+            memo: std::cell::RefCell::new(None),
             name_bytes: request.name_bytes.clone(),
             ask: None,
             title: request.title.clone(),
