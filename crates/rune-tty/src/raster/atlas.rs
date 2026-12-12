@@ -187,6 +187,19 @@ impl Atlas {
         }
     }
 
+    /// Cache sizes for the ignored many-sizes bench: live slots, slot list length, image
+    /// entries, distinct placed clusters and ASCII sets.
+    #[cfg(test)]
+    pub(crate) fn cache_sizes(&self) -> (usize, usize, usize, usize, usize) {
+        (
+            self.slots.iter().filter(|slot| slot.is_some()).count(),
+            self.slots.len(),
+            self.images.len(),
+            self.placed.len(),
+            self.ascii.len(),
+        )
+    }
+
     /// Rasterizes the glyphs an ASCII run needs, before the row workers read the atlas.
     fn preload_ascii(&mut self, text: &str, size: u32, bold: bool) {
         for byte in text.bytes() {
