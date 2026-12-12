@@ -164,93 +164,6 @@ fn inside(rect: [f32; 4], x: f32, y: f32) -> bool {
     x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
 }
 
-/// The metadata of the entry at `path` itself: `symlink_metadata` natively, `metadata` in the
-/// browser tree (which holds no links, so the two spellings answer alike there).
-fn link_metadata(path: &Path) -> std::io::Result<crate::vfs::Metadata> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        crate::vfs::symlink_metadata(path)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        crate::vfs::metadata(path)
-    }
-}
-
-/// [`crate::vfs::same_volume_from_link`] over metadata the caller already holds, for the
-/// preflight that has asked after both sides: on Unix the volume is the device pair, which the
-/// link and destination metadata already carry.
-#[cfg(unix)]
-fn same_volume_preflight(
-    link_meta: &crate::vfs::Metadata,
-    dest_meta: &crate::vfs::Metadata,
-    _source: &Path,
-    _destination: &Path,
-) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    link_meta.dev() == dest_meta.dev()
-}
-
-#[cfg(not(unix))]
-fn same_volume_preflight(
-    _link_meta: &crate::vfs::Metadata,
-    _dest_meta: &crate::vfs::Metadata,
-    source: &Path,
-    destination: &Path,
-) -> bool {
-    crate::vfs::same_volume_from_link(source, destination)
-}
-
-/// Whether every carried item can land in `destination`, checked before a Move is offered
-/// for it: the folder stands and is writable, every source is there, readable, and not
-/// headed into itself or already home. Deep folder contents are the transfer's to meet.
-/// `canon_destination` is the destination canonicalized once by the caller (feedback runs this
-/// per pointer move), and each source is stat'ed once here for every check below.
-fn move_preflight(
-    sources: &[PathBuf],
-    destination: &Path,
-    canon_destination: Option<&Path>,
-) -> bool {
-    let dest_meta = match crate::vfs::metadata(destination) {
-        Ok(meta) if meta.is_dir() && !meta.permissions().readonly() => meta,
-        _ => return false,
-    };
-    sources.iter().all(|source| {
-        let Ok(link_meta) = link_metadata(source) else {
-            return false;
-        };
-        !source
-            .parent()
-            .is_some_and(|dir| super::files::same_folder_canon(dir, destination, canon_destination))
-            && !super::files::into_itself_canon(
-                source,
-                destination,
-                canon_destination,
-                &link_meta,
-                // A same-volume rename never reads the file, so an unreadable one still
-                // moves; readability only gates the cross-volume copy that must open it.
-            )
-            && (same_volume_preflight(&link_meta, &dest_meta, source, destination)
-                || source_readable(source, &link_meta))
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn source_readable(source: &Path, meta: &crate::vfs::Metadata) -> bool {
-    // Only a regular file is opened: a folder, link, or anything else must not block
-    // (a fifo) or fail the check for the transfer's own sake.
-    if meta.file_type().is_file() {
-        std::fs::File::open(source).is_ok()
-    } else {
-        true
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn source_readable(_source: &Path, _meta: &crate::vfs::Metadata) -> bool {
-    true
-}
-
 /// The identity of the entry at `path` itself (a link's own, not its target's), for
 /// telling a moved original from a replacement that took its path afterwards.
 #[cfg(unix)]
@@ -925,6 +838,15 @@ impl App {
     /// drag-out resolves as its internal drag does — the copy key copies, otherwise the
     /// volumes decide. The destination is named the way the platform names it under the
     /// drag image.
+    ///
+    /// Runs per pointer move, so the verdict is memoized (`ext_drop_memo`) on every input
+    /// it reads: drag session, destination and its name, carried paths, mods and allowed
+    /// operations, the drive flag, this window's own-session flag, and the published
+    /// own-drag record's generation. A hit costs comparisons alone; a miss computes the
+    /// verdict from the live disk (`ext_drop_feedback_fresh`) and stores it. The verdict
+    /// describes the disk at first hover over a target — the drop itself revalidates in
+    /// `transfer_paths`, so a hit can misdescribe a disk that changed mid-hover but can
+    /// never land past a refusal.
     pub fn ext_drop_feedback(
         &self,
         info: &DropInfo<'_>,
@@ -935,6 +857,44 @@ impl App {
         if !self.ext_drag_ok() {
             return DropFeedback::none();
         }
+        let own_session = self.own_session();
+        let own_generation = own_drag_generation();
+        let hit = match &*self.ext_drop_memo.borrow() {
+            Some(memo) => memo.verdict_for(
+                info,
+                destination,
+                destination_name,
+                via_drive,
+                own_session,
+                own_generation,
+            ),
+            None => None,
+        };
+        if let Some(verdict) = hit {
+            return verdict;
+        }
+        let verdict =
+            self.ext_drop_feedback_fresh(info, destination, destination_name, via_drive);
+        *self.ext_drop_memo.borrow_mut() = Some(super::drop_feedback::ExtDropMemo::new(
+            info,
+            destination,
+            destination_name,
+            via_drive,
+            own_session,
+            own_generation,
+            verdict.clone(),
+        ));
+        verdict
+    }
+
+    /// Computes the feedback verdict from the live disk; `ext_drop_feedback` memoizes it.
+    fn ext_drop_feedback_fresh(
+        &self,
+        info: &DropInfo<'_>,
+        destination: &Path,
+        destination_name: &str,
+        via_drive: bool,
+    ) -> DropFeedback {
         let operation = if self.own_session_for(info.paths()) {
             #[cfg(target_os = "macos")]
             let (copy_key, move_key) = (info.mods().alt, info.mods().cmd);
@@ -967,14 +927,20 @@ impl App {
         // Every carried item already sits in this folder: a move there lands nothing, and
         // offering one would negotiate a transfer that then no-ops, so it is refused —
         // but a copy there still lands, as a numbered duplicate, its arrivals numbering
-        // downstream in `transfer_paths` as a paste in place does.
-        if operation == Some(DragOperation::Move)
-            && !info.paths().is_empty()
-            && info.paths().iter().all(|p| {
-                p.parent().is_some_and(|dir| {
-                    super::files::same_folder_canon(dir, destination, canon_destination.as_deref())
-                })
-            })
+        // downstream in `transfer_paths` as a paste in place does. Computed once here and
+        // threaded into the preflight below, which used to re-ask it (and re-canonicalize
+        // every parent) per source a second time in the same evaluation.
+        let parents_home = (operation == Some(DragOperation::Move) && !info.paths().is_empty())
+            .then(|| {
+                super::drop_feedback::parents_home(
+                    info.paths(),
+                    destination,
+                    canon_destination.as_deref(),
+                )
+            });
+        if parents_home
+            .as_deref()
+            .is_some_and(|home| home.iter().all(|&already| already))
         {
             return DropFeedback::none();
         }
@@ -984,7 +950,12 @@ impl App {
         // would take the unlanded originals with it. What cannot be promised as a move is
         // offered as a copy instead, which keeps every source standing.
         let operation = if operation == Some(DragOperation::Move)
-            && !move_preflight(info.paths(), destination, canon_destination.as_deref())
+            && !super::drop_feedback::move_preflight(
+                info.paths(),
+                destination,
+                canon_destination.as_deref(),
+                parents_home.as_deref().unwrap_or(&[]),
+            )
         {
             info.allowed()
                 .contains(DragOperation::Copy)

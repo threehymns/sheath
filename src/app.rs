@@ -5,6 +5,7 @@ mod commands;
 mod drag;
 mod drives;
 mod drop;
+mod drop_feedback;
 mod entry;
 mod files;
 mod find;
@@ -115,6 +116,10 @@ pub struct App {
     // path it ran under, and the row it found. Every visible row asks per commit, so an
     // unmemoized scan at 20k rows walked the listing once per row.
     drop_row_cache: std::cell::RefCell<Option<(u64, PathBuf, Option<usize>)>>,
+    // The last external-drop feedback verdict and every input it was computed from
+    // (`drop_feedback::ExtDropMemo`): repeated moves within one hover reuse it instead
+    // of re-statting and re-canonicalizing every carried path per move.
+    ext_drop_memo: std::cell::RefCell<Option<drop_feedback::ExtDropMemo>>,
     pub clipboard: Option<Clipboard>,
     pub typeahead: String,
     typeahead_at: Option<Instant>,
@@ -419,6 +424,7 @@ impl App {
             marquee: None,
             file_drag: None,
             drop_row_cache: std::cell::RefCell::new(None),
+            ext_drop_memo: std::cell::RefCell::new(None),
             clipboard: None,
             typeahead: String::new(),
             typeahead_at: None,
