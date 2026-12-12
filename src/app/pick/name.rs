@@ -61,7 +61,9 @@ impl App {
             return name.clone();
         }
         let name = self.pick_mirror_name_fresh();
-        if let Some(mut memo) = self.pick_memo() && let Some(entry) = memo.as_mut() {
+        if let Some(mut memo) = self.pick_memo()
+            && let Some(entry) = memo.as_mut()
+        {
             entry.mirror_name = Some(name.clone());
         }
         name
@@ -135,7 +137,10 @@ impl App {
         if let Some(memo) = self.pick_memo()
             && let Some(entry) = memo.as_ref()
             && let Some(name) = &entry.mirror_name
-            && self.pick.as_ref().is_some_and(|pick| pick.name.text == *name)
+            && self
+                .pick
+                .as_ref()
+                .is_some_and(|pick| pick.name.text == *name)
         {
             return false;
         }
@@ -183,7 +188,9 @@ impl App {
             return answer.clone();
         }
         let answer = self.pick_answer_fresh();
-        if let Some(mut memo) = self.pick_memo() && let Some(entry) = memo.as_mut() {
+        if let Some(mut memo) = self.pick_memo()
+            && let Some(entry) = memo.as_mut()
+        {
             entry.answer = Some(answer.clone());
         }
         answer
@@ -284,8 +291,8 @@ impl App {
         }
         // One stat of the named path settles the next two questions, and the last
         // too when the filter adds no extension.
-        let mut named = (!pick.name.text.trim().is_empty())
-            .then(|| typed_stat(&self.cwd, &pick.name.text));
+        let mut named =
+            (!pick.name.text.trim().is_empty()).then(|| typed_stat(&self.cwd, &pick.name.text));
         // A folder the field names is entered, not saved over: an extension a filter would add
         // must not turn `alpha` into `alpha.pdf` before the folder is seen.
         if named.as_ref().is_some_and(|stat| stat.is_dir) {
@@ -293,7 +300,10 @@ impl App {
         }
         // A name typed in full that is a file already there is that file, whatever extension a
         // filter adds to a new name: completing `Makefile` must not answer `Makefile.pdf`.
-        if typed && let Some(stat) = &named && stat.is_file {
+        if typed
+            && let Some(stat) = &named
+            && stat.is_file
+        {
             return vec![stat.path.clone()];
         }
         let name = save_name(&pick.name.text, pick.filter());
