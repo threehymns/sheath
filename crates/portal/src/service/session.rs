@@ -58,6 +58,10 @@ pub(super) type DisplayCache = Mutex<Option<(PathBuf, OsString)>>;
 /// signal to scan again rather than naming a dead display. A folder with no listening
 /// compositor caches nothing, so a compositor that starts later is still found.
 pub(super) fn cached_display(runtime: &Path, cache: &DisplayCache) -> Option<OsString> {
+    // The entry seen before scanning: at write-back, a different entry means a concurrent
+    // spawn refreshed the cache while this one scanned, and its fresher socket must not be
+    // clobbered by this scan's result.
+    let seen = cached_entry(cache);
     if let Some(name) = cached_socket(runtime, cache) {
         return Some(name);
     }
@@ -65,22 +69,37 @@ pub(super) fn cached_display(runtime: &Path, cache: &DisplayCache) -> Option<OsS
     let mut held = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *held != seen {
+        if let Some((cached_runtime, name)) = held.as_ref() {
+            if cached_runtime.as_path() == runtime {
+                return Some(name.clone());
+            }
+        }
+        return picked;
+    }
     *held = picked
         .as_ref()
         .map(|name| (runtime.to_path_buf(), name.clone()));
     picked
 }
 
-/// The cached socket for `runtime`, while a connect still reaches whatever is listening on
-/// it. A socket from another runtime folder, or one nothing listens on any more, names no
-/// display here and the caller scans.
-fn cached_socket(runtime: &Path, cache: &DisplayCache) -> Option<OsString> {
+/// The cache entry as it stands, cloned out from under the lock.
+fn cached_entry(cache: &DisplayCache) -> Option<(PathBuf, OsString)> {
     let held = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (cached_runtime, name) = held.as_ref()?;
+    held.clone()
+}
+
+/// The cached socket for `runtime`, while a connect still reaches whatever is listening on
+/// it. A socket from another runtime folder, or one nothing listens on any more, names no
+/// display here and the caller scans. The entry is cloned under the lock and the guard
+/// dropped before connecting, so a slow or refused connect never blocks another spawn
+/// resolving its display through the cache.
+fn cached_socket(runtime: &Path, cache: &DisplayCache) -> Option<OsString> {
+    let (cached_runtime, name) = cached_entry(cache)?;
     (cached_runtime.as_path() == runtime && UnixStream::connect(runtime.join(name)).is_ok())
-        .then(|| name.clone())
+        .then_some(name)
 }
 
 /// Whether the active session is a Wayland one, so a compositor may be looked for. logind names
