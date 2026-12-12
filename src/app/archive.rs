@@ -404,7 +404,7 @@ impl Archive {
                 stream_tar_matches(&self.file, gz, &targets)?;
             }
             Some(Format::Zip) => {
-                let mut targets: Vec<(usize, PathBuf, Option<u32>, Option<SystemTime>)> =
+                let mut targets: Vec<(usize, String, PathBuf, Option<u32>, Option<SystemTime>)> =
                     Vec::new();
                 for (sub, rel) in &regulars {
                     let target = to.join(rel);
@@ -416,9 +416,11 @@ impl Archive {
                     let Some(index) = sub.zip_index else {
                         return Err(format!("“{}” is no longer in the archive.", sub.inner));
                     };
-                    targets.push((index, target, sub.mode, sub.modified));
+                    targets.push((index, sub.source.clone(), target, sub.mode, sub.modified));
                 }
-                stream_zip_matches(&self.file, &targets)?;
+                if !targets.is_empty() {
+                    stream_zip_matches(&self.file, &targets)?;
+                }
             }
             None => return Err("That file is not an archive.".into()),
         }
@@ -1211,17 +1213,23 @@ fn copy_entry_chunks<R: Read>(
 /// Streams the wanted ZIP members out of one opened archive, each sought by the
 /// position the reader enumerated it at: parsing the central directory once
 /// serves every member, where restarting the reader per member would re-parse
-/// it (and reopen the file) for each one. Each member is claimed exclusively,
+/// it (and reopen the file) for each one. The entry at each position must still
+/// carry the name it was listed under — the archive may have changed since —
+/// otherwise it is reported as no longer in the archive, as a single-entry
+/// extraction reports it. Each member is claimed exclusively,
 /// streamed in bounded chunks, and stamped with the mode and time the archive
 /// carried it, as a single-entry extraction stamps it.
 fn stream_zip_matches(
     file: &Path,
-    targets: &[(usize, PathBuf, Option<u32>, Option<SystemTime>)],
+    targets: &[(usize, String, PathBuf, Option<u32>, Option<SystemTime>)],
 ) -> Result<(), String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
-    for (index, target, mode, modified) in targets {
+    for (index, source, target, mode, modified) in targets {
         let mut entry = archive.by_index(*index).map_err(|err| err.to_string())?;
+        if entry.name().map_err(|err| err.to_string())? != source.as_str() {
+            return Err(format!("“{source}” is no longer in the archive."));
+        }
         let declared = entry.size();
         let mut out = create_out(target, true)?;
         copy_entry_chunks(&mut entry, &mut out, Some(declared), target)?;
