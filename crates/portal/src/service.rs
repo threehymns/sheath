@@ -160,7 +160,7 @@ impl Backend {
 
         // Waited for with short yields: the pause grows to a 10ms ceiling, so an idle dialog
         // checks its window a hundred times a second at most — negligible for a single
-        // dialog — and the reply follows the picker’s exit within 10ms of it.
+        // dialog — and the exit is seen at the next poll within 10ms.
         let mut pause = Duration::from_millis(2);
         let status = loop {
             let finished = {
