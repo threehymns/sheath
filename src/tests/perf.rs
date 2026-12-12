@@ -437,4 +437,8 @@ fn perf_watcher_storm() {
         "perf_watcher_storm: {ms:.2} ms total, {redraws} redraw frames, settled={settled}, \
          files=20000 writes=200"
     );
+    assert!(
+        settled,
+        "watcher storm never settled: last written file never landed in the listing"
+    );
 }
