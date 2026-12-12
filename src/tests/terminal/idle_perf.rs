@@ -2,7 +2,8 @@
 //! Animation-only frames (a cursor blink, a smooth scroll, a spring settle) still poll the
 //! terminal, so this times the engine drain and the pane poll with their queues empty, after
 //! the shell's prompt has settled. Run in release with
-//! `cargo test --release perf_terminal_idle_drain -- --ignored --nocapture --test-threads=1`;
+//! `cargo test --release --features terminal perf_terminal_idle_drain -- --ignored --nocapture --test-threads=1`
+//! (the root crate's `terminal` feature is off by default, and this module follows it);
 //! reports measurements, not a timing threshold.
 
 use std::time::Instant;
