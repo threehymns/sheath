@@ -2,8 +2,9 @@
 //! typed directory part points into, the entries whose names begin with its last part, and the
 //! text taking one puts in the field.
 
-use super::{Filter, Mode, Suggestion};
+use super::{CachedName, Filter, ListingCache, Mode, Suggestion};
 use crate::app::App;
+use crate::app::scan::starts_with_folded;
 use crate::vfs;
 use std::path::Path;
 
@@ -12,14 +13,16 @@ use std::path::Path;
 const LIMIT: usize = 8;
 
 impl App {
-    /// Starts completing the field: a typed key asks for the names that fit.
+    /// Starts completing the field: a typed key asks for the names that fit. The text the list
+    /// was built for is kept: the sync compares it with the field's text, the folder and the
+    /// hidden setting, and that comparison alone decides when a rebuild is due, so a key that
+    /// leaves the text standing rebuilds nothing.
     pub(crate) fn begin_pick_suggestions(&mut self) {
         if let Some(pick) = &mut self.pick
             && pick.name.focused
         {
             pick.suggesting = true;
             pick.suggestion_moved = false;
-            pick.suggested_for.clear();
         }
     }
 
@@ -58,8 +61,9 @@ impl App {
         }
     }
 
-    /// Rebuilds the list when the field's text or the folder on screen changed. The folder is
-    /// read only then, not every frame, and never while a sheet covers the field.
+    /// Rebuilds the list when the field's text or the folder on screen changed. The folder
+    /// behind the list is read only when it changes, not every frame, and never while a sheet
+    /// covers the field.
     pub(crate) fn sync_pick_suggestions(&mut self) -> bool {
         let Some(pick) = &mut self.pick else {
             return false;
@@ -79,7 +83,15 @@ impl App {
         {
             return false;
         }
-        let list = suggestions(&self.cwd, &text, pick.mode, pick.filter(), self.show_hidden);
+        let list = suggestions(
+            &self.cwd,
+            &text,
+            pick.mode,
+            &pick.filters,
+            pick.filter,
+            self.show_hidden,
+            &mut pick.cached_listing,
+        );
         let changed = list != pick.suggestions;
         pick.suggestions = list;
         pick.suggested_for = text;
@@ -99,8 +111,10 @@ fn suggestions(
     cwd: &Path,
     text: &str,
     mode: Mode,
-    filter: Option<&Filter>,
+    filters: &[Filter],
+    filter_at: usize,
     show_hidden: bool,
+    cache: &mut ListingCache,
 ) -> Vec<Suggestion> {
     if text.is_empty() {
         return Vec::new();
@@ -125,52 +139,78 @@ fn suggestions(
     }
     let (dir_text, base) = split(text);
     let dir = super::name::typed_path(cwd, dir_text);
-    if !vfs::is_dir(&dir) {
-        return Vec::new();
-    }
-    let Ok(entries) = vfs::read_dir(&dir) else {
+    let Ok(meta) = vfs::metadata(&dir) else {
         return Vec::new();
     };
+    if !meta.is_dir() {
+        return Vec::new();
+    }
+    // The folder is read only when it is not the one the cache holds, or changed since: every
+    // other keystroke filters the names already read, matching and sorting them in memory.
+    let mtime = meta.modified().ok();
+    if cache.dir != dir || cache.mtime != mtime {
+        let Ok(entries) = vfs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            // A name the field cannot spell is no name it can take: the lossy text would point
+            // at a file the folder does not hold.
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            // Borrowed: the browser build's `FileType` is not `Copy`, and both checks need it.
+            let kind = entry.file_type().ok();
+            let folder = kind.as_ref().is_some_and(|kind| kind.is_dir());
+            let link = kind.as_ref().is_some_and(|kind| kind.is_symlink());
+            let lower = name.to_lowercase();
+            names.push(CachedName {
+                name,
+                lower,
+                dir: folder,
+                link,
+            });
+        }
+        cache.dir = dir.clone();
+        cache.mtime = mtime;
+        cache.names = names;
+    }
     let base_folded = base.to_lowercase();
+    let filter = filters.get(filter_at);
     // Each name keeps whether it matched with the typed case; the final sort reads that beside
     // the folder flag, so a folder that only matched without case still comes before a file
     // that matched exactly.
-    let mut list: Vec<(bool, Suggestion)> = Vec::new();
-    for entry in entries.flatten() {
-        // A name the field cannot spell is no name it can take: the lossy text would point at
-        // a file the folder does not hold.
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if name == base {
+    let mut list: Vec<(bool, &CachedName, Suggestion)> = Vec::new();
+    for cached in &cache.names {
+        let name = &cached.name;
+        if name.as_str() == base {
             continue;
         }
         // Matching comes before the stat: most names in a folder fail it, and a completion
         // costs nothing for the ones that cannot fit.
         let starts = name.starts_with(base);
-        if !starts && !name.to_lowercase().starts_with(&base_folded) {
+        if !starts && !starts_with_folded(name, &base_folded) {
             continue;
         }
         if !show_hidden && name.starts_with('.') && !base.starts_with('.') {
             continue;
         }
-        // Borrowed: the browser build's `FileType` is not `Copy`, and both checks need it.
-        let kind = entry.file_type().ok();
-        let is_dir = kind.as_ref().is_some_and(|kind| kind.is_dir())
-            || (kind.as_ref().is_some_and(|kind| kind.is_symlink()) && vfs::is_dir(&entry.path()));
-        if !mode_takes(mode, filter, &name, is_dir) {
+        let is_dir = cached.dir || (cached.link && vfs::is_dir(&dir.join(name.as_str())));
+        if !mode_takes(mode, filter, name, is_dir) {
             continue;
         }
         let suggestion = Suggestion {
-            text: completed_text(dir_text, &name, is_dir, sep),
-            name,
+            text: completed_text(dir_text, name, is_dir, sep),
+            name: name.clone(),
             dir: is_dir,
         };
-        list.push((starts, suggestion));
+        list.push((starts, cached, suggestion));
     }
-    list.sort_by_cached_key(|(exact, s)| (!s.dir, !*exact, s.name.to_lowercase()));
+    list.sort_by(|a, b| {
+        (!a.2.dir, !a.0, a.1.lower.as_str()).cmp(&(!b.2.dir, !b.0, b.1.lower.as_str()))
+    });
     list.truncate(LIMIT);
-    list.into_iter().map(|(_, suggestion)| suggestion).collect()
+    list.into_iter().map(|(_, _, suggestion)| suggestion).collect()
 }
 
 /// A name the mode answers with. Folders always complete so a picker can be navigated, and a Save
