@@ -38,7 +38,11 @@ fn perf_selection_stats() {
     }
     assert_eq!(rt.state.selection_len(), 2);
     assert_eq!(rt.state.selection_folders(), 0);
-    assert_eq!(rt.state.selection_size(), 2, "each fixture file is one byte");
+    assert_eq!(
+        rt.state.selection_size(),
+        2,
+        "each fixture file is one byte"
+    );
     assert_eq!(
         rt.state.phrase_for_count(),
         "2 of 20000 selected · 2 B",
