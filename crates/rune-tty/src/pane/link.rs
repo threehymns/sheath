@@ -24,6 +24,18 @@ impl Terminal {
         if !shift && let Some(at) = at {
             self.mouse(super::MouseAction::Hover, at, false);
         }
+        // Inside the span already underlined, the answer is known: re-walking the row to
+        // relearn it cost a span walk per cell crossed, quadratic in the link's length,
+        // and the underline only changes once the pointer leaves the span. A program that
+        // redraws the link under a pointer moving within the old span is seen late, the
+        // same staleness as the same-cell answer above.
+        if let Some(at) = at
+            && let Some((row, start, end)) = self.hover
+            && at.1 == row
+            && (start..=end).contains(&at.0)
+        {
+            return false;
+        }
         #[cfg(has_engine)]
         let span = at.and_then(|at| {
             self.engine
