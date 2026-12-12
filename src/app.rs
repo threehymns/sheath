@@ -257,6 +257,9 @@ pub struct App {
     /// retire a selection that search parked instead of letting it land afterwards.
     search_applied: String,
     pending_reveal: Option<String>,
+    /// How many times `poll` has run, so a test can count the polls one frame took.
+    #[cfg(test)]
+    pub(crate) polls: u32,
 }
 
 /// Rune hears the window go off screen and come back. Its visibility events arrive even when no
@@ -509,6 +512,8 @@ impl App {
             pending_select: None,
             search_applied: String::new(),
             pending_reveal: None,
+            #[cfg(test)]
+            polls: 0,
         }
     }
 
