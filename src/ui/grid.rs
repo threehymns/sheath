@@ -72,6 +72,7 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
                     },
                     move |s: &App, r| grid_row(s, r, columns, k),
                 )
+                .virtual_overscan(0.5, 0.25)
                 // A fetched thumbnail changes one tile, not the row keys: the tile's own
                 // memo version carries it. Bumping this version for every landing would
                 // make Rune compare every row's key to find that none moved, which on a
