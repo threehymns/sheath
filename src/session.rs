@@ -4,8 +4,15 @@
 use crate::config;
 use kdl::{KdlDocument, KdlEntry, KdlNode};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const FILE: &str = "session.kdl";
+
+/// How long a remembered value waits for a quiet spell before it is written: a keyboard
+/// grip held down repeats its key every few dozen milliseconds, and each repeat changing
+/// the value would rewrite and rename the file every time, where one write after the
+/// repeats stop carries the value that finally stands.
+const SETTLE: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 pub struct Session {
@@ -20,6 +27,9 @@ pub struct Session {
     sidebar_width: Option<f32>,
     inspector_width: Option<f32>,
     sidebar_open: Option<bool>,
+    // When a remembered value last changed and its write is still owed: `None` means the
+    // file already says what the session holds. Each new change restarts the quiet spell.
+    changed_at: Option<Instant>,
 }
 
 impl Session {
@@ -95,31 +105,37 @@ impl Session {
         self.sidebar_open
     }
 
-    /// Remembers the terminal pane's height after a drag, not on every frame of one.
+    /// Remembers the terminal pane's height after a drag, not on every frame of one. The
+    /// write is owed rather than made: it lands once the changes settle, on [`flush`] at
+    /// a navigation or close, or on the settled write a frame makes.
     pub fn remember_pane(&mut self, height: f32) {
         if self.pane == Some(height) {
             return;
         }
         self.pane = Some(height);
-        self.save();
+        self.mark_changed();
     }
 
-    /// Remembers a folder, skipping the write when the file already says so.
+    /// Remembers a folder and writes the session at once: entering a folder is a point
+    /// the next launch must resume from, and the write carries any value a resize left
+    /// owed along with it. Skips the write when nothing is owed.
     pub fn remember(&mut self, folder: &Path) {
-        if self.folder.as_deref() == Some(folder) {
-            return;
+        if self.folder.as_deref() != Some(folder) {
+            self.folder = Some(folder.to_path_buf());
+            self.mark_changed();
         }
-        self.folder = Some(folder.to_path_buf());
-        self.save();
+        self.flush();
     }
 
-    /// Remembers the column widths after a resize, not on every frame of one.
+    /// Remembers the column widths after a resize, not on every frame of one. Like
+    /// [`remember_pane`](Session::remember_pane), the write is owed until the changes
+    /// settle, a navigation or a close.
     pub fn remember_columns(&mut self, columns: [f32; 3]) {
         if self.columns == Some(columns) {
             return;
         }
         self.columns = Some(columns);
-        self.save();
+        self.mark_changed();
     }
 
     /// Remembers the side panes' widths and whether the sidebar shows, once a resize or
@@ -136,7 +152,40 @@ impl Session {
         self.sidebar_width = Some(sidebar_width);
         self.inspector_width = Some(inspector_width);
         self.sidebar_open = Some(sidebar_open);
+        self.mark_changed();
+    }
+
+    fn mark_changed(&mut self) {
+        self.changed_at = Some(Instant::now());
+    }
+
+    /// Writes the session when a remembered value is still owed to the file, and says
+    /// whether it wrote: a navigation that changes nothing writes nothing, as it did
+    /// before the writes were debounced.
+    pub fn flush(&mut self) -> bool {
+        if self.changed_at.is_none() {
+            return false;
+        }
+        self.changed_at = None;
         self.save();
+        true
+    }
+
+    /// Writes the owed value once the changes have been quiet for [`SETTLE`], and says
+    /// whether it wrote.
+    pub fn flush_settled(&mut self) -> bool {
+        if self.changed_at.is_some_and(|at| at.elapsed() >= SETTLE) {
+            self.flush()
+        } else {
+            false
+        }
+    }
+
+    /// How long until the owed value settles, or `None` when the file is current, so a
+    /// caller with a wake-up to schedule can ask for one at the settling moment instead
+    /// of leaving the write to whatever wakes the window next.
+    pub fn settle_wait(&self) -> Option<Duration> {
+        self.changed_at.map(|at| SETTLE.saturating_sub(at.elapsed()))
     }
 
     fn save(&mut self) {
@@ -297,6 +346,25 @@ mod tests {
         assert_eq!(loaded.inspector_width(), Some(300.0));
         assert_eq!(loaded.sidebar_open(), Some(false));
         assert_eq!(loaded.folder(), Some(dir.path()));
+    }
+
+    #[test]
+    fn a_debounced_value_is_written_on_flush_not_on_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut session = Session::at(path.clone());
+
+        session.remember_columns([150.0, 92.0, 158.0]);
+        assert_eq!(
+            Session::at(path.clone()).columns(),
+            None,
+            "the change alone writes nothing yet"
+        );
+        assert!(!session.flush_settled(), "nothing has settled yet");
+
+        assert!(session.flush(), "the owed write lands on flush");
+        assert_eq!(Session::at(path.clone()).columns(), Some([150.0, 92.0, 158.0]));
+        assert!(!session.flush(), "a second flush writes nothing again");
     }
 
     #[test]
