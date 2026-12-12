@@ -1065,7 +1065,7 @@ fn begin_external_drag_publishes_the_payload_snapshot_not_the_current_selection(
 
     // A sibling window never started this drag: it can only recognise the drag
     // through the published own-drag record.
-    let sibling = app(&dir);
+    let sibling = super::helpers::app(&dir);
     assert!(!sibling.own_session());
 
     // The selection moves on to set B before the drag-start action runs.
