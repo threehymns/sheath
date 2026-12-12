@@ -9,13 +9,26 @@ use crate::recorder::Recorder;
 /// defaults, conflicts, physical-key matching and the labels a menu or palette shows.
 pub struct Keybinds<A: Action> {
     chords: BTreeMap<A, Shortcut>,
+    defaults: BTreeMap<A, Shortcut>,
+    rendered: BTreeMap<A, Rendered>,
+}
+
+struct Rendered {
+    keycaps: Vec<String>,
+    accelerator: String,
+    menu_label: String,
 }
 
 impl<A: Action> Keybinds<A> {
     pub fn defaults() -> Keybinds<A> {
-        Keybinds {
-            chords: default_chords(),
-        }
+        let defaults = default_chords();
+        let mut binds = Keybinds {
+            chords: defaults.clone(),
+            defaults,
+            rendered: BTreeMap::new(),
+        };
+        binds.rebuild_rendered();
+        binds
     }
 
     /// The defaults with `entries` applied: a chord overrides, `None` clears. A chord two
@@ -44,6 +57,7 @@ impl<A: Action> Keybinds<A> {
                 }
             }
         }
+        binds.rebuild_rendered();
         binds
     }
 
@@ -60,20 +74,33 @@ impl<A: Action> Keybinds<A> {
     }
 
     pub fn accelerator(&self, action: A) -> String {
-        self.chord(action)
-            .map(ToString::to_string)
+        self.rendered
+            .get(&action)
+            .map(|rendered| rendered.accelerator.clone())
             .unwrap_or_default()
     }
 
     pub fn keycaps(&self, action: A) -> Vec<String> {
-        self.chord(action)
-            .map(Shortcut::menu_keycaps)
+        self.rendered
+            .get(&action)
+            .map(|rendered| rendered.keycaps.clone())
             .unwrap_or_default()
     }
 
+    /// The cached keycaps as a slice, for callers that only read them (the palette tray):
+    /// no allocation, unlike [`Self::keycaps`].
+    pub fn keycaps_slice(&self, action: A) -> &[String] {
+        self.rendered
+            .get(&action)
+            .map(|rendered| rendered.keycaps.as_slice())
+            .unwrap_or(&[])
+    }
+
     pub fn menu_label(&self, action: A) -> String {
-        let separator = if cfg!(target_os = "macos") { "" } else { "+" };
-        self.keycaps(action).join(separator)
+        self.rendered
+            .get(&action)
+            .map(|rendered| rendered.menu_label.clone())
+            .unwrap_or_default()
     }
 
     pub fn matches(&self, action: A, event: &KeyEvent) -> bool {
@@ -98,17 +125,18 @@ impl<A: Action> Keybinds<A> {
                 self.chords.remove(&action);
             }
         }
+        self.refresh_rendered(action);
         Ok(())
     }
 
     pub fn is_custom(&self, action: A) -> bool {
-        self.chords.get(&action) != default_shortcut(action).as_ref()
+        self.chords.get(&action) != self.defaults.get(&action)
     }
 
     /// Restores the default chord, unless another action holds it now: resetting must not
     /// silently steal a chord the way `set` refuses to.
     pub fn reset(&mut self, action: A) {
-        match default_shortcut(action) {
+        match self.defaults.get(&action).cloned() {
             Some(chord) => {
                 if self
                     .chords
@@ -123,6 +151,36 @@ impl<A: Action> Keybinds<A> {
                 self.chords.remove(&action);
             }
         };
+        self.refresh_rendered(action);
+    }
+
+    fn refresh_rendered(&mut self, action: A) {
+        match self.chords.get(&action) {
+            Some(chord) => {
+                self.rendered.insert(action, render(chord));
+            }
+            None => {
+                self.rendered.remove(&action);
+            }
+        }
+    }
+
+    fn rebuild_rendered(&mut self) {
+        self.rendered.clear();
+        let actions: Vec<A> = self.chords.keys().copied().collect();
+        for action in actions {
+            self.refresh_rendered(action);
+        }
+    }
+}
+
+fn render(chord: &Shortcut) -> Rendered {
+    let keycaps = chord.menu_keycaps();
+    let separator = if cfg!(target_os = "macos") { "" } else { "+" };
+    Rendered {
+        menu_label: keycaps.join(separator),
+        accelerator: chord.to_string(),
+        keycaps,
     }
 }
 

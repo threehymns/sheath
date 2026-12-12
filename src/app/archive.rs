@@ -65,6 +65,12 @@ pub(super) struct Archive {
     /// The folder inside the archive on screen, empty at its root.
     pub(super) inner: String,
     items: Vec<Item>,
+    /// Whether `items` were just read by [`open`](Self::open) and no read has answered
+    /// from them yet: the read `show` runs right after opening would only parse the same
+    /// archive again, so that first read takes the items as they are. A re-read asked
+    /// for on purpose (Refresh, a watcher change) clears it through `mark_stale` first,
+    /// and every later read re-reads as it always did.
+    fresh: bool,
 }
 
 struct Item {
@@ -101,17 +107,55 @@ impl Archive {
     pub(super) fn open(file: PathBuf, inner: String) -> Result<Archive, String> {
         let items = read_items(&file)?;
         let inner = normalize(&inner);
-        Ok(Archive { file, inner, items })
+        Ok(Archive {
+            file,
+            inner,
+            items,
+            fresh: true,
+        })
+    }
+
+    /// Whether this is the archive `location` names, its folder normalized the way
+    /// `open` normalized it: the seat `show_archive_location` parks a just-opened
+    /// archive in, for `show` to take instead of opening the file again.
+    pub(super) fn is_showing(&self, file: &Path, inner: &str) -> bool {
+        self.file == file && self.inner == normalize(inner)
     }
 
     /// Reads the archive again, keeping the folder on screen when it is still there. This is what
     /// Refresh does, so an archive that changed under the window shows its new entries.
     pub(super) fn refresh(&mut self) -> Result<(), String> {
+        self.fresh = false;
         self.items = read_items(&self.file)?;
+        self.drop_missing_inner();
+        Ok(())
+    }
+
+    /// The next read parses the archive afresh, however recently it was opened: what an
+    /// explicit Refresh and a watcher change to the archive file ask for.
+    pub(super) fn mark_stale(&mut self) {
+        self.fresh = false;
+    }
+
+    /// The read `show` runs after opening, answered from the items `open` just read —
+    /// parsing the file again microseconds later could only show the same entries. The
+    /// folder on screen is still dropped when those items no longer hold it, exactly as
+    /// a re-read drops it. Every read after this one re-reads the archive as before.
+    pub(super) fn refresh_unless_fresh(&mut self) -> Result<(), String> {
+        if self.fresh {
+            self.fresh = false;
+            self.drop_missing_inner();
+            return Ok(());
+        }
+        self.refresh()
+    }
+
+    /// Drops the folder on screen back to the archive's root when the items in memory
+    /// no longer hold it.
+    fn drop_missing_inner(&mut self) {
         if !self.inner.is_empty() && !self.items.iter().any(|item| item.inner == self.inner) {
             self.inner.clear();
         }
-        Ok(())
     }
 
     /// The folder above the one on screen, or None at the archive's root.
@@ -548,11 +592,17 @@ impl App {
             self.reload();
             return;
         }
-        if let Location::Archive { file, inner } = &location
-            && let Err(error) = Archive::open(file.clone(), inner.clone())
-        {
-            self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
-            return;
+        if let Location::Archive { file, inner } = &location {
+            match Archive::open(file.clone(), inner.clone()) {
+                // Parked in `self.archive` for `show` to take: the archive is parsed
+                // once for this navigation, not once to prove it opens and again to
+                // show it.
+                Ok(opened) => self.archive = Some(opened),
+                Err(error) => {
+                    self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                    return;
+                }
+            }
         }
         self.push(location.clone());
         self.show(location, None);

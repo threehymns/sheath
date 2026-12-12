@@ -96,6 +96,55 @@ fn a_failed_probe_is_reported_once_and_cleared_by_the_next_success() {
     assert!(poll.cleared, "a working probe clears the notice");
 }
 
+/// A broken probe tool backs off exponentially (capped) instead of re-forking every cadence,
+/// and a successful probe puts the plain cadence back.
+#[test]
+fn repeated_probe_errors_back_off_until_a_success_resets_them() {
+    assert_eq!(backoff_interval(0), REFRESH_EVERY);
+    assert_eq!(backoff_interval(1), REFRESH_EVERY * 2);
+    assert_eq!(backoff_interval(2), MAX_REFRESH_EVERY);
+    assert_eq!(backoff_interval(9), MAX_REFRESH_EVERY);
+
+    let mut drives = Drives {
+        active: true,
+        checked: Some(Instant::now()),
+        ..Drives::default()
+    };
+    drives
+        .probe
+        .request((), |()| Err("lsblk: command not found".to_owned()));
+    probed(&mut drives);
+    let first_wait = drives
+        .next_refresh()
+        .expect("a backed-off list still schedules its next probe");
+    assert!(
+        first_wait > REFRESH_EVERY && first_wait <= MAX_REFRESH_EVERY,
+        "{first_wait:?}"
+    );
+
+    drives
+        .probe
+        .request((), |()| Err("lsblk: command not found".to_owned()));
+    probed(&mut drives);
+    let second_wait = drives
+        .next_refresh()
+        .expect("the next probe is still scheduled");
+    assert!(
+        second_wait > first_wait,
+        "{second_wait:?} after {first_wait:?}"
+    );
+
+    drives.probe.request((), |()| Ok(Vec::new()));
+    probed(&mut drives);
+    let cleared_wait = drives
+        .next_refresh()
+        .expect("a cleared list waits out the plain cadence");
+    assert!(
+        cleared_wait <= REFRESH_EVERY && cleared_wait > Duration::ZERO,
+        "{cleared_wait:?}"
+    );
+}
+
 #[test]
 fn a_mount_worker_round_trip_clears_the_busy_row() {
     let path = PathBuf::from("/tmp/sheath-worker-stick");
@@ -295,4 +344,47 @@ fn probes_keep_their_cadence_while_a_job_runs() {
     release.send(()).expect("the test releases the worker");
     let polled = landed(&mut drives);
     assert_eq!(polled.finished.len(), 1, "the held mount still lands");
+}
+
+/// Perf bench (print-only): the wall time one platform probe takes through the poll path a
+/// frame drives — backdate `checked` so a probe is due, start timing, poll until the landing
+/// restamps `checked`. Run with:
+/// `cargo test --release perf_drives_probe -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "perf bench: cargo test --release perf_drives_probe -- --ignored --nocapture --test-threads=1"]
+fn perf_drives_probe() {
+    let mut drives = Drives {
+        active: true,
+        checked: Some(Instant::now()),
+        ..Drives::default()
+    };
+    let mut probe_once = |drives: &mut Drives| -> f64 {
+        drives.checked = Some(
+            Instant::now()
+                .checked_sub(REFRESH_EVERY + Duration::from_secs(1))
+                .expect("the test clock has run long enough"),
+        );
+        let before = drives.checked;
+        let started = Instant::now();
+        loop {
+            drives.poll();
+            if drives.checked != before {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        started.elapsed().as_secs_f64() * 1_000.0
+    };
+    for _ in 0..3 {
+        probe_once(&mut drives);
+    }
+    let mut samples_ms: Vec<f64> = (0..15).map(|_| probe_once(&mut drives)).collect();
+    samples_ms.sort_by(|a, b| a.partial_cmp(b).expect("probe durations are finite"));
+    let median_ms = samples_ms[samples_ms.len() / 2];
+    eprintln!(
+        "perf_drives_probe median_ms={median_ms:.3} min_ms={:.3} max_ms={:.3} n={}",
+        samples_ms[0],
+        samples_ms[samples_ms.len() - 1],
+        samples_ms.len()
+    );
 }
