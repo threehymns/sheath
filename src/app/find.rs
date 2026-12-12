@@ -19,8 +19,8 @@ use rune::Latest;
 
 #[cfg(not(target_arch = "wasm32"))]
 use fff_search::{
-    FilePicker, FilePickerOptions, FileSearchConfig, FuzzySearchOptions, MixedItemRef,
-    PaginationArgs, QueryParser,
+    FilePicker, FilePickerOptions, FileSearchConfig, FuzzySearchOptions, GitRecencyConfig,
+    MixedItemRef, PaginationArgs, QueryParser,
 };
 
 mod supplement;
@@ -415,13 +415,18 @@ impl Index {
     fn read(root: PathBuf, generation: u64) -> Index {
         let picker = FilePicker::new(FilePickerOptions {
             base_path: root.to_string_lossy().into_owned(),
-            // The app has its own watcher, and a reload builds this index again.
+            // The app watches itself; reloads rebuild.
             watch: false,
-            // A file manager searches wherever the user is, home folder and root included.
+            // Search anywhere, home folder and root included.
             enable_home_dir_scanning: true,
             enable_fs_root_scanning: true,
-            // A symlinked subfolder's contents are searchable, as on the web walk.
+            // Symlinked subfolders are searchable, as on the web walk.
             follow_symlinks: true,
+            // No recent-commit boost per rebuild (fff diffs ten commits); status stays, no off switch.
+            git_recency: GitRecencyConfig {
+                enabled: false,
+                ..Default::default()
+            },
             ..Default::default()
         })
         .ok()
