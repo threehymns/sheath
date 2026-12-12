@@ -1,8 +1,9 @@
 //! Finder tests: landing a vanished build, the supplement beside an index,
 //! and the hit-row cache's lifecycle.
 
-use super::{Finder, Hit, Supplement, merge_hits};
+use super::{Finder, Hit, Index, Memo, Supplement, merge_hits};
 use crate::app::Entry;
+use crate::app::scan::Found;
 use std::fs;
 use std::path::PathBuf;
 
@@ -112,7 +113,7 @@ fn hidden_paths_are_dropped_before_any_row_when_hidden_rows_are_off() {
 }
 
 #[test]
-fn cached_hit_rows_are_dropped_when_the_index_is_invalidated() {
+fn cached_hit_rows_survive_a_same_root_invalidation_until_the_rebuild_lands() {
     let root = PathBuf::from("/some/root");
     let mut finder = Finder {
         building: Some(root.clone()),
@@ -125,14 +126,11 @@ fn cached_hit_rows_are_dropped_when_the_index_is_invalidated() {
 
     finder.invalidate(&root);
     assert!(
-        finder.hits.is_empty(),
-        "the same folder drops the cached rows with the invalidation"
+        !finder.hits.is_empty(),
+        "the same folder keeps serving the stale rows beside its stale index: \
+         they drop once, when the rebuild lands"
     );
 
-    finder.hits.insert(
-        PathBuf::from("/some/root/notes.md"),
-        Entry::fixture("notes.md", false),
-    );
     finder.clear_hits();
     assert!(finder.hits.is_empty(), "clear_hits drops the cached rows");
 
@@ -144,6 +142,80 @@ fn cached_hit_rows_are_dropped_when_the_index_is_invalidated() {
     assert!(
         finder.hits.is_empty(),
         "a different folder drops them with the index"
+    );
+}
+
+#[test]
+fn a_memoized_search_answers_until_invalidation_drops_it() {
+    let root = PathBuf::from("/some/root");
+    let mut finder = Finder {
+        index: Some(Index {
+            root: root.clone(),
+            picker: None,
+            generation: 1,
+        }),
+        memo: Some(Memo {
+            root: root.clone(),
+            query: "notes".to_owned(),
+            show_hidden: true,
+            limit: 10,
+            generation: 1,
+            supplement_generation: 0,
+            found: Found {
+                entries: vec![Entry::fixture("notes.md", false)],
+                truncated: false,
+            },
+        }),
+        ..Finder::default()
+    };
+
+    // A picker-less index finds nothing on its own, so the row below can only
+    // be the memo answering the same search over the same generations.
+    let found = finder.find(&root, "notes", 10, true);
+    let names: Vec<&str> = found
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["notes.md"], "the memo serves the rows it stored");
+
+    finder.invalidate(&root);
+    assert!(
+        finder.memo.is_none(),
+        "a same-root invalidation drops the memo, even though the stale \
+         index and its hit rows keep serving"
+    );
+    let found = finder.find(&root, "notes", 10, true);
+    assert!(
+        found.entries.is_empty(),
+        "without the memo the search recomputes over the stale index"
+    );
+}
+
+#[test]
+fn the_hit_cache_clears_at_the_cap_instead_of_growing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes.md");
+    fs::write(&file, "x").unwrap();
+    let cap = super::super::scan::SUPPLEMENT_LIMIT;
+    let mut finder = Finder {
+        hits: (0..cap)
+            .map(|i| (PathBuf::from(format!("p{i}")), Entry::fixture("x", false)))
+            .collect(),
+        ..Finder::default()
+    };
+    let entry = finder
+        .resolve_hit(Hit {
+            path: file,
+            name: "notes.md".to_owned(),
+            relative: None,
+        })
+        .expect("the row stats");
+    assert_eq!(entry.name, "notes.md");
+    assert_eq!(
+        finder.hits.len(),
+        1,
+        "past the cap the cache cleared and took only the new row"
     );
 }
 
