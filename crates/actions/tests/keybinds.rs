@@ -81,6 +81,53 @@ fn a_chord_taken_by_another_action_is_a_conflict() {
 }
 
 #[test]
+fn a_taken_chord_moves_to_the_command_that_takes_it() {
+    let mut binds = Keybinds::<Test>::defaults();
+    assert_eq!(
+        binds.swap(Test::Rename, Some(&chord("ctrl+c"))),
+        Some(Test::Copy),
+        "Copy held Ctrl+C, so it is the command that moves"
+    );
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+c")));
+    assert_eq!(
+        binds.chord(Test::Copy),
+        Some(&chord("f2")),
+        "Copy takes the shortcut Rename had"
+    );
+}
+
+#[test]
+fn a_command_without_a_shortcut_leaves_the_other_unbound() {
+    let mut binds = Keybinds::<Test>::defaults();
+    assert_eq!(
+        binds.swap(Test::Unbound, Some(&chord("f2"))),
+        Some(Test::Rename)
+    );
+    assert_eq!(binds.chord(Test::Unbound), Some(&chord("f2")));
+    assert_eq!(
+        binds.chord(Test::Rename),
+        None,
+        "Rename had no shortcut to hand back, so it loses its own"
+    );
+}
+
+#[test]
+fn a_free_chord_binds_without_moving_another_command() {
+    let mut binds = Keybinds::<Test>::defaults();
+    assert_eq!(binds.swap(Test::Rename, Some(&chord("ctrl+r"))), None);
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+r")));
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("ctrl+c")));
+}
+
+#[test]
+fn clearing_a_chord_through_a_swap_leaves_no_command_bound_to_it() {
+    let mut binds = Keybinds::<Test>::defaults();
+    assert_eq!(binds.swap(Test::Copy, None), None);
+    assert_eq!(binds.chord(Test::Copy), None);
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("f2")));
+}
+
+#[test]
 fn reset_restores_the_default_and_clearing_unbinds() {
     let mut binds = Keybinds::<Test>::defaults();
     binds
