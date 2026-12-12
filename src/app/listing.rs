@@ -31,6 +31,10 @@ pub(crate) struct Listing {
     truncated: bool,
     // Bumped whenever the shown rows or their order change.
     version: u64,
+    // Bumped whenever the selection, the focused row or the anchor changes: `version`
+    // stands through a selection change, and the picker's memoized answer and mirror
+    // key on this beside it.
+    selection_version: u64,
     // The folder's own rows while a recursive search below it replaces the shown set.
     parked: Option<Vec<Entry>>,
     // The ids the window has chosen, the row the inspector shows, and the range's start.
@@ -80,6 +84,14 @@ impl Listing {
 
     pub(crate) fn version(&self) -> u64 {
         self.version
+    }
+
+    pub(crate) fn selection_version(&self) -> u64 {
+        self.selection_version
+    }
+
+    fn bump_selection(&mut self) {
+        self.selection_version = self.selection_version.wrapping_add(1);
     }
 
     pub(crate) fn is_searching(&self) -> bool {
@@ -153,6 +165,7 @@ impl Listing {
         self.focused = None;
         self.anchor = None;
         self.version = self.version.wrapping_add(1);
+        self.bump_selection();
     }
 
     // Rebuilds the shown set from the query. `Some(found)` is a recursive search; the folder's
@@ -305,6 +318,7 @@ impl Listing {
     }
 
     pub(crate) fn toggle(&mut self, id: &str) {
+        self.bump_selection();
         if !self.selection.remove(id) {
             self.selection.insert(id.to_owned());
         }
@@ -313,6 +327,7 @@ impl Listing {
     }
 
     pub(crate) fn select_only(&mut self, id: &str) {
+        self.bump_selection();
         self.selection.clear();
         self.selection.insert(id.to_owned());
         self.anchor = Some(id.to_owned());
@@ -320,20 +335,24 @@ impl Listing {
     }
 
     pub(crate) fn focus(&mut self, id: &str) {
+        self.bump_selection();
         self.focused = Some(id.to_owned());
     }
 
     pub(crate) fn set_anchor(&mut self, id: &str) {
+        self.bump_selection();
         self.anchor = Some(id.to_owned());
     }
 
     pub(crate) fn clear_selection(&mut self) {
+        self.bump_selection();
         self.selection.clear();
         self.anchor = None;
         self.focused = None;
     }
 
     pub(crate) fn collapse(&mut self) {
+        self.bump_selection();
         let Some(id) = self.focused.clone() else {
             return;
         };
@@ -345,6 +364,7 @@ impl Listing {
     }
 
     pub(crate) fn select_all(&mut self) {
+        self.bump_selection();
         self.selection = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -359,6 +379,7 @@ impl Listing {
     }
 
     pub(crate) fn invert(&mut self) {
+        self.bump_selection();
         let shown: Vec<String> = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -380,6 +401,7 @@ impl Listing {
     }
 
     pub(crate) fn replace_selection(&mut self, ids: BTreeSet<String>) {
+        self.bump_selection();
         let shown: BTreeSet<String> = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -397,6 +419,7 @@ impl Listing {
     // A box sweep gathers its ids from the shown rows and keeps the focus it had when that row
     // is still swept. The anchor is where a shift range starts, not part of the sweep.
     pub(crate) fn set_selection(&mut self, ids: BTreeSet<String>) {
+        self.bump_selection();
         self.selection = ids;
         if self.selection.is_empty() {
             self.focused = None;
@@ -412,6 +435,7 @@ impl Listing {
     }
 
     pub(crate) fn click(&mut self, index: usize, mode: SelectMode) {
+        self.bump_selection();
         let Some(id) = self.row_id(index).map(str::to_owned) else {
             if matches!(mode, SelectMode::Replace) {
                 self.clear_selection();
