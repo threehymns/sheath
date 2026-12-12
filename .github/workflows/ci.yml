@@ -334,11 +334,11 @@ jobs:
       - name: cargo check --target wasm32-unknown-unknown
         run: cargo check --target wasm32-unknown-unknown
 
-      # perf/web-direntry-snapshot throwaway proof: --tests compile-checks the
-      # #[ignore]d wasm perf bench in src/vfs/web/tree.rs (no wasm test runner
-      # in repo, so compile is the proof available for the wasm-only tree).
-      - name: cargo check --target wasm32-unknown-unknown --tests
-        run: cargo check --target wasm32-unknown-unknown --tests
+      # perf/web-direntry-snapshot throwaway proof: non-test wasm check is
+      # the compile proof for vfs::web code. --tests pulls native-only test
+      # code (image/notify crates absent on wasm), so it must not be used.
+      - name: cargo check --target wasm32-unknown-unknown (web-direntry proof)
+        run: cargo check --target wasm32-unknown-unknown
 
       - if: always()
         name: Write outcome summary
