@@ -40,9 +40,10 @@ pub(super) fn starts_with_folded(name: &str, query: &str) -> bool {
             && name.as_bytes()[..query.len()].eq_ignore_ascii_case(query.as_bytes())
     } else {
         let mut wanted = query.chars();
-        query.is_empty()
-            || (lowered_chars(name).all(|got| wanted.next() == Some(got))
-                && wanted.next().is_none())
+        lowered_chars(name)
+            .zip(&mut wanted)
+            .all(|(got, want)| got == want)
+            && wanted.next().is_none()
     }
 }
 
