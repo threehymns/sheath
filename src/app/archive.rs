@@ -1391,6 +1391,7 @@ mod tests {
         }
         let archive = Archive::open(archive_path.to_path_buf(), String::new()).unwrap();
         let out_parent = temp(&format!("perf-{label}-folder-extract-out"));
+        let _ = std::fs::remove_dir_all(&out_parent);
         std::fs::create_dir_all(&out_parent).unwrap();
         let mut samples = Vec::new();
         for sample in 0..3 {
