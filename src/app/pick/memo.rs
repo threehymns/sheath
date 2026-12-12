@@ -96,7 +96,10 @@ impl App {
     pub(super) fn pick_memo(&self) -> Option<std::cell::RefMut<'_, Option<PickMemo>>> {
         let pick = self.pick.as_ref()?;
         let mut memo = pick.memo.borrow_mut();
-        if memo.as_ref().is_none_or(|entry| !memo_matches(entry, self, pick)) {
+        if memo
+            .as_ref()
+            .is_none_or(|entry| !memo_matches(entry, self, pick))
+        {
             *memo = Some(PickMemo::new(self, pick));
         }
         Some(memo)
@@ -114,7 +117,9 @@ impl App {
             return false;
         };
         let is_dir = typed_stat(&self.cwd, &pick.name.text).is_dir;
-        if let Some(mut memo) = self.pick_memo() && let Some(entry) = memo.as_mut() {
+        if let Some(mut memo) = self.pick_memo()
+            && let Some(entry) = memo.as_mut()
+        {
             entry.typed_dir = Some(is_dir);
         }
         is_dir
