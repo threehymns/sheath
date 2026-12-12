@@ -8,8 +8,9 @@
 //! ```
 
 use super::helpers::*;
-use crate::app::App;
 use crate::app::pick::{Mode, Pick, Request};
+use crate::app::{App, Entry, Listing};
+use crate::rules::Rules;
 use rune::text::TextSystem;
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit, WheelEvent};
 use std::collections::HashSet;
@@ -234,6 +235,65 @@ fn perf_filter_parts() {
             );
         }),
     );
+}
+
+// `Listing::apply` rebuilds the shown rows on every scan landing and every search keystroke.
+// An entry rule with a `path=` pattern makes each row's hidden check walk the matchers, so
+// this isolates that pass (and its recount) from the rest of `apply_filter`.
+#[test]
+#[ignore]
+fn perf_listing_apply() {
+    let make_rows = || -> Vec<Entry> {
+        (0..20_000)
+            .map(|i| Entry::fixture(&format!("file{i:05}.txt"), false))
+            .collect()
+    };
+    // Fixture paths are the bare names, so the pattern names them directly; a `~/file*`
+    // pattern would match none of them and the ruled arm would time non-matching rows.
+    let doc: kdl::KdlDocument =
+        "entry-rule \"bench\" {\n    match path=\"file*\"\n    hidden #true\n}\n"
+            .parse()
+            .expect("the bench rule parses");
+    let ruled = Rules::parse(&doc).expect("the bench rule parses");
+    let none = Rules::default();
+    for (label, rules, expected) in [
+        ("entry path-rule", &ruled, 0usize),
+        ("no rules", &none, 20_000),
+    ] {
+        let mut listing = Listing::default();
+        listing.adopt(make_rows());
+        listing.apply("", None, rules, false);
+        assert_eq!(
+            listing.len(),
+            expected,
+            "perf_listing_apply {label}: the bench rule must match every fixture row \
+             before its cost is timed"
+        );
+        assert_eq!(
+            listing.total(),
+            expected,
+            "perf_listing_apply {label}: the unhidden count must match the shown rows \
+             before the recount cost is timed"
+        );
+        for _ in 0..3 {
+            listing.apply("", None, rules, false);
+        }
+        let mut samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let at = Instant::now();
+            listing.apply("", None, rules, false);
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        println!(
+            "perf_listing_apply {label:<16} median {median:.3} ms mean {mean:.3} ms \
+             rows={} total={}",
+            listing.len(),
+            black_box(listing.total())
+        );
+    }
 }
 
 // Typing in the search field filters the whole folder on every keystroke, so the frame that
