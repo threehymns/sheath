@@ -89,8 +89,8 @@ pub(crate) struct Found {
 /// Every entry named like `query`, from `root` and the folders below it. Hidden names are
 /// collected like any other; the caller filters the rows by the folder's `show_hidden`, the same
 /// way it filters a plain listing. A browser tab has no filesystem to index, so this walk is its
-/// whole search; on the desktop it supplements fff, whose walker never visits hidden or ignored
-/// names, with the ones it missed.
+/// whole search.
+#[cfg(target_arch = "wasm32")]
 pub(super) fn search_below(root: &Path, query: &str, limit: usize) -> Found {
     let mut entries = Vec::new();
     let mut truncated = false;
