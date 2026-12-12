@@ -136,3 +136,263 @@ pub(crate) fn line_row(
     }
     element.child(body)
 }
+
+/// One built row and everything it was built from: its line, its style and geometry, and the
+/// kit colours the row paints with. A later frame whose row is still all of these reuses the
+/// element instead of cloning its text, rebuilding its spans and formatting its keys again.
+struct CachedRow {
+    line: Line,
+    el: El,
+    mono: rune::TextStyle,
+    cell: f32,
+    height: f32,
+    scale: f32,
+    accent: rune::Color,
+    base: rune::Color,
+    blend: Option<rune::Color>,
+}
+
+impl CachedRow {
+    fn fresh(
+        &self,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &Kit,
+    ) -> bool {
+        self.line == *line
+            && self.mono == mono
+            && self.cell == cell
+            && self.height == height
+            && self.scale == scale
+            && self.accent == k.c.text_accent
+            && self.base == k.c.text_base
+            && self.blend == k.blend_over
+    }
+
+    fn build(
+        name: String,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &'static Kit,
+    ) -> CachedRow {
+        CachedRow {
+            line: line.clone(),
+            el: line_row(name, line, mono, cell, height, scale, k),
+            mono,
+            cell,
+            height,
+            scale,
+            accent: k.c.text_accent,
+            base: k.c.text_base,
+            blend: k.blend_over,
+        }
+    }
+}
+
+/// The text renderer's built rows, keyed by row index like the streamed image's row cache: a
+/// blink, a hover or a wheel rebuilds the view over lines that did not change, and only the
+/// rows that changed are built again. The element carries its formatted keys with it, so a
+/// reuse formats none of them.
+#[derive(Default)]
+pub(crate) struct RowCache {
+    rows: Vec<Option<CachedRow>>,
+    lead: Option<CachedRow>,
+    trail: Option<CachedRow>,
+}
+
+impl RowCache {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn row(
+        &mut self,
+        index: usize,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &'static Kit,
+    ) -> El {
+        if self.rows.len() <= index {
+            self.rows.resize_with(index + 1, || None);
+        }
+        if let Some(cached) = &self.rows[index]
+            && cached.fresh(line, mono, cell, height, scale, k)
+        {
+            return cached.el.clone();
+        }
+        let built = CachedRow::build(format!("t{index}"), line, mono, cell, height, scale, k);
+        let el = built.el.clone();
+        self.rows[index] = Some(built);
+        el
+    }
+
+    pub(crate) fn lead(
+        &mut self,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &'static Kit,
+    ) -> El {
+        Self::edge(&mut self.lead, "lead", line, mono, cell, height, scale, k)
+    }
+
+    pub(crate) fn trail(
+        &mut self,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &'static Kit,
+    ) -> El {
+        Self::edge(&mut self.trail, "trail", line, mono, cell, height, scale, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn edge(
+        slot: &mut Option<CachedRow>,
+        name: &str,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &'static Kit,
+    ) -> El {
+        if let Some(cached) = slot.as_ref()
+            && cached.fresh(line, mono, cell, height, scale, k)
+        {
+            return cached.el.clone();
+        }
+        let built = CachedRow::build(name.to_owned(), line, mono, cell, height, scale, k);
+        let el = built.el.clone();
+        *slot = Some(built);
+        el
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use crate::Terminal;
+    use crate::grid::{Frame, Highlight, Pen, Run, Shape};
+
+    fn median_ms(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    }
+
+    /// The text-row build at a fullscreened grid, unchanged and with one row rewritten per
+    /// call: a cursor blink or a hover rebuilds the view over rows that did not change, and
+    /// this is what that rebuild costs. Run with
+    /// `cargo test --release -p rune-tty --features text-renderer perf_text_rows -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_text_rows_unchanged() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let k = rune_theme_opencode::kit(true);
+        let (cols, rows) = (160u16, 48u16);
+        let body = "the quick brown fox jumps over the lazy dog compiling sheath v0.1.0 ";
+        let mut frame = Frame {
+            cols,
+            rows,
+            ..Frame::default()
+        };
+        for row in 0..rows {
+            let text: String = format!("{row:>4} {}", body.repeat(4))
+                .chars()
+                .take(cols as usize)
+                .collect();
+            let mut line = Line {
+                text,
+                ..Line::default()
+            };
+            line.runs.push(Run {
+                start: 0,
+                end: 4,
+                cols: (0, 4),
+                pen: Pen {
+                    bold: true,
+                    ..Pen::default()
+                },
+            });
+            line.runs.push(Run {
+                start: 5,
+                end: 25,
+                cols: (5, 25),
+                pen: Pen {
+                    bg: Some(rune::Color {
+                        r: 0.2,
+                        g: 0.3,
+                        b: 0.5,
+                        a: 1.0,
+                    }),
+                    ..Pen::default()
+                },
+            });
+            line.runs.push(Run {
+                start: 25,
+                end: line.text.len(),
+                cols: (25, cols),
+                pen: Pen::default(),
+            });
+            line.shapes.push(Shape {
+                col: 10,
+                rect: [0.0, 0.4, 1.0, 0.6],
+                fg: rune::Color::WHITE,
+            });
+            line.matches.push(Highlight {
+                cols: (20, 25),
+                current: row == 0,
+            });
+            if row % 3 == 0 {
+                line.selection = Some((30, 35));
+            }
+            frame.lines.push(line);
+        }
+        frame.lead = frame.lines.first().cloned();
+        frame.trail = frame.lines.last().cloned();
+        frame.cursor = Some((6, rows - 1));
+        let mut term = Terminal::default();
+        term.cell = 7.6;
+        term.line = 16.5;
+        term.frame = frame;
+
+        // Outside the timed region: the fixture, and a first build for any cache to fill.
+        black_box(crate::surface::screen_of(&term, 2.0, k));
+        let mut unchanged = Vec::new();
+        for _ in 0..200 {
+            let at = Instant::now();
+            black_box(crate::surface::screen_of(&term, 2.0, k));
+            unchanged.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        let mut mutated = Vec::new();
+        for i in 0..200 {
+            let row = i % usize::from(rows);
+            term.frame.lines[row]
+                .text
+                .replace_range(0..5, &format!("{i:>5}"));
+            let at = Instant::now();
+            black_box(crate::surface::screen_of(&term, 2.0, k));
+            mutated.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        println!(
+            "text rows unchanged {cols}x{rows}: median {:.3} ms",
+            median_ms(unchanged)
+        );
+        println!(
+            "text rows one-row mutated {cols}x{rows}: median {:.3} ms",
+            median_ms(mutated)
+        );
+    }
+}
