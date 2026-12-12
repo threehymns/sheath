@@ -80,10 +80,14 @@ impl Raster {
         self.atlas.clear_if_over_cap();
     }
 
-    /// Atlas cache sizes, for the ignored cold-clusters bench.
+    /// Atlas cache sizes, for the ignored cold-clusters bench: glyph slots held,
+    /// shaped clusters remembered, placed clusters and rasterized images. The slots,
+    /// placed and images come from [`Atlas::cache_sizes`], whose longer tuple the
+    /// many-sizes bench reads; shapes are reported separately there.
     #[cfg(test)]
     pub(super) fn atlas_cache_sizes(&self) -> (usize, usize, usize, usize) {
-        self.atlas.cache_sizes()
+        let (_, slots, images, placed, _, _, _) = self.atlas.cache_sizes();
+        (slots, self.atlas.shaped_clusters(), placed, images)
     }
 
     /// Composes the whole frame into a fresh image, for a test that reads the pixels back.
