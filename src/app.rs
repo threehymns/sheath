@@ -115,6 +115,10 @@ pub struct App {
     // path it ran under, and the row it found. Every visible row asks per commit, so an
     // unmemoized scan at 20k rows walked the listing once per row.
     drop_row_cache: std::cell::RefCell<Option<(u64, PathBuf, Option<usize>)>>,
+    // The canonical form of `cwd` it was computed for: a drag aim asks whether a target
+    // is the folder on screen on every pointer move, and re-canonicalizing `cwd` beside
+    // the target was half the syscalls of that question.
+    cwd_canon_cache: std::cell::RefCell<Option<(PathBuf, Option<PathBuf>)>>,
     pub clipboard: Option<Clipboard>,
     pub typeahead: String,
     typeahead_at: Option<Instant>,
@@ -419,6 +423,7 @@ impl App {
             marquee: None,
             file_drag: None,
             drop_row_cache: std::cell::RefCell::new(None),
+            cwd_canon_cache: std::cell::RefCell::new(None),
             clipboard: None,
             typeahead: String::new(),
             typeahead_at: None,
