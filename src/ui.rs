@@ -297,13 +297,13 @@ fn toolbar(s: &App, k: &'static Kit) -> Toolbar {
         })
         .on_change(|s: &mut App, _| s.apply_filter());
     if s.search.text.is_empty() {
-        let caps = s.keybinds.keycaps(Action::FocusSearch);
+        let caps = s.keybinds.keycaps_slice(Action::FocusSearch);
         if !caps.is_empty() {
             let surface = k.c.bg_base.mix(k.c.white, 0.04);
             search = search.trailing(actions_ui::keycaps::tray(
                 k,
                 "search-shortcut",
-                &caps,
+                caps,
                 surface,
                 actions_ui::keycaps::KeySize::Small,
             ));

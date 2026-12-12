@@ -181,7 +181,7 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
                     .grow(1.0)
                     .truncate(),
             );
-        let caps = s.keybinds().keycaps(action);
+        let caps = s.keybinds().keycaps_slice(action);
         if !caps.is_empty() {
             let hover = k.c.hover;
             let surface = if is_selected {
@@ -192,7 +192,7 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
             line = line.child(tray(
                 k,
                 format!("keys-{}", action.id()),
-                &caps,
+                caps,
                 surface,
                 KeySize::Small,
             ));
