@@ -1327,4 +1327,97 @@ mod tests {
         );
         std::fs::remove_file(&zip_path).ok();
     }
+
+    /// Times `write_entry` for one folder of 20,000 tiny entries in the archive
+    /// at `archive_path`, built by the caller outside the timed region. Each
+    /// sample extracts into a fresh folder and removes it again untimed, so
+    /// what the samples measure is the extraction alone.
+    fn bench_folder_extract(label: &str, archive_path: &Path) {
+        if cfg!(debug_assertions) {
+            eprintln!(
+                "warning: perf_{label}_folder_extract_20k is running in a debug build \
+                 (debug_assertions); timings will be inflated — rerun with --release \
+                 for representative numbers"
+            );
+        }
+        let archive = Archive::open(archive_path.to_path_buf(), String::new()).unwrap();
+        let out_parent = temp(&format!("perf-{label}-folder-extract-out"));
+        std::fs::create_dir_all(&out_parent).unwrap();
+        let mut samples = Vec::new();
+        for sample in 0..3 {
+            let out = out_parent.join(format!("sample{sample}"));
+            let started = std::time::Instant::now();
+            archive.write_entry("folder", &out).unwrap();
+            samples.push(started.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box(&out);
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        let _ = std::fs::remove_dir_all(&out_parent);
+        eprintln!(
+            "perf_{label}_folder_extract_20k (20000 tiny entries): median {median:.3} ms, \
+             min {:.3} ms, max {:.3} ms ({} samples)",
+            samples[0],
+            samples[samples.len() - 1],
+            samples.len()
+        );
+        std::hint::black_box(median);
+    }
+
+    /// Manual benchmark: extracting a ZIP folder of 20,000 tiny entries.
+    /// A reader restarted per entry re-parses the central directory every
+    /// time, so the folder extraction grows with the square of the count.
+    ///
+    /// ```sh
+    /// cargo test --release perf_zip_folder_extract_20k -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_zip_folder_extract_20k() {
+        let zip_path = temp("perf-zip-folder-extract.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            for i in 0..20_000 {
+                writer
+                    .start_file(
+                        format!("folder/file{i:05}.txt"),
+                        zip::write::SimpleFileOptions::default(),
+                    )
+                    .unwrap();
+                writer.write_all(b"x").unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        bench_folder_extract("zip", &zip_path);
+        std::fs::remove_file(&zip_path).ok();
+    }
+
+    /// Manual benchmark, the control for `perf_zip_folder_extract_20k`:
+    /// extracting a tar folder of the same 20,000 tiny entries, read in one
+    /// pass over the archive.
+    ///
+    /// ```sh
+    /// cargo test --release perf_tar_folder_extract_20k -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_tar_folder_extract_20k() {
+        let tar_path = temp("perf-tar-folder-extract.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            for i in 0..20_000 {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(1);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("folder/file{i:05}.txt"), &b"x"[..])
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        bench_folder_extract("tar", &tar_path);
+        std::fs::remove_file(&tar_path).ok();
+    }
 }
