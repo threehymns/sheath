@@ -929,10 +929,9 @@ impl App {
             return;
         }
         let paths: Vec<PathBuf> = self
-            .selected_ids()
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .map(|(path, _, _)| path)
+            .listing
+            .selected_rows()
+            .map(|entry| entry.path.clone())
             .collect();
         if paths.is_empty() {
             return;
