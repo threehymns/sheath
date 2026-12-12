@@ -35,7 +35,7 @@ use rune::color::srgb_encode;
 
 use crate::grid::{Frame, Line, Placement};
 
-use compose::{Geometry, Pass, Raster};
+use compose::{Geometry, Pass, Raster, band_rects};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
@@ -129,36 +129,6 @@ impl Cache {
         } else {
             self.rgba = vec![0u8; len];
         }
-    }
-
-    /// Copies the image `pixels` holds back into the retained buffer, for a stepped scroll:
-    /// shifting the pixels is only right when the buffer holds the whole image, which a whole
-    /// compose's recycled spare does not. `false` when there is nothing to copy back, so the
-    /// caller diffs band by band instead.
-    fn restore_rgba(&mut self) -> bool {
-        let len = (self.width * self.height * 4) as usize;
-        if self.rgba_current && self.rgba.len() == len {
-            return true;
-        }
-        if self.pixels.size() != (self.width, self.height) {
-            return false;
-        }
-        let mut rgba = std::mem::take(&mut self.rgba);
-        rgba.resize(len, 0);
-        let copied = self
-            .pixels
-            .with_rgba(|_, _, bytes| {
-                if bytes.len() == rgba.len() {
-                    rgba.copy_from_slice(bytes);
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        self.rgba = rgba;
-        self.rgba_current = copied;
-        copied
     }
 }
 
@@ -319,34 +289,10 @@ impl Cache {
             // already holds. A stepped scroll shifted every band of the retained buffer, but
             // paints only the bands that entered at an edge, so the whole image is copied.
             bands.sort_unstable();
-            let mut rects: Vec<[u32; 4]> = Vec::new();
-            if shifted {
-                rects.push([0, 0, width, height]);
-            } else {
-                let mut first = bands[0];
-                let mut band = bands[0];
-                for &next in &bands[1..] {
-                    if next == band + 1 {
-                        band = next;
-                    } else {
-                        rects.push([
-                            0,
-                            first as u32 * line_px,
-                            width,
-                            (band + 1 - first) as u32 * line_px,
-                        ]);
-                        first = next;
-                        band = next;
-                    }
-                }
-                rects.push([
-                    0,
-                    first as u32 * line_px,
-                    width,
-                    (band + 1 - first) as u32 * line_px,
-                ]);
-            }
-            cache.pixels.update_rects(width, height, &cache.rgba, &rects);
+            let rects = band_rects(&bands, shifted, width, height, line_px);
+            cache
+                .pixels
+                .update_rects(width, height, &cache.rgba, &rects);
         }
         Some(cache.pixels.clone())
     }
