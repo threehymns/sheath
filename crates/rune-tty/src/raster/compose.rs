@@ -74,6 +74,12 @@ impl Raster {
         }
     }
 
+    /// Atlas cache sizes, for the ignored cold-clusters bench.
+    #[cfg(test)]
+    pub(super) fn atlas_cache_sizes(&self) -> (usize, usize, usize, usize) {
+        self.atlas.cache_sizes()
+    }
+
     /// Composes the whole frame into a fresh image, for a test that reads the pixels back.
     #[cfg(test)]
     pub(super) fn compose(

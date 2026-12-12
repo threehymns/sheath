@@ -341,6 +341,17 @@ fn streamed_for_test() -> Vec<u8> {
     })
 }
 
+/// Atlas cache sizes in the test cache, for the ignored cold-clusters bench.
+#[cfg(test)]
+fn atlas_cache_sizes_for_test() -> (usize, usize, usize, usize) {
+    TEST.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|cache| cache.raster.atlas_cache_sizes())
+            .unwrap_or_default()
+    })
+}
+
 /// Whether two frames carry the same placements: the same images, in the same places, at the
 /// same sizes. An image's pixels are one `Arc` per engine readback, so two placements built from
 /// one image generation share it, and a new video frame under the same image id does not.
