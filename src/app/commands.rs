@@ -97,6 +97,7 @@ impl App {
         }
     }
 
+    /// Binds `action` to `shortcut`, refusing a chord another command holds.
     pub fn set_binding(
         &mut self,
         action: Action,
@@ -111,6 +112,24 @@ impl App {
         Ok(())
     }
 
+    /// Binds `action` to `shortcut`, moving a taken chord rather than refusing it: the command
+    /// that held it takes the chord `action` had, or loses its shortcut when `action` had none.
+    /// Both commands are saved together, so the file never holds one half of the move.
+    pub fn swap_binding(&mut self, action: Action, shortcut: Option<&Shortcut>) {
+        let Some(chord) = shortcut else {
+            // A cleared shortcut belongs to nobody, so there is nothing to trade with.
+            let _ = self.set_binding(action, None);
+            return;
+        };
+        let traded = self.keybinds.swap(action, Some(chord));
+        let _ = self.store.edit(crate::config::KEYBINDS, |doc| {
+            actions_kdl::keybinds::set(doc, &self.keybinds, action);
+            if let Some(other) = traded {
+                actions_kdl::keybinds::set(doc, &self.keybinds, other);
+            }
+        });
+    }
+
     pub fn record_key(&mut self, action: Action, event: &PhysicalInput) -> bool {
         let Some(recorder) = self.recorders.get_mut(&action) else {
             return false;
@@ -123,7 +142,10 @@ impl App {
                 let result = if same {
                     Ok(())
                 } else {
-                    self.set_binding(action, next.as_ref())
+                    // A chord another command holds is taken from it, not refused: the field
+                    // shows the recorded keys, and the other row shows what it got in trade.
+                    self.swap_binding(action, next.as_ref());
+                    Ok(())
                 };
                 self.recorders
                     .get_mut(&action)
