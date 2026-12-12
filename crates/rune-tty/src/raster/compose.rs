@@ -2,9 +2,11 @@
 //! rows of the bands that changed, on this thread or split across the cores. The cache in the
 //! parent module decides which bands a frame needs; this module only turns a pass into pixels.
 
-use crate::grid::{Frame, ImageLayer, Line, Placement};
+use unicode_segmentation::UnicodeSegmentation;
 
-use super::atlas::Atlas;
+use crate::grid::{Frame, ImageLayer, Line, Pen, Placement};
+
+use super::atlas::{Atlas, ascii_run};
 use super::image::{Canvas, paint_image};
 use super::paint::{Surface, glyph_size, paint_line};
 use super::{Cache, Palette, band_line};
@@ -36,24 +38,27 @@ fn paint_image_bands(
     }
 }
 
-/// The bands these placements cover, mirroring `paint_image`'s clipping: the overscan row
-/// shifts them down one band, and a placement wholly outside the image covers no band.
-pub(super) fn placement_bands(
+/// The bands these placements cover, each with the x-range it covers in device pixels,
+/// mirroring `paint_image`'s clipping: the overscan row shifts them down one band, and a
+/// placement wholly outside the image covers no band.
+pub(super) fn placement_band_spans(
     placements: &[Placement],
     scale: f32,
     width: u32,
     height: u32,
     line_px: u32,
-    bands: &mut Vec<usize>,
-) {
+) -> Vec<(usize, u32, u32)> {
     let line_px = line_px as i32;
+    let mut spans = Vec::new();
     for placement in placements {
         if placement.data.width == 0 || placement.data.height == 0 {
             continue;
         }
         let x0 = (placement.x * scale).round() as i32;
         let w = (placement.w * scale).round().max(1.0) as i32;
-        if x0.max(0) >= (x0 + w).min(width as i32) {
+        let left = x0.max(0);
+        let right = (x0 + w).min(width as i32);
+        if left >= right {
             continue;
         }
         let y0 = (placement.y * scale).round() as i32 + line_px;
@@ -63,9 +68,165 @@ pub(super) fn placement_bands(
         if start < end {
             let first = (start / line_px) as usize;
             let last = ((end - 1) / line_px) as usize;
-            bands.extend(first..=last);
+            for band in first..=last {
+                spans.push((band, left as u32, right as u32));
+            }
         }
     }
+    spans
+}
+
+/// What one column is painted with: the cluster drawn there (a wide one also marks the cell
+/// after it), the pen that drew it, and the covering run's pen (its background and rules).
+#[derive(Clone, Copy, Default, PartialEq)]
+struct ColCell<'a> {
+    cluster: Option<&'a str>,
+    glyph_pen: Option<Pen>,
+    range_pen: Option<Pen>,
+    wide_second: bool,
+}
+
+/// Fills `cells` with what `paint_line` draws per column. `false` when two runs or clusters
+/// land on one column or a shape spills past its cell: the caller widens to the whole line.
+fn line_cells<'a>(line: &'a Line, cells: &mut [ColCell<'a>]) -> bool {
+    // A shape paints inside its own cell; one that reaches past it can touch a column this
+    // signature never attributes to it.
+    if line
+        .shapes
+        .iter()
+        .any(|shape| shape.rect[0] < 0.0 || shape.rect[2] > 1.0)
+    {
+        return false;
+    }
+    for run in &line.runs {
+        for col in run.cols.0..run.cols.1 {
+            let Some(cell) = cells.get_mut(col as usize) else {
+                break;
+            };
+            if cell.range_pen.is_some() {
+                return false;
+            }
+            cell.range_pen = Some(run.pen);
+        }
+        let text = line.text.get(run.start..run.end).unwrap_or_default();
+        // The same walk `paint_line` makes: a wide column advances two cells, and the cluster
+        // past the run's own range is still drawn in the run's pen.
+        let first_wide = line
+            .wide
+            .partition_point(|column| u32::from(*column) < u32::from(run.cols.0));
+        let wide_here = line
+            .wide
+            .get(first_wide)
+            .is_some_and(|column| u32::from(*column) < u32::from(run.cols.1));
+        if ascii_run(text) && !wide_here {
+            for (at, _) in text.bytes().enumerate() {
+                let Some(cell) = cells.get_mut(run.cols.0 as usize + at) else {
+                    break;
+                };
+                if cell.cluster.is_some() {
+                    return false;
+                }
+                cell.cluster = Some(&text[at..at + 1]);
+                cell.glyph_pen = Some(run.pen);
+            }
+        } else {
+            let mut col = run.cols.0 as usize;
+            for cluster in text.graphemes(true) {
+                let Some(cell) = cells.get_mut(col) else {
+                    break;
+                };
+                if cell.cluster.is_some() {
+                    return false;
+                }
+                let wide = line
+                    .wide
+                    .binary_search_by_key(&(col as u32), |column| u32::from(*column))
+                    .is_ok();
+                cell.cluster = Some(cluster);
+                cell.glyph_pen = Some(run.pen);
+                if wide && let Some(second) = cells.get_mut(col + 1) {
+                    if second.cluster.is_some() {
+                        return false;
+                    }
+                    second.cluster = Some(cluster);
+                    second.glyph_pen = Some(run.pen);
+                    second.wide_second = true;
+                }
+                col += if wide { 2 } else { 1 };
+            }
+        }
+    }
+    true
+}
+
+/// The columns whose rendered output can differ between two versions of a line, inclusive,
+/// widened one cell each side for glyph spill. The whole line when nothing tells narrow.
+pub(super) fn changed_columns(old: Option<&Line>, new: Option<&Line>, cols: u16) -> (u16, u16) {
+    let cols = cols as usize;
+    if cols == 0 {
+        return (0, 0);
+    }
+    let blank = Line::default();
+    let old = old.unwrap_or(&blank);
+    let new = new.unwrap_or(&blank);
+    let mut grown: Option<(usize, usize)> = None;
+    let mut grow = |lo: usize, hi: usize| {
+        let lo = lo.min(cols - 1);
+        let hi = hi.min(cols - 1);
+        grown = Some(match grown {
+            Some((first, last)) => (first.min(lo), last.max(hi)),
+            None => (lo, hi),
+        });
+    };
+    let mut before = vec![ColCell::default(); cols];
+    let mut after = vec![ColCell::default(); cols];
+    if !line_cells(old, &mut before) || !line_cells(new, &mut after) {
+        return (0, (cols - 1) as u16);
+    }
+    for col in 0..cols {
+        if before[col] != after[col] {
+            grow(col, col);
+        }
+    }
+    // The washes and shapes paint per column over the runs, so each one's columns join the
+    // span whenever they differ: a selection that only moved mid-line stays mid-line.
+    if old.selection != new.selection {
+        for selection in [old.selection, new.selection].into_iter().flatten() {
+            grow(selection.0 as usize, selection.1 as usize);
+        }
+    }
+    if old.matches != new.matches {
+        for mark in old.matches.iter().chain(new.matches.iter()) {
+            grow(mark.cols.0 as usize, mark.cols.1 as usize);
+        }
+    }
+    if old.shapes != new.shapes {
+        for shape in old.shapes.iter().chain(new.shapes.iter()) {
+            grow(shape.col as usize, shape.col as usize);
+        }
+    }
+    match grown {
+        Some((lo, hi)) => (lo.saturating_sub(1) as u16, ((hi + 1).min(cols - 1)) as u16),
+        None => (0, (cols - 1) as u16),
+    }
+}
+
+/// Widens band `band`'s recorded span to cover `span` too, in device pixels.
+pub(super) fn union_span(spans: &mut [Option<(u32, u32)>], band: usize, span: (u32, u32)) {
+    if let Some(slot) = spans.get_mut(band) {
+        *slot = Some(match *slot {
+            Some((lo, hi)) => (lo.min(span.0), hi.max(span.1)),
+            None => span,
+        });
+    }
+}
+
+/// The device-pixel span of the inclusive columns `changed_columns` returned.
+pub(super) fn columns_px(cols: (u16, u16), cell_px: u32, width: u32) -> (u32, u32) {
+    (
+        u32::from(cols.0) * cell_px,
+        ((u32::from(cols.1) + 1) * cell_px).min(width),
+    )
 }
 
 /// Paints one band: one row of the image and the line that belongs on it.
@@ -297,41 +458,62 @@ impl Cache {
     }
 }
 
-/// The rects a partial paint copies out of the retained buffer into the streamed image:
-/// one per contiguous run of the sorted, non-empty `bands`, or the whole image after a
-/// stepped scroll shifted every band of the buffer.
+/// How many rects one partial paint hands the runtime at most. Its dirty history resets to
+/// a whole upload past sixty-four rects held between frames, so merging to half that keeps
+/// an alternating screen (every other row changed) a partial upload instead of a cliff.
+const MAX_DIRTY_RECTS: usize = 32;
+
+/// The rects a partial paint copies into the streamed image: one per band in the sorted,
+/// deduped `bands`, narrowed to its span in `spans`, same-span neighbours merged, then the
+/// smallest gaps merged until at most [`MAX_DIRTY_RECTS`] remain; the whole image if shifted.
 pub(super) fn band_rects(
     bands: &[usize],
+    spans: &[(u32, u32)],
     shifted: bool,
     width: u32,
     height: u32,
     line_px: u32,
 ) -> Vec<[u32; 4]> {
-    if shifted {
+    if shifted || bands.is_empty() {
         return vec![[0, 0, width, height]];
     }
-    let mut rects = Vec::new();
-    let mut first = bands[0];
-    let mut band = bands[0];
-    for &next in &bands[1..] {
-        if next == band + 1 {
-            band = next;
-        } else {
-            rects.push([
-                0,
-                first as u32 * line_px,
-                width,
-                (band + 1 - first) as u32 * line_px,
-            ]);
-            first = next;
-            band = next;
+    let mut rects = Vec::with_capacity(bands.len());
+    for (index, &band) in bands.iter().enumerate() {
+        let (x0, x1) = spans.get(index).copied().unwrap_or((0, width));
+        let y = band as u32 * line_px;
+        if let Some(last) = rects.last_mut()
+            && last[0] == x0
+            && last[2] == x1 - x0
+            && last[1] + last[3] == y
+        {
+            last[3] += line_px;
+            continue;
         }
+        rects.push([x0, y, x1 - x0, line_px]);
     }
-    rects.push([
-        0,
-        first as u32 * line_px,
-        width,
-        (band + 1 - first) as u32 * line_px,
-    ]);
+    while rects.len() > MAX_DIRTY_RECTS {
+        // The neighbours whose union adds the least upload: the narrowest gap first, then
+        // the smallest merged area.
+        let mut best = 0;
+        let mut best_key = (u64::MAX, u64::MAX);
+        for index in 0..rects.len() - 1 {
+            let [ax, ay, aw, ah] = rects[index];
+            let [bx, by, bw, bh] = rects[index + 1];
+            let gap = u64::from(by.saturating_sub(ay + ah));
+            let merged_w = (ax + aw).max(bx + bw) - ax.min(bx);
+            let merged_h = (by + bh) - ay;
+            let key = (gap, u64::from(merged_w) * u64::from(merged_h));
+            if key < best_key {
+                best_key = key;
+                best = index;
+            }
+        }
+        let next = rects.remove(best + 1);
+        let rect = &mut rects[best];
+        let x1 = (rect[0] + rect[2]).max(next[0] + next[2]);
+        rect[0] = rect[0].min(next[0]);
+        rect[2] = x1 - rect[0];
+        rect[3] = (next[1] + next[3]) - rect[1];
+    }
     rects
 }
