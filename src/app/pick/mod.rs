@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 mod answer;
 mod args;
 mod cli;
+mod glob;
 mod keys;
 mod name;
 mod suggest;
@@ -41,7 +42,8 @@ mod suggest;
 pub use args::{command_line, rune_args, unknown_flag};
 #[cfg(test)]
 pub(crate) use args::{split, unknown};
-pub use cli::{glob_matches, parse, save_name};
+pub use cli::{parse, save_name};
+pub use glob::glob_matches;
 
 /// The picker request the command line asks for, when it asks for one.
 pub fn request() -> Option<Request> {
@@ -146,7 +148,7 @@ pub struct Filter {
     pub globs: Vec<String>,
     /// Each glob compiled once, parallel to `globs`: matching a name must not re-tokenise the
     /// patterns for every row of every view build.
-    pub(crate) compiled: Vec<cli::CompiledGlob>,
+    pub(crate) compiled: Vec<glob::CompiledGlob>,
 }
 
 impl Filter {
@@ -154,7 +156,7 @@ impl Filter {
     pub fn new(label: impl Into<String>, globs: Vec<String>) -> Self {
         let compiled = globs
             .iter()
-            .map(|glob| cli::CompiledGlob::compile(glob))
+            .map(|pattern| glob::CompiledGlob::compile(pattern))
             .collect();
         Self {
             label: label.into(),
