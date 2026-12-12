@@ -355,6 +355,8 @@ fn deleting_for_good_asks_first_and_then_leaves_nothing_behind() {
         app.sheet.is_none(),
         "the question is skipped when it is off"
     );
+    app.settle_remove();
+    app.settle_scan();
     assert!(!dir.path().join("file2.txt").exists());
     assert!(
         app.error.is_none(),
@@ -381,6 +383,9 @@ fn a_partial_delete_reloads_first_and_says_how_many_finished() {
     // listing on screen still shows it, so deleting it fails after the first succeeds.
     fs::remove_file(dir.path().join("file10.txt")).unwrap();
     app.submit_sheet(&mut Tx::default());
+    // The removal runs on its worker now: settle it, and its landing reopens the sheet
+    // over the failure the synchronous submit used to propagate at once.
+    app.settle_remove();
 
     let sheet = app.sheet.as_ref().expect("the sheet stays open on failure");
     let error = sheet.error.as_deref().expect("the failure is shown");
@@ -466,6 +471,7 @@ fn deleting_a_folder_and_a_match_inside_it_deletes_once_without_an_error() {
     select_alpha_and_its_note(&mut app);
 
     app.begin_delete();
+    app.settle_remove();
     app.settle_scan();
 
     assert!(
@@ -488,6 +494,7 @@ fn trashing_a_folder_and_a_match_inside_it_trashes_once_without_an_error() {
     select_alpha_and_its_note(&mut app);
 
     app.begin_trash();
+    app.settle_remove();
     app.settle_scan();
 
     assert!(

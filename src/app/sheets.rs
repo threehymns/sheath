@@ -241,9 +241,7 @@ impl App {
             return;
         };
         if !self.config.confirm_trash {
-            if let Err(message) = self.trash_targets(&targets) {
-                self.error = Some(message);
-            }
+            self.remove_direct(SheetKind::Trash, &targets);
             return;
         }
         self.sheet = Some(Sheet {
@@ -264,9 +262,7 @@ impl App {
             return;
         };
         if !self.config.confirm_delete {
-            if let Err(message) = self.delete_targets(&targets) {
-                self.error = Some(message);
-            }
+            self.remove_direct(SheetKind::Delete, &targets);
             return;
         }
         self.sheet = Some(Sheet {
@@ -315,13 +311,25 @@ impl App {
         let Some(sheet) = self.sheet.take() else {
             return;
         };
+        // A removal runs on its worker, not here: the submit only snapshots and
+        // enqueues it, and the landing in poll reloads, or reopens this sheet over a
+        // failure. Only a batch with nothing left to remove answers here, reopening
+        // the sheet over that refusal as every other refusal does.
+        if matches!(sheet.kind, SheetKind::Trash | SheetKind::Delete) {
+            if let Err((mut sheet, message)) = self.remove_from_sheet(sheet) {
+                let refocus = sheet.kind != SheetKind::Trash;
+                sheet.error = Some(message);
+                sheet.edit.focused = refocus;
+                self.sheet = Some(sheet);
+            }
+            return;
+        }
         let result = match sheet.kind {
             SheetKind::Rename => self.rename_entry(&sheet),
             SheetKind::RenameMany => self.rename_many(&sheet),
             SheetKind::RenamePlace => self.rename_place_on_disk(&sheet),
             SheetKind::Move => self.move_entries(&sheet),
-            SheetKind::Trash => self.trash_entries(&sheet),
-            SheetKind::Delete => self.delete_entries(&sheet),
+            SheetKind::Trash | SheetKind::Delete => Ok(()),
             SheetKind::Navigate => self.go_to(&sheet),
             SheetKind::Extract => self.extract_entries(&sheet),
         };
@@ -557,116 +565,6 @@ impl App {
                     "Moved",
                     "",
                     format!("Couldn’t move “{name}”: {err}"),
-                ));
-            }
-        }
-        self.reload();
-        self.clear_error();
-        Ok(())
-    }
-
-    fn trash_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        self.sheet_entries(sheet)?;
-        self.trash_targets(&sheet.targets)
-    }
-
-    fn trash_targets(&mut self, targets: &[String]) -> Result<(), String> {
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err(if targets.len() > 1 {
-                "Those items are no longer in this folder.".into()
-            } else {
-                "That item is no longer in this folder.".into()
-            });
-        }
-        // A folder and something inside it chosen together go once, under the folder.
-        let items = super::files::without_descendants(
-            &items,
-            |(path, _, _)| path.as_path(),
-            |(_, _, is_dir)| *is_dir,
-        );
-        let total = items.len();
-        for (done, (path, name, _)) in items.iter().enumerate() {
-            // A browser tab has no system Trash, so the web build removes the item instead.
-            #[cfg(not(target_arch = "wasm32"))]
-            let removed = trash::delete(path)
-                .map_err(|err| format!("Couldn’t move “{name}” to the Trash: {err}"));
-            #[cfg(target_arch = "wasm32")]
-            let removed =
-                fs::remove_all(path).map_err(|err| format!("Couldn’t delete “{name}”: {err}"));
-            if let Err(failure) = removed {
-                // Stop at the first failure, but reload first: the items already moved are
-                // gone from this folder, and leaving the old listing up would show them
-                // still sitting there beside the error.
-                self.reload();
-                return Err(batch_failure(
-                    done,
-                    total,
-                    if cfg!(target_arch = "wasm32") {
-                        "Deleted"
-                    } else {
-                        "Moved"
-                    },
-                    if cfg!(target_arch = "wasm32") {
-                        ""
-                    } else {
-                        " to Trash"
-                    },
-                    failure,
-                ));
-            }
-        }
-        self.reload();
-        self.clear_error();
-        Ok(())
-    }
-
-    fn delete_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        self.sheet_entries(sheet)?;
-        self.delete_targets(&sheet.targets)
-    }
-
-    fn delete_targets(&mut self, targets: &[String]) -> Result<(), String> {
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err(if targets.len() > 1 {
-                "Those items are no longer in this folder.".into()
-            } else {
-                "That item is no longer in this folder.".into()
-            });
-        }
-        // A folder and something inside it chosen together go once, under the folder.
-        let items = super::files::without_descendants(
-            &items,
-            |(path, _, _)| path.as_path(),
-            |(_, _, is_dir)| *is_dir,
-        );
-        let total = items.len();
-        for (done, (path, name, is_dir)) in items.iter().enumerate() {
-            // A link to a folder is removed as a link: following it would delete the target's
-            // contents instead of the row that was chosen.
-            let removed = if fs::is_symlink(path) || !*is_dir {
-                fs::remove_file(path)
-            } else {
-                fs::remove_dir_all(path)
-            };
-            if let Err(err) = removed {
-                // Stop at the first failure, but reload first: the items already deleted are
-                // gone from this folder, and leaving the old listing up would show them still
-                // sitting there beside the error.
-                self.reload();
-                return Err(batch_failure(
-                    done,
-                    total,
-                    "Deleted",
-                    "",
-                    format!("Couldn’t delete “{name}”: {err}"),
                 ));
             }
         }
