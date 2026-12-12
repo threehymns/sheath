@@ -47,6 +47,22 @@ const DEBOUNCE: Duration = Duration::from_millis(25);
 pub(super) struct ArchiveSource {
     pub(super) file: PathBuf,
     pub(super) source: String,
+    // For a ZIP entry, where its compressed bytes sit in the file, captured from the
+    // central directory when the archive opened: the fetch seeks straight there
+    // instead of re-parsing the whole directory per selection. `None` (a tar entry,
+    // or a key built without the open archive) keeps the by-name fetch.
+    pub(super) seek: Option<ZipSeek>,
+}
+
+/// Where one ZIP entry's compressed bytes sit in its file: the local header's
+/// offset, the compressed span that follows it, and the uncompressed size and
+/// CRC-32 the central directory declares for the entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ZipSeek {
+    pub(super) header: u64,
+    pub(super) compressed: u64,
+    pub(super) size: u64,
+    pub(super) crc32: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +99,7 @@ impl Key {
         pixels: u32,
         file: &Path,
         source: String,
+        seek: Option<ZipSeek>,
     ) -> Key {
         Key {
             path: path.to_path_buf(),
@@ -92,6 +109,7 @@ impl Key {
             archive: Some(ArchiveSource {
                 file: file.to_path_buf(),
                 source,
+                seek,
             }),
         }
     }
@@ -391,8 +409,9 @@ impl Previewer {
         size: u64,
         file: &Path,
         source: String,
+        seek: Option<ZipSeek>,
     ) -> Option<Image> {
-        let key = Key::archive(path, modified, size, MAX_PIXELS, file, source);
+        let key = Key::archive(path, modified, size, MAX_PIXELS, file, source, seek);
         if let Some(image) = self.recall(&key) {
             self.jobs.cancel();
             return Some(image);
@@ -723,6 +742,7 @@ mod tests {
             MAX_PIXELS,
             Path::new("a.zip"),
             "photo.png".into(),
+            None,
         );
         let other_archive = Key::archive(
             path,
@@ -731,6 +751,7 @@ mod tests {
             MAX_PIXELS,
             Path::new("b.zip"),
             "photo.png".into(),
+            None,
         );
         assert_ne!(one, other_archive);
     }
