@@ -356,7 +356,7 @@ fn perf_keybinds_render() {
     let work = |binds: &Keybinds<Test>| -> usize {
         let mut total = 0usize;
         for action in Test::ALL {
-            total += usize::from(binds.is_custom(*action));
+            total += usize::from(std::hint::black_box(binds.is_custom(*action)));
             total += binds
                 .keycaps(*action)
                 .iter()
@@ -368,19 +368,40 @@ fn perf_keybinds_render() {
         }
         total
     };
-    std::hint::black_box(work(&binds));
-    let mut samples = Vec::with_capacity(21);
-    for _ in 0..21 {
-        let at = std::time::Instant::now();
-        for _ in 0..10_000 {
-            std::hint::black_box(work(&binds));
+    let work_slice = |binds: &Keybinds<Test>| -> usize {
+        let mut total = 0usize;
+        for action in Test::ALL {
+            total += usize::from(std::hint::black_box(binds.is_custom(*action)));
+            total += binds
+                .keycaps_slice(*action)
+                .iter()
+                .map(std::hint::black_box)
+                .map(String::len)
+                .sum::<usize>();
+            total += std::hint::black_box(binds.menu_label(*action)).len();
+            total += std::hint::black_box(binds.accelerator(*action)).len();
         }
-        samples.push(at.elapsed().as_secs_f64() * 1e3);
-    }
-    samples.sort_by(f64::total_cmp);
+        total
+    };
+    let median_ms = |work: &dyn Fn(&Keybinds<Test>) -> usize| -> f64 {
+        std::hint::black_box(work(&binds));
+        let mut samples = Vec::with_capacity(21);
+        for _ in 0..21 {
+            let at = std::time::Instant::now();
+            for _ in 0..10_000 {
+                std::hint::black_box(work(&binds));
+            }
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    };
     println!(
-        "perf_keybinds_render median_ms_per_10k={:.3} samples={}",
-        samples[samples.len() / 2],
-        samples.len()
+        "perf_keybinds_render median_ms_per_10k={:.3} samples=21",
+        median_ms(&work)
+    );
+    println!(
+        "perf_keybinds_render_slice median_ms_per_10k={:.3} samples=21",
+        median_ms(&work_slice)
     );
 }
