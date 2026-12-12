@@ -396,6 +396,23 @@ fn suggestion_texts(app: &App) -> Vec<String> {
         .collect()
 }
 
+// The exact panel `prefix` offers in `perf_pick_completion`'s folder, in panel order. Only
+// the two prefixes that bench types are pinned here.
+fn assert_suggestions(app: &App, prefix: &str) {
+    let expected = if prefix == "f" {
+        (0..8)
+            .map(|i| format!("file{i:02}.txt"))
+            .collect::<Vec<_>>()
+    } else {
+        file1999_suggestions()
+    };
+    assert_eq!(
+        suggestion_texts(app),
+        expected,
+        "the names `{prefix}` completes to, in panel order"
+    );
+}
+
 // One simulated keystroke in the picker's field: the text lands, completion begins, and the
 // next poll's sync is timed. Beginning clears what the list was built for on the unfixed code,
 // so the sync always rebuilds it; a fix that keeps that gate honest times accordingly.
@@ -437,7 +454,9 @@ fn perf_pick_completion() {
     pick_keystroke(&mut app, "f", &mut warm);
     assert_eq!(
         suggestion_texts(&app),
-        (0..8).map(|i| format!("file{i:02}.txt")).collect::<Vec<_>>(),
+        (0..8)
+            .map(|i| format!("file{i:02}.txt"))
+            .collect::<Vec<_>>(),
         "the first eight names `f` completes to, in panel order"
     );
     pick_keystroke(&mut app, "file1999", &mut warm);
@@ -453,9 +472,17 @@ fn perf_pick_completion() {
     ];
     for (label, prefixes) in scenarios {
         let mut samples = Vec::with_capacity(20);
+        let mut last = "";
         for i in 0..20 {
-            pick_keystroke(&mut app, prefixes[i % prefixes.len()], &mut samples);
+            let prefix = prefixes[i % prefixes.len()];
+            pick_keystroke(&mut app, prefix, &mut samples);
+            // Outside the timed sync in `pick_keystroke`: pin every step, the alternating
+            // `f` steps included, not only the warm-up and the final state.
+            assert_suggestions(&app, prefix);
+            last = prefix;
         }
+        // Again after the loop, outside its timing, for the prefix it ended on.
+        assert_suggestions(&app, last);
         samples.sort_by(f64::total_cmp);
         println!(
             "pick completion {label:<28} {:.3} ms/keystroke",
