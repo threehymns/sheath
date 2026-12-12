@@ -5,6 +5,10 @@ use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 /// What a frame's watch poll found.
@@ -35,7 +39,10 @@ enum Change {
 /// A worker's answer once its watcher is open: the watched folder and its changes, or why
 /// the watcher could not be opened.
 #[cfg(not(target_arch = "wasm32"))]
-type Opened = Result<(PathBuf, Receiver<Change>), String>;
+type Opened = Result<
+    (PathBuf, Receiver<Change>, Arc<AtomicBool>, Arc<AtomicBool>),
+    String,
+>;
 
 #[derive(Default)]
 pub(super) struct Watch {
@@ -49,6 +56,15 @@ pub(super) struct Watch {
     want: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
     changes: Option<Receiver<Change>>,
+    // The flags the notify callback sets before it sends, one per kind: only the
+    // false-to-true transition sends and wakes, so a storm queues one message per poll
+    // instead of one per event. `poll` clears them before it drains, so an event racing
+    // the drain queues for the next poll rather than being lost. Gone has its own flag,
+    // so the folder itself going away never hides behind a pending Changed.
+    #[cfg(not(target_arch = "wasm32"))]
+    changed_pending: Option<Arc<AtomicBool>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    gone_pending: Option<Arc<AtomicBool>>,
     // Whether the wanted watcher covers the folders below its folder too, as a search needs:
     // a match can change deep in the tree while only its top folder is on screen.
     #[cfg(not(target_arch = "wasm32"))]
@@ -112,6 +128,10 @@ impl Watch {
             .name("sheath-watch".to_owned())
             .spawn(move || {
                 let (changes_tx, changes) = mpsc::channel();
+                let changed_pending = Arc::new(AtomicBool::new(false));
+                let gone_pending = Arc::new(AtomicBool::new(false));
+                let callback_changed = changed_pending.clone();
+                let callback_gone = gone_pending.clone();
                 let built =
                     notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                         let Ok(event) = event else {
@@ -124,10 +144,17 @@ impl Watch {
                         } else {
                             None
                         };
-                        if let Some(change) = change
-                            && changes_tx.send(change).is_ok()
-                        {
-                            notify_wake();
+                        if let Some(change) = change {
+                            let pending = if matches!(change, Change::Gone) {
+                                &callback_gone
+                            } else {
+                                &callback_changed
+                            };
+                            if !pending.swap(true, Ordering::SeqCst)
+                                && changes_tx.send(change).is_ok()
+                            {
+                                notify_wake();
+                            }
                         }
                     });
                 let mut watcher = match built {
@@ -160,7 +187,10 @@ impl Watch {
                 }
                 // Hand the changes over, then hold the watcher in this thread until the window
                 // asks it to stop: the platform types are not all safe to move between threads.
-                if opened_tx.send(Ok((watched, changes))).is_err() {
+                if opened_tx
+                    .send(Ok((watched, changes, changed_pending, gone_pending)))
+                    .is_err()
+                {
                     return;
                 }
                 // The watcher is open, but no folder event has asked for a frame: wake one so
@@ -181,6 +211,8 @@ impl Watch {
 
     fn stop(&mut self) {
         self.changes = None;
+        self.changed_pending = None;
+        self.gone_pending = None;
         self.path = None;
         self.want = None;
         self.opened = None;
@@ -204,7 +236,7 @@ impl Watch {
             return (false, None);
         };
         match opened.try_recv() {
-            Ok(Ok((path, changes))) => {
+            Ok(Ok((path, changes, changed_pending, gone_pending))) => {
                 if self.want.as_deref() != Some(path.as_path()) {
                     // The window left this folder while the watcher was opening: dropping the
                     // stop channel tells the worker to close it.
@@ -214,6 +246,8 @@ impl Watch {
                 self.want = None;
                 self.path = Some(path);
                 self.changes = Some(changes);
+                self.changed_pending = Some(changed_pending);
+                self.gone_pending = Some(gone_pending);
                 (true, None)
             }
             Ok(Err(error)) => {
@@ -282,6 +316,15 @@ impl Watch {
             ..WatchPoll::default()
         };
         if let Some(changes) = &self.changes {
+            // Cleared before the drain, not after: an event that arrives while this poll
+            // drains then sets its flag and queues its message for the next poll, instead
+            // of being swapped away as already reported and lost.
+            if let Some(pending) = &self.changed_pending {
+                pending.store(false, Ordering::SeqCst);
+            }
+            if let Some(pending) = &self.gone_pending {
+                pending.store(false, Ordering::SeqCst);
+            }
             loop {
                 match changes.try_recv() {
                     Ok(Change::Changed) => poll.changed = true,

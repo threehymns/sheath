@@ -179,6 +179,8 @@ impl App {
         self.pending_reveal = None;
         self.error = None;
         self.reconcile_owed = false;
+        self.watch_reload_due = None;
+        self.watch_reload_first = None;
         // A paste error owed by the folder being left must not land in this one.
         self.deferred_error = None;
         // A drag-out session from the folder being left can have no end left to arrive.
