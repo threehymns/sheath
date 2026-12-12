@@ -1,24 +1,21 @@
 //! Recursive search below the folder on screen.
 //!
-//! Desktop: fff indexes the folder once on a `Latest` worker (behind a 200ms debounce,
-//! so watcher churn collapses into one rebuild per pause) and scores matches cheaply in
-//! frame; the supplement (hidden/ignored paths fff never visits) enumerates on a second
-//! `Latest` worker beside it, tagged with the index generation it was enumerated beside,
-//! so neither walk stalls a keystroke. Web: plain in-memory walk, enumerated once per
-//! folder and cached, matched per keystroke.
+//! Desktop: fff indexes on a debounced `Latest` worker and the supplement
+//! enumerates on a second one beside it, tagged with its index generation,
+//! so neither walk stalls a keystroke. Web: cached in-memory walk.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+use super::Entry;
 use super::scan::Found;
 
 use rune::Waker;
 
 #[cfg(not(target_arch = "wasm32"))]
 use rune::Latest;
-
-#[cfg(not(target_arch = "wasm32"))]
-use super::Entry;
 
 #[cfg(not(target_arch = "wasm32"))]
 use fff_search::{
@@ -30,45 +27,43 @@ mod supplement;
 
 use self::supplement::Supplement;
 #[cfg(not(target_arch = "wasm32"))]
-use self::supplement::{TaggedSupplement, merge_found};
+use self::supplement::{Hit, TaggedSupplement, merge_hits};
 
 /// The search below the folder on screen, and the index fff keeps for it.
 pub(super) struct Finder {
     #[cfg(not(target_arch = "wasm32"))]
     index: Option<Index>,
-    // The build in flight. `Latest` keeps the newest request only, so a walk nobody is waiting
-    // for any more is dropped rather than run. Builds wait out a 200ms quiet period first, so
-    // watcher churn collapses into one rebuild per pause instead of a full-tree walk per write.
+    // The build in flight. `Latest` keeps the newest request only, so a walk
+    // nobody waits for is dropped; builds wait out a 200ms quiet period first.
     #[cfg(not(target_arch = "wasm32"))]
     jobs: Latest<Index>,
     // The supplement enumeration in flight, started beside every index build.
     #[cfg(not(target_arch = "wasm32"))]
     supplement_jobs: Latest<TaggedSupplement>,
-    // The folder the build in flight covers, so typing again in the same folder does not ask for
-    // the same walk twice.
+    // The folder the build in flight covers (no duplicate walk for it).
     #[cfg(not(target_arch = "wasm32"))]
     building: Option<PathBuf>,
-    // The served index no longer reflects the folder, so the next search asks for a rebuild and
-    // keeps serving it until the new one lands: a reload must not blank the matches on screen.
+    // The served index no longer reflects the folder, so the next search asks
+    // for a rebuild and keeps serving it until the new one lands.
     #[cfg(not(target_arch = "wasm32"))]
     stale: bool,
-    // An invalidation landed mid-build: that walk pair covered a changed folder, so `land` asks
-    // for one more behind it.
+    // An invalidation landed mid-build, so `land` asks for one more behind it.
     #[cfg(not(target_arch = "wasm32"))]
     dirty: bool,
-    // The paths below the served index's folder that fff's walker never visits — hidden and
-    // ignored names — enumerated once per index generation and matched in memory per keystroke.
-    // It follows the index's lifecycle: a different folder drops it with the index, the same
-    // folder keeps serving it while a reload rebuilds in the background, and the rebuild landing
-    // clean clears it so the next search re-enumerates beside the new generation. On the web
-    // build there is no index beside it, so it is the whole search: enumerated on the first
-    // find in a folder, matched per keystroke, and cleared by `invalidate` on a reload.
+    // Paths fff never visits (hidden/ignored), enumerated once per generation
+    // and following the index's lifecycle. On web: the whole search, cached
+    // per folder and cleared by `invalidate` on a reload.
     supplement: Option<Supplement>,
+    // Rows built for hits of the served index, by path: a keystroke that
+    // re-finds a path clones its row instead of paying `Entry::at`'s stat
+    // again. Cleared with its index generation (see `resolve_hit`).
+    #[cfg(not(target_arch = "wasm32"))]
+    hits: HashMap<PathBuf, Entry>,
     // Landed beside its index build, held until that index lands (generation-checked).
     #[cfg(not(target_arch = "wasm32"))]
     pending_supplement: Option<TaggedSupplement>,
-    // The generation the served supplement was enumerated beside; it serves only beside
-    // that generation's index.
+    // The generation the served supplement was enumerated beside; it serves
+    // only beside that generation's index.
     #[cfg(not(target_arch = "wasm32"))]
     supplement_generation: u64,
     // Bumped per build; pairs a supplement with the index generation beside it.
@@ -81,10 +76,8 @@ impl Default for Finder {
         Finder {
             #[cfg(not(target_arch = "wasm32"))]
             index: None,
-            // Trailing debounce on the request itself: the walk starts only
-            // after 200ms with no newer one. Repeated searches while a build
-            // is in flight never re-request (`build` guards on `building`),
-            // so they cannot push the wait back and starve the rebuild.
+            // Trailing debounce: `build` guards on `building`, so repeated
+            // searches cannot push the wait back and starve the rebuild.
             #[cfg(not(target_arch = "wasm32"))]
             jobs: Latest::default().debounce(std::time::Duration::from_millis(200)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -96,6 +89,8 @@ impl Default for Finder {
             #[cfg(not(target_arch = "wasm32"))]
             dirty: false,
             supplement: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            hits: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             pending_supplement: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -117,8 +112,18 @@ impl Finder {
         let _ = waker;
     }
 
-    /// Marks the index for `root` stale, so the next search rebuilds it in the background while
-    /// this one keeps being served. A different root drops everything at once.
+    /// Drops the cached hit rows without touching the served index or
+    /// supplement: a watcher that opened after the folder was listed owes a
+    /// reconcile read, deferred while a search shows, so rows cached across
+    /// the opening gap are dropped here and the next find re-stats them.
+    pub(super) fn clear_hits(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.hits.clear();
+    }
+
+    /// Marks the index for `root` stale, so the next search rebuilds it in the
+    /// background while this one keeps being served. A different root drops
+    /// everything at once.
     pub(super) fn invalidate(&mut self, root: &Path) {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -132,13 +137,16 @@ impl Finder {
                 self.supplement = None;
                 self.supplement_generation = 0;
                 self.pending_supplement = None;
+                self.hits.clear();
                 self.jobs.cancel();
                 self.supplement_jobs.cancel();
                 return;
             }
-            // The supplement is kept with the index it was enumerated beside and cleared when
-            // the rebuild lands clean, so stale matches never mix generations.
+            // The supplement is kept beside its index and cleared when the
+            // rebuild lands clean; cached hit rows belong to the generation
+            // being replaced, so they drop with the invalidation.
             self.stale = true;
+            self.hits.clear();
             if self.building.as_deref() == Some(root) {
                 self.dirty = true;
             }
@@ -146,8 +154,8 @@ impl Finder {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = root;
-            // The cached enumeration is the whole web search, so a reload drops it: the next
-            // find re-enumerates the folder as it now stands.
+            // The cached enumeration is the whole web search, so a reload
+            // drops it: the next find re-enumerates the folder as it stands.
             self.supplement = None;
         }
     }
@@ -164,22 +172,21 @@ impl Finder {
         }
     }
 
-    /// The folder an index (or its supplement) that just finished covers, so the caller
-    /// searches again over it.
+    /// The folder an index (or its supplement) that just finished covers, so
+    /// the caller searches again over it.
     pub(super) fn land(&mut self) -> Option<PathBuf> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Supplement first: one that landed beside the index build still in flight
-            // is held pending until that index lands; one whose index is already served
-            // promotes beside it. Neither ever pairs with another generation.
+            // Supplement first: held pending beside a build still in flight,
+            // promoted beside its served index. Neither crosses generations.
             let landed = match self.supplement_jobs.take() {
                 Some(tagged) => self.land_supplement(tagged),
                 None => None,
             };
             let Some(index) = self.jobs.take() else {
-                // Nothing index-side to land. A build whose worker vanished (a pool
-                // panic takes its answer) is neither pending nor landable: clear it
-                // and mark stale, so the next `find` rebuilds instead of waiting.
+                // A build whose worker vanished is neither pending nor
+                // landable: clear it and mark stale, so the next `find`
+                // rebuilds instead of waiting.
                 if !self.jobs.is_pending() && self.building.is_some() {
                     self.building = None;
                     self.stale = true;
@@ -191,9 +198,10 @@ impl Finder {
             let root = index.root.clone();
             let generation = index.generation;
             self.index = Some(index);
+            self.hits.clear();
             self.stale = false;
-            // The supplement enumerated beside this index promotes with it; a pending
-            // one from another generation is dropped, never paired across generations.
+            // The supplement enumerated beside this index promotes with it; a
+            // pending one from another generation is dropped.
             let promoted = matches!(&self.pending_supplement,
                 Some(p) if p.generation == generation && p.supplement.root == root);
             if promoted {
@@ -204,14 +212,13 @@ impl Finder {
                 self.pending_supplement = None;
             }
             if self.dirty {
-                // Already behind the folder: serve this index stale, supplement beside
-                // it kept, while one more walk pair runs behind it.
+                // Already behind the folder: serve this index stale (its
+                // supplement beside it kept) while one more walk pair runs.
                 self.dirty = false;
                 self.stale = true;
                 self.build(&root);
             } else if !promoted {
-                // Clean land: the replaced generation's supplement drops; this
-                // generation's promotes when its enumeration lands.
+                // Clean land: the replaced generation's supplement drops.
                 self.supplement = None;
                 self.supplement_generation = 0;
             }
@@ -224,9 +231,9 @@ impl Finder {
         }
     }
 
-    /// Takes a landed supplement: promotes it beside its served index, holds it pending
-    /// while that index is still building, drops it for any other generation or root.
-    /// Returns the root when it promoted (the caller searches again over it).
+    /// Takes a landed supplement: promotes it beside its served index, holds
+    /// it pending while that index is still building, drops it for any other
+    /// generation or root. Returns the root when it promoted.
     #[cfg(not(target_arch = "wasm32"))]
     fn land_supplement(&mut self, tagged: TaggedSupplement) -> Option<PathBuf> {
         let TaggedSupplement {
@@ -250,8 +257,8 @@ impl Finder {
         None
     }
 
-    /// A supplement worker that vanished (a panic settles its job with nothing) must not
-    /// strand this generation ranked-only: mark stale so the next `find` rebuilds both.
+    /// A supplement worker that vanished must not strand this generation
+    /// ranked-only: mark stale so the next `find` rebuilds both.
     #[cfg(not(target_arch = "wasm32"))]
     fn mark_supplement_missing(&mut self) {
         let missing = !self.supplement_jobs.is_pending()
@@ -264,10 +271,9 @@ impl Finder {
         }
     }
 
-    /// Every entry under `root` that matches `query`, best matches first. The first search in a
-    /// folder comes back empty and starts the walk instead; the caller searches again when
-    /// [`land`](Finder::land) says the index is ready. A stale index for `root` is still served
-    /// while its rebuild runs, so a reload never blanks the matches on screen.
+    /// Every entry under `root` matching `query`, best first. The first
+    /// search in a folder starts the walk and returns empty; the caller
+    /// searches again when [`land`](Finder::land) says it is ready.
     pub(super) fn find(
         &mut self,
         root: &Path,
@@ -278,25 +284,27 @@ impl Finder {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = show_hidden;
-            // The enumeration sees hidden names too; `apply_filter` decides whether a row is
-            // shown, so a search and a plain folder listing hide the same rows. It is cached
-            // per folder and matched in memory per keystroke — one walk per folder (until a
-            // reload invalidates it), not one per keystroke — beside the same 20,000-entry
-            // cap the desktop supplement enumerates under, whose `truncated` it inherits.
+            // `apply_filter` decides whether a row is shown; cached per folder.
             let cached = matches!(&self.supplement, Some(supplement) if supplement.root == root);
             if !cached {
                 self.supplement = Some(Supplement::read(root));
             }
             match &self.supplement {
-                Some(supplement) if supplement.root == root => supplement.matching(query, limit),
+                Some(supplement) if supplement.root == root => {
+                    let (hits, truncated) = supplement.matching(query, limit);
+                    let entries = hits
+                        .into_iter()
+                        .filter_map(|hit| Entry::at(hit.path, hit.relative))
+                        .collect();
+                    Found { entries, truncated }
+                }
                 _ => Found::default(),
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // The listing filters hidden and rule-hidden rows out after this returns, so it is
-            // handed a pool four times the limit: filtering the first `limit` ranks alone could
-            // leave the list under-filled while unshown matches sat beyond the cut.
+            // The listing filters hidden/rule-hidden rows after this returns,
+            // so hand it a pool four times the limit, not the first `limit`.
             let fetch = limit.saturating_mul(4);
             let same = matches!(&self.index, Some(index) if index.root == root);
             if !same {
@@ -305,9 +313,10 @@ impl Finder {
                 self.dirty = false;
                 self.supplement = None;
                 self.supplement_generation = 0;
+                self.hits.clear();
                 if self.building.as_deref() != Some(root) {
-                    // Abandoning the pending supplement's generation with its root; a
-                    // build already in flight for `root` keeps its pending supplement.
+                    // Abandoning the pending supplement's generation with its
+                    // root; a build for `root` keeps its pending supplement.
                     self.pending_supplement = None;
                     self.building = None;
                     self.jobs.cancel();
@@ -322,20 +331,33 @@ impl Finder {
             let Some(index) = &self.index else {
                 return Found::default();
             };
-            let found = index.search(query, fetch);
-            // fff's walker skips hidden and ignored names, so the supplement adds the ones it
-            // never visited — unconditionally: the listing filters hidden rows out of what this
-            // returns when hidden rows are off, exactly as it filters a plain listing, so an
-            // ignored (but not hidden) name surfaces either way and a hidden one only when shown.
-            let _ = show_hidden;
-            let extra = self.supplement_matches(root, query, fetch);
-            merge_found(found, extra, fetch)
+            let (primary, primary_truncated) = index.search(query, fetch);
+            // fff's walker skips hidden and ignored names, so the supplement
+            // adds the ones it never visited. Both sides yield paths first:
+            // dedupe (and the hidden filter, when hidden rows are off) runs
+            // on paths, so `Entry::at` is paid only for survivors, once per
+            // generation. An ignored (not hidden) name surfaces either way.
+            let (extra, extra_truncated) = self.supplement_matches(root, query, fetch);
+            let (hits, truncated) = merge_hits(
+                primary,
+                primary_truncated,
+                extra,
+                extra_truncated,
+                fetch,
+                show_hidden,
+            );
+            let mut entries = Vec::with_capacity(hits.len());
+            for hit in hits {
+                if let Some(entry) = self.resolve_hit(hit) {
+                    entries.push(entry);
+                }
+            }
+            Found { entries, truncated }
         }
     }
 
-    /// Starts the index walk and the supplement enumeration beside it on their workers:
-    /// neither runs in a keystroke frame, and the supplement may land before, with, or
-    /// after its index (see `land_supplement`).
+    /// Starts the index walk and the supplement enumeration beside it on
+    /// their workers: neither runs in a keystroke frame.
     #[cfg(not(target_arch = "wasm32"))]
     fn build(&mut self, root: &Path) {
         if self.building.as_deref() == Some(root) {
@@ -352,16 +374,28 @@ impl Finder {
         });
     }
 
-    /// The cached supplement's candidates named like `query`, matched in memory. While
-    /// the enumeration is still landing the search serves ranked-only; the merge in
-    /// `find` tolerates the absent supplement, and `truncated` then reflects the rank
-    /// alone until the supplement promotes and the next search merges it in.
+    /// The cached supplement's candidates named like `query`, matched in
+    /// memory. While the enumeration is still landing the search serves
+    /// ranked-only; the merge tolerates the absent supplement.
     #[cfg(not(target_arch = "wasm32"))]
-    fn supplement_matches(&self, root: &Path, query: &str, limit: usize) -> Found {
+    fn supplement_matches(&self, root: &Path, query: &str, limit: usize) -> (Vec<Hit>, bool) {
         match &self.supplement {
             Some(supplement) if supplement.root == root => supplement.matching(query, limit),
-            _ => Found::default(),
+            _ => (Vec::new(), false),
         }
+    }
+
+    /// The row for a surviving hit: cached clone, else statted once and
+    /// cached. Rows freeze within a generation until invalidation drops the
+    /// cache; re-validating per keystroke would defeat the saving.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve_hit(&mut self, hit: Hit) -> Option<Entry> {
+        if let Some(entry) = self.hits.get(&hit.path) {
+            return Some(entry.clone());
+        }
+        let entry = Entry::at(hit.path.clone(), hit.relative)?;
+        self.hits.insert(hit.path, entry.clone());
+        Some(entry)
     }
 }
 
@@ -376,8 +410,8 @@ struct Index {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Index {
-    /// Walks `root` and keeps the index. This is the expensive half of a search, which is why it
-    /// runs on the worker and not in the frame that typed the query.
+    /// Walks `root` and keeps the index, on the worker and not in the frame
+    /// that typed the query.
     fn read(root: PathBuf, generation: u64) -> Index {
         let picker = FilePicker::new(FilePickerOptions {
             base_path: root.to_string_lossy().into_owned(),
@@ -386,7 +420,7 @@ impl Index {
             // A file manager searches wherever the user is, home folder and root included.
             enable_home_dir_scanning: true,
             enable_fs_root_scanning: true,
-            // A symlinked subfolder's contents are searchable, as they are on the web walk.
+            // A symlinked subfolder's contents are searchable, as on the web walk.
             follow_symlinks: true,
             ..Default::default()
         })
@@ -399,9 +433,9 @@ impl Index {
         }
     }
 
-    fn search(&self, query: &str, limit: usize) -> Found {
+    fn search(&self, query: &str, limit: usize) -> (Vec<Hit>, bool) {
         let Some(picker) = &self.picker else {
-            return Found::default();
+            return (Vec::new(), false);
         };
         let parsed = QueryParser::new(FileSearchConfig).parse(query);
         let found = picker.fuzzy_search_mixed(
@@ -414,7 +448,7 @@ impl Index {
             },
         );
         let truncated = found.total_matched > found.items.len();
-        let mut entries = Vec::with_capacity(found.items.len());
+        let mut hits = Vec::with_capacity(found.items.len());
         for item in found.items {
             let relative = match item {
                 MixedItemRef::File(file) => file.relative_path(picker),
@@ -422,15 +456,22 @@ impl Index {
             };
             // A folder comes with the separator that marks a search for folders only.
             let relative = relative.trim_end_matches(['/', '\\']).to_owned();
+            let name = relative
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&relative)
+                .to_owned();
             let folder = Path::new(&relative)
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .map(|parent| parent.to_string_lossy().into_owned());
-            if let Some(entry) = Entry::at(self.root.join(&relative), folder) {
-                entries.push(entry);
-            }
+            hits.push(Hit {
+                path: self.root.join(&relative),
+                name,
+                relative: folder,
+            });
         }
-        Found { entries, truncated }
+        (hits, truncated)
     }
 }
 
@@ -442,8 +483,8 @@ mod wasm_tests {
     use super::{Finder, Supplement};
     use std::path::PathBuf;
 
-    /// The web cache is the whole search, so a reload's `invalidate` drops it outright and
-    /// the next find re-enumerates the folder.
+    /// The web cache is the whole search, so a reload's `invalidate` drops
+    /// it outright and the next find re-enumerates the folder.
     #[test]
     fn web_invalidate_clears_the_cached_enumeration() {
         let root = PathBuf::from("/home/you");
