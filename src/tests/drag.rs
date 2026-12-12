@@ -305,6 +305,160 @@ fn a_row_drag_shows_a_badge_and_no_selection_box() {
 }
 
 #[test]
+fn a_stale_drop_row_follows_a_readopted_and_resorted_listing() {
+    fn index_of(app: &crate::app::App, path: &std::path::Path) -> Option<usize> {
+        (0..app.listing.len()).find(|&i| app.listing.row(i).is_some_and(|entry| entry.path == path))
+    }
+
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    let (x1, y1) = rt.find("f:alpha").expect("the folder row is on screen");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+
+    let alpha = dir.path().join("alpha");
+    let alpha_first = index_of(&rt.state, &alpha).expect("alpha is listed");
+    // Stage the stale aim a reload leaves behind: the cached index now names another
+    // row, while row_path still names alpha, so drop_row must rescan (and cache).
+    let stale = (alpha_first + 1) % rt.state.listing.len();
+    {
+        let drag = rt
+            .state
+            .file_drag
+            .as_mut()
+            .expect("the press starts a drag");
+        assert_eq!(drag.row_path.as_deref(), Some(alpha.as_path()));
+        drag.row = Some(stale);
+    }
+    assert_eq!(rt.state.drop_row(), Some(alpha_first));
+    assert_eq!(
+        rt.state.drop_row(),
+        Some(alpha_first),
+        "the cached rescan answers the repeat"
+    );
+
+    let reversed: Vec<_> = (0..rt.state.listing.len())
+        .rev()
+        .map(|i| {
+            let entry = rt.state.listing.row(i).expect("a shown row");
+            let mut row = crate::app::Entry::fixture(&entry.name, entry.is_dir);
+            row.path = entry.path.clone();
+            row
+        })
+        .collect();
+    rt.state.listing.adopt(reversed);
+    let alpha_last = index_of(&rt.state, &alpha).expect("alpha survives the re-adopt");
+    assert_ne!(alpha_last, alpha_first, "the re-adopt moved alpha");
+    assert_eq!(
+        rt.state.drop_row(),
+        Some(alpha_last),
+        "the version bump on adopt invalidates the cached scan"
+    );
+
+    rt.state.config.folders_first = true;
+    rt.state.sort = ("name".to_owned(), rune_kit::SortDir::Descending);
+    rt.state.sort_entries();
+    let alpha_sorted = index_of(&rt.state, &alpha).expect("alpha survives the sort");
+    assert_ne!(alpha_sorted, alpha_last, "the sort moved alpha");
+    assert_eq!(
+        rt.state.drop_row(),
+        Some(alpha_sorted),
+        "the version bump on sort invalidates the cached scan"
+    );
+
+    rt.state.apply_filter();
+    assert_eq!(rt.state.drop_row(), index_of(&rt.state, &alpha));
+}
+
+#[test]
+fn resolve_transfer_reads_the_first_selected_row_not_the_first_row() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    // A press left held: the drag exists (no copy/move key held), which is all
+    // resolve_transfer reads besides the listing.
+    let (x, y) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x, y);
+    rt.frame(0.05);
+    assert!(rt.state.file_drag.is_some(), "the press starts a drag");
+
+    let home = dir.path().join("home.txt");
+    fs::write(&home, "home").unwrap();
+    let other_home = dir.path().join("other.txt");
+    fs::write(&other_home, "other").unwrap();
+    // A source on another volume than the destination folder: on unix /dev/null
+    // lives on its own device; on windows a root on another drive letter than
+    // the destination's is another volume by spelling.
+    #[cfg(unix)]
+    let foreign = PathBuf::from("/dev/null");
+    #[cfg(windows)]
+    let foreign = {
+        let dest = dir.path().to_string_lossy();
+        let drive = if dest.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("D:")) {
+            "C"
+        } else {
+            "D"
+        };
+        PathBuf::from(format!(r"{drive}:\foreign.txt"))
+    };
+    #[cfg(not(any(unix, windows)))]
+    let foreign = PathBuf::from("foreign/home.txt");
+    let row = |name: &str, path: PathBuf| {
+        let mut entry = crate::app::Entry::fixture(name, false);
+        entry.path = path;
+        entry
+    };
+    rt.state.listing.adopt(vec![
+        row("alpha", home.clone()),
+        row("bravo", foreign),
+        row("charlie", other_home),
+    ]);
+    let destination = dir.path().to_path_buf();
+
+    // bravo is first selected (alpha, on the destination's volume, is not
+    // selected; charlie, also home-volume, is selected after it): only bravo's
+    // volume makes this a copy.
+    rt.state.listing.select_only("f:bravo");
+    rt.state.listing.toggle("f:charlie");
+    {
+        let drag = rt
+            .state
+            .file_drag
+            .as_ref()
+            .expect("the press starts a drag");
+        assert_eq!(
+            rt.state.resolve_transfer(drag, &destination, false),
+            crate::app::Transfer::Copy,
+            "the first selected row is bravo, on another volume"
+        );
+    }
+
+    // Control: with alpha first selected instead, the same remainder of the
+    // selection and the same destination move.
+    rt.state.listing.select_only("f:alpha");
+    rt.state.listing.toggle("f:charlie");
+    {
+        let drag = rt
+            .state
+            .file_drag
+            .as_ref()
+            .expect("the press starts a drag");
+        assert_eq!(
+            rt.state.resolve_transfer(drag, &destination, false),
+            crate::app::Transfer::Move,
+            "the first selected row is alpha, on this volume"
+        );
+    }
+}
+
+#[test]
 fn a_drag_onto_a_sidebar_place_moves_the_selection_there() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));
