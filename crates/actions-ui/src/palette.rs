@@ -216,7 +216,7 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
 /// One command row: its icon, its label and the tray of its chords. Built only for the rows
 /// the virtual window mounts; the press handler finds its action by the captured value,
 /// never by the row's index, which a re-filter can move.
-fn palette_row<A: Action, H: PaletteHost<A>>(
+fn palette_row<A: Action, H: PaletteHost<A> + 'static>(
     s: &H,
     k: &Kit,
     icon_of: fn(A, &Kit) -> &'static Icon,
