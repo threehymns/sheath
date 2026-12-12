@@ -416,19 +416,34 @@ impl App {
         let drag = self.file_drag.as_ref()?;
         // The highlight follows the folder aimed at, even if a reload has since reordered
         // the rows under the same index.
-        if let Some(path) = &drag.row_path {
-            if let Some(index) = drag.row
-                && self
-                    .listing
-                    .row(index)
-                    .is_some_and(|entry| &entry.path == path)
-            {
-                return drag.row;
-            }
-            return (0..self.listing.len())
-                .find(|&i| self.listing.row(i).is_some_and(|entry| &entry.path == path));
+        let Some(path) = &drag.row_path else {
+            return drag.row;
+        };
+        if let Some(index) = drag.row
+            && self
+                .listing
+                .row(index)
+                .is_some_and(|entry| &entry.path == path)
+        {
+            return drag.row;
         }
-        drag.row
+        // Every visible row asks again in its version and its body: memoize the scan under
+        // the listing version it ran against, so repeats are one comparison.
+        let version = self.listing.version();
+        let cached = {
+            let cache = self.drop_row_cache.borrow();
+            match &*cache {
+                Some((v, p, row)) if *v == version && p == path => Some(*row),
+                _ => None,
+            }
+        };
+        if let Some(row) = cached {
+            return row;
+        }
+        let row = (0..self.listing.len())
+            .find(|&i| self.listing.row(i).is_some_and(|entry| &entry.path == path));
+        *self.drop_row_cache.borrow_mut() = Some((version, path.clone(), row));
+        row
     }
 
     pub fn drop_place(&self) -> Option<&str> {

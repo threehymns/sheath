@@ -139,6 +139,7 @@ impl Listing {
         self.total = self.rows.len();
         self.truncated = false;
         self.prune();
+        self.version = self.version.wrapping_add(1);
     }
 
     pub(crate) fn reset(&mut self) {
@@ -210,6 +211,7 @@ impl Listing {
         if let Some(parked) = &mut self.parked {
             sort_rows(parked, &sort.0, sort.1, folders_first);
         }
+        self.version = self.version.wrapping_add(1);
     }
 
     pub(crate) fn toggle(&mut self, id: &str) {
