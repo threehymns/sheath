@@ -8,7 +8,7 @@
 //! ```
 
 use super::helpers::*;
-use crate::app::App;
+use crate::app::{App, GRID_PAD, TILE_GAP, TILE_WIDTH};
 use rune::text::TextSystem;
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit, WheelEvent};
 use std::collections::HashSet;
@@ -375,4 +375,70 @@ fn perf_typeahead() {
             samples[samples.len() / 2]
         );
     }
+}
+
+// A width change that keeps the grid's column count still reflows nothing, yet the resize
+// path queues a reveal of the focused tile, whose scan walks the whole listing on the next
+// poll. This alternates the viewport between two widths inside one column band (no reflow,
+// reveal still queued) and between widths either side of the band's edge (reflow, reveal
+// genuinely owed), with the last of 20,000 rows focused so the owed scan is at its longest.
+// The crossing scenario is the control: it pays the reveal on either side of the gate.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_grid_reflow() {
+    let (_dir, mut rt) = grid_runtime(20_000);
+    rt.frame(0.1);
+    let last = rt
+        .state
+        .listing
+        .row_id(rt.state.listing.len() - 1)
+        .expect("the folder has rows")
+        .to_owned();
+    rt.state.select_id(&last);
+    rt.frame(0.1);
+    assert_eq!(rt.state.listing.focused(), Some(last.as_str()));
+    assert!(rt.state.is_grid(), "the runtime starts in the grid");
+    let columns = rt.state.grid_columns();
+    assert!(columns > 1, "the window fits several tiles across");
+    let rows_width = rt.state.rows_view[2];
+    assert!(rows_width > 0.0, "the rows viewport has been sized");
+    let viewport_width = rt.viewport.0;
+    let viewport_height = rt.viewport.1;
+    // `grid_columns`' band for `columns` columns starts at this rows width.
+    let cell = TILE_WIDTH + TILE_GAP;
+    let band_low = 2.0 * GRID_PAD - TILE_GAP + columns as f32 * cell;
+    let for_rows = |rows: f32| viewport_width + (rows - rows_width);
+    let within = [for_rows(band_low + 8.0), for_rows(band_low + 24.0)];
+    let crossing = [for_rows(band_low - 8.0), for_rows(band_low + 8.0)];
+    for (width, want) in [
+        (within[0], columns),
+        (within[1], columns),
+        (crossing[0], columns - 1),
+        (crossing[1], columns),
+    ] {
+        rt.viewport = (width, viewport_height);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.grid_columns(),
+            want,
+            "viewport width {width} lands on {want} columns"
+        );
+    }
+    rt.viewport = (viewport_width, viewport_height);
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    let mut reports = Vec::new();
+    for (label, widths) in [
+        ("grid 20000 reflow within-column", within),
+        ("grid 20000 reflow crossing", crossing),
+    ] {
+        let tick = std::cell::Cell::new(0usize);
+        reports.push(measure(label, &mut rt, 60, |rt| {
+            let width = widths[tick.get() % widths.len()];
+            tick.set(tick.get() + 1);
+            rt.viewport = (width, viewport_height);
+        }));
+    }
+    print(&reports);
 }
