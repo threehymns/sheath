@@ -129,6 +129,53 @@ fn perf_scroll() {
         reports.push(measure(&format!("grid {count} wheel"), &mut rt, 120, wheel));
     }
     print(&reports);
+    // The app-side idle poll with every scroll area registered, timed directly so
+    // Rune's layout and paint are out of it: what remains is the poll itself,
+    // including its walk over the known areas — the keys it collects, each area's
+    // frame and physics step. Registration goes through the offset cells a view
+    // writes into, for the eight areas the app can build; a plain list frame
+    // registers only the ones it draws, but a poll walks every known area anyway,
+    // so this is the walk at its widest. Direct polls on a settled app, the way
+    // avar's `perf_poll_idle_with_areas` times its window.
+    {
+        let dir = long_folder(200);
+        let mut app = app(&dir);
+        for key in [
+            "files-table",
+            "preview-scroll",
+            "settings-scroll",
+            "command-scroll",
+            "rule-picker-scroll",
+            "pick-menu-scroll",
+            "pick-choice-scroll",
+            "pick-suggest-scroll",
+        ] {
+            app.told(key);
+        }
+        let mut tx = rune::Tx::default();
+        for i in 0..1_000 {
+            black_box(crate::app::poll(&mut app, i as f64 / 60.0, &mut tx));
+        }
+        let mut samples = Vec::with_capacity(15);
+        for round in 0..15 {
+            let at = Instant::now();
+            let mut redraw = false;
+            for i in 0..20_000 {
+                redraw |= crate::app::poll(
+                    &mut app,
+                    (round * 20_000 + i) as f64 / 60.0,
+                    &mut tx,
+                );
+            }
+            black_box(redraw);
+            samples.push(at.elapsed().as_secs_f64() * 1e9 / 20_000.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "idle poll, 8 scroll areas: {:.1} ns/poll (median of 15 rounds x 20000 polls)",
+            samples[samples.len() / 2]
+        );
+    }
 }
 
 // A frame that rebuilds the view without scrolling; it isolates the per-commit cost of the
