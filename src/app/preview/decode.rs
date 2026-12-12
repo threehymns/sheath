@@ -63,12 +63,12 @@ fn decode_file(key: &Key, extension: &str) -> Decoded {
     if meta.len() > MAX_ALLOC {
         return Decoded::Failed("That picture is too large to preview.".into());
     }
-    // APK (ZIP launcher icon) and AVIF/HEIC (codecs the image crate lacks) keep their
-    // byte-based decoders, fed by the bounded read.
+    // APK (ZIP launcher icon) is opened in place; AVIF/HEIC (codecs the image crate lacks)
+    // keep their byte-based decoders, fed by the bounded read.
     match extension {
-        "apk" => match read_bounded(&key.path) {
-            Ok(bytes) => apk::icon(&bytes, key.pixels),
-            Err(err) => Decoded::Failed(err),
+        "apk" => match std::fs::File::open(&key.path) {
+            Ok(file) => apk::icon_file(file, key.pixels),
+            Err(err) => Decoded::Failed(err.to_string()),
         },
         "avif" => match read_bounded(&key.path) {
             Ok(bytes) => avif(&bytes, key),
