@@ -90,9 +90,11 @@ impl App {
                 self.term.close();
                 redraw = true;
             }
-            // A blinking cursor asks for the frame that shows its next half, and nothing else:
-            // a solid cursor leaves the loop idle.
-            if let Some(wait) = drain.blink {
+            // A blinking cursor asks for the frame that shows its next half, and a resize
+            // the poll deferred asks for the frame that applies it once its interval
+            // passes: either deadline wakes the loop, and a solid cursor with nothing
+            // deferred leaves it idle.
+            if let Some(wait) = drain.wait() {
                 tx.wake_after(wait);
             }
             redraw
