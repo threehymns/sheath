@@ -425,7 +425,9 @@ fn row_version<'a>(
         modified: entry.modified,
         relative: entry.relative.as_deref(),
         row_height: style.row_height.to_bits(),
-        thumb: s.config.show_thumbnails && s.has_thumbnail(entry),
+        thumb: s.config.show_thumbnails
+            && (entry.is_image || entry.is_apk)
+            && s.has_thumbnail(entry),
     }
 }
 
@@ -582,12 +584,8 @@ fn leading(
     glyph: &'static rune::Icon,
     icon_color: rune::Color,
 ) -> El {
-    let pic = if let Some(image) = s
-        .config
-        .show_thumbnails
-        .then(|| s.thumbnail(entry))
-        .flatten()
-    {
+    let show_thumb = s.config.show_thumbnails && (entry.is_image || entry.is_apk);
+    let pic = if let Some(image) = show_thumb.then(|| s.thumbnail(entry)).flatten() {
         el().key(format!("thumb-{}", entry.id))
             .w(THUMB_BOX)
             .h(THUMB_BOX)

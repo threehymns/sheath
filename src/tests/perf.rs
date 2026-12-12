@@ -668,6 +668,55 @@ fn perf_pick_glob_matches() {
     assert_eq!(matched, 0, "no .txt row matches an image filter");
 }
 
+// Every row's version computation probes for a thumbnail, and only images and APKs are ever
+// queued one, so on an all-text folder every probe is a path allocation and a hash that can
+// only miss. This times 100k has_thumbnail calls on such entries through the App entry point
+// the row versions use, with thumbnails on (the default).
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_thumb_probe_text_entries -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_thumb_probe_text_entries() {
+    let dir = long_folder(200);
+    let app = app(&dir);
+    assert!(app.config.show_thumbnails, "thumbnails start on");
+    let entries: Vec<&crate::app::Entry> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .collect();
+    assert!(!entries.is_empty(), "the folder has rows to probe");
+    assert!(
+        entries.iter().all(|entry| !entry.is_image && !entry.is_apk),
+        "every row is text: none is ever queued a thumbnail"
+    );
+    let probe = |app: &App| {
+        let mut hits = 0usize;
+        for k in 0..100_000 {
+            hits += app.has_thumbnail(entries[k % entries.len()]) as usize;
+        }
+        hits
+    };
+    assert_eq!(probe(&app), 0, "no text row has a thumbnail");
+    for _ in 0..2 {
+        black_box(probe(&app));
+    }
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let at = Instant::now();
+        black_box(probe(&app));
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "thumb probe has_thumbnail on text entries, 100k calls: median {:.3} ms, p95 {:.3} ms",
+        samples[samples.len() / 2],
+        samples[(samples.len() as f64 * 0.95) as usize]
+    );
+}
+
 // A watcher event storm: a build or a formatter writing file after file into the watched
 // folder, one frame between writes so each landing is its own frame. Without a debounce
 // every frame that hears of a change relists the whole folder (and drops the search index);
