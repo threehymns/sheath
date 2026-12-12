@@ -64,11 +64,11 @@ thread_local! {
 }
 
 fn own_drag_generation() -> u64 {
-    OWN_DRAG_GEN.with(|gen| gen.get())
+    OWN_DRAG_GEN.with(|cell| cell.get())
 }
 
 fn bump_own_drag_generation() {
-    OWN_DRAG_GEN.with(|gen| gen.set(gen.get().wrapping_add(1)));
+    OWN_DRAG_GEN.with(|cell| cell.set(cell.get().wrapping_add(1)));
 }
 
 fn record_own_drag_global(owner: usize, paths: &[PathBuf]) {
