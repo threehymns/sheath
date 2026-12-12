@@ -353,7 +353,7 @@ impl App {
         (depth != 0.0).then_some((key, depth))
     }
 
-    pub(super) fn follow_drag(&mut self, mods: Mods) {
+    pub(crate) fn follow_drag(&mut self, mods: Mods) {
         if let Some(mut drag) = self.file_drag.take() {
             let scroll = self.list_scroll();
             let moved = drag.aim_pointer != Some(drag.pointer) || drag.aim_scroll != scroll;
