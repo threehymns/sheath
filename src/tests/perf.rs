@@ -344,6 +344,42 @@ fn perf_coast() {
 // Typeahead: the letters of a name, matched against every row of the folder in the frame that
 // takes the key. `rt.key` queues the event, so the frame after it is the one that pays. A match
 // also selects the row and reads its preview, which is why the whole frame is timed.
+// Native proxy for the redundant scan an OPFS save completion used to trigger on the web
+// build: `opfs_done` marked the browser state dirty, the next poll saw `take_dirty()` and
+// called `reload()`, which runs a full `Scan::read` and applies it — even though navigation
+// (`show`) already reloads, and a settings/keybind save changes no folder listing. There is
+// no OPFS in a native test, so this times one such scan directly: `reload()` + `settle_scan()`
+// is exactly that `Scan::read` plus its apply. Code-traced counts: before the fix, 1 redundant
+// scan per OPFS save/removal completion (2 scans per navigation that saved session first);
+// after, 0. The median below is the per-scan cost that count multiplies.
+#[test]
+#[ignore]
+fn perf_opfs_second_scan() {
+    for count in [200usize, 20_000] {
+        let (_dir, mut rt) = list_runtime(count);
+        for _ in 0..5 {
+            rt.state.reload();
+            rt.state.settle_scan();
+        }
+        let rows = rt.state.listing.folder_len();
+        let iterations = 20usize;
+        let mut samples = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let at = Instant::now();
+            rt.state.reload();
+            rt.state.settle_scan();
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        println!(
+            "perf_opfs_second_scan count={count} rows={rows} scans=1_per_iter iterations={iterations} entries_scanned={} median_ms={median:.3} mean_ms={mean:.3} redundant_scans_per_opfs_save_before=1 after=0",
+            rows * iterations
+        );
+    }
+}
+
 #[test]
 #[ignore]
 fn perf_typeahead() {
