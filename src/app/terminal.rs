@@ -75,6 +75,8 @@ impl App {
             self.term
                 .measure(rune_theme_opencode::kit(dark).ty.mono, self.scale.get());
             let drain = self.term.drain(self.wake.as_ref(), theme);
+            // Taken before the copies and notifications move out of the drain below.
+            let wait = drain.wait();
             for text in drain.copies {
                 tx.copy(text);
             }
@@ -94,7 +96,7 @@ impl App {
             // the poll deferred asks for the frame that applies it once its interval
             // passes: either deadline wakes the loop, and a solid cursor with nothing
             // deferred leaves it idle.
-            if let Some(wait) = drain.wait() {
+            if let Some(wait) = wait {
                 tx.wake_after(wait);
             }
             redraw

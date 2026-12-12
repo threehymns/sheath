@@ -155,7 +155,10 @@ mod tests {
 
         crate::layout_screen(&mut term, [0.0, 0.0, 800.0, 200.0]);
         term.drain(Some(&wake), theme);
-        assert_eq!(term.frame.cols, 98, "the stream's first size applies at once");
+        assert_eq!(
+            term.frame.cols, 98,
+            "the stream's first size applies at once"
+        );
 
         crate::layout_screen(&mut term, [0.0, 0.0, 1200.0, 200.0]);
         let drain = term.drain(Some(&wake), theme);

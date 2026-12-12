@@ -257,9 +257,8 @@ impl Terminal {
             // `resize.rs`); the want is recomputed from the rect each poll, so a deferred
             // size needs no storing — the latest one applies when the interval passes, and
             // the drain's resize wait wakes the caller for it if the stream goes quiet.
-            let want = self.want();
-            if self.applied != Some(want) && resize::resize_due(self.last_resize, Instant::now())
-            {
+            let want = (cols, rows, self.cell, self.line, self.scale);
+            if self.applied != Some(want) && resize::resize_due(self.last_resize, Instant::now()) {
                 let changed = engine.resize(cols, rows, (self.cell, self.line), self.scale);
                 // Unchanged means the engine already is this size (clamped), so
                 // recording the want spares the repeat call either way.
