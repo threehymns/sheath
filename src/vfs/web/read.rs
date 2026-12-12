@@ -51,9 +51,7 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
         let items = with(|tree| {
             tree.children(&path)
                 .into_iter()
-                .map(|item| DirEntry {
-                    path: item.path.clone(),
-                })
+                .map(DirEntry::from_item)
                 .collect()
         });
         return Ok(ReadDir { items, at: 0 });
@@ -86,9 +84,7 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
         let items = tree
             .children(&path)
             .into_iter()
-            .map(|item| DirEntry {
-                path: item.path.clone(),
-            })
+            .map(DirEntry::from_item)
             .collect();
         Ok(ReadDir { items, at: 0 })
     })
@@ -171,6 +167,13 @@ pub fn metadata(path: &Path) -> io::Result<Metadata> {
             readonly: item.readonly,
         })
     })
+}
+
+/// The browser tree holds no links, so a path's own metadata is `metadata` itself. This shim
+/// lets the row builder the desktop search matches cached candidates through (`Entry::at`)
+/// run unchanged on the web build.
+pub fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
+    metadata(path)
 }
 
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {

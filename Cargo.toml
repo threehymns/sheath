@@ -21,6 +21,19 @@ members = [
 ]
 resolver = "3"
 
+# Release builds cross many crates at frame rate, so thin LTO can inline across those
+# boundaries where codegen-units=16 cannot; a single codegen unit lets it see each crate
+# whole. The rest pins the defaults this already matched, so a future Cargo default change
+# cannot silently slow or change-check the release build. No `panic = "abort"` (libtest and
+# Rune's catch_unwind rely on unwinding) and no `strip` (native backtraces stay readable;
+# the wasm build strips via its own env in `scripts/web`).
+[profile.release]
+lto = "thin"
+codegen-units = 1
+incremental = false
+debug-assertions = false
+overflow-checks = false
+
 [workspace.dependencies]
 # The terminal, shared by the app's pane and the standalone `avar` window. `path` is what the
 # workspace builds; `version` is what a published crate needs, so the two are always in step.
@@ -38,7 +51,7 @@ scroll = { path = "crates/scroll", version = "0.1.0" }
 # Pinned to Rune's dev head: apps pin dev revs, as the framework's guidance recommends. One pin
 # for the whole workspace, so the pane and the app are never built against two different Runes.
 rune = { git = "https://github.com/anomalyco/rune", rev = "235bd0b1f95ba84b9982e5062fdf6c3ab01f4557", default-features = false }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "235bd0b1f95ba84b9982e5062fdf6c3ab01f4557" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "235bd0b1f95ba84b9982e5062fdf6c3ab01f4557", default-features = false }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "235bd0b1f95ba84b9982e5062fdf6c3ab01f4557" }
 # The config files the app and its codecs read and write.
 kdl = { version = "6.7.1", default-features = false }

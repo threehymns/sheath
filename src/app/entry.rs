@@ -3,6 +3,8 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+mod links;
+
 pub(crate) const PREVIEW_LIMIT: u64 = 24 * 1024;
 
 /// One id component escaped for a row id: `%`, `:`, `/` and `\` become `%XX`, so a name
@@ -87,18 +89,59 @@ impl Entry {
     pub(super) fn read(dir_entry: &fs::DirEntry) -> Option<Entry> {
         let path = dir_entry.path();
         let name = dir_entry.file_name().to_string_lossy().into_owned();
-        // `DirEntry::metadata` reports the link itself, so a symlink's size and kind come from
-        // its target.
-        Entry::build(path, name, dir_entry.metadata().ok()?)
+        // `file_type` comes from the directory read itself on native builds, so it names a
+        // link without a stat. A link's rows show its target's size, date and kind, so a
+        // working link needs only the target's metadata — the one stat — where keeping the
+        // link's own metadata first cost a second. A dangling link has no target to stat, so
+        // it falls back to its own metadata, as a plain entry uses its only one.
+        let mut link_meta = None;
+        let is_symlink = match dir_entry.file_type() {
+            Ok(file_type) => file_type.is_symlink(),
+            Err(_) => {
+                let meta = dir_entry.metadata().ok()?;
+                let is_symlink = meta.file_type().is_symlink();
+                link_meta = Some(meta);
+                is_symlink
+            }
+        };
+        if is_symlink {
+            match fs::metadata(&path) {
+                Ok(target) => Entry::build(path, name, true, target, false),
+                Err(_) => {
+                    let link = match link_meta {
+                        Some(meta) => meta,
+                        None => dir_entry.metadata().ok()?,
+                    };
+                    Entry::build(path, name, true, link, true)
+                }
+            }
+        } else {
+            let meta = match link_meta {
+                Some(meta) => meta,
+                None => dir_entry.metadata().ok()?,
+            };
+            Entry::build(path, name, false, meta, true)
+        }
     }
 
     /// The row for a path a search found below the folder on screen. `relative` is the folder it
     /// was found in, empty for the folder's own entries.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn at(path: PathBuf, relative: Option<String>) -> Option<Entry> {
         let name = path.file_name()?.to_string_lossy().into_owned();
+        // A path-only caller has no `DirEntry` to read a free `file_type` from, so the
+        // link's own metadata is the stat that names it: a plain entry needs no other, and
+        // a link's rows show its target's fields, falling back to the link's own for a
+        // dangling one.
         let link_meta = fs::symlink_metadata(&path).ok()?;
-        let mut entry = Entry::build(path, name, link_meta)?;
+        let is_symlink = link_meta.file_type().is_symlink();
+        let mut entry = if is_symlink {
+            match fs::metadata(&path) {
+                Ok(target) => Entry::build(path, name, true, target, false)?,
+                Err(_) => Entry::build(path, name, true, link_meta, true)?,
+            }
+        } else {
+            Entry::build(path, name, false, link_meta, true)?
+        };
         if let Some(relative) = relative {
             // A name is only unique within its own folder, so a match from below carries the
             // folder it was found in. Without it two `notes.txt` rows would share one id, and
@@ -111,14 +154,17 @@ impl Entry {
         Some(entry)
     }
 
-    fn build(path: PathBuf, name: String, link_meta: fs::Metadata) -> Option<Entry> {
-        let is_symlink = link_meta.file_type().is_symlink();
-        let target_meta = if is_symlink {
-            fs::metadata(&path).ok()
-        } else {
-            None
-        };
-        let meta = target_meta.as_ref().unwrap_or(&link_meta);
+    /// The row from the one metadata the caller fetched: `meta` is the target's for a
+    /// working link (`meta_is_link` false) and the entry's own otherwise, so the size,
+    /// dates, kind and permissions are the target's for a link and its own for the rest,
+    /// exactly as the two-stat read reported them.
+    fn build(
+        path: PathBuf,
+        name: String,
+        is_symlink: bool,
+        meta: fs::Metadata,
+        meta_is_link: bool,
+    ) -> Option<Entry> {
         let is_dir = meta.is_dir();
         // The id's `:` separators keep it clear of the `/`-separated key paths Rune uses.
         let id = row_id(None, &name);
@@ -129,6 +175,18 @@ impl Entry {
         let is_apk = !is_dir && is_apk(&path);
         #[cfg(target_arch = "wasm32")]
         let is_apk = false;
+        // A target that reports no date falls back to the link's own, fetched only then:
+        // the common case stays at the one stat the caller already made. One lazy fetch
+        // serves both dates, so a filesystem with no birth time costs a working link one
+        // extra stat, not two.
+        let modified = meta.modified().ok();
+        let created = meta.created().ok();
+        let (modified, created) = if !meta_is_link && (modified.is_none() || created.is_none()) {
+            let (link_modified, link_created) = links::link_dates(&path);
+            (modified.or(link_modified), created.or(link_created))
+        } else {
+            (modified, created)
+        };
         Some(Entry {
             name_key: format!("name-{id}"),
             id,
@@ -141,10 +199,10 @@ impl Entry {
             is_apk,
             relative: None,
             size: if is_dir { 0 } else { meta.len() },
-            modified: meta.modified().or_else(|_| link_meta.modified()).ok(),
-            created: meta.created().or_else(|_| link_meta.created()).ok(),
+            modified,
+            created,
             readonly: meta.permissions().readonly(),
-            permissions: crate::format::permissions(meta),
+            permissions: crate::format::permissions(&meta),
         })
     }
 

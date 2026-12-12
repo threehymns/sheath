@@ -10,13 +10,82 @@ use rune_kit::{
 use rune_theme_opencode as theme;
 use std::path::{Path, PathBuf};
 
+/// What one sidebar build learned about a place from a single stat of where it opens now:
+/// whether its row shows, and the folder it opens (itself when it is a folder, else the
+/// folder holding it, so a file place opens its folder).
+struct PlaceProbe {
+    visible: bool,
+    live: PathBuf,
+    folder: PathBuf,
+}
+
+/// Probes one place once: the one `metadata` of its live path answers both questions the
+/// build asks of every row — [`Place::is_available_on`]'s stored-path existence (the live
+/// path is the stored path whenever that fallback applies: a listed volume is visible
+/// whatever the stat says, and an unlisted or unmounted one opens where it is stored) and
+/// the folder a file place opens. Nothing is kept past this build, so a folder recreated
+/// while the app runs brings its builtin's row back on the next frame, as it always has.
+fn probe_place(s: &App, place: &Place) -> PlaceProbe {
+    let live = s.place_live_path(place);
+    if place.hidden {
+        // A hidden place is never drawn nor a current candidate, so it needs no stat and
+        // its folder is never read.
+        return PlaceProbe {
+            visible: false,
+            live: live.clone(),
+            folder: live,
+        };
+    }
+    let meta = crate::vfs::metadata(&live);
+    let folder = match &meta {
+        Ok(meta) if meta.is_dir() => live.clone(),
+        _ => live
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| live.clone()),
+    };
+    let visible = (place.is_volume() && s.drives.find(&place.id).is_some()) || meta.is_ok();
+    PlaceProbe {
+        visible,
+        live,
+        folder,
+    }
+}
+
 pub(super) fn sidebar(s: &App, k: &'static Kit) -> El {
+    // One probe per place for the whole build, across both sections: the sections used to
+    // re-ask visibility and the opening folder of every place between them, several stats
+    // per place per frame.
+    let probed: [Vec<PlaceProbe>; 2] = std::array::from_fn(|index| {
+        s.places
+            .places(Section::ALL[index])
+            .iter()
+            .map(|place| probe_place(s, place))
+            .collect()
+    });
+    // Every shown place competes, across both sections: a place is current when the folder on
+    // screen is inside it and no other place is a closer ancestor of that folder. A volume
+    // competes at its drive's mountpoint, not its stored path (the probe's folder).
+    let current = closest_ancestor(
+        &s.cwd,
+        probed
+            .iter()
+            .flat_map(|section| section.iter())
+            .filter(|probe| probe.visible)
+            .map(|probe| probe.folder.as_path()),
+    );
     let mut sidebar = Sidebar::new()
         .label("Places")
         .inset(10.0)
         .row_gap(1.0)
-        .child(place_section(s, k, Section::Favourites))
-        .child(place_section(s, k, Section::Locations));
+        .child(place_section(
+            s,
+            k,
+            Section::Favourites,
+            &probed[0],
+            current,
+        ))
+        .child(place_section(s, k, Section::Locations, &probed[1], current));
     if !s.drives.is_empty() {
         sidebar = sidebar.child(drives_section(s, k));
     }
@@ -51,40 +120,34 @@ fn closest_ancestor<'a>(
         .max_by_key(|folder| folder.components().count())
 }
 
-/// The folder a path opens: itself when it is a folder, else the folder holding it (a place
-/// that is a file opens its folder).
-fn folder_of(path: &Path) -> PathBuf {
-    if crate::vfs::is_dir(path) {
-        return path.to_path_buf();
-    }
-    path.parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| path.to_path_buf())
-}
-
-fn place_section(s: &App, k: &'static Kit, section: Section) -> El {
-    let shown: Vec<&Place> = s
-        .places
-        .places(section)
-        .iter()
-        .filter(|place| s.place_visible(place))
-        .collect();
-    // Every shown place competes, across both sections: a place is current when the folder on
-    // screen is inside it and no other place is a closer ancestor of that folder. A volume
-    // competes at its drive's mountpoint, not its stored path.
-    let folders: Vec<PathBuf> = Section::ALL
-        .iter()
-        .flat_map(|section| s.places.places(*section))
-        .filter(|place| s.place_visible(place))
-        .map(|place| folder_of(&s.place_live_path(place)))
-        .collect();
-    let current = closest_ancestor(&s.cwd, folders.iter().map(PathBuf::as_path));
-    let count = shown.len();
+fn place_section(
+    s: &App,
+    k: &'static Kit,
+    section: Section,
+    probed: &[PlaceProbe],
+    current: Option<&Path>,
+) -> El {
+    let places = s.places.places(section);
+    let count = probed.iter().filter(|probe| probe.visible).count();
     let mut rows = SidebarSection::new(section.title());
-    for (index, place) in shown.into_iter().enumerate() {
-        let live_folder = folder_of(&s.place_live_path(place));
-        let is_current = current.is_some_and(|folder| folder == live_folder.as_path());
-        rows = rows.row(place_row(s, k, section, index, count, place, is_current));
+    for (index, (place, probe)) in places
+        .iter()
+        .zip(probed)
+        .filter(|(_, probe)| probe.visible)
+        .enumerate()
+    {
+        let is_current = current.is_some_and(|folder| folder == probe.folder.as_path());
+        rows = rows.row(place_row(
+            s,
+            k,
+            section,
+            index,
+            count,
+            place,
+            &probe.live,
+            &probe.folder,
+            is_current,
+        ));
     }
     rows.build(k)
         .key(format!("places-{}", section.key()))
@@ -214,12 +277,14 @@ fn place_row(
     index: usize,
     count: usize,
     place: &Place,
+    live: &Path,
+    folder: &Path,
     is_current: bool,
 ) -> El {
     // A volume opens at its drive's mountpoint, not its stored path; a place that is a file
-    // opens its folder, and a drop on it lands there too.
-    let live = s.place_live_path(place);
-    let target = folder_of(&live);
+    // opens its folder, and a drop on it lands there too. Both were probed once for this
+    // build (see `probe_place`), so the row asks the disk nothing.
+    let target = folder.to_path_buf();
     let id = place.id.clone();
     let open_id = id.clone();
     let menu_id = place.id.clone();
@@ -255,7 +320,7 @@ fn place_row(
     let feedback_dest = dest.clone();
     // A drop on a file place lands in the folder holding it, so the feedback names that
     // folder, not the file place.
-    let dest_name = if target == live {
+    let dest_name = if target.as_path() == live {
         place.name.clone()
     } else {
         target

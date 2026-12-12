@@ -1,6 +1,10 @@
 use actions::{Action, Keybinds};
-use rune::{Cursor, El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, El, GrowthSpec, Icon, Key, KeyEvent, Spring, TextEdit, Tx, col, el, icon, row,
+    text,
+};
 use rune_kit::{Kit, TextInput, scrim};
+use std::borrow::Cow;
 
 use crate::keycaps::{KeySize, tray};
 
@@ -120,12 +124,11 @@ pub trait PaletteHost<A: Action>: Sized {
 /// The scrim and the panel, in the order they are pushed over the window.
 pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
     s: &H,
-    k: &Kit,
+    k: &'static Kit,
     icon_of: fn(A, &Kit) -> &'static Icon,
 ) -> (El, El) {
     let palette = s.palette();
     let program: Vec<A> = palette.actions();
-    let selected = palette.selected;
     let panel = if k.dark { k.c.bg_base } else { k.c.layer_02 };
     let field = TextInput::new(&palette.query)
         .placeholder("Type a command")
@@ -139,12 +142,7 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
         .build(k)
         .key("command-field");
     // Padding lives on the list, not on each row: margins on a `w_full` row would overflow it.
-    let mut list = col()
-        .key("command-list")
-        .w_full()
-        .gap(ROW_GAP)
-        .px(6.0)
-        .py(6.0);
+    let mut list = col().key("command-list").w_full().px(6.0).py(6.0);
     if program.is_empty() {
         list = list.child(
             row().key("command-none").px(12.0).py(14.0).child(
@@ -153,62 +151,40 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
                     .color(k.c.text_faint),
             ),
         );
-    }
-    for (index, action) in program.iter().copied().enumerate() {
-        let enabled = s.palette_enabled(action);
-        let is_selected = index == selected;
-        let mut line = row()
-            .key(format!("command-{}", action.id()))
+    } else {
+        // The rows are virtual: the panel shows about eleven at a time (each host's scroll
+        // area caps the list at 380pt), so building and laying out every filtered action on
+        // every keystroke paid for rows nobody sees. Only the mounted window builds;
+        // `scroll_into_view` still reaches any row by its key, which is what the arrow keys
+        // drive. The estimate is the plain row height: Rune adds the container gap to the
+        // stride itself (extent + gap), so including `ROW_GAP` here would count it twice.
+        // The overscan is pinned small because the default (two viewports a side)
+        // would mount this whole short list anyway. The version is the query, the only
+        // input that rekeys the rows: an unchanged query skips the per-row key calls while
+        // the builders still read the live selection and enabled state.
+        let keys = program.clone();
+        let rows = program.clone();
+        let window = col()
+            .key("command-rows")
+            .role("presentation")
             .w_full()
-            .h(ROW_HEIGHT)
-            .px(8.0)
-            .gap(10.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .child(icon(icon_of(action, k), 14.0).color(if enabled {
-                k.c.icon_muted
-            } else {
-                k.c.icon_faint
-            }))
-            .child(
-                text(action.label())
-                    .font(k.ty.ui)
-                    .color(if enabled {
-                        k.c.text_base
-                    } else {
-                        k.c.text_faint
-                    })
-                    .grow(1.0)
-                    .truncate(),
-            );
-        let caps = s.keybinds().keycaps(action);
-        if !caps.is_empty() {
-            let hover = k.c.hover;
-            let surface = if is_selected {
-                hover.mix(panel, 1.0 - hover.a)
-            } else {
-                panel
-            };
-            line = line.child(tray(
-                k,
-                format!("keys-{}", action.id()),
-                &caps,
-                surface,
-                KeySize::Small,
-            ));
-        }
-        if is_selected {
-            line = line.fill(k.c.hover);
-        }
-        if enabled {
-            line = line
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut H, tx: &mut Tx| {
-                    s.palette_close();
-                    s.palette_run(action, tx);
-                });
-        }
-        list = list.child(line);
+            .gap(ROW_GAP)
+            .motion(Spring::NONE)
+            .instant_changes()
+            .hover_motion_within(Spring::NONE, Spring::NONE)
+            .growth(GrowthSpec {
+                spring: Spring::NONE,
+                ..GrowthSpec::default()
+            })
+            .virtual_rows(
+                program.len(),
+                ROW_HEIGHT,
+                move |_: &H, i| Cow::Owned(format!("command-{}", keys[i].id())),
+                move |s: &H, i| palette_row(s, k, icon_of, panel, rows[i], i),
+            )
+            .virtual_rows_version(palette.query.text.as_str())
+            .virtual_overscan(0.5, 0.25);
+        list = list.child(window);
     }
     let panel = col()
         .key("command-bar")
@@ -237,4 +213,71 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
             .pt(72.0)
             .child(row().w_full().justify_center().child(panel)),
     )
+}
+
+/// One command row: its icon, its label and the tray of its chords. Built only for the rows
+/// the virtual window mounts; the press handler finds its action by the captured value,
+/// never by the row's index, which a re-filter can move.
+fn palette_row<A: Action, H: PaletteHost<A> + 'static>(
+    s: &H,
+    k: &Kit,
+    icon_of: fn(A, &Kit) -> &'static Icon,
+    panel: Color,
+    action: A,
+    index: usize,
+) -> El {
+    let enabled = s.palette_enabled(action);
+    let is_selected = index == s.palette().selected;
+    let mut line = row()
+        .key(format!("command-{}", action.id()))
+        .w_full()
+        .h(ROW_HEIGHT)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .child(icon(icon_of(action, k), 14.0).color(if enabled {
+            k.c.icon_muted
+        } else {
+            k.c.icon_faint
+        }))
+        .child(
+            text(action.label())
+                .font(k.ty.ui)
+                .color(if enabled {
+                    k.c.text_base
+                } else {
+                    k.c.text_faint
+                })
+                .grow(1.0)
+                .truncate(),
+        );
+    let caps = s.keybinds().keycaps_slice(action);
+    if !caps.is_empty() {
+        let hover = k.c.hover;
+        let surface = if is_selected {
+            hover.mix(panel, 1.0 - hover.a)
+        } else {
+            panel
+        };
+        line = line.child(tray(
+            k,
+            format!("keys-{}", action.id()),
+            caps,
+            surface,
+            KeySize::Small,
+        ));
+    }
+    if is_selected {
+        line = line.fill(k.c.hover);
+    }
+    if enabled {
+        line = line
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut H, tx: &mut Tx| {
+                s.palette_close();
+                s.palette_run(action, tx);
+            });
+    }
+    line
 }
