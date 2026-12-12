@@ -110,3 +110,55 @@ fn a_scrolled_frame_streams_the_pixels_a_whole_compose_would() {
         );
     }
 }
+
+/// A scrolled frame with both overscan rows carrying lines streams every band it moved.
+/// The smooth-wheel path refetches both edge rows, so a step paints only the band that
+/// entered at an edge while every interior band moved in the retained buffer; copying
+/// only the painted bands' span would leave the stale pixels in the streamed image.
+#[test]
+fn a_scrolled_frame_with_lead_and_trail_streams_every_moved_band() {
+    let (cols, rows) = (20u16, 6u16);
+    let lead = text_line("above 0", cols);
+    let lines: Vec<Line> = (0..rows)
+        .map(|row| text_line(&format!("row {row}"), cols))
+        .collect();
+    let mut frame = Frame {
+        cols,
+        rows,
+        lead: Some(lead.clone()),
+        trail: Some(text_line("below 0", cols)),
+        lines: lines.clone(),
+        ..Frame::default()
+    };
+    picture(&frame, 8.0, 16.0, 1.0, palette()).expect("an image");
+
+    // One band down into history: a fresh line enters above, every other band is the
+    // one below it in the old image, and the old last row becomes the trail.
+    let mut scrolled = lines[..lines.len() - 1].to_vec();
+    scrolled.insert(0, lead);
+    frame.lead = Some(text_line("above 1", cols));
+    frame.trail = Some(lines[rows as usize - 1].clone());
+    frame.lines = scrolled;
+    frame.generation = frame.generation.wrapping_add(1);
+    picture(&frame, 8.0, 16.0, 1.0, palette()).expect("an image");
+    let streamed = streamed_for_test();
+    let (_, _, whole) = Raster::new()
+        .compose(&frame, 8.0, 16.0, 1.0, palette())
+        .expect("an image");
+    assert_eq!(
+        streamed, whole,
+        "down one band: every moved band is streamed"
+    );
+
+    // And one band back up: the rows return to their places and a fresh trail enters.
+    frame.lead = Some(text_line("above 0", cols));
+    frame.trail = Some(text_line("below 1", cols));
+    frame.lines = lines;
+    frame.generation = frame.generation.wrapping_add(1);
+    picture(&frame, 8.0, 16.0, 1.0, palette()).expect("an image");
+    let streamed = streamed_for_test();
+    let (_, _, whole) = Raster::new()
+        .compose(&frame, 8.0, 16.0, 1.0, palette())
+        .expect("an image");
+    assert_eq!(streamed, whole, "up one band: every moved band is streamed");
+}

@@ -316,18 +316,12 @@ impl Cache {
         } else {
             // Only the bands painted again are copied into the streamed image: the retained
             // buffer is the source, and the bands it did not touch keep the pixels the image
-            // already holds. A stepped scroll moved every band between the first and last it
-            // paints, so that span is copied whole.
+            // already holds. A stepped scroll shifted every band of the retained buffer, but
+            // paints only the bands that entered at an edge, so the whole image is copied.
             bands.sort_unstable();
             let mut rects: Vec<[u32; 4]> = Vec::new();
             if shifted {
-                let last = *bands.last().expect("a repainted frame has a band");
-                rects.push([
-                    0,
-                    bands[0] as u32 * line_px,
-                    width,
-                    (last + 1 - bands[0]) as u32 * line_px,
-                ]);
+                rects.push([0, 0, width, height]);
             } else {
                 let mut first = bands[0];
                 let mut band = bands[0];
