@@ -19,7 +19,7 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     // A volume opens at its drive's mountpoint, and its mount state comes from the drive
     // list: known-but-unmounted has nothing to open or reveal, only to mount.
     let live = s.place_live_path(place);
-    let icon = if crate::vfs::is_dir(&live) {
+    let icon = if open.is_dir_icon {
         &glyphs::FOLDER_OPEN
     } else {
         &glyphs::FILE
@@ -86,7 +86,7 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                         place.is_volume()
                             || place.id == "temp"
                             || place.path.file_name().is_none()
-                            || crate::app::is_home_path(&place.path),
+                            || open.is_home,
                     )
                     .on_select(|s: &mut App| s.begin_menu_place_rename_on_disk()),
             )
@@ -208,9 +208,10 @@ pub(crate) fn header_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
 
 /// The menu behind a right click that landed past the last row: what the folder itself offers.
 pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
-    let Some(at) = s.empty_menu else {
+    let Some(open) = &s.empty_menu else {
         return;
     };
+    let at = open.press;
     let any = !s.listing.is_empty();
     // A picker only looks: the folder actions that would make, paste or remember something are
     // left out, and what stays is the browsing a dialog still does.
@@ -292,7 +293,7 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .item(
                 MenuItem::new("Open Terminal Here")
                     .icon(&icons::TERMINAL)
-                    .disabled(s.in_archive() || !crate::vfs::is_dir(&s.cwd))
+                    .disabled(s.in_archive() || !open.cwd_is_dir)
                     .on_select(|s: &mut App| {
                         s.close_empty_menu();
                         s.open_terminal_here();

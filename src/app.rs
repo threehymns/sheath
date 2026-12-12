@@ -53,6 +53,7 @@ pub use paths::{home_dir, is_home_path, root_dir};
 pub use places::{DriveMenu, PlaceMenu, PlaceRename, place_rename_edit};
 pub use rules_view::{RULE_ROW_HEIGHT, RuleDrag, RuleEdit, RuleMenu, RuleProp, rule_key};
 pub use scrolling::{FILES, poll};
+pub use selection::EmptyMenu;
 pub use sheets::{Sheet, SheetKind};
 
 use rune::time::Instant;
@@ -152,7 +153,7 @@ pub struct App {
     pub menu: Option<PointerPress>,
     pub menu_rules: bool,
     // The menu for a right click that found no row, over the empty space of the list.
-    pub empty_menu: Option<PointerPress>,
+    pub empty_menu: Option<EmptyMenu>,
     // The menu for a right click on the header, to keep or drop a column.
     pub header_menu: Option<PointerPress>,
     pub place_menu: Option<PlaceMenu>,

@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 pub struct PlaceMenu {
     pub id: String,
     pub press: PointerPress,
+    // Snapshotted at open, so building the menu per frame reads no filesystem: neither
+    // answer can change while the menu is open, and asking again would stat and
+    // canonicalize a possibly sleeping or network volume on every pointer move.
+    pub is_home: bool,
+    pub is_dir_icon: bool,
 }
 
 pub struct DriveMenu {
@@ -142,7 +147,22 @@ impl App {
     pub fn open_place_menu(&mut self, id: String, press: PointerPress) {
         self.commit_place_rename();
         self.drive_menu = None;
-        self.place_menu = Some(PlaceMenu { id, press });
+        let (is_home, is_dir_icon) = match self.places.get(&id) {
+            Some(place) => {
+                let live = self.place_live_path(place);
+                (
+                    crate::app::is_home_path(&place.path),
+                    crate::vfs::is_dir(&live),
+                )
+            }
+            None => (false, false),
+        };
+        self.place_menu = Some(PlaceMenu {
+            id,
+            press,
+            is_home,
+            is_dir_icon,
+        });
     }
 
     pub fn open_drive_menu(&mut self, id: String, press: PointerPress) {
