@@ -258,9 +258,21 @@ fn perf_listing_apply() {
             .expect("the bench rule parses");
     let ruled = Rules::parse(&doc).expect("the bench rule parses");
     let none = Rules::default();
+    // 100 extension rules that set no hidden word, ahead of the deciding path rule:
+    // a row pass that runs every rule's matchers pays for all 101 per row.
+    let mut many_text = String::new();
+    for i in 0..100 {
+        many_text.push_str(&format!(
+            "entry-rule \"ext{i}\" {{\n    match extension=\"ext{i}\"\n}}\n"
+        ));
+    }
+    many_text.push_str("entry-rule \"bench\" {\n    match path=\"file*\"\n    hidden #true\n}\n");
+    let many_doc: kdl::KdlDocument = many_text.parse().expect("the many-rules bench parses");
+    let many = Rules::parse(&many_doc).expect("the many-rules bench parses");
     for (label, rules, expected) in [
         ("entry path-rule", &ruled, 0usize),
         ("no rules", &none, 20_000),
+        ("many rules", &many, 0usize),
     ] {
         let mut listing = Listing::default();
         listing.adopt(make_rows());
@@ -296,6 +308,49 @@ fn perf_listing_apply() {
             black_box(listing.total())
         );
     }
+    // Between search keystrokes the parked folder is the same 20,000 rows under the
+    // same rules, beside the 5,000 rows the search shows: this arm times the parked
+    // count's recount (or its absence) on each keystroke's `apply`.
+    let make_found = || -> Found {
+        Found {
+            entries: (0..5_000)
+                .map(|i| Entry::fixture(&format!("found{i:05}.txt"), false))
+                .collect(),
+            truncated: false,
+        }
+    };
+    let mut listing = Listing::default();
+    listing.adopt(make_rows());
+    listing.apply("found", Some(make_found()), &ruled, false);
+    assert_eq!(
+        listing.len(),
+        5_000,
+        "perf_listing_apply searching: the found rows must show before timing"
+    );
+    assert_eq!(
+        listing.total(),
+        0,
+        "perf_listing_apply searching: the parked file* rows are all ruled hidden"
+    );
+    for _ in 0..3 {
+        listing.apply("found", Some(make_found()), &ruled, false);
+    }
+    let mut samples = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let found = make_found();
+        let at = Instant::now();
+        listing.apply("found", Some(found), &ruled, false);
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+    println!(
+        "perf_listing_apply {:<16} median {median:.3} ms mean {mean:.3} ms rows={} total={}",
+        "searching",
+        listing.len(),
+        black_box(listing.total())
+    );
 }
 
 // Typing in the search field filters the whole folder on every keystroke, so the frame that
