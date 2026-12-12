@@ -52,13 +52,17 @@ impl scroll::Host for App {
     fn record_area(&mut self, key: &'static str, rect: [f32; 4]) -> bool {
         let sized = key == FILES && self.rows_view != rect;
         if key == FILES {
-            // A new width reflows the grid's columns around the focused tile, so reveal it
+            // A new column count reflows the grid around the focused tile, so reveal it
             // again under the new columns instead of leaving the old offset pointing at a
-            // different row. The width before this rect is the stored `rows_view`'s.
-            if self.is_grid() && self.rows_view[2] > 0.0 && rect[2] != self.rows_view[2] {
+            // different row. A width that keeps the count reflows nothing — the tile's row
+            // is unchanged — so no reveal is owed and its whole-listing scan is skipped.
+            // The count before this rect is the stored `rows_view`'s.
+            let columns = self.grid_columns();
+            let had_width = self.rows_view[2] > 0.0;
+            self.rows_view = rect;
+            if self.is_grid() && had_width && self.grid_columns() != columns {
                 self.reveal_focused();
             }
-            self.rows_view = rect;
         }
         self.areas.set_region(key, rect);
         sized
