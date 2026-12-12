@@ -19,10 +19,10 @@ fn median_ms(samples: &mut [f64]) -> f64 {
     samples[samples.len() / 2]
 }
 
-// The saved-folder check at startup: the folder is gone, so the check stats it. The timed
-// `dropped_folder` loop is compared against one `is_dir` per call -- the single stat the
-// check needs when the answer is already known -- so the gap is the re-stat the check pays
-// on top of knowing.
+// The saved-folder check at startup: the folder is gone, and startup already knows it
+// (`Some(false)` below, the answer its own check paid for). The timed `dropped_folder`
+// loop is compared against one `is_dir` per call -- the single stat that answer cost --
+// so the gap is the re-stat the check pays on top of knowing.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_session_stats() {
@@ -33,7 +33,7 @@ fn perf_session_stats() {
     session.remember(&gone);
     let loaded = Session::at(dir.path().join(crate::session::FILE));
     assert_eq!(
-        loaded.dropped_folder(dir.path()),
+        loaded.dropped_folder(dir.path(), Some(false)),
         Some(gone.as_path()),
         "the saved folder is gone and the opened one is not it"
     );
@@ -42,7 +42,7 @@ fn perf_session_stats() {
         "the saved folder really is gone"
     );
     for _ in 0..CALLS {
-        black_box(loaded.dropped_folder(dir.path()));
+        black_box(loaded.dropped_folder(dir.path(), Some(false)));
         black_box(crate::vfs::is_dir(&gone));
     }
     let mut dropped = Vec::with_capacity(21);
@@ -50,7 +50,7 @@ fn perf_session_stats() {
     for _ in 0..21 {
         let at = Instant::now();
         for _ in 0..CALLS {
-            black_box(loaded.dropped_folder(dir.path()));
+            black_box(loaded.dropped_folder(dir.path(), Some(false)));
         }
         dropped.push(at.elapsed().as_secs_f64() * 1e3);
         let at = Instant::now();
