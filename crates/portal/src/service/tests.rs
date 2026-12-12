@@ -1,7 +1,7 @@
 mod contract;
 mod perf;
 
-use super::session::{pick_display, wayland_session};
+use super::session::{DisplayCache, cached_display, pick_display, wayland_session};
 use super::*;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
@@ -83,6 +83,7 @@ fn serve(connection: &Connection, exe: &Path) {
                 PATH,
                 Backend {
                     exe: exe.to_path_buf(),
+                    display_cache: Mutex::new(None),
                     connection: connection.clone(),
                 },
             )
@@ -162,6 +163,119 @@ fn the_compositor_socket_in_the_runtime_folder_is_named() {
     let dir = tempfile::tempdir().unwrap();
     let _listener = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
     assert_eq!(pick_display(dir.path()), Some(OsString::from("wayland-1")));
+}
+
+#[test]
+fn a_cached_display_is_reused_while_it_is_still_listening() {
+    let dir = tempfile::tempdir().unwrap();
+    let _listener = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
+    let cache: DisplayCache = Mutex::new(None);
+    assert_eq!(
+        cached_display(dir.path(), &cache),
+        Some(OsString::from("wayland-1"))
+    );
+    // A socket that sorts earlier appearing afterwards does not displace the cached one: a
+    // rescan would name wayland-0, so wayland-1 here is the cache answering, not a scan.
+    let _earlier = UnixListener::bind(dir.path().join("wayland-0")).unwrap();
+    assert_eq!(
+        cached_display(dir.path(), &cache),
+        Some(OsString::from("wayland-1")),
+        "a still-listening cached socket is reused without rescanning the runtime folder"
+    );
+    let other = tempfile::tempdir().unwrap();
+    let _other_listener = UnixListener::bind(other.path().join("wayland-7")).unwrap();
+    assert_eq!(
+        cached_display(other.path(), &cache),
+        Some(OsString::from("wayland-7")),
+        "a socket cached from another runtime folder is never trusted there"
+    );
+}
+
+#[test]
+fn a_display_whose_compositor_went_away_is_rescanned_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
+    let cache: DisplayCache = Mutex::new(None);
+    assert_eq!(
+        cached_display(dir.path(), &cache),
+        Some(OsString::from("wayland-1"))
+    );
+    // The compositor goes away (its socket file stays, with nothing listening) and its
+    // replacement listens on a new name, as after a compositor restart.
+    drop(listener);
+    let _replacement = UnixListener::bind(dir.path().join("wayland-2")).unwrap();
+    assert_eq!(
+        cached_display(dir.path(), &cache),
+        Some(OsString::from("wayland-2")),
+        "a cached socket nothing listens on is rescanned, not named again"
+    );
+}
+
+// Every picker a bus-activated backend spawns pays this resolution: when the environment lost
+// `WAYLAND_DISPLAY`, the spawn rescans the whole runtime folder, sorts every `wayland-*` name
+// in it, and connects to each in turn until one is listening. This times 2,000 resolutions
+// over a folder holding 40 assorted service files, a lock file, 49 stale `wayland-*` files
+// (`wayland-1`..`wayland-49`) from dead compositors, and one listening compositor socket
+// (`wayland-99`, the lexical last of the 50 `wayland-*` names), through the
+// `cached_display` seam every spawn resolves its display through.
+//
+// Run with:
+//
+// ```sh
+// cargo test --release -p portal perf_portal_display_resolution -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_portal_display_resolution() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..40 {
+        std::fs::write(dir.path().join(format!("service-{i}.sock")), b"").unwrap();
+    }
+    std::fs::write(dir.path().join("wayland-0.lock"), b"").unwrap();
+    for i in 1..50 {
+        std::fs::write(dir.path().join(format!("wayland-{i}")), b"").unwrap();
+    }
+    let listener = UnixListener::bind(dir.path().join("wayland-99")).unwrap();
+    // Draining accepted connections keeps the listen backlog from filling over 2,000 probes.
+    std::thread::spawn(move || while listener.accept().is_ok() {});
+    let cache: DisplayCache = Mutex::new(None);
+    let resolve = |cache: &DisplayCache| cached_display(dir.path(), cache);
+    assert_eq!(
+        resolve(&cache),
+        Some(OsString::from("wayland-99")),
+        "the listening compositor behind the stale sockets is the display"
+    );
+    let probe = |cache: &DisplayCache| {
+        let mut found = 0usize;
+        for _ in 0..2_000 {
+            if resolve(cache).is_some() {
+                found += 1;
+            }
+        }
+        found
+    };
+    assert_eq!(
+        probe(&cache),
+        2_000,
+        "every resolution names the compositor"
+    );
+    for _ in 0..2 {
+        std::hint::black_box(probe(&cache));
+    }
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let at = Instant::now();
+        std::hint::black_box(probe(&cache));
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "portal display resolution, 2,000 calls over 49 stale + 1 listening wayland-* sockets: median {:.3} ms, p95 {:.3} ms",
+        samples[samples.len() / 2],
+        samples[(samples.len() as f64 * 0.95) as usize]
+    );
 }
 
 #[test]

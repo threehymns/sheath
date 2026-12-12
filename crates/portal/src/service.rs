@@ -24,12 +24,14 @@ use super::{INTERFACE, NAME, PATH};
 
 mod session;
 
-use session::spawn;
+use session::{DisplayCache, spawn};
 
 /// The `FileChooser` object `xdg-desktop-portal` calls.
 pub struct Backend {
     /// The binary each picker is a child of.
     exe: PathBuf,
+    /// The compositor socket found for this backend's environment, cached between spawns.
+    display_cache: DisplayCache,
     /// The connection this backend answers on, held from the moment the object is served.
     connection: Connection,
 }
@@ -112,7 +114,7 @@ impl Backend {
             request.filter_out = Some(report.path().to_path_buf());
         }
         let args = spec::child_args(&request);
-        let mut child = match spawn(&self.exe, &args) {
+        let mut child = match spawn(&self.exe, &args, &self.display_cache) {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("sheath: {error}");
@@ -456,6 +458,7 @@ async fn serve_backend() -> Result<(), String> {
             PATH,
             Backend {
                 exe,
+                display_cache: Mutex::new(None),
                 connection: connection.clone(),
             },
         )
