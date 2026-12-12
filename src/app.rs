@@ -206,6 +206,12 @@ pub struct App {
     pub store: Store,
     pub rows_view: [f32; 4],
     areas: scroll::Areas,
+    /// Scratch for the scroll areas one poll steps, refilled in place instead of
+    /// allocating a fresh vector per poll.
+    known_areas: Vec<&'static str>,
+    /// Scratch for the visible regions a drag push resolves against, likewise refilled
+    /// in place once per poll instead of allocated per area.
+    drag_regions: Vec<(&'static str, [f32; 4])>,
     pub places_at: BTreeMap<String, PlaceAt>,
     pub drives_at: BTreeMap<String, DriveAt>,
     // Where each path-bar crumb was laid out, by the folder it goes to.
@@ -482,6 +488,8 @@ impl App {
             store,
             rows_view: [0.0; 4],
             areas: scroll::Areas::default(),
+            known_areas: Vec::new(),
+            drag_regions: Vec::new(),
             places_at: BTreeMap::new(),
             drives_at: BTreeMap::new(),
             crumbs_at: BTreeMap::new(),

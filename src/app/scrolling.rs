@@ -352,14 +352,19 @@ impl App {
         // must rebuild. Everything else paints the moved viewport itself and skips the view.
         let tracking =
             self.file_drag.is_some() || self.marquee.as_ref().is_some_and(|m| m.dragging);
-        for key in self.areas.known() {
+        // One drag resolution for the whole walk: which area the drag pushes and at what
+        // rate, in points per second. Each area applies its own `dt` to that rate below,
+        // exactly as the per-area resolution applied it inside the push.
+        let drag_push = self.drag_push_rate();
+        self.areas.known_into(&mut self.known_areas);
+        for &key in &self.known_areas {
             let dt = self.areas.begin_frame(key, t);
             let limits = self.scroll_limits(key);
             // A drag pushes the area under the pointer; the other areas stand still.
-            let push = self
-                .drag_push(dt)
-                .filter(|(target, _)| *target == key)
-                .map_or(0.0, |(_, points)| points);
+            let push = match drag_push {
+                Some((target, rate)) if target == key => rate * dt,
+                _ => 0.0,
+            };
             let out = self.areas.step_key(key, limits, push, tx);
             redraw |= out.redraw || (tracking && out.moved);
         }

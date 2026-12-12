@@ -312,22 +312,34 @@ impl App {
         self.listing.set_selection(marquee.base);
         self.sync_focus();
     }
-    pub(super) fn drag_push(&self, dt: f32) -> Option<(&'static str, f32)> {
+    /// The area a drag in flight pushes, and its push rate in points per second, before
+    /// this frame's `dt` is applied. A poll resolves this once for its whole area walk
+    /// and applies each area's own `dt` to the rate: resolving it per area would
+    /// re-walk every visible region for every registered area, allocating the regions
+    /// vector each time. The walk itself runs only while a drag is in flight, exactly
+    /// as the per-area resolution did.
+    pub(super) fn drag_push_rate(&mut self) -> Option<(&'static str, f32)> {
         let pointer = match (&self.file_drag, &self.marquee) {
             (Some(drag), _) if drag.dragging => Some(drag.pointer),
             (_, Some(marquee)) if marquee.dragging => Some(marquee.current),
             _ => None,
         };
-        let (key, depth) = self.area_push(pointer?)?;
-        Some((key, depth * DRAG_SCROLL_MAX * dt))
+        let pointer = pointer?;
+        self.areas.visible_regions_into(&mut self.drag_regions);
+        let (key, depth) = Self::area_push(pointer, &self.drag_regions, self.rows_view)?;
+        Some((key, depth * DRAG_SCROLL_MAX))
     }
 
     // The scroll area a drag pushes: the one under the pointer, smallest first so a panel over
     // the list wins, and how far into its top or bottom band the pointer has gone.
-    fn area_push(&self, at: (f32, f32)) -> Option<(&'static str, f32)> {
+    fn area_push(
+        at: (f32, f32),
+        regions: &[(&'static str, [f32; 4])],
+        rows_view: [f32; 4],
+    ) -> Option<(&'static str, f32)> {
         let (x, y) = at;
         let mut hit: Option<(&'static str, [f32; 4])> = None;
-        for (key, rect) in self.areas.visible_regions() {
+        for &(key, rect) in regions {
             let covers = rect[3] > 0.0
                 && x >= rect[0]
                 && x <= rect[0] + rect[2]
@@ -342,7 +354,7 @@ impl App {
             // A pointer just past the list's top or bottom edge still pushes it, as it always
             // has; every other area pushes from inside its own frame only.
             None => {
-                let rect = self.rows_view;
+                let rect = rows_view;
                 if rect[3] <= 0.0 || x < rect[0] || x > rect[0] + rect[2] {
                     return None;
                 }

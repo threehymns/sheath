@@ -218,6 +218,20 @@ impl Scroll {
         self.step = 0.0;
         let current = self.current();
         let pushed = mem::take(&mut self.push);
+        // An idle area has no coast, overshoot or finger stroke to advance: the branches
+        // below would only decay a zero velocity by an exponential and return `NONE`.
+        // `step` and `push` are already cleared above, exactly as the full path clears
+        // them, so `wheel`/`halt` never back out a stale coast delta. A stroke in flight
+        // (`pushing`) is excluded, because ending it launches at the stroke's release
+        // speed even when a `nudge` zeroed the velocity this frame.
+        if self.velocity == 0.0
+            && self.overshoot == 0.0
+            && pushed == 0.0
+            && !self.held
+            && !self.pushing
+        {
+            return Step::NONE;
+        }
         if dt > 0.0 && pushed != 0.0 {
             // The fingers' speed this frame is the speed they would lift at. Keeping an earlier
             // frame's speed would carry momentum through a slowdown the fingers already made.

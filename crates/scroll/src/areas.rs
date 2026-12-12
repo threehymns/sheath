@@ -71,12 +71,23 @@ impl Areas {
     }
 
     pub fn visible_regions(&self) -> Vec<(&'static str, [f32; 4])> {
+        let mut out = Vec::new();
+        self.visible_regions_into(&mut out);
+        out
+    }
+
+    /// The visible regions in `out`, cleared first: a poll that resolves a drag against
+    /// them reuses its own buffer instead of allocating a fresh vector per call, the
+    /// same bargain [`Areas::known_into`] makes for the area keys.
+    pub fn visible_regions_into(&self, out: &mut Vec<(&'static str, [f32; 4])>) {
+        out.clear();
         let shown = self.shown.borrow();
         let regions = self.regions.borrow();
-        shown
-            .iter()
-            .filter_map(|key| regions.get(key).map(|rect| (*key, *rect)))
-            .collect()
+        out.extend(
+            shown
+                .iter()
+                .filter_map(|key| regions.get(key).map(|rect| (*key, *rect))),
+        );
     }
 
     pub fn current(&self, key: &str) -> f32 {
