@@ -12,7 +12,7 @@ mod table;
 mod vector;
 
 use super::Decoded;
-use super::decode::shrink;
+use super::decode::shrink_image;
 use std::io::{Cursor, Read};
 use table::Value as Resource;
 
@@ -149,10 +149,8 @@ fn listed(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, max: u32) -> Result<Icon
 
 fn raster(bytes: &[u8], max: u32) -> Result<Icon, String> {
     let picture = image::load_from_memory(bytes)
-        .map_err(|err| format!("the APK's icon will not decode: {err}"))?
-        .into_rgba8();
-    let (width, height, pixels) =
-        shrink(picture.width(), picture.height(), picture.into_raw(), max)?;
+        .map_err(|err| format!("the APK's icon will not decode: {err}"))?;
+    let (width, height, pixels) = shrink_image(picture, max);
     Ok(Icon::Rgba {
         width,
         height,
