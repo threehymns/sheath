@@ -28,12 +28,12 @@ use fff_search::{
 };
 
 /// The search below the folder on screen, and the index fff keeps for it.
-#[derive(Default)]
 pub(super) struct Finder {
     #[cfg(not(target_arch = "wasm32"))]
     index: Option<Index>,
     // The build in flight. `Latest` keeps the newest request only, so a walk nobody is waiting
-    // for any more is dropped rather than run.
+    // for any more is dropped rather than run. Builds wait out a 200ms quiet period first, so
+    // watcher churn collapses into one rebuild per pause instead of a full-tree walk per write.
     #[cfg(not(target_arch = "wasm32"))]
     jobs: Latest<Index>,
     // The folder the build in flight covers, so typing again in the same folder does not ask for
@@ -56,6 +56,28 @@ pub(super) struct Finder {
     // build there is no index beside it, so it is the whole search: enumerated on the first
     // find in a folder, matched per keystroke, and cleared by `invalidate` on a reload.
     supplement: Option<Supplement>,
+}
+
+impl Default for Finder {
+    fn default() -> Self {
+        Finder {
+            #[cfg(not(target_arch = "wasm32"))]
+            index: None,
+            // Trailing debounce on the request itself: the walk starts only
+            // after 200ms with no newer one. Repeated searches while a build
+            // is in flight never re-request (`build` guards on `building`),
+            // so they cannot push the wait back and starve the rebuild.
+            #[cfg(not(target_arch = "wasm32"))]
+            jobs: Latest::default().debounce(std::time::Duration::from_millis(200)),
+            #[cfg(not(target_arch = "wasm32"))]
+            building: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            stale: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            dirty: false,
+            supplement: None,
+        }
+    }
 }
 
 impl Finder {

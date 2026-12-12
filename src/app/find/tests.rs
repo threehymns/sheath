@@ -1,3 +1,5 @@
+//! Finder tests: landing a vanished build, and the supplement seen beside an index.
+
 use super::{Finder, Found, Supplement, merge_found};
 use crate::app::Entry;
 use std::fs;
