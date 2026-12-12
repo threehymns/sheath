@@ -98,8 +98,9 @@ fn hit_hidden(name: &str, relative: Option<&str>) -> bool {
 /// Adds the supplement's paths to the ranked search, by path: the ranked order leads
 /// and the supplement only contributes the paths the ranked search never visited.
 /// Duplicates and (when hidden rows are off) hidden paths are dropped here, before
-/// any row is built for them and before the survivors are cut to `limit`, so neither
-/// statistics nor result slots are spent on hits that will not show.
+/// any row is built for them, and the walk stops once `limit` survivors are in:
+/// neither statistics nor result slots are spent on hits that will not show, and
+/// neither are the hash inserts for the hits past the cut.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn merge_hits(
     primary: Vec<Hit>,
@@ -110,9 +111,23 @@ pub(super) fn merge_hits(
     show_hidden: bool,
 ) -> (Vec<Hit>, bool) {
     let mut seen: HashSet<PathBuf> = HashSet::with_capacity(primary.len());
-    let mut hits: Vec<Hit> = Vec::with_capacity(primary.len() + supplement.len());
+    let mut hits: Vec<Hit> = Vec::with_capacity((primary.len() + supplement.len()).min(limit));
     let mut truncated = primary_truncated || supplement_truncated;
     for hit in primary.into_iter().chain(supplement) {
+        if hits.len() >= limit {
+            // At the limit the survivors are settled. An input pool that was
+            // itself cut already says so (`truncated`), so stop without
+            // walking the rest; otherwise only a further survivor proves the
+            // count is a floor, so probe until the first one.
+            if truncated
+                || !(seen.contains(&hit.path)
+                    || (!show_hidden && hit_hidden(&hit.name, hit.relative.as_deref())))
+            {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
         if !seen.insert(hit.path.clone()) {
             continue;
         }
@@ -120,10 +135,6 @@ pub(super) fn merge_hits(
             continue;
         }
         hits.push(hit);
-    }
-    if hits.len() > limit {
-        truncated = true;
-        hits.truncate(limit);
     }
     (hits, truncated)
 }

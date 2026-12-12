@@ -76,6 +76,18 @@ fn supplement_truncates_to_the_limit_and_says_so() {
 }
 
 #[test]
+fn a_merge_that_exactly_fills_the_limit_is_not_truncated_by_trailing_duplicates() {
+    let ranked = vec![hit("/r/a-notes.md"), hit("/r/b-notes.md")];
+    let extra = vec![hit("/r/a-notes.md")];
+    let (merged, truncated) = merge_hits(ranked, false, extra, false, 2, true);
+    assert_eq!(merged.len(), 2);
+    assert!(
+        !truncated,
+        "the trailing duplicate is no further survivor, so the count is exact"
+    );
+}
+
+#[test]
 fn hidden_paths_are_dropped_before_any_row_when_hidden_rows_are_off() {
     let ranked = vec![
         hit("/r/notes.md"),

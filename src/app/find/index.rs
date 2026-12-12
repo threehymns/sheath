@@ -70,18 +70,20 @@ impl Index {
                 MixedItemRef::Dir(dir) => dir.relative_path(picker),
             };
             // A folder comes with the separator that marks a search for folders only.
-            let relative = relative.trim_end_matches(['/', '\\']).to_owned();
+            // Borrow the trimmed slices for the name, the folder and the joined
+            // path: the only copies left are the owned strings `Hit` carries.
+            let relative = relative.trim_end_matches(['/', '\\']);
             let name = relative
                 .rsplit(['/', '\\'])
                 .next()
-                .unwrap_or(&relative)
+                .unwrap_or(relative)
                 .to_owned();
-            let folder = Path::new(&relative)
+            let folder = Path::new(relative)
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .map(|parent| parent.to_string_lossy().into_owned());
             hits.push(Hit {
-                path: self.root.join(&relative),
+                path: self.root.join(relative),
                 name,
                 relative: folder,
             });
