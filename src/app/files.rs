@@ -147,10 +147,27 @@ where
 }
 
 /// Whether two paths name the same folder, spelled however they came: canonical when the disk
-/// answers, lexical otherwise.
+/// answers, lexical otherwise. Identical spellings are the same folder however the disk would
+/// answer, so they never pay for either canonicalize.
 pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// [`same_folder`] with `b`'s canonical form already computed (`None` when the disk did not
+/// answer for it): per-move feedback asks after every carried source against one destination,
+/// and re-canonicalizing that destination per source was the whole cost.
+pub(super) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), canon_b) {
+        (Ok(a), Some(b)) => a == b,
         _ => a == b,
     }
 }
@@ -162,8 +179,35 @@ pub(super) fn into_itself(source: &Path, destination: &Path) -> bool {
     if fs::is_symlink(source) || !fs::is_dir(source) {
         return false;
     }
-    match (fs::canonicalize(source), fs::canonicalize(destination)) {
-        (Ok(source), Ok(destination)) => destination.starts_with(&source),
+    into_itself_canon_dest(
+        source,
+        destination,
+        fs::canonicalize(destination).ok().as_deref(),
+    )
+}
+
+/// [`into_itself`] reusing the caller's already-computed canonical destination and the source's
+/// link metadata (`is_symlink`/`is_dir` read off it, which for a non-link is the same answer
+/// `metadata` gave): feedback runs this per carried source per pointer move.
+pub(super) fn into_itself_canon(
+    source: &Path,
+    destination: &Path,
+    canon_destination: Option<&Path>,
+    link_meta: &fs::Metadata,
+) -> bool {
+    if link_meta.file_type().is_symlink() || !link_meta.is_dir() {
+        return false;
+    }
+    into_itself_canon_dest(source, destination, canon_destination)
+}
+
+fn into_itself_canon_dest(
+    source: &Path,
+    destination: &Path,
+    canon_destination: Option<&Path>,
+) -> bool {
+    match (fs::canonicalize(source), canon_destination) {
+        (Ok(source), Some(destination)) => destination.starts_with(&source),
         _ => destination.starts_with(source),
     }
 }

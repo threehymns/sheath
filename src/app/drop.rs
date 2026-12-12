@@ -125,40 +125,90 @@ fn inside(rect: [f32; 4], x: f32, y: f32) -> bool {
     x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
 }
 
+/// The metadata of the entry at `path` itself: `symlink_metadata` natively, `metadata` in the
+/// browser tree (which holds no links, so the two spellings answer alike there).
+fn link_metadata(path: &Path) -> std::io::Result<crate::vfs::Metadata> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::vfs::symlink_metadata(path)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::vfs::metadata(path)
+    }
+}
+
+/// [`crate::vfs::same_volume_from_link`] over metadata the caller already holds, for the
+/// preflight that has asked after both sides: on Unix the volume is the device pair, which the
+/// link and destination metadata already carry.
+#[cfg(unix)]
+fn same_volume_preflight(
+    link_meta: &crate::vfs::Metadata,
+    dest_meta: &crate::vfs::Metadata,
+    _source: &Path,
+    _destination: &Path,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    link_meta.dev() == dest_meta.dev()
+}
+
+#[cfg(not(unix))]
+fn same_volume_preflight(
+    _link_meta: &crate::vfs::Metadata,
+    _dest_meta: &crate::vfs::Metadata,
+    source: &Path,
+    destination: &Path,
+) -> bool {
+    crate::vfs::same_volume_from_link(source, destination)
+}
+
 /// Whether every carried item can land in `destination`, checked before a Move is offered
 /// for it: the folder stands and is writable, every source is there, readable, and not
 /// headed into itself or already home. Deep folder contents are the transfer's to meet.
-fn move_preflight(sources: &[PathBuf], destination: &Path) -> bool {
-    if !crate::vfs::is_dir(destination)
-        || crate::vfs::metadata(destination).is_ok_and(|meta| meta.permissions().readonly())
-    {
-        return false;
-    }
+/// `canon_destination` is the destination canonicalized once by the caller (feedback runs this
+/// per pointer move), and each source is stat'ed once here for every check below.
+fn move_preflight(
+    sources: &[PathBuf],
+    destination: &Path,
+    canon_destination: Option<&Path>,
+) -> bool {
+    let dest_meta = match crate::vfs::metadata(destination) {
+        Ok(meta) if meta.is_dir() && !meta.permissions().readonly() => meta,
+        _ => return false,
+    };
     sources.iter().all(|source| {
-        crate::vfs::lexists(source)
-            && !source
-                .parent()
-                .is_some_and(|dir| super::files::same_folder(dir, destination))
-            && !super::files::into_itself(source, destination)
-            // A same-volume rename never reads the file, so an unreadable one still
-            // moves; readability only gates the cross-volume copy that must open it.
-            && (crate::vfs::same_volume_from_link(source, destination)
-                || source_readable(source))
+        let Ok(link_meta) = link_metadata(source) else {
+            return false;
+        };
+        !source
+            .parent()
+            .is_some_and(|dir| super::files::same_folder_canon(dir, destination, canon_destination))
+            && !super::files::into_itself_canon(
+                source,
+                destination,
+                canon_destination,
+                &link_meta,
+                // A same-volume rename never reads the file, so an unreadable one still
+                // moves; readability only gates the cross-volume copy that must open it.
+            )
+            && (same_volume_preflight(&link_meta, &dest_meta, source, destination)
+                || source_readable(source, &link_meta))
     })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn source_readable(source: &Path) -> bool {
-    match crate::vfs::symlink_metadata(source) {
-        // Only a regular file is opened: a folder, link, or anything else must not block
-        // (a fifo) or fail the check for the transfer's own sake.
-        Ok(meta) if meta.file_type().is_file() => std::fs::File::open(source).is_ok(),
-        _ => true,
+fn source_readable(source: &Path, meta: &crate::vfs::Metadata) -> bool {
+    // Only a regular file is opened: a folder, link, or anything else must not block
+    // (a fifo) or fail the check for the transfer's own sake.
+    if meta.file_type().is_file() {
+        std::fs::File::open(source).is_ok()
+    } else {
+        true
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn source_readable(_source: &Path) -> bool {
+fn source_readable(_source: &Path, _meta: &crate::vfs::Metadata) -> bool {
     true
 }
 
@@ -860,6 +910,12 @@ impl App {
         } else {
             info.default_operation()
         };
+        // One canonical destination for this evaluation, threaded through every per-source
+        // check below instead of re-resolving it per carried item on every pointer move.
+        let canon_destination = (operation == Some(DragOperation::Move)
+            && !info.paths().is_empty())
+        .then(|| crate::vfs::canonicalize(destination).ok())
+        .flatten();
         // Every carried item already sits in this folder: a move there lands nothing, and
         // offering one would negotiate a transfer that then no-ops, so it is refused —
         // but a copy there still lands, as a numbered duplicate, its arrivals numbering
@@ -867,8 +923,9 @@ impl App {
         if operation == Some(DragOperation::Move)
             && !info.paths().is_empty()
             && info.paths().iter().all(|p| {
-                p.parent()
-                    .is_some_and(|dir| super::files::same_folder(dir, destination))
+                p.parent().is_some_and(|dir| {
+                    super::files::same_folder_canon(dir, destination, canon_destination.as_deref())
+                })
             })
         {
             return DropFeedback::none();
@@ -879,7 +936,7 @@ impl App {
         // would take the unlanded originals with it. What cannot be promised as a move is
         // offered as a copy instead, which keeps every source standing.
         let operation = if operation == Some(DragOperation::Move)
-            && !move_preflight(info.paths(), destination)
+            && !move_preflight(info.paths(), destination, canon_destination.as_deref())
         {
             info.allowed()
                 .contains(DragOperation::Copy)
