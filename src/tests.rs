@@ -12,6 +12,7 @@ mod marquee;
 mod menu;
 mod notice;
 mod perf;
+mod perf_extract;
 mod perf_find;
 mod perf_preview;
 mod perf_startup;
