@@ -77,7 +77,18 @@ struct DirStat {
     items: usize,
 }
 
+/// The stat for `key`, inserting it on first use. The borrowed lookup runs first, so a key
+/// already present costs no owned `String` on this rebuild's hot path.
+fn stat_for<'a>(stats: &'a mut HashMap<String, DirStat>, key: &str) -> &'a mut DirStat {
+    if let Some(stat) = stats.get_mut(key) {
+        return stat;
+    }
+    stats.entry(key.to_owned()).or_default()
+}
+
 /// The per-folder counts for `items`, keyed by the folder's inner path (the root is "").
+/// Ancestors are visited in place from `item.inner`'s own slices, so rebuilding on every
+/// open/refresh allocates a key only for a folder seen for the first time.
 fn dir_stats(items: &[Item]) -> HashMap<String, DirStat> {
     let mut stats: HashMap<String, DirStat> = HashMap::new();
     for item in items {
@@ -85,15 +96,14 @@ fn dir_stats(items: &[Item]) -> HashMap<String, DirStat> {
             Some((parent, _)) => parent,
             None => "",
         };
-        stats.entry(parent.to_owned()).or_default().children += 1;
-        let mut ancestors: Vec<&str> = vec![""];
-        for (index, byte) in item.inner.bytes().enumerate() {
-            if byte == b'/' {
-                ancestors.push(&item.inner[..index]);
-            }
-        }
-        for ancestor in ancestors {
-            let stat = stats.entry(ancestor.to_owned()).or_default();
+        stat_for(&mut stats, parent).children += 1;
+        for ancestor in std::iter::once("").chain(
+            item.inner
+                .bytes()
+                .enumerate()
+                .filter_map(|(index, byte)| (byte == b'/').then_some(&item.inner[..index])),
+        ) {
+            let stat = stat_for(&mut stats, ancestor);
             stat.items += 1;
             if !item.is_dir {
                 stat.bytes += item.size;
