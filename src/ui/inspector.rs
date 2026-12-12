@@ -191,10 +191,7 @@ fn selection_size_label(folders: usize, files: usize, size: u64) -> String {
 /// The names a trash or delete sheet lists for its batch: taken once when the sheet
 /// opened (see `Sheet::names`), so painting the sheet only clones that short text.
 pub(super) fn selection_names(sheet: &Sheet, k: &Kit) -> El {
-    text(sheet.names.clone())
-        .font(k.ty.caption())
-        .color(k.c.text_muted)
-        .wrap()
+    text(sheet.names.clone()).font(k.ty.caption()).color(k.c.text_muted).wrap()
 }
 
 fn rule(k: &Kit) -> El {
