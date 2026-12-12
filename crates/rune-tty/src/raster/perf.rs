@@ -286,3 +286,73 @@ fn perf_texture_picture() {
         f64::from(width * height * 4) / (1024.0 * 1024.0)
     );
 }
+
+/// A tiny kitty placement changing on a large, otherwise unchanged grid: a sprite move or one
+/// video frame. The control carries the same image `Arc` every iteration; the fresh arm builds
+/// a new `Arc` of the same tiny pixels each iteration, with the text untouched either way.
+/// Run with `cargo test --release -p rune-tty perf_small_placement_change -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_small_placement_change() {
+    use crate::grid::{ImageLayer, ImagePixels, Placement};
+    use std::sync::Arc;
+
+    let (cols, rows) = (200u16, 50u16);
+    let tiny = |tint: u8| {
+        Arc::new(ImagePixels {
+            width: 16,
+            height: 32,
+            rgba: (0..16 * 32)
+                .flat_map(|at| [at as u8, tint, (at * 3) as u8, 255])
+                .collect(),
+        })
+    };
+    let placement = |data| Placement {
+        image: 1,
+        data,
+        layer: ImageLayer::BelowText,
+        z: 0,
+        x: 8.0 * 100.0,
+        y: 16.0 * 25.0,
+        w: 8.0,
+        h: 16.0,
+        source: [0, 0, 16, 32],
+    };
+    let mut frame = screen(rows, cols);
+    frame.images.push(placement(tiny(0)));
+    let image = picture(&frame, 8.0, 16.0, 2.0, palette()).expect("an image");
+    let (width, height) = image.size();
+
+    let median = |label: &str, samples: &mut [f64]| {
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "  {label}: median {:.3} ms, p95 {:.3} ms",
+            samples[samples.len() / 2],
+            samples[(samples.len() as f64 * 0.95) as usize]
+        );
+    };
+
+    // Control: the same placement every frame, the generation still bumped so the diff runs.
+    let mut control = Vec::new();
+    for _ in 0..120 {
+        frame.generation = frame.generation.wrapping_add(1);
+        let at = Instant::now();
+        black_box(picture(&frame, 8.0, 16.0, 2.0, palette()));
+        control.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    // Fresh: a new image `Arc` (one new video frame) at the same place, text unchanged.
+    let mut fresh = Vec::new();
+    for tint in 0..120u8 {
+        frame.images[0] = placement(tiny(tint));
+        frame.generation = frame.generation.wrapping_add(1);
+        let at = Instant::now();
+        black_box(picture(&frame, 8.0, 16.0, 2.0, palette()));
+        fresh.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "small placement change {cols}x{rows} at 2x, {width}x{height} px, {:.1} MiB image",
+        f64::from(width * height * 4) / (1024.0 * 1024.0)
+    );
+    median("same Arc control", &mut control);
+    median("fresh Arc each frame", &mut fresh);
+}
