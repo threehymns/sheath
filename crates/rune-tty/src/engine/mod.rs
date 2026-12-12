@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use buffers::Buffers;
 use find::SEARCH_BUDGET;
 use pty::Incoming;
+pub use pty::ShellKind;
 pub use stats::Stats;
 
 use ghostty_vt::key::{Encoder as KeyEncoder, Event as EncoderEvent};
@@ -68,6 +69,8 @@ const PARSE_BUDGET: Duration = Duration::from_millis(6);
 const HOLD_LIMIT: Duration = Duration::from_secs(1);
 
 pub struct Engine {
+    /// The shell family running behind the pane, for the commands the pane types itself.
+    kind: ShellKind,
     vt: Vt,
     render: RenderState,
     keys: KeyEncoder,
@@ -227,6 +230,7 @@ impl Engine {
         let history = vt.scrollback_rows().unwrap_or(0);
         let tracking = vt.is_mouse_tracking().unwrap_or(false);
         Ok(Engine {
+            kind: session.kind,
             vt,
             render: RenderState::new().map_err(|err| err.to_string())?,
             keys: KeyEncoder::new().map_err(|err| err.to_string())?,
@@ -273,7 +277,9 @@ impl Engine {
             progress: None,
             notes: Vec::new(),
             hold: None,
-            pwd: None,
+            // The shell starts in `dir`, so that is its folder until an OSC 7 says otherwise:
+            // the header and a later "open here" follow from a known place, not a guess.
+            pwd: Some(dir.to_path_buf()),
             find: None,
             search_pending: false,
             placements: ghostty_vt::kitty::graphics::PlacementIterator::new().ok(),
@@ -446,6 +452,32 @@ impl Engine {
 
     pub fn mouse_tracking(&self) -> bool {
         self.tracking
+    }
+
+    /// The shell family running behind the pane.
+    pub fn shell_kind(&self) -> ShellKind {
+        self.kind
+    }
+
+    /// Whether typing at the pane would reach a shell sitting at an empty prompt: the
+    /// primary screen, no mouse-tracking program in front, the cursor in a semantic prompt
+    /// (OSC 133), and nothing typed on its line yet. Anything unknown — a shell without
+    /// prompt marks, a program holding the screen — is not ready, so a caller that types
+    /// for the user (following a folder) leaves the shell where it is instead of guessing.
+    pub fn shell_input_ready(&mut self) -> bool {
+        if self.exited || self.tracking {
+            return false;
+        }
+        if !matches!(
+            self.vt.active_screen(),
+            Ok(ghostty_vt::screen::Screen::Primary)
+        ) {
+            return false;
+        }
+        if !self.vt.is_cursor_at_prompt().unwrap_or(false) {
+            return false;
+        }
+        !self.prompt_has_input()
     }
 
     /// A fresh frame, for tests. The pane reuses one across frames instead.

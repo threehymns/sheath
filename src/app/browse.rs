@@ -128,6 +128,20 @@ impl App {
         self.scan.is_pending()
     }
 
+    /// Clears the error a successful action leaves behind, including a deferred one for
+    /// this folder: a refusal deferred against an outstanding refresh must not resurrect
+    /// on some later refresh after the user has moved on and succeeded at something else.
+    pub(super) fn clear_error(&mut self) {
+        self.error = None;
+        if self
+            .deferred_error
+            .as_ref()
+            .is_some_and(|(folder, _)| folder == &self.cwd)
+        {
+            self.deferred_error = None;
+        }
+    }
+
     pub(super) fn land_scan(&mut self) -> bool {
         let Some(scan) = self.scan.take() else {
             return false;
@@ -144,6 +158,22 @@ impl App {
         if self.listing.is_searching() {
             self.apply_filter();
         }
+        // A selection owed from a read that landed while the search was still walking (a
+        // renamed search hit, say) answers here, where its rows now are — but only while
+        // that search is still the one on screen: after it ends, its ids are spent rather
+        // than overriding the folder-row selection made in their place.
+        if let Some((ids, reveal)) = self.pending_select.take() {
+            let ids: Vec<String> = if self.listing.is_searching() {
+                ids
+            } else {
+                ids.into_iter()
+                    .filter(|id| !super::entry::is_search_id(id))
+                    .collect()
+            };
+            if !ids.is_empty() {
+                self.select_after_read(ids, reveal);
+            }
+        }
         true
     }
 
@@ -156,6 +186,8 @@ impl App {
         // A read still in flight for the folder around an archive must not land over the
         // archive's own listing, and the other way round.
         if scan.path != self.cwd || scan.archived != self.in_archive() {
+            // That scan was for a folder the window has left. An error owed by the folder on
+            // screen is not this scan's to apply or discard.
             return false;
         }
         // A search parks the folder's rows while its matches are on screen. A read that lands
@@ -163,12 +195,29 @@ impl App {
         // now rather than as it was when the search began.
         self.listing.adopt(scan.entries);
         self.error = scan.error;
+        if self
+            .deferred_error
+            .as_ref()
+            .is_some_and(|(folder, _)| folder == &self.cwd)
+            && let Some((_, error)) = self.deferred_error.take()
+        {
+            self.error = Some(error);
+        }
         self.apply_rules();
         if scan.sort != self.sort || scan.folders_first != self.config.folders_first {
             self.sort_entries();
         }
         self.apply_filter();
         match self.pending_select.take() {
+            // While a search is still walking, the rows on screen are the folder's own and a
+            // selection owed under a search id (a renamed hit) matches nothing yet: it waits
+            // for the find to land instead of being spent on the wrong list.
+            Some((ids, reveal))
+                if self.listing.is_searching()
+                    && !ids.iter().any(|id| self.listing.find(id).is_some()) =>
+            {
+                self.pending_select = Some((ids, reveal));
+            }
             Some((ids, reveal)) => self.select_after_read(ids, reveal),
             // A refresh answers for the row focused when the new rows land, which a click during
             // the read can have changed. `focus_id` keeps the finished preview on screen while
@@ -237,17 +286,53 @@ impl App {
         self.term.open(path);
     }
 
+    /// Opens the terminal in the folder on screen, whatever is selected: the empty-space
+    /// menu's "here" is this folder, not the selection.
+    pub fn open_terminal_here(&mut self) {
+        let path = self.cwd.clone();
+        self.term.open(path);
+    }
+
     pub fn entry_hidden(&self, entry: &Entry) -> bool {
         Listing::hidden(entry, &self.rules, self.show_hidden)
+    }
+
+    /// Drops the search-carrying ids from the selection a read still owes, keeping plain
+    /// folder-row ids: they answer to the folder itself, which a query change leaves be.
+    fn drop_search_pending(&mut self) {
+        if let Some((mut ids, reveal)) = self.pending_select.take() {
+            ids.retain(|id| !super::entry::is_search_id(id));
+            if !ids.is_empty() {
+                self.pending_select = Some((ids, reveal));
+            }
+        }
     }
 
     pub fn apply_filter(&mut self) {
         self.stop_scrolling();
         let query = self.search.text.trim().to_lowercase();
-        // An archive's rows are already in memory, so its search only filters the folder on
-        // screen; a folder below takes the recursive walk.
-        let found = if query.is_empty() || self.in_archive() {
+        // A query cleared or replaced retires the selection the old search parked: while
+        // the same search runs on, that selection stays owed and answers when its rows do.
+        let replaced = !self.search_applied.is_empty() && self.search_applied != query;
+        self.search_applied.clone_from(&query);
+        if replaced {
+            self.drop_search_pending();
+        }
+        // A folder below takes the recursive walk; an archive's entries are already in
+        // memory, so its search filters them all — as deep as the folder search reaches.
+        let found = if query.is_empty() {
             None
+        } else if self.in_archive() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.archive
+                    .as_ref()
+                    .map(|archive| archive.search(&query, SEARCH_LIMIT))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                None
+            }
         } else {
             Some(self.finder.find(&self.cwd, &query, SEARCH_LIMIT))
         };

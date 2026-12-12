@@ -136,6 +136,80 @@ fn the_shell_is_told_it_is_on_ghostty_s_terminfo() {
     assert!(seen, "the shell sees the terminal the core emulates");
 }
 
+/// Opening the pane again for another folder takes the running shell there: a `cd` is typed
+/// for it, the way a paste would be, and the shell's own report answers from the new folder.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn opening_the_pane_for_another_folder_takes_the_shell_there() {
+    use crate::tests::helpers::*;
+    // The follow only happens at a marked prompt, so this needs a shell the pane can
+    // integrate (which sets the prompt marks); without one there is nothing to check.
+    // The user's own SHELL decides, read-only: tests run in parallel, so no env is set.
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let name = std::path::Path::new(&shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !matches!(name, "bash" | "zsh" | "fish" | "elvish") {
+        eprintln!("skipping: SHELL={shell:?} has no prompt integration");
+        return;
+    }
+    let dir = fixture();
+    let here = dir.path().join("alpha");
+    let mut app = app(&dir);
+    // The window's own setup arms the waker a spawn needs; a bare runtime has none.
+    crate::app::setup(&mut app, std::sync::Arc::new(|| {}) as rune::Waker);
+    app.term.open(dir.path().to_path_buf());
+    let mut rt = runtime(app);
+    rt.frame(1.0 / 60.0);
+    let mut spawned = false;
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if rt.state.term.pwd() == Some(dir.path().to_path_buf()) {
+            spawned = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        spawned,
+        "the shell started in the folder it was opened in: pwd={:?} error={:?} open={}",
+        rt.state.term.pwd(),
+        rt.state.term.error,
+        rt.state.term.is_open()
+    );
+
+    // The follow types only at an empty prompt, so wait until the shell shows one.
+    let mut ready = false;
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if rt.state.term.shell_input_ready() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(ready, "the shell reached an empty prompt");
+
+    rt.state.term.open(here.clone());
+    // The shell reports the folder the `cd` took it to (OSC 7), as it reported the folder
+    // it started in above.
+    let mut there = false;
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if rt.state.term.pwd().as_deref() == Some(here.as_path()) {
+            there = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        there,
+        "the shell followed the pane to the folder it was opened in"
+    );
+    rt.state.term.close();
+}
+
 /// Search walks Ghostty's matcher over the screen and its history, marks every match it found
 /// on the rows the pane draws, and moves to the newest one first.
 #[cfg(not(target_arch = "wasm32"))]

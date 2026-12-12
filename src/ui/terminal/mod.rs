@@ -41,6 +41,13 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
         .pt(GRIP_HEIGHT - 1.0)
         .cursor(Cursor::ResizeRow)
         .hover(k.alpha(k.c.text_accent, 0.25))
+        // The grip overlays the list's bottom edge, so it takes that edge's drops itself:
+        // files dropped here land in the folder on screen, as they do anywhere below the rows.
+        .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
+        .accepts_drag(|s: &App, _| s.ext_drag_ok())
+        .drop_feedback(|s: &App, info| {
+            s.ext_drop_feedback(info, &s.cwd, &s.cwd.display().to_string(), false)
+        })
         .on_drag(
             move |s: &mut App, drag: &mut Drag, _: &mut Tx| match drag.phase {
                 Phase::Down => {
@@ -67,7 +74,9 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
                         s.remember_terminal_height();
                     } else if !s.term.did_open() && drag.dy <= 0.0 {
                         // Only a press that never showed the pane is the click that opens it;
-                        // a drag that opened and collapsed it again stays collapsed.
+                        // a drag that opened and collapsed it again stays collapsed. A click
+                        // on the handle is not "open terminal here": the shell resurfaces as
+                        // it was, untaken to a folder nobody asked it for.
                         s.term.expand(s.cwd.clone(), s.term.height());
                         s.remember_terminal_height();
                     }
@@ -97,6 +106,28 @@ pub(super) fn pane(s: &App, k: &'static Kit) -> El {
         .h(s.term.height())
         .min_h(0.0)
         .fill(k.c.bg_base)
+        .on_layout_tx(|s: &mut App, rect, tx: &mut Tx| {
+            // A file drag aims by rect: dropping here types paths, it does not move files.
+            if !s.set_terminal_at(rect) {
+                tx.live_only();
+            }
+        })
+        // Files dragged in from another app type their paths here, as text dropped here
+        // types itself: the pane is a prompt, not a folder. The same guard as every other
+        // target: a picker (no pane there anyway), an archive or an open sheet takes no drop.
+        .on_drop_files(|s: &mut App, files, _| {
+            if s.ext_drag_ok() {
+                let paths: Vec<std::path::PathBuf> = files.to_vec();
+                s.record_drop_left(&paths);
+                s.insert_paths_into_terminal(&paths);
+            }
+        })
+        .accepts_drag(|s: &App, _| s.ext_drag_ok())
+        .on_drop_text(|s: &mut App, text, _| {
+            if s.ext_drag_ok() {
+                s.term.paste(text);
+            }
+        })
         .child(header(s, k))
         .child(screen(s, k).grow(1.0).min_h(0.0))
 }
@@ -367,7 +398,7 @@ impl App {
             return true;
         }
         if shift && event.is_command('v') {
-            self.terminal_paste();
+            self.terminal_paste(tx);
             return true;
         }
         false

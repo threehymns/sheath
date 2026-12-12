@@ -6,6 +6,7 @@ use rune::{
 };
 use rune_kit::{Kit, SortDir, file_icon, glyphs};
 use std::borrow::Cow;
+use std::path::Path;
 
 use super::entry_icon;
 use super::table::{HEADER_HEIGHT, browser_style, folder_entrance, mount, sort_label};
@@ -35,6 +36,13 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
                 .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
                 .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
                 .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
+                // Files dropped from another app land in the folder on screen; a folder
+                // tile is the innermost target and takes its own drops first.
+                .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
+                .accepts_drag(|s: &App, _| s.ext_drag_ok())
+                .drop_feedback(|s: &App, info| {
+                    s.ext_drop_feedback(info, &s.cwd, &s.cwd.display().to_string(), false)
+                })
                 .transition(mount(cut)),
             col()
                 .key("file-grid-rows")
@@ -82,6 +90,8 @@ fn grid_toolbar(s: &App, k: &'static Kit) -> El {
         .px(GRID_PAD)
         .gap(2.0)
         .center_y()
+        // The list header's menu, so columns can be re-shown from the grid too.
+        .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.open_header_menu(press))
         .child(
             el().key("grid-toolbar-rule")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))
@@ -152,15 +162,21 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
     // with: the version names everything the tile paints.
     let version = TileVersion {
         name: &entry.name,
+        // The same-named tile in another folder wears the same id: its path is what a
+        // drop onto it lands in, so the memo must rebuild when the target moves.
+        path: &entry.path,
         is_dir: entry.is_dir,
         is_symlink: entry.is_symlink,
         thumb: s.config.show_thumbnails && s.has_thumbnail(entry),
         icons: s.config.system_icons,
         selected: s.is_selected(&entry.id),
-        drop: s.drop_row() == Some(index),
+        drop: s.drop_row() == Some(index) || s.ext_drop_row.as_deref() == Some(entry.id.as_str()),
         cut: s.is_cut(&entry.path),
         // A picker draws the rows its filter rejects faint: they are not part of an answer.
         picked: s.pick_matches(entry),
+        // A search hit from below carries its folder, as the list rows show it: two
+        // same-named tiles from different folders must not look identical.
+        relative: entry.relative.as_deref(),
         dark: s.dark.get(),
         column,
     };
@@ -174,6 +190,7 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
 #[derive(Hash)]
 struct TileVersion<'a> {
     name: &'a str,
+    path: &'a Path,
     is_dir: bool,
     is_symlink: bool,
     thumb: bool,
@@ -182,6 +199,7 @@ struct TileVersion<'a> {
     drop: bool,
     cut: bool,
     picked: bool,
+    relative: Option<&'a str>,
     dark: bool,
     // Which column of the visual row the tile sits in: the tile's accessible position.
     column: usize,
@@ -218,7 +236,18 @@ fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
         .justify_center()
         .transition(Transition::none())
         .hover_motion(Spring::NONE, Spring::NONE)
-        .child(tile_picture(s, k, entry, glyph, icon_color))
+        .child(tile_picture(
+            s,
+            k,
+            entry,
+            glyph,
+            icon_color,
+            if entry.relative.is_some() {
+                32.0
+            } else {
+                THUMB_BOX
+            },
+        ))
         .child(
             text(entry.name.clone())
                 .font(k.ty.caption())
@@ -232,22 +261,48 @@ fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
                 // A name with no spaces in it has no soft break to wrap at, so plain
                 // `.wrap()` lets the word run past the tile and over its neighbours.
                 .wrap_anywhere()
-                .max_lines(2),
+                .max_lines(if entry.relative.is_some() { 1 } else { 2 }),
         );
+    if let Some(relative) = &entry.relative {
+        tile = tile.child(
+            text(relative.clone())
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .align(Align::Center)
+                .w_full()
+                .max_lines(1)
+                .truncate(),
+        );
+    }
     if s.is_cut(&entry.path) {
         tile = tile.opacity(0.45);
     }
     if !s.pick_matches(entry) {
         tile = tile.opacity(0.35);
     }
-    if s.drop_row() == Some(index) {
+    tile = if s.drop_row() == Some(index) || s.ext_drop_row.as_deref() == Some(entry.id.as_str()) {
         tile.fill(k.alpha(k.c.text_accent, 0.3))
             .outline(1.0, -1.0, k.c.border_focus)
     } else if s.is_selected(&entry.id) {
         tile.fill(k.alpha(k.c.text_accent, 0.16))
     } else {
         tile.hover(k.c.hover)
+    };
+    // A folder tile takes files dropped from another app into itself.
+    if entry.is_dir {
+        let dest = entry.path.clone();
+        let feedback_dest = dest.clone();
+        let dest_name = entry.name.clone();
+        let hover_id = entry.id.clone();
+        tile = tile
+            .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
+            .accepts_drag(|s: &App, _| s.ext_drag_ok())
+            .drop_feedback(move |s: &App, info| {
+                s.ext_drop_feedback(info, &feedback_dest, &dest_name, false)
+            })
+            .on_drop_hover(move |s: &mut App, over, _| s.ext_row_hover(&hover_id, over));
     }
+    tile
 }
 
 /// The tile's picture: the thumbnail when one has decoded, the file icon otherwise,
@@ -258,23 +313,27 @@ fn tile_picture(
     entry: &crate::app::Entry,
     glyph: &'static rune::Icon,
     icon_color: rune::Color,
+    // Smaller when the tile also carries its search folder, so name and caption both fit the
+    // tile's fixed height instead of clipping.
+    thumbs_side: f32,
 ) -> El {
-    if let Some(image) = s
+    let pic = if let Some(image) = s
         .config
         .show_thumbnails
         .then(|| s.thumbnail(entry))
         .flatten()
     {
         el().key(format!("thumb-{}", entry.id))
-            .w(THUMB_BOX)
-            .h(THUMB_BOX)
+            .w(thumbs_side)
+            .h(thumbs_side)
             .radius(k.radius.sm)
             .pixels_fit(image.pixels(), SurfaceFit::Fill)
     } else {
         row()
-            .w(THUMB_BOX)
-            .h(THUMB_BOX)
+            .w(thumbs_side)
+            .h(thumbs_side)
             .center()
-            .child(entry_icon(s, entry, glyph, 34.0, icon_color))
-    }
+            .child(entry_icon(s, entry, glyph, thumbs_side - 10.0, icon_color))
+    };
+    super::table::drag_handle(pic, &entry.id)
 }

@@ -70,6 +70,60 @@ fn moving_puts_the_file_in_the_destination_folder() {
 }
 
 #[test]
+fn moving_to_the_folder_the_item_is_already_in_is_a_no_op() {
+    let dir = fixture();
+    let mut app = app(&dir);
+
+    app.select_id("f:file2.txt");
+    app.begin_move();
+    // The sheet opens on the folder on screen; submitting it unchanged asks to move the file
+    // onto itself.
+    app.submit_sheet(&mut Tx::default());
+    app.settle_scan();
+
+    assert!(app.sheet.is_none(), "the sheet closes without an error");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("file2.txt")).unwrap(),
+        "two"
+    );
+}
+
+#[test]
+fn renaming_a_search_hit_keeps_the_renamed_row_chosen() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("notes-deep.txt"), "deep").unwrap();
+    let mut app = app(&dir);
+
+    app.search.text = "notes".into();
+    app.apply_filter();
+    app.settle_find();
+    let hit = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .find(|entry| entry.name == "notes-deep.txt")
+        .map(|entry| entry.id.clone())
+        .expect("the deep match is listed");
+    assert_eq!(hit, "f:alpha:notes-deep.txt");
+    app.select_id(&hit);
+    app.begin_rename();
+    // Still matches the query, so the row is in the results the find lands next.
+    app.sheet
+        .as_mut()
+        .unwrap()
+        .edit
+        .replace_text("notes-renamed.txt");
+    app.submit_sheet(&mut Tx::default());
+    app.settle_scan();
+    app.settle_find();
+
+    assert!(dir.path().join("alpha").join("notes-renamed.txt").is_file());
+    assert_eq!(
+        app.listing.focused(),
+        Some("f:alpha:notes-renamed.txt"),
+        "the renamed hit stays chosen under its search id, not a bare name"
+    );
+}
+
+#[test]
 fn moving_a_folder_into_itself_is_rejected() {
     let dir = fixture();
     let mut app = app(&dir);

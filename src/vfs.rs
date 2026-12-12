@@ -25,6 +25,92 @@ pub fn exists(path: &Path) -> bool {
     metadata(path).is_ok()
 }
 
+/// Whether a name is taken at `path`, counting a dangling link: a candidate name a dangling
+/// symlink already holds is not free, however dead the link is.
+pub fn lexists(path: &Path) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::symlink_metadata(path).is_ok()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        metadata(path).is_ok()
+    }
+}
+
+/// Whether `path` itself is a link, whatever it points at. A browser tab has no links.
+pub fn is_symlink(path: &Path) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Where a link at `path` points, exactly as stored: relative targets stay relative, so a
+/// copied tree keeps the shape it had. A browser tab has no links to read.
+pub fn read_link(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::read_link(path)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this platform has no links",
+        ))
+    }
+}
+
+/// Whether `source` and `destination` live on the same volume, reading the source's own
+/// device without following a link at the source itself: a link to another volume still
+/// copies as the link's volume dictates, while the destination folder's volume is the
+/// real one it resolves to.
+pub fn same_volume_from_link(source: &Path, destination: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(source), metadata(destination)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev(),
+            _ => true,
+        }
+    }
+    #[cfg(windows)]
+    {
+        fn root(path: &Path) -> Option<String> {
+            path.components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        }
+        match (root(source), root(destination)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            _ => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // The web build's two trees — the demo home and a shared folder — are different
+        // stores however their paths spell, and a rename between them is a copy.
+        fn tree(path: &Path) -> Option<String> {
+            use std::path::Component;
+            path.components().find_map(|c| match c {
+                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+        }
+        match (tree(source), tree(destination)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+}
+
 /// Whether `path` is a folder.
 pub fn is_dir(path: &Path) -> bool {
     metadata(path).map(|meta| meta.is_dir()).unwrap_or(false)

@@ -33,8 +33,8 @@ pub(crate) use watch::changed;
 
 pub use actions_ui::Palette;
 pub use commands::SettingsTab;
-pub use drag::{FileDrag, list_drag};
-pub use drop::PlaceAt;
+pub use drag::{FileDrag, Transfer, list_drag};
+pub use drop::{DriveAt, PlaceAt};
 pub(crate) use entry::PREVIEW_LIMIT;
 pub use entry::{Entry, Preview};
 pub use files::Clipboard;
@@ -44,7 +44,7 @@ pub use grid::{
 pub use input::{list_key, on_key, viewport_key};
 pub use location::Location;
 pub use marquee::Marquee;
-pub use paths::{home_dir, root_dir};
+pub use paths::{home_dir, is_home_path, root_dir};
 pub use places::{PlaceMenu, PlaceRename, place_rename_edit};
 pub use rules_view::{RULE_ROW_HEIGHT, RuleDrag, RuleEdit, RuleMenu, RuleProp, rule_key};
 pub use scrolling::{FILES, poll};
@@ -81,8 +81,15 @@ use watch::Watch;
 pub const ROW_HEIGHT: f32 = 30.0;
 
 pub const PLACE_ROW_GAP: f32 = 2.0;
+/// Points inside a sidebar place row's top or bottom edge where a drag inserts a place
+/// instead of landing in the row's folder — the one band both the drop feedback and the
+/// drop itself read.
+pub const PLACE_EDGE_BAND: f32 = 6.0;
 
 pub const PLACE_ROW_HEIGHT: f32 = rune_kit::shell::ROW_HEIGHT;
+
+/// The paths one own drag-out exported, each with the file identity it had at the start.
+pub(super) type DragExport = Vec<(PathBuf, Option<(u64, u64)>)>;
 
 pub struct App {
     pub cwd: PathBuf,
@@ -126,6 +133,11 @@ pub struct App {
     pub history: Vec<Location>,
     pub at: usize,
     pub error: Option<String>,
+    // An error a paste or drop reported, held across the reload it starts: the scan landing
+    // would otherwise clear it with the folder reading fine, and the refusal flash unseen.
+    // Tagged with the folder it belongs to, so a stale scan for another folder landing first
+    // neither applies nor discards it.
+    deferred_error: Option<(PathBuf, String)>,
     pub sheet: Option<Sheet>,
     pub menu: Option<PointerPress>,
     pub menu_rules: bool,
@@ -184,6 +196,32 @@ pub struct App {
     pub rows_view: [f32; 4],
     areas: scroll::Areas,
     pub places_at: BTreeMap<String, PlaceAt>,
+    pub drives_at: BTreeMap<String, DriveAt>,
+    // Where each path-bar crumb was laid out, by the folder it goes to.
+    pub crumbs_at: BTreeMap<PathBuf, [f32; 4]>,
+    // Where the terminal pane was laid out, while it is open.
+    pub terminal_at: Option<[f32; 4]>,
+    // Where an external file drag (from another app) currently rests: the row, place, drive
+    // or crumb it would land in, cleared when the drag moves off.
+    pub ext_drop_row: Option<String>,
+    pub ext_drop_place: Option<String>,
+    pub ext_drop_drive: Option<String>,
+    pub ext_drop_crumb: Option<PathBuf>,
+    // Whether the file drag currently over the window started on one of this window's own
+    // drag-out handles: its drops here resolve move-or-copy by volume, as an internal drag
+    // does, where another app's drag copies unless it asks to move. `own_drag_pressed` is
+    // the row it started on, for drops that act on the dragged rows rather than their paths.
+    pub own_drag_out: bool,
+    pub own_drag_pressed: Option<String>,
+    // Sources this window's own drop targets refused, skipped or never reached during the
+    // current own drag-out: the source-side Moved cleanup must leave these standing, or a
+    // no-op drop onto their own folder would delete them after the fact.
+    pub own_drop_left: Vec<PathBuf>,
+    // The paths an own drag-out actually exported when it started, each with the file
+    // identity it had then: the Moved cleanup removes only those, and only while they
+    // still name the same entry — never a selection the window grew afterwards, and
+    // never a replacement that took a moved path's place.
+    pub own_drag_exported: Option<DragExport>,
     pub sections_at: BTreeMap<Section, [f32; 4]>,
     pub name_at: BTreeMap<String, f32>,
     pub kind_width: f32,
@@ -197,6 +235,9 @@ pub struct App {
     // The frames that took far too long, so the next freeze leaves a line in the log.
     stalls: Stalls,
     pending_select: Option<(Vec<String>, bool)>,
+    /// The search query `apply_filter` last ran with, so a cleared or replaced query can
+    /// retire a selection that search parked instead of letting it land afterwards.
+    search_applied: String,
     pending_reveal: Option<String>,
 }
 
@@ -240,7 +281,7 @@ impl App {
         if request.is_none()
             && let Some((_, Some(name))) = command_line
         {
-            app.pending_select = Some((vec![format!("f:{name}")], false));
+            app.pending_select = Some((vec![entry::row_id(None, &name)], false));
         }
         app
     }
@@ -327,6 +368,7 @@ impl App {
             history: Vec::new(),
             at: 0,
             error: None,
+            deferred_error: None,
             sheet: None,
             menu: None,
             menu_rules: false,
@@ -369,6 +411,17 @@ impl App {
             rows_view: [0.0; 4],
             areas: scroll::Areas::default(),
             places_at: BTreeMap::new(),
+            drives_at: BTreeMap::new(),
+            crumbs_at: BTreeMap::new(),
+            terminal_at: None,
+            ext_drop_row: None,
+            ext_drop_place: None,
+            ext_drop_drive: None,
+            ext_drop_crumb: None,
+            own_drag_out: false,
+            own_drag_pressed: None,
+            own_drop_left: Vec::new(),
+            own_drag_exported: None,
             sections_at: BTreeMap::new(),
             name_at: BTreeMap::new(),
             kind_width: 150.0,
@@ -379,6 +432,7 @@ impl App {
             reconcile_owed: false,
             stalls: Stalls::default(),
             pending_select: None,
+            search_applied: String::new(),
             pending_reveal: None,
         }
     }

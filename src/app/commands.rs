@@ -149,6 +149,32 @@ impl App {
     }
 
     pub fn action_enabled(&self, action: Action) -> bool {
+        // A picker changes nothing on disk beyond its New Folder: the commands that would
+        // rename, move, trash, paste or duplicate stay out however they are reached — a
+        // palette invocation bypasses the picker's own key routing.
+        if self.pick.is_some()
+            && matches!(
+                action,
+                Action::Rename
+                    | Action::Move
+                    | Action::Trash
+                    | Action::Delete
+                    | Action::Copy
+                    | Action::Cut
+                    | Action::Paste
+                    | Action::Duplicate
+                    | Action::MakeAlias
+                    | Action::NewFile
+                    | Action::SaveLayoutRule
+                    | Action::ShowEntry
+                    | Action::HideEntry
+                    | Action::AddPlace
+                    | Action::Extract
+                    | Action::OpenTerminal
+            )
+        {
+            return false;
+        }
         // An archive is read-only: its rows name entries inside a file, not paths a write can
         // follow, so the commands that would change something are not offered.
         if self.in_archive()
@@ -183,9 +209,13 @@ impl App {
             | Action::Cut
             | Action::Duplicate
             | Action::MakeAlias => self.selection_len() > 0,
-            Action::Paste => self.clipboard.is_some(),
+            // Paste is always offered: what the system clipboard holds cannot be known
+            // without asking it, and asking is the paste's own first step. With neither
+            // clipboard holding files it simply does nothing.
+            Action::Paste => true,
+            Action::Extract => self.in_archive() && self.selection_len() > 0,
             Action::SelectAll => !self.listing.is_empty(),
-            Action::OpenTerminal => crate::vfs::is_dir(&self.cwd),
+            Action::OpenTerminal => !self.in_archive() && crate::vfs::is_dir(&self.cwd),
             Action::Reveal => self.listing.focused().is_some(),
             Action::DeselectAll | Action::InvertSelection => self.selection_len() > 0,
             Action::ShowEntry | Action::HideEntry | Action::ViewEntryRules => {
@@ -219,16 +249,17 @@ impl App {
             Action::Move => self.begin_move(),
             Action::Trash => self.begin_trash(),
             Action::Delete => self.begin_delete(),
-            Action::Copy => self.copy_selection(false),
+            Action::Copy => self.copy_selection(false, tx),
             Action::CopyPath => self.copy_paths(tx),
             Action::CopyName => self.copy_names(tx),
             Action::AddPlace => self.add_current_place(),
             Action::MakeAlias => self.make_aliases(),
+            Action::Extract => self.begin_extract(),
             Action::ToggleLayout => self.toggle_layout(),
             Action::ToggleInspector => self.toggle_setting(Setting::Inspector),
             Action::ToggleFoldersFirst => self.toggle_setting(Setting::FoldersFirst),
-            Action::Cut => self.copy_selection(true),
-            Action::Paste => self.paste(),
+            Action::Cut => self.copy_selection(true, tx),
+            Action::Paste => self.paste(tx),
             Action::Duplicate => self.duplicate_selection(),
             Action::SelectAll => self.select_all(),
             Action::DeselectAll => self.deselect_all(),

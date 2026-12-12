@@ -144,7 +144,7 @@ fn the_row_menu_offers_to_hide_an_entry_a_rule_revealed() {
     );
 
     right_click(&mut rt, "f:.secret");
-    click(&mut rt, "row-menu-item16");
+    click(&mut rt, "row-menu-item17");
     let elements = rt.elements();
     let labels: Vec<&str> = elements
         .iter()
@@ -164,29 +164,29 @@ fn the_row_menu_rules_submenu_opens_and_picks_a_rule() {
 
     right_click(&mut rt, "f:notes.md");
     assert!(
-        rt.find("row-menu-item16").is_some(),
+        rt.find("row-menu-item17").is_some(),
         "Rules is in the row menu"
     );
     assert!(
-        rt.find("row-menu-item16-sub-item1").is_none(),
+        rt.find("row-menu-item17-sub-item1").is_none(),
         "submenu is not open yet"
     );
 
-    click(&mut rt, "row-menu-item16");
+    click(&mut rt, "row-menu-item17");
     assert!(
-        rt.find("row-menu-item16-sub-item0").is_some(),
+        rt.find("row-menu-item17-sub-item0").is_some(),
         "Save This Layout as a Rule is in the submenu"
     );
     assert!(
-        rt.find("row-menu-item16-sub-item1").is_some(),
+        rt.find("row-menu-item17-sub-item1").is_some(),
         "Show All Rules is in the submenu"
     );
     assert!(
-        rt.find("row-menu-item16-sub-item2").is_some(),
+        rt.find("row-menu-item17-sub-item2").is_some(),
         "Always Hide This Entry is in the submenu"
     );
 
-    click(&mut rt, "row-menu-item16-sub-item1");
+    click(&mut rt, "row-menu-item17-sub-item1");
     assert!(rt.state.menu.is_none(), "picking closes the menu");
     assert!(!rt.state.menu_rules, "picking resets menu_rules");
     assert!(
@@ -272,6 +272,142 @@ fn right_clicking_past_the_last_row_opens_the_folders_own_menu() {
     assert!(dir.path().join("New Folder").is_dir());
 }
 
+/// The point on a menu item carrying `label`, for menus whose item order is not the point.
+fn menu_label_point(rt: &Runtime<App>, label: &str) -> (f32, f32) {
+    let rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(label))
+        .map(|e| e.rect)
+        .unwrap_or_else(|| panic!("no menu item labelled {label:?}"));
+    (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
+}
+
+fn click_menu_label(rt: &mut Runtime<App>, label: &str) {
+    let (x, y) = menu_label_point(rt, label);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+}
+
+#[test]
+fn a_folder_rows_menu_makes_a_folder_in_it_and_adds_it_to_the_sidebar() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    right_click(&mut rt, "f:alpha");
+    assert!(rt.find("row-menu-item0").is_some());
+    click_menu_label(&mut rt, "New Folder");
+    assert!(
+        dir.path().join("alpha").join("New Folder").is_dir(),
+        "New Folder from a folder's menu lands in that folder"
+    );
+
+    right_click(&mut rt, "f:alpha");
+    click_menu_label(&mut rt, "Add This Folder to the Sidebar");
+    assert!(
+        rt.state
+            .places
+            .places(crate::places::Section::Favourites)
+            .iter()
+            .any(|place| place.path == dir.path().join("alpha")),
+        "the folder joined the sidebar from its own menu"
+    );
+}
+
+#[test]
+fn a_file_rows_menu_names_the_name_but_makes_no_folder() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    right_click(&mut rt, "f:notes.md");
+    let labels: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.contains("row-menu"))
+        .filter_map(|e| e.text)
+        .collect();
+    assert!(
+        labels.iter().any(|label| label == "Copy Name"),
+        "Copy Name stands beside Copy Path: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|label| label == "New Folder"),
+        "a file takes no New Folder of its own: {labels:?}"
+    );
+}
+
+#[test]
+fn the_folders_own_menu_opens_a_terminal_here() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    let ([x, y, w, h], _) = rt.presented("files-table").expect("the list is on screen");
+    rt.secondary_down(x + w * 0.5, y + h - 24.0);
+    rt.secondary_up(x + w * 0.5, y + h - 24.0);
+    rt.frame(0.1);
+    assert!(rt.state.empty_menu.is_some());
+
+    click_menu_label(&mut rt, "Open Terminal Here");
+    assert!(rt.state.empty_menu.is_none(), "picking an item closes it");
+    assert!(
+        rt.state.term.is_open(),
+        "the pane opens, as the row menu's does"
+    );
+}
+
+#[test]
+fn the_grid_toolbar_opens_the_column_menu() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.1);
+
+    right_click(&mut rt, "grid-toolbar");
+    assert!(
+        rt.state.header_menu.is_some(),
+        "columns can be re-shown from the grid, as from the list header"
+    );
+}
+
+#[test]
+fn the_folders_menus_paste_lands_in_the_folder_on_screen_not_the_selection() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.run_action(crate::keybinds::Action::Copy, &mut rune::Tx::default());
+    // A folder is the one selection when the empty space is right-clicked: the ordinary
+    // paste would land inside it, this menu's paste answers for the folder on screen.
+    app.select_id("f:alpha");
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let ([x, y, w, h], _) = rt.presented("files-table").expect("the list is on screen");
+    rt.secondary_down(x + w * 0.5, y + h - 24.0);
+    rt.secondary_up(x + w * 0.5, y + h - 24.0);
+    rt.frame(0.1);
+    assert!(rt.state.empty_menu.is_some());
+
+    click_menu_label(&mut rt, "Paste");
+    for _ in 0..10 {
+        rt.frame(0.05);
+    }
+    rt.state.settle_scan();
+
+    assert!(
+        dir.path().join("file2 copy.txt").exists(),
+        "the paste landed in the folder on screen"
+    );
+    assert!(
+        !dir.path().join("alpha").join("file2.txt").exists(),
+        "and not inside the selected folder"
+    );
+}
+
 #[test]
 fn a_pickers_row_menu_leaves_out_the_actions_that_change_things() {
     let dir = fixture();
@@ -292,10 +428,14 @@ fn a_pickers_row_menu_leaves_out_the_actions_that_change_things() {
     );
     assert!(
         rt.find("row-menu-item2").is_some(),
+        "and Copy Name follows it, a clipboard read like Copy Path"
+    );
+    assert!(
+        rt.find("row-menu-item3").is_some(),
         "and Copy Path ends the menu, since a picker draws no terminal pane"
     );
     assert!(
-        rt.find("row-menu-item3").is_none(),
+        rt.find("row-menu-item4").is_none(),
         "nothing after it is offered: no shell, rename, move, trash, delete, cut, paste,\n         duplicate, alias or rule writes something"
     );
 }

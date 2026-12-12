@@ -121,6 +121,14 @@ impl Tabs {
         self.rows.get_mut(self.active)?.panes.focused_mut()
     }
 
+    /// The tab and block with the keyboard, named so a result that lands later (a clipboard
+    /// read) can be delivered to the terminal it was asked for, not whichever one is focused
+    /// by the time it arrives.
+    pub fn focused_identity(&self) -> Option<(u64, u64)> {
+        let tab = self.rows.get(self.active)?;
+        Some((tab.id, tab.panes.focus_id()))
+    }
+
     /// A block of any tab, for the handlers a grid wires before the tab is known to be on
     /// screen: a background tab keeps parsing what its shells write.
     pub fn block_mut(&mut self, tab: u64, block: u64) -> Option<&mut Terminal> {

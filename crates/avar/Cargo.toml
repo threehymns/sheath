@@ -19,7 +19,5 @@ actions-kdl.workspace = true
 kdl.workspace = true
 # The palette's wheel physics, shared with the app's list.
 scroll.workspace = true
-# Reading the clipboard for a paste into the shell; a terminal's paste is a read.
-arboard = "3"
 # The config folder `keybinds.kdl` lives in.
 dirs = "6"

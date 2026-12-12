@@ -14,6 +14,7 @@ pub enum SheetKind {
     Trash,
     Delete,
     Navigate,
+    Extract,
 }
 
 pub struct Sheet {
@@ -111,6 +112,37 @@ impl App {
         });
     }
 
+    /// Opens the extract sheet for the chosen archive entries: where they land on disk is
+    /// the one question the read-only archive cannot answer itself. The folder beside the
+    /// archive is the offered start.
+    pub fn begin_extract(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.in_archive() {
+                return;
+            }
+            let targets = self.selected_ids();
+            let Some(name) = self.sheet_name(&targets) else {
+                return;
+            };
+            let start = self
+                .archive
+                .as_ref()
+                .and_then(|archive| archive.file.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| self.cwd.clone());
+            let mut edit = TextEdit::new(start.display().to_string());
+            edit.set_selection(0, edit.text.len());
+            edit.focused = true;
+            self.sheet = Some(Sheet {
+                kind: SheetKind::Extract,
+                targets,
+                name,
+                edit,
+                error: None,
+            });
+        }
+    }
+
     pub fn begin_move(&mut self) {
         if self.archive_read_only() {
             return;
@@ -119,7 +151,26 @@ impl App {
         let Some(name) = self.sheet_name(&targets) else {
             return;
         };
-        let mut edit = TextEdit::new(self.cwd.display().to_string());
+        // The offered destination is where the items already are when they share a folder —
+        // for search hits below the folder on screen that is their own folder, not the root
+        // the search ran from, so submitting unchanged stays a no-op for them too.
+        let mut parents: Vec<PathBuf> = Vec::new();
+        for id in &targets {
+            if let Some((path, _, _)) = self.entry_snapshot(id)
+                && let Some(parent) = path.parent()
+            {
+                let parent = parent.to_path_buf();
+                if !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+            }
+        }
+        let start = if parents.len() == 1 {
+            parents.into_iter().next().expect("one parent was counted")
+        } else {
+            self.cwd.clone()
+        };
+        let mut edit = TextEdit::new(start.display().to_string());
         edit.set_selection(0, edit.text.len());
         edit.focused = true;
         self.sheet = Some(Sheet {
@@ -222,6 +273,7 @@ impl App {
             SheetKind::Trash => self.trash_entries(&sheet),
             SheetKind::Delete => self.delete_entries(&sheet),
             SheetKind::Navigate => self.go_to(&sheet),
+            SheetKind::Extract => self.extract_entries(&sheet),
         };
         if let Err(message) = result {
             let refocus = sheet.kind != SheetKind::Trash;
@@ -276,9 +328,9 @@ impl App {
         }
         fs::rename(&old_path, &new_path)
             .map_err(|err| format!("Couldn’t rename “{old_name}”: {err}"))?;
-        self.pending_select = Some((vec![format!("f:{new_name}")], true));
+        self.pending_select = Some((vec![self.id_for_made(&folder, &new_name)], true));
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -323,11 +375,19 @@ impl App {
             })?;
         }
         self.pending_select = Some((
-            plan.iter().map(|(_, name)| format!("f:{name}")).collect(),
+            plan.iter()
+                .map(|(path, name)| {
+                    let dir = path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.cwd.clone());
+                    self.id_for_made(&dir, name)
+                })
+                .collect(),
             true,
         ));
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -365,30 +425,47 @@ impl App {
             return Err(format!("“{}” isn’t a folder.", destination.display()));
         }
         let many = items.len() > 1;
-        for (path, name, is_dir) in &items {
-            if *is_dir {
-                let source = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-                if destination.starts_with(&source) {
-                    return Err(if many {
-                        format!("The folder “{name}” can’t move into itself or one of its folders.")
-                    } else {
-                        "A folder can’t move into itself or one of its folders.".into()
-                    });
-                }
+        // Moving an item to the folder it already sits in is nothing to do, not a collision
+        // with itself: the sheet opens prefilled with that folder, and submitting it unchanged
+        // must not refuse.
+        let items: Vec<(PathBuf, String, bool)> = items
+            .into_iter()
+            .filter(|(path, _, _)| {
+                !path
+                    .parent()
+                    .is_some_and(|dir| super::files::same_folder(dir, &destination))
+            })
+            .collect();
+        let mut planned: Vec<String> = Vec::new();
+        for (path, name, _) in &items {
+            if super::files::into_itself(path, &destination) {
+                return Err(if many {
+                    format!("The folder “{name}” can’t move into itself or one of its folders.")
+                } else {
+                    "A folder can’t move into itself or one of its folders.".into()
+                });
             }
-            if fs::exists(&destination.join(name)) {
+            let folded = super::files::folded_name(name);
+            if fs::lexists(&destination.join(name)) {
                 return Err(format!(
                     "An item named “{name}” already exists in “{}”.",
                     destination.display()
                 ));
             }
+            if planned.contains(&folded) {
+                return Err(format!(
+                    "Two items named “{name}” can’t both land in “{}”.",
+                    destination.display()
+                ));
+            }
+            planned.push(folded);
         }
         for (path, name, _) in &items {
-            fs::rename(path, destination.join(name))
+            super::files::rename_or_copy(path, &destination.join(name))
                 .map_err(|err| format!("Couldn’t move “{name}”: {err}"))?;
         }
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -420,7 +497,7 @@ impl App {
             removed?;
         }
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -442,20 +519,104 @@ impl App {
             });
         }
         for (path, name, is_dir) in &items {
-            let removed = if *is_dir {
-                fs::remove_dir_all(path)
-            } else {
+            // A link to a folder is removed as a link: following it would delete the target's
+            // contents instead of the row that was chosen.
+            let removed = if fs::is_symlink(path) || !*is_dir {
                 fs::remove_file(path)
+            } else {
+                fs::remove_dir_all(path)
             };
             removed.map_err(|err| format!("Couldn’t delete “{name}”: {err}"))?;
         }
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
+    }
+
+    /// Writes the chosen archive entries out to the destination folder, keeping each entry's
+    /// name (numbered only where the name is taken, as a paste numbers). The archive itself
+    /// is untouched — extraction is the one write an archive allows, because it writes
+    /// beside it, not in it.
+    fn extract_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = sheet;
+            Err("Archives open only in the desktop build.".into())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.sheet_entries(sheet)?;
+            let destination = destination_path(&sheet.edit.text, &self.cwd)?;
+            if !fs::is_dir(&destination) {
+                return Err(format!("“{}” isn’t a folder.", destination.display()));
+            }
+            let mut plan: Vec<(String, String, bool)> = Vec::new();
+            for id in &sheet.targets {
+                let Some((path, name, is_dir)) = self.entry_snapshot(id) else {
+                    continue;
+                };
+                let Some(inner) = self.archive_inner(&path) else {
+                    continue;
+                };
+                plan.push((inner, name, is_dir));
+            }
+            if plan.is_empty() {
+                return Err("Those items are no longer in this archive.".into());
+            }
+            // A folder and something inside it chosen together (a search can select both)
+            // extract once, under the folder: the descendant's own copy would stray to the
+            // destination's top level. Only a selected directory suppresses its
+            // descendants — a selected file that merely shares a prefix (`match` beside
+            // `match/match.txt`) leaves the descendant to extract on its own.
+            let dirs: Vec<String> = plan
+                .iter()
+                .filter(|(_, _, is_dir)| *is_dir)
+                .map(|(inner, _, _)| inner.clone())
+                .collect();
+            plan.retain(|(inner, _, _)| {
+                !dirs
+                    .iter()
+                    .any(|dir| dir != inner && inner.starts_with(&format!("{dir}/")))
+            });
+            let archive = self
+                .archive
+                .as_ref()
+                .ok_or_else(|| "That archive is no longer open.".to_owned())?;
+            for (inner, name, is_dir) in &plan {
+                let new_name = super::files::paste_name(&destination, name, *is_dir);
+                archive.write_entry(inner, &destination.join(&new_name))?;
+            }
+            // No selection is owed: the made items are outside the archive on screen, and
+            // their bare names could re-select a same-named archive entry instead.
+            self.reload();
+            self.clear_error();
+            Ok(())
+        }
     }
 
     fn go_to(&mut self, sheet: &Sheet) -> Result<(), String> {
         let destination = destination_path(&sheet.edit.text, &self.cwd)?;
+        if fs::is_file(&destination) {
+            // A file path goes to the file, as the command line's does: its folder opens with
+            // the file chosen.
+            let name = destination
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let parent = destination
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.cwd.clone());
+            // Same-folder navigation only reloads, so an active search would survive and
+            // filter the revealed file out of its own results: clear it first (a
+            // different folder's show() clears it anyway).
+            if parent == self.cwd {
+                self.search.clear();
+            }
+            self.navigate(parent);
+            self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
+            return Ok(());
+        }
         if !fs::is_dir(&destination) {
             return Err(format!("“{}” isn’t a folder.", destination.display()));
         }

@@ -102,25 +102,25 @@ fn copy_and_paste_puts_a_copy_beside_the_file() {
     app.select_id("f:notes.md");
 
     app.run_action(Action::Copy, &mut tx);
+    let mut rt = runtime(app);
     assert_eq!(
         fs::read_to_string(dir.path().join("notes.md")).unwrap(),
         "# Notes\n\nHello preview.\n",
         "copying leaves the file alone"
     );
-    app.paste();
-    app.settle_scan();
+    paste_via_key(&mut rt);
 
     assert_eq!(
         fs::read_to_string(dir.path().join("notes copy.md")).unwrap(),
         "# Notes\n\nHello preview.\n"
     );
     assert_eq!(
-        app.listing.focused().as_deref(),
+        rt.state.listing.focused(),
         Some("f:notes copy.md"),
         "the copy is selected"
     );
 
-    app.paste();
+    paste_via_key(&mut rt);
     assert!(
         dir.path().join("notes copy 2.md").exists(),
         "a second paste numbers itself"
@@ -139,14 +139,15 @@ fn cut_and_paste_moves_the_file_into_the_folder_on_screen() {
         "cut rows are dimmed"
     );
 
-    app.navigate(dir.path().join("alpha"));
-    app.paste();
-    app.settle_scan();
+    let mut rt = runtime(app);
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
 
     assert!(dir.path().join("alpha").join("file2.txt").exists());
     assert!(!dir.path().join("file2.txt").exists());
-    assert!(app.clipboard.is_none(), "a cut is pasted once");
-    assert_eq!(app.listing.focused().as_deref(), Some("f:file2.txt"));
+    assert!(rt.state.clipboard.is_none(), "a cut is pasted once");
+    assert_eq!(rt.state.listing.focused(), Some("f:file2.txt"));
 }
 
 #[test]
@@ -179,25 +180,80 @@ fn copying_a_selection_copies_every_row() {
     app.sync_focus();
 
     app.run_action(Action::Copy, &mut tx);
-    app.paste();
-    app.settle_scan();
+    let mut rt = runtime(app);
+    paste_via_key(&mut rt);
 
     assert!(dir.path().join("file2 copy.txt").exists());
     assert!(dir.path().join("file10 copy.txt").exists());
-    assert_eq!(app.selection_len(), 2, "both copies are selected");
+    assert_eq!(rt.state.selection_len(), 2, "both copies are selected");
 }
 
 #[test]
-fn there_is_no_paste_until_something_is_copied() {
+fn pasting_with_nothing_copied_anywhere_does_nothing() {
     let dir = fixture();
-    let mut app = app(&dir);
-    assert!(!app.action_enabled(Action::Paste));
-    app.select_id("f:file2.txt");
-    app.copy_selection(false);
-    assert!(app.action_enabled(Action::Paste));
+    let app = app(&dir);
+    let mut rt = runtime(app);
+    // Paste is always offered — what the system clipboard holds cannot be known without
+    // asking, and asking is the paste's first step — but with neither clipboard holding
+    // files it lands nothing.
+    assert!(rt.state.action_enabled(Action::Paste));
+    paste_via_key(&mut rt);
+    assert!(!dir.path().join("file2 copy.txt").exists());
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
 
-    app.paste();
+    rt.state.select_id("f:file2.txt");
+    rt.state.copy_selection(false, &mut Tx::default());
+    paste_via_key(&mut rt);
     assert!(dir.path().join("file2 copy.txt").exists());
+}
+
+#[test]
+fn a_copy_reaches_the_system_clipboard_and_pastes_from_it() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.state.select_id("f:notes.md");
+    action_key(&mut rt, Action::Copy, rune::Key::Command('c'));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    // The app's own hold forgotten: only what the copy wrote to the system clipboard remains.
+    rt.state.clipboard = None;
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("notes.md")).unwrap(),
+        "# Notes\n\nHello preview.\n",
+        "the paste came from the system clipboard's file offer"
+    );
+    assert!(
+        dir.path().join("notes.md").exists(),
+        "a copy leaves the original"
+    );
+}
+
+#[test]
+fn a_cut_writes_the_marker_so_a_system_paste_moves() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.state.select_id("f:notes.md");
+    action_key(&mut rt, Action::Cut, rune::Key::Command('x'));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    rt.state.clipboard = None;
+    rt.state.navigate(dir.path().join("alpha"));
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+
+    assert!(dir.path().join("alpha").join("notes.md").exists());
+    assert!(
+        !dir.path().join("notes.md").exists(),
+        "the cut marker made the system paste a move"
+    );
 }
 
 #[test]
@@ -209,14 +265,175 @@ fn paste_drops_into_the_folder_that_is_selected() {
     app.run_action(Action::Copy, &mut tx);
 
     app.select_id("f:alpha");
-    app.paste();
-    app.settle_scan();
+    let mut rt = runtime(app);
+    paste_via_key(&mut rt);
 
     assert!(
-        dir.path().join("alpha").join("notes copy.md").exists(),
-        "the copy lands inside the chosen folder"
+        dir.path().join("alpha").join("notes.md").exists(),
+        "the copy lands inside the chosen folder under its own name, which is free there"
     );
     assert!(!dir.path().join("notes copy.md").exists());
+    assert!(!dir.path().join("alpha").join("notes copy.md").exists());
+}
+
+#[test]
+fn pasting_into_a_folder_where_the_name_is_taken_numbers_the_copy() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    fs::write(dir.path().join("alpha").join("notes.md"), "already here").unwrap();
+    app.select_id("f:notes.md");
+    app.run_action(Action::Copy, &mut tx);
+
+    app.select_id("f:alpha");
+    let mut rt = runtime(app);
+    paste_via_key(&mut rt);
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("notes.md")).unwrap(),
+        "already here",
+        "the file already there is left alone"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("notes copy.md")).unwrap(),
+        "# Notes\n\nHello preview.\n",
+        "the paste is numbered only because the name was taken"
+    );
+}
+
+#[test]
+fn pasting_a_folder_into_itself_is_refused() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
+
+    app.select_id("f:alpha");
+    app.run_action(Action::Copy, &mut tx);
+    // The copied folder is still the one selection, so the paste would land inside it.
+    let mut rt = runtime(app);
+    paste_via_key(&mut rt);
+
+    assert!(
+        rt.state.error.is_some(),
+        "the refusal is reported: {:?}",
+        rt.state.error
+    );
+    assert!(
+        !dir.path().join("alpha").join("alpha").exists()
+            && !dir.path().join("alpha").join("alpha copy").exists(),
+        "nothing was copied into the folder"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("inner.txt")).unwrap(),
+        "inside"
+    );
+}
+
+#[test]
+fn duplicating_a_search_hit_copies_it_beside_the_hit_not_in_the_search_root() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("dup.txt"), "deep").unwrap();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+
+    app.search.text = "dup".into();
+    app.apply_filter();
+    app.settle_find();
+    let hit = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .find(|entry| entry.name == "dup.txt")
+        .map(|entry| entry.id.clone())
+        .expect("the deep match is listed");
+    app.select_id(&hit);
+    app.run_action(Action::Duplicate, &mut tx);
+    app.settle_scan();
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("dup copy.txt")).unwrap(),
+        "deep",
+        "the copy landed beside the hit"
+    );
+    assert!(
+        !dir.path().join("dup copy.txt").exists(),
+        "and not in the folder that was searched"
+    );
+}
+
+#[test]
+fn new_folder_in_a_chosen_folder_makes_it_there() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+
+    app.new_folder_in(dir.path().join("alpha"), &mut tx);
+    app.settle_scan();
+
+    assert!(dir.path().join("alpha").join("New Folder").is_dir());
+    assert!(!dir.path().join("New Folder").exists());
+    assert!(
+        app.listing.focused().is_none()
+            || app.listing.focused().is_some_and(|id| id != "f:New Folder"),
+        "nothing in the folder on screen is chosen for a folder made elsewhere"
+    );
+}
+
+#[test]
+fn duplicating_a_dotted_folder_keeps_the_dots_in_its_name() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    fs::create_dir(dir.path().join("photos.2024")).unwrap();
+    app.reload();
+    app.settle_scan();
+
+    app.select_id("f:photos.2024");
+    app.run_action(Action::Duplicate, &mut tx);
+
+    assert!(
+        dir.path().join("photos.2024 copy").is_dir(),
+        "a folder's dots are its name, not an extension"
+    );
+    assert!(!dir.path().join("photos copy.2024").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn copying_a_link_copies_the_link_not_its_target() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    // A link to a folder, a link to a file, and a dangling link — all three rows are copied
+    // below, and none may abort the batch or be followed.
+    std::os::unix::fs::symlink("alpha", dir.path().join("dirlink")).unwrap();
+    std::os::unix::fs::symlink("notes.md", dir.path().join("filelink")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dir.path().join("deadlink")).unwrap();
+    app.reload();
+    app.settle_scan();
+
+    app.select_id("f:dirlink");
+    app.listing.toggle("f:filelink");
+    app.listing.toggle("f:deadlink");
+    app.sync_focus();
+    app.run_action(Action::Duplicate, &mut tx);
+    app.settle_scan();
+
+    for name in ["dirlink copy", "filelink copy", "deadlink copy"] {
+        let copy = dir.path().join(name);
+        assert!(
+            copy.symlink_metadata().unwrap().file_type().is_symlink(),
+            "{name} is still a link"
+        );
+    }
+    assert_eq!(
+        std::fs::read_link(dir.path().join("dirlink copy")).unwrap(),
+        std::path::PathBuf::from("alpha"),
+        "the stored target is kept verbatim"
+    );
+    assert_eq!(
+        std::fs::read_link(dir.path().join("deadlink copy")).unwrap(),
+        std::path::PathBuf::from("nowhere")
+    );
 }
 
 #[test]

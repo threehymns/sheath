@@ -117,7 +117,7 @@ command names are `command-bar`, `focus-search`, `open-settings`, `back`, `forwa
 `refresh`, `new-folder`, `new-file`, `toggle-hidden`, `rename`, `move`, `trash`, `copy`,
 `copy-path`, `copy-name`, `cut`, `paste`, `delete`,
 `duplicate`, `select-all`, `deselect-all`, `invert-selection`, `open-terminal`, `reveal`,
-`add-place`, `make-alias`, `toggle-layout`, `toggle-inspector`,
+`add-place`, `make-alias`, `extract`, `toggle-layout`, `toggle-inspector`,
 `toggle-folders-first`,
 `view-folder-rules`, `view-entry-rules`, `save-layout-rule`, `show-entry`,
 `hide-entry` and `pick-rule`. The rule commands start with no chord. Recording a chord in
@@ -161,7 +161,11 @@ A place is its `id`, never its position: `home`, `desktop`, `documents`, `downlo
 `folder:<path>` is a folder of your own, and `file:<path>` is one of your files, which opens
 its folder with the file selected. `name` overrides the label; a missing one is the folder's or
 file's own name. Dragging a folder or file from the list onto a place moves it inside that
-folder; dropping it between places inserts it there in the section, without moving anything
+folder (or copies it there when the place is on another volume; a mounted drive copies by
+default, too). The modifier keys override either default before the volumes have their say:
+holding the copy modifier (Ctrl, or Option on macOS) copies, and holding the move modifier
+(Shift, or Command on macOS) moves — so a mounted drive moves its files when the move
+modifier is held, drive default notwithstanding. Dropping it between places inserts it there in the section, without moving anything
 and with a preview of the landing spot. `volume:<id>` names a drive the sidebar detected, and a
 place whose folder is not there — an unmounted drive, a deleted folder — keeps its row in the
 file and comes back with the folder. Right-clicking a place opens its menu: open

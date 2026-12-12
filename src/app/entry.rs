@@ -5,6 +5,51 @@ use std::time::SystemTime;
 
 pub(crate) const PREVIEW_LIMIT: u64 = 24 * 1024;
 
+/// Escapes one part of a row id: `/` becomes the `:` separator, and a literal `:` or `\`
+/// in a name is backslash-escaped, so two different (folder, name) pairs — `a:b` in the
+/// folder on screen against `b` in folder `a:` — never build the same id.
+fn escape_id_part(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '/' => out.push(':'),
+            '\\' => out.push_str("\\\\"),
+            ':' => out.push_str("\\:"),
+            other => out.push(other),
+        }
+    }
+}
+
+/// The id of the row named `name`, in `relative` below the folder on screen when a search
+/// reached it from there. The one construction every row id goes through.
+pub(super) fn row_id(relative: Option<&str>, name: &str) -> String {
+    let mut id = String::from("f:");
+    if let Some(relative) = relative.filter(|relative| !relative.is_empty()) {
+        escape_id_part(relative, &mut id);
+        id.push(':');
+    }
+    escape_id_part(name, &mut id);
+    id
+}
+
+/// Whether `id` is a search row's id — a folder below the one on screen rides in it, marked
+/// by an unescaped `:` separator after `f:` (a colon in a plain name is escaped).
+pub(super) fn is_search_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("f:") else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            ':' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub struct Entry {
     pub id: String,
     // The row's name element key, built once so a scrolling frame need not format it.
@@ -50,8 +95,7 @@ impl Entry {
             // folder it was found in. Without it two `notes.txt` rows would share one id, and
             // every action that resolves a row by id would take the first of them. Slashes
             // become colons, which keeps the id clear of the `/`-separated key paths Rune uses.
-            let folder = relative.replace(['/', '\\'], ":");
-            entry.id = format!("f:{folder}:{}", entry.name);
+            entry.id = row_id(Some(&relative), &entry.name);
             entry.name_key = format!("name-{}", entry.id);
             entry.relative = Some(relative);
         }
@@ -67,8 +111,8 @@ impl Entry {
         };
         let meta = target_meta.as_ref().unwrap_or(&link_meta);
         let is_dir = meta.is_dir();
-        // A colon keeps the id clear of the `/`-separated key paths Rune uses.
-        let id = format!("f:{name}");
+        // The id's `:` separators keep it clear of the `/`-separated key paths Rune uses.
+        let id = row_id(None, &name);
         let kind = crate::format::kind(&name, is_dir, is_symlink);
         let is_image = !is_dir && is_image(&path);
         // A shared folder's APK is not unzipped by the browser that decodes its pictures.
@@ -104,10 +148,13 @@ impl Entry {
         is_dir: bool,
         size: u64,
         modified: Option<SystemTime>,
+        relative: Option<String>,
     ) -> Entry {
         let kind = crate::format::kind(&name, is_dir, false);
         let is_image = !is_dir && is_image(&path);
-        let id = format!("f:{name}");
+        // A search hit from below carries its folder in its id, as Entry::at does on disk: a
+        // name is only unique within its own folder.
+        let id = row_id(relative.as_deref(), &name);
         Entry {
             name_key: format!("name-{id}"),
             id,
@@ -118,7 +165,7 @@ impl Entry {
             is_symlink: false,
             is_image,
             is_apk: false,
-            relative: None,
+            relative,
             size: if is_dir { 0 } else { size },
             modified,
             created: None,
@@ -159,7 +206,7 @@ impl Preview {
 impl Entry {
     /// A row for tests that exercise the Listing without a filesystem.
     pub(crate) fn fixture(name: &str, is_dir: bool) -> Entry {
-        let id = format!("f:{name}");
+        let id = row_id(None, name);
         Entry {
             name_key: format!("name-{id}"),
             id,
@@ -242,5 +289,28 @@ pub(super) fn preview_bytes(bytes: &[u8]) -> Preview {
     match String::from_utf8(bytes.to_vec()) {
         Ok(text) => Preview::Text(text),
         Err(_) => Preview::Binary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_paths_never_share_a_row_id() {
+        // A colon in a folder or a name is data, not the separator: these pairs spelled
+        // the same id before the escape.
+        assert_ne!(row_id(Some("a"), "b:c"), row_id(Some("a:b"), "c"));
+        assert_ne!(row_id(None, "a:b"), row_id(Some("a"), "b"));
+        assert_eq!(row_id(Some("src/deep"), "notes.md"), "f:src:deep:notes.md");
+        assert_eq!(row_id(None, "notes.md"), "f:notes.md");
+    }
+
+    #[test]
+    fn only_folder_carrying_ids_read_as_search_ids() {
+        assert!(is_search_id("f:src:deep:notes.md"));
+        assert!(!is_search_id("f:notes.md"));
+        assert!(!is_search_id(r"f:a\:b"));
+        assert!(!is_search_id("other"));
     }
 }

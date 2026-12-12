@@ -225,7 +225,7 @@ impl App {
             let out = self.areas.step_key(key, limits, push, tx);
             redraw |= out.redraw || (tracking && out.moved);
         }
-        self.follow_drag();
+        self.follow_drag(tx.mods());
         redraw |= self.poll_terminal(tx);
         if !self.notices_are(&notices) {
             // A toast replaced by another keeps the count: it still has to draw, and to slide,

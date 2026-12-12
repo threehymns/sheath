@@ -244,17 +244,18 @@ Its height is remembered in `session.kdl`. The web build has no shell and says s
 | Go to a folder by path | Cmd/Ctrl+L |
 | Search this folder and below | The search field, or / to focus it; Escape clears it |
 | Sort or resize | Click a column header, or a sort button above the tiles; drag a header edge |
-| Keep or drop a column, or sort folders first | Right-click a column header |
+| Keep or drop a column, or sort folders first | Right-click a column header or the grid's sort toolbar |
 | List or grid | The layout button in the toolbar, or the command bar |
 | Inspector on or off | The inspector button in the toolbar, or the command bar |
 | Rename / move / trash | F2, Shift+Cmd/Ctrl+M, Cmd/Ctrl+Backspace |
 | Delete for good | Shift+Delete (Shift+Cmd+Backspace on macOS) |
-| New folder | Shift+Cmd/Ctrl+N, the toolbar button, or an empty folder's button |
+| New folder | Shift+Cmd/Ctrl+N, the toolbar button, an empty folder's button, or a chosen folder's row menu |
 | New file | Cmd/Ctrl+Alt+N |
-| Copy, cut, paste, duplicate | Cmd/Ctrl+C, X, V, D |
+| Copy, cut, paste, duplicate | Cmd/Ctrl+C, X, V, D; copy and cut also reach the system clipboard, and paste reads it |
 | Make an alias | The row menu, or the command bar: `Make Alias` |
+| Extract from an archive | The row menu inside an archive, or the command bar: `Extract…` |
 | Copy path | Shift+Cmd/Ctrl+C, or the row menu; paths under your home folder start with `~` |
-| Copy name | The command bar: `Copy Name` |
+| Copy name | The row menu, or the command bar: `Copy Name` |
 | Command bar | Cmd/Ctrl+P |
 | Show or hide the terminal | Ctrl+Shift+T (Cmd+Shift+T on macOS), the row menu, or the command bar: `Open Terminal Here` |
 | Copy the terminal selection | Ctrl+Shift+C (Cmd+Shift+C on macOS) |
@@ -262,9 +263,12 @@ Its height is remembered in `session.kdl`. The web build has no shell and says s
 | Open a link in the terminal | Cmd/Ctrl+click |
 | Reveal in the system file manager | The row menu, or the command bar: `Reveal in File Manager` |
 | Reorder places | Drag a place in the sidebar |
-| Add to the sidebar | Drag a folder or file from the list between sidebar places, or the folder menu's `Add This Folder to the Sidebar` |
+| Add to the sidebar | Drag a folder or file from the list between sidebar places, or the row/folder menu's `Add This Folder to the Sidebar` |
 | Place menu | Right-click a place in the sidebar |
 | Mount or unmount a drive | Click a drive in the sidebar; the button at the left of a mounted row unmounts it |
+| Move or copy by dragging | Drag a row onto a folder, place, drive or path-bar crumb: same volume moves, another copies; hold Option (Ctrl off macOS) mid-drag to copy, Cmd (Shift off macOS) to move; dropping on the terminal instead types their paths there |
+| Drag out to another app | Drag a row's picture (or a tile's) out of the window; the name keeps the internal drag |
+| Drop files in from another app | Drop on a folder row or tile, a place, a drive, a crumb, the empty space, or the terminal pane (which types their paths, and any dropped text) |
 | The folder's own menu | Right-click the empty space below the rows |
 | Settings | Cmd/Ctrl+, |
 | Rules | The command bar: `Show All Rules`, `Save This Layout as a Rule`, `View Rules for This Folder` / `Entry` |
@@ -272,7 +276,8 @@ Its height is remembered in `session.kdl`. The web build has no shell and says s
 Renaming several chosen rows at once names them in the order they read: the name you type, then a
 number, then the extension each one keeps. Double-clicking a file opens it with the system opener
 (`open`, `xdg-open` or `start`). Paste
-lands in the folder on screen, or inside it when exactly one folder is selected. The settings
+lands in the folder on screen, or inside it when exactly one folder is selected, and keeps the
+item's name unless that name is taken where it lands. The settings
 panel can change any shortcut.
 
 ## Configuration
@@ -283,6 +288,5 @@ shape of every file.
 
 ## Not there yet
 
-No per-entry icons or badges. Copy and paste use the app's own clipboard rather than the system
-one. The terminal draws text, colours, underline styles and search matches, but not Kitty
-graphics or images, and has no IME pre-editing.
+No per-entry icons or badges. The terminal draws text, colours, underline styles and search
+matches, but not Kitty graphics or images, and has no IME pre-editing.

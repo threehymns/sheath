@@ -57,7 +57,14 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
         .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
         .on_press(|s: &mut App| s.term.set_focus(false))
         .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
-        .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press));
+        .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
+        // Files dropped from another app into the empty space land in the folder on screen;
+        // a folder row is the innermost target and takes its own drops first.
+        .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
+        .accepts_drag(|s: &App, _| s.ext_drag_ok())
+        .drop_feedback(|s: &App, info| {
+            s.ext_drop_feedback(info, &s.cwd, &s.cwd.display().to_string(), false)
+        });
     // The header is the grid's first row, so its column headers name the cells below them. The
     // scrolling body is a row group inside the same grid; the scroll content in between is
     // presentation, leaving the body rows as the group's own.
@@ -358,7 +365,7 @@ fn row_version<'a>(
             s.date_width.to_bits(),
         ),
         stripe: s.config.zebra_stripes && i % 2 == 1,
-        drop: s.drop_row() == Some(i),
+        drop: s.drop_row() == Some(i) || s.ext_drop_row.as_deref() == Some(entry.id.as_str()),
         index: i,
         selected: s.is_selected(&entry.id),
         cut: s.is_cut(&entry.path),
@@ -400,7 +407,7 @@ fn file_row_body(
     if !s.pick_matches(entry) {
         line = line.opacity(0.35);
     }
-    line = if s.drop_row() == Some(i) {
+    line = if s.drop_row() == Some(i) || s.ext_drop_row.as_deref() == Some(entry.id.as_str()) {
         line.fill(k.alpha(k.c.text_accent, 0.3))
             .outline(1.0, -1.0, k.c.border_focus)
     } else if s.is_selected(&entry.id) {
@@ -424,6 +431,21 @@ fn file_row_body(
     if s.config.show_modified {
         column += 1;
         line = line.child(modified_cell(s, i, style, s.date_width, now, column));
+    }
+    // A folder row takes files dropped from another app into itself; a file row takes none,
+    // and the drop falls through to the folder on screen around it.
+    if entry.is_dir {
+        let dest = entry.path.clone();
+        let feedback_dest = dest.clone();
+        let dest_name = entry.name.clone();
+        let hover_id = entry.id.clone();
+        line = line
+            .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
+            .accepts_drag(|s: &App, _| s.ext_drag_ok())
+            .drop_feedback(move |s: &App, info| {
+                s.ext_drop_feedback(info, &feedback_dest, &dest_name, false)
+            })
+            .on_drop_hover(move |s: &mut App, over, _| s.ext_row_hover(&hover_id, over));
     }
     line
 }
@@ -504,7 +526,7 @@ fn leading(
     glyph: &'static rune::Icon,
     icon_color: rune::Color,
 ) -> El {
-    if let Some(image) = s
+    let pic = if let Some(image) = s
         .config
         .show_thumbnails
         .then(|| s.thumbnail(entry))
@@ -521,7 +543,37 @@ fn leading(
             .h(THUMB_BOX)
             .center()
             .child(entry_icon(s, entry, glyph, 16.0, icon_color))
-    }
+    };
+    drag_handle(pic, &entry.id)
+}
+
+/// The drag-out handle on a row's picture. Dragging it out of the window is an OS drag to
+/// another app (or back onto this window's own targets); press and double-press still select
+/// and open, because a drag-out element's press never reaches the list's own drag handling.
+/// The name beside it keeps the internal drag, with its marquee geography and place bands.
+pub(super) fn drag_handle(pic: El, id: &str) -> El {
+    let pressed = id.to_owned();
+    let started = id.to_owned();
+    let ended = id.to_owned();
+    let clicked = id.to_owned();
+    let opened = id.to_owned();
+    pic.drag_out(move |s: &App| s.drag_out_item(&pressed))
+        .drag_threshold(3.0)
+        .on_drag_start(move |s: &mut App, _| {
+            s.begin_external_drag(&started);
+        })
+        .on_drag_end(move |s: &mut App, outcome, _| s.finish_external_drag(&ended, outcome))
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.click_row_id(&clicked, tx.mods(), tx))
+        // A modified double press extends or toggles the selection, as it does on the row:
+        // only a plain double press opens from the picture.
+        .on_double_press_tx(move |s: &mut App, tx: &mut Tx| {
+            let mods = tx.mods();
+            if mods.shift || mods.cmd || mods.ctrl {
+                s.click_row_id(&opened, mods, tx);
+            } else {
+                s.activate_id(&opened);
+            }
+        })
 }
 
 fn kind_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) -> El {
@@ -630,13 +682,35 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
             },
         )
     };
+    // An empty folder keeps the viewport's own handlers: its right-click is the folder menu,
+    // its keys are the list's keys, and its rect is the rows_view the drag and menu maths read.
+    // Without them an empty folder was the one place none of that reached.
     let mut state = col()
         .key("empty")
+        .role("rowgroup")
+        .label("Files")
         .w_full()
         .h_full()
         .center()
         .gap(6.0)
         .transition(Transition::none())
+        .focusable(true)
+        .no_focus_ring()
+        .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
+        .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
+        .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
+        .on_layout_tx(|s: &mut App, rect, tx: &mut Tx| {
+            if s.rows_view != rect {
+                s.rows_view = rect;
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
+        .accepts_drag(|s: &App, _| s.ext_drag_ok())
+        .drop_feedback(|s: &App, info| {
+            s.ext_drop_feedback(info, &s.cwd, &s.cwd.display().to_string(), false)
+        })
         .child(icon(glyph, 40.0).color(k.c.icon_faint))
         .child(text(title).font(k.ty.ui_medium).color(k.c.text_muted))
         .child(

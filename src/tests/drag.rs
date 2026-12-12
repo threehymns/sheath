@@ -1,6 +1,7 @@
 use super::helpers::*;
 use rune::{Mods, PhysicalInput};
 use std::fs;
+use std::path::PathBuf;
 
 #[test]
 fn dragging_a_row_onto_a_folder_moves_it() {
@@ -421,8 +422,663 @@ fn a_drag_that_comes_back_to_its_start_is_a_click() {
     rt.frame(0.1);
 
     assert!(dir.path().join("file2.txt").is_file(), "no file moved");
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:file2.txt"));
+    assert_eq!(rt.state.listing.focused(), Some("f:file2.txt"));
     assert_eq!(rt.state.selection_len(), 1);
+}
+
+/// The platform's copy key held during a drag: Option on macOS, Ctrl elsewhere.
+fn copy_key() -> Mods {
+    #[cfg(target_os = "macos")]
+    {
+        Mods {
+            alt: true,
+            ..Mods::default()
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Mods {
+            ctrl: true,
+            ..Mods::default()
+        }
+    }
+}
+
+fn badge_text(rt: &rune::Runtime<crate::app::App>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| e.path.contains("drag-badge"))
+        .filter_map(|e| e.text)
+        .next()
+}
+
+#[test]
+fn holding_the_copy_key_mid_drag_turns_a_move_into_a_copy() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    let (x1, y1) = rt.find("f:alpha").expect("the folder row is on screen");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.file_drag.as_ref().map(|drag| drag.op),
+        Some(crate::app::Transfer::Move),
+        "a plain drag on the same volume moves"
+    );
+    assert_eq!(
+        badge_text(&rt).as_deref(),
+        Some("Move “file2.txt” to “alpha”")
+    );
+
+    rt.physical_input(PhysicalInput::Modifiers(copy_key()));
+    rt.pointer_move(x1, y1 + 1.0);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.file_drag.as_ref().map(|drag| drag.op),
+        Some(crate::app::Transfer::Copy),
+        "the copy key held mid-drag turns the move into a copy"
+    );
+    assert_eq!(
+        badge_text(&rt).as_deref(),
+        Some("Copy “file2.txt” to “alpha”"),
+        "the badge says what the release would do"
+    );
+
+    // The copy key is still held when the button comes up: the release resolves Copy.
+    rt.pointer_up(x1, y1 + 1.0);
+    rt.frame(0.1);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+
+    assert!(dir.path().join("alpha").join("file2.txt").exists());
+    assert!(
+        dir.path().join("file2.txt").exists(),
+        "a copy leaves the original where it was"
+    );
+    assert!(rt.state.error.is_none());
+}
+
+#[test]
+fn dropping_a_row_on_a_mounted_drive_copies_it_there() {
+    let dir = fixture();
+    let mount = dir.path().join("stick");
+    fs::create_dir(&mount).unwrap();
+    let mut app = app(&dir);
+    app.drives = crate::drives::Drives::fixed(vec![crate::drives::Drive {
+        id: "volume:stick".to_owned(),
+        name: "Stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: Some(mount.clone()),
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let (x1, y1) = rt
+        .find("drive-volume:stick")
+        .expect("the mounted drive is on screen");
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(rt.state.drop_drive(), Some("volume:stick"));
+    assert_eq!(
+        rt.state.file_drag.as_ref().map(|drag| drag.op),
+        Some(crate::app::Transfer::Copy),
+        "a drive is another volume: the drop copies"
+    );
+
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+
+    assert!(
+        mount.join("file2.txt").exists(),
+        "the copy landed on the drive"
+    );
+    assert!(
+        dir.path().join("file2.txt").exists(),
+        "the original stayed home"
+    );
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn dropping_a_row_on_an_unmounted_drive_does_nothing() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.drives = crate::drives::Drives::fixed(vec![crate::drives::Drive {
+        id: "volume:stick".to_owned(),
+        name: "Stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: None,
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let (x1, y1) = rt
+        .find("drive-volume:stick")
+        .expect("the unmounted drive is on screen");
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.drop_drive(),
+        None,
+        "an unmounted drive takes no drop"
+    );
+
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+    assert!(dir.path().join("file2.txt").exists());
+}
+
+#[test]
+fn dropping_a_row_on_a_file_place_lands_in_its_folder() {
+    let dir = fixture();
+    let inner = dir.path().join("alpha").join("inner.txt");
+    fs::write(&inner, "inside").unwrap();
+    let mut app = app(&dir);
+    assert!(
+        app.places
+            .insert(crate::places::Section::Favourites, 0, &[inner])
+    );
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    let (rect, _) = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("place-file"))
+        })
+        .map(|e| (e.rect, ()))
+        .expect("the file place is in the sidebar");
+    let (x1, y1) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+
+    assert!(
+        dir.path().join("alpha").join("file2.txt").exists(),
+        "the drop landed in the file place's folder, as opening the place does"
+    );
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn dropping_a_row_on_an_ancestor_crumb_moves_it_up() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
+    let mut app = app(&dir);
+    app.navigate(dir.path().join("alpha"));
+    app.settle_scan();
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    let root = dir.path().to_path_buf();
+    let rect = rt.state.crumbs_at[&root];
+    let (x1, y1) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+
+    click(&mut rt, "f:inner.txt");
+    let (x0, y0) = name_point(&rt, "f:inner.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(rt.state.drop_crumb(), Some(root.as_path()));
+
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+    assert!(
+        root.join("inner.txt").exists(),
+        "the file moved up to the crumb's folder"
+    );
+    assert!(!dir.path().join("alpha").join("inner.txt").exists());
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn dropping_a_row_on_the_terminal_types_its_path_and_moves_nothing() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    // A shell can only start behind the pane once the window's waker is armed.
+    crate::app::setup(&mut app, std::sync::Arc::new(|| {}) as rune::Waker);
+    app.term.open(dir.path().to_path_buf());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    let rect = rt.state.terminal_at.expect("the pane's rect is recorded");
+    let (x1, y1) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert!(
+        rt.state
+            .file_drag
+            .as_ref()
+            .is_some_and(|drag| drag.terminal),
+        "the pane is the target"
+    );
+    assert_eq!(badge_text(&rt).as_deref(), Some("Insert “file2.txt” path"));
+
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+    assert!(dir.path().join("file2.txt").exists(), "nothing moved");
+    assert!(rt.state.term.is_open(), "the pane stays open");
+    assert!(rt.state.error.is_none());
+}
+
+#[test]
+fn an_empty_folder_answers_a_right_click_with_the_folder_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.frame(0.1);
+    assert!(
+        rt.state.rows_view[2] > 0.0,
+        "the empty view is the rows_view"
+    );
+
+    let (x, y) = rt.find("empty").expect("the empty state is on screen");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.1);
+    assert!(
+        rt.state.empty_menu.is_some(),
+        "the folder's own menu opens over an empty folder, as it does over rows"
+    );
+}
+
+/// A file in a second folder, as another app's drag would carry it. The TempDir rides along
+/// so the file outlives the drop.
+fn outside_file() -> (tempfile::TempDir, PathBuf) {
+    let outside = tempfile::tempdir().unwrap();
+    let path = outside.path().join("incoming.txt");
+    fs::write(&path, "from outside").unwrap();
+    (outside, path)
+}
+
+#[test]
+fn files_dropped_from_another_app_land_in_the_folder_row_they_fall_on() {
+    let dir = fixture();
+    let (_outside, incoming) = outside_file();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let at = rt.find("f:alpha").expect("the folder row is on screen");
+
+    rt.drag_files_with(
+        vec![incoming.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+    );
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.ext_drop_row.as_deref(),
+        Some("f:alpha"),
+        "the folder row highlights under an outside drag"
+    );
+
+    rt.drop_files_with(
+        vec![incoming.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Copy),
+    );
+    rt.frame(0.1);
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("alpha").join("incoming.txt")).unwrap(),
+        "from outside"
+    );
+    assert!(
+        incoming.exists(),
+        "a copy drop leaves the original in the other app"
+    );
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn files_dropped_from_another_app_into_empty_space_land_in_the_folder_on_screen() {
+    let dir = fixture();
+    let (_outside, incoming) = outside_file();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    rt.drop_files(vec![incoming.clone()], Some(at));
+    rt.frame(0.1);
+
+    assert!(dir.path().join("incoming.txt").exists());
+    assert!(incoming.exists(), "the default operation copies");
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn a_move_drop_from_another_app_takes_the_original_with_it() {
+    let dir = fixture();
+    let (_outside, incoming) = outside_file();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    rt.drop_files_with(
+        vec![incoming.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Move),
+    );
+    rt.frame(0.1);
+
+    assert!(dir.path().join("incoming.txt").exists());
+    assert!(!incoming.exists(), "a move drop removes the original");
+    assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
+}
+
+#[test]
+fn a_drop_whose_name_is_taken_numbers_the_arrival_instead_of_overwriting() {
+    let dir = fixture();
+    fs::write(dir.path().join("incoming.txt"), "already here").unwrap();
+    let (_outside, incoming) = outside_file();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    rt.drop_files(vec![incoming], Some(at));
+    rt.frame(0.1);
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("incoming.txt")).unwrap(),
+        "already here"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("incoming copy.txt")).unwrap(),
+        "from outside"
+    );
+}
+
+#[test]
+fn a_rows_picture_is_a_drag_out_handle_that_still_selects_on_a_click() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    let (row, _) = rt.presented("f:file2.txt").expect("the row is on screen");
+    let icon = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.drag_out
+                && e.rect[0] >= row[0]
+                && e.rect[0] + e.rect[2] <= row[0] + 60.0
+                && e.rect[1] >= row[1]
+                && e.rect[1] < row[1] + row[3]
+        })
+        .expect("the row's picture is a drag-out element");
+    let (x, y) = (
+        icon.rect[0] + icon.rect[2] * 0.5,
+        icon.rect[1] + icon.rect[3] * 0.5,
+    );
+
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.listing.focused(),
+        Some("f:file2.txt"),
+        "a press that never becomes a drag still selects, as any press on the row does"
+    );
+}
+
+#[test]
+fn a_drag_out_carries_the_selection_or_the_pressed_row_alone() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.listing.toggle("f:notes.md");
+    app.sync_focus();
+
+    let carried = app
+        .drag_out_item("f:file2.txt")
+        .expect("a selected row offers a drag")
+        .paths()
+        .to_vec();
+    assert_eq!(
+        carried.len(),
+        2,
+        "pressed inside the selection carries it all"
+    );
+
+    let pressed = app
+        .drag_out_item("f:file10.txt")
+        .expect("an unselected row offers itself")
+        .paths()
+        .to_vec();
+    assert_eq!(pressed, vec![dir.path().join("file10.txt")]);
+}
+
+#[test]
+fn a_moved_drag_out_removes_the_originals_a_copy_leaves_them() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    // Each outcome answers a drag-out session begun on this row.
+    app.own_drag_pressed = Some("f:file2.txt".to_owned());
+    app.finish_external_drag("f:file2.txt", rune::DragOutcome::Copied);
+    assert!(dir.path().join("file2.txt").exists());
+
+    app.own_drag_pressed = Some("f:file2.txt".to_owned());
+    app.finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+    assert!(
+        !dir.path().join("file2.txt").exists(),
+        "the target moved the files, so the source's originals go away"
+    );
+}
+
+#[test]
+fn a_moved_outcome_after_a_self_drop_that_left_the_files_does_not_delete_them() {
+    // The data-loss shape: an icon drag dropped back on this window under the move
+    // operation, onto the folder the file already sits in. The transfer no-ops, the session
+    // still ends Moved, and the source-side cleanup must leave the file standing.
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.frame(0.1);
+    let source = dir.path().join("file2.txt");
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+
+    rt.state.own_drag_out = true;
+    rt.state.own_drag_pressed = Some("f:file2.txt".to_owned());
+    rt.drop_files_with(
+        vec![source.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Move),
+    );
+    rt.frame(0.1);
+    assert!(source.exists(), "the self-drop moved nothing");
+
+    rt.state
+        .finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+    assert!(
+        source.exists(),
+        "the moved cleanup left the skipped original standing"
+    );
+}
+
+#[test]
+fn dropping_a_row_on_a_busy_drive_does_nothing() {
+    let dir = fixture();
+    let mount = dir.path().join("stick");
+    fs::create_dir(&mount).unwrap();
+    let mut app = app(&dir);
+    app.drives = crate::drives::Drives::fixed(vec![crate::drives::Drive {
+        id: "volume:stick".to_owned(),
+        name: "Stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: Some(mount.clone()),
+    }])
+    .fixed_busy("volume:stick", crate::drives::DriveAction::Unmount);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    let (x1, y1) = rt
+        .find("drive-volume:stick")
+        .expect("the busy drive is on screen");
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.drop_drive(),
+        None,
+        "a drive on its way out takes no drop"
+    );
+    rt.pointer_up(x1, y1);
+    rt.frame(0.1);
+    assert!(!mount.join("file2.txt").exists());
+    assert!(dir.path().join("file2.txt").exists());
+}
+
+#[test]
+fn an_own_drag_dropped_on_a_places_edge_adds_the_place_and_keeps_the_file() {
+    // The edge band inserts a place instead of transferring: the session still ends under
+    // a negotiated Move, and the cleanup must not delete the originals it just bookmarked.
+    let dir = fixture();
+    let mut app = app(&dir);
+    assert!(app.places.insert(
+        crate::places::Section::Favourites,
+        0,
+        &[dir.path().join("alpha")]
+    ));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+    let (rect, _) = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("place-folder"))
+        })
+        .map(|e| (e.rect, ()))
+        .expect("the place is in the sidebar");
+    let edge = (rect[0] + 40.0, rect[1] + 2.0);
+    let source = dir.path().join("file2.txt");
+
+    rt.state.own_drag_out = true;
+    rt.state.own_drag_pressed = Some("f:file2.txt".to_owned());
+    rt.state.select_id("f:file2.txt");
+    rt.drag_files_with(
+        vec![source.clone()],
+        Some(edge),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+    );
+    // A few frames for the hover to establish the target before the drop lands, as a real
+    // drag's travel does.
+    for _ in 0..5 {
+        rt.frame(0.05);
+    }
+    rt.drop_files_with(
+        vec![source.clone()],
+        Some(edge),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Move),
+    );
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .places
+            .places(crate::places::Section::Favourites)
+            .iter()
+            .any(|place| place.path == source),
+        "the edge drop inserted the file as a place"
+    );
+
+    rt.state
+        .finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+    assert!(source.exists(), "inserting a place deleted nothing");
+}
+
+#[test]
+fn a_drop_left_standing_in_another_window_survives_the_moved_cleanup() {
+    // The drop lands in a window that never started the drag (own_drag_out false there):
+    // its left-behind record is process-wide, so the source window's cleanup still spares
+    // the file the other window skipped. Two App instances on this thread carry the two
+    // halves, so the record can reach the source window only through the shared record —
+    // a single instance would agree with itself and prove nothing.
+    let dir = fixture();
+    let source = dir.path().join("file2.txt");
+
+    // The source window starts the drag session and exports the file.
+    let mut source_rt = runtime(app(&dir));
+    source_rt.frame(0.0);
+    source_rt.frame(0.1);
+    source_rt.state.select_id("f:file2.txt");
+    source_rt.state.begin_external_drag("f:file2.txt");
+
+    // The receiving window: no own session, a same-folder move drop that no-ops.
+    let mut receiver_rt = runtime(app(&dir));
+    receiver_rt.frame(0.0);
+    receiver_rt.frame(0.1);
+    let (view, _) = receiver_rt
+        .presented("files-table")
+        .expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+    receiver_rt.drop_files_with(
+        vec![source.clone()],
+        Some(at),
+        Mods::default(),
+        rune::DragOperations::COPY | rune::DragOperations::MOVE,
+        Some(rune::DragOperation::Move),
+    );
+    receiver_rt.frame(0.1);
+    assert!(source.exists());
+
+    // The source window's session ends.
+    source_rt
+        .state
+        .finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+    assert!(
+        source.exists(),
+        "the other window left it standing, and the cleanup believed it"
+    );
 }
 
 #[test]

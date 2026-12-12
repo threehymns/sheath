@@ -153,6 +153,19 @@ impl App {
             }
         };
         self.stop_scrolling();
+        // A paste error owed by the folder being left must not land in this one.
+        self.deferred_error = None;
+        // A drag-out session from the folder being left can have no end left to arrive.
+        self.own_drag_out = false;
+        self.own_drag_pressed = None;
+        self.clear_own_drop_left();
+        self.places_at.clear();
+        self.drives_at.clear();
+        self.ext_drop_row = None;
+        self.ext_drop_place = None;
+        self.ext_drop_drive = None;
+        self.ext_drop_crumb = None;
+        self.crumbs_at.clear();
         self.menu = None;
         self.menu_rules = false;
         self.empty_menu = None;
@@ -162,6 +175,7 @@ impl App {
         self.file_drag = None;
         self.clear_typeahead();
         self.search.clear();
+        self.search_applied.clear();
         self.clear_selection();
         self.listing.reset();
         self.name_at.clear();
@@ -188,7 +202,7 @@ impl App {
             self.archive = archive;
         }
         self.visit = Default::default();
-        self.pending_select = select.map(|name| (vec![format!("f:{name}")], false));
+        self.pending_select = select.map(|name| (vec![super::entry::row_id(None, &name)], false));
         self.apply_rules();
         self.reload();
     }

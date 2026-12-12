@@ -36,6 +36,141 @@ fn tar_gz_with(dir: &TempDir, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
 }
 
 #[test]
+fn searching_an_archive_reaches_below_the_folder_on_screen() {
+    let dir = fixture();
+    let archive = zip_with(
+        &dir,
+        "bundle.zip",
+        &[
+            ("readme.txt", b"hello\n"),
+            ("src/main.rs", b"fn main() {}\n"),
+            ("src/deep/notes.md", b"# deep\n"),
+        ],
+    );
+    let mut app = app(&dir);
+    app.open_archive(archive);
+
+    app.search.text = "notes".into();
+    app.apply_filter();
+    let rows: Vec<(&str, Option<&str>, &str)> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .map(|entry| {
+            (
+                entry.name.as_str(),
+                entry.relative.as_deref(),
+                entry.id.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![("notes.md", Some("src/deep"), "f:src:deep:notes.md")],
+        "the deep match is listed with the folder it is in: {rows:?}"
+    );
+
+    app.search.clear();
+    app.apply_filter();
+    assert_eq!(
+        names(&app),
+        ["src", "readme.txt"],
+        "clearing the search puts the archive's own rows back"
+    );
+}
+
+#[test]
+fn extracting_a_file_and_a_folder_writes_them_beside_the_archive() {
+    let dir = fixture();
+    let archive = zip_with(
+        &dir,
+        "bundle.zip",
+        &[
+            ("readme.txt", b"hello\n"),
+            ("src/main.rs", b"fn main() {}\n"),
+            ("src/deep/notes.md", b"# deep\n"),
+        ],
+    );
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+
+    app.select_id("f:readme.txt");
+    app.listing.toggle("f:src");
+    app.sync_focus();
+    app.begin_extract();
+    app.sheet
+        .as_mut()
+        .unwrap()
+        .edit
+        .replace_text(out.display().to_string());
+    app.submit_sheet(&mut rune::Tx::default());
+
+    assert!(app.sheet.is_none(), "the sheet closes");
+    assert_eq!(
+        fs::read_to_string(out.join("readme.txt")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("src").join("main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("src").join("deep").join("notes.md")).unwrap(),
+        "# deep\n",
+        "a folder extracts with everything below it"
+    );
+    assert!(app.in_archive(), "the archive is untouched and still open");
+}
+
+#[test]
+fn extracting_onto_a_taken_name_numbers_the_arrival() {
+    let dir = fixture();
+    let archive = zip_with(&dir, "bundle.zip", &[("readme.txt", b"hello\n")]);
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    fs::write(dir.path().join("readme.txt"), "already here").unwrap();
+
+    app.select_id("f:readme.txt");
+    app.begin_extract();
+    // The sheet opens on the folder beside the archive, where the name is taken.
+    app.submit_sheet(&mut rune::Tx::default());
+
+    assert!(app.sheet.is_none(), "the sheet closes");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("readme.txt")).unwrap(),
+        "already here"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("readme copy.txt")).unwrap(),
+        "hello\n"
+    );
+}
+
+#[test]
+fn an_archives_row_menu_disables_what_would_change_it() {
+    let dir = fixture();
+    let archive = zip_with(&dir, "bundle.zip", &[("readme.txt", b"hello\n")]);
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    right_click(&mut rt, "f:readme.txt");
+    assert!(rt.state.menu.is_some(), "the menu still opens");
+    // Rename is the fourth item; in an archive it is disabled, so picking it does nothing —
+    // no sheet, and above all no read-only error after the fact.
+    click(&mut rt, "row-menu-item4");
+    rt.frame(0.1);
+    assert!(rt.state.sheet.is_none(), "no rename sheet opens");
+    assert!(
+        rt.state.error.is_none(),
+        "nothing was offered and refused at the click: {:?}",
+        rt.state.error
+    );
+}
+
+#[test]
 fn a_zip_opens_as_a_folder_and_navigates_like_one() {
     let dir = fixture();
     let archive = zip_with(

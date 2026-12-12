@@ -85,10 +85,39 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive) -> El {
     } else {
         row.icon(&crate::icons::DRIVE)
     };
-    row.selected(selected)
+    let highlight = s.drop_drive() == Some(drive.id.as_str())
+        || s.ext_drop_drive.as_deref() == Some(drive.id.as_str());
+    let mountpoint = drive.mountpoint.clone();
+    let layout_id = drive.id.clone();
+    let mut built = row
+        .selected(selected || highlight)
         .on_select(move |s: &mut App, _| s.open_drive(&open))
         .build(k)
         .key(format!("drive-{id}"))
+        .on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
+            // The drop aim reads this; a report that moved nothing skips the view.
+            if !s.set_drive_at(layout_id.clone(), rect, mountpoint.clone()) {
+                tx.live_only();
+            }
+        });
+    // A mounted drive takes files dropped from another app onto its row — unless a mount or
+    // unmount is already in flight on it.
+    if let Some(dest) = &drive.mountpoint
+        && busy.is_none()
+    {
+        let dest = dest.clone();
+        let feedback_dest = dest.clone();
+        let dest_name = drive.name.clone();
+        let hover_id = drive.id.clone();
+        built = built
+            .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
+            .accepts_drag(|s: &App, _| s.ext_drag_ok())
+            .drop_feedback(move |s: &App, info| {
+                s.ext_drop_feedback(info, &feedback_dest, &dest_name, true)
+            })
+            .on_drop_hover(move |s: &mut App, over, _| s.ext_drive_hover(&hover_id, over));
+    }
+    built
 }
 
 fn busy_indicator(k: &'static Kit, id: &str, action: DriveAction, name: &str) -> El {
@@ -127,10 +156,12 @@ fn place_row(
     place: &Place,
 ) -> El {
     let path = place.path.clone();
-    let target = place.path.clone();
+    // A place that is a file opens its folder, and a drop on it lands there too.
+    let target = place.folder();
     let id = place.id.clone();
     let menu_id = place.id.clone();
-    let highlight = s.drop_place() == Some(place.id.as_str());
+    let highlight = s.drop_place() == Some(place.id.as_str())
+        || s.ext_drop_place.as_deref() == Some(place.id.as_str());
     let opens = place.folder();
     let (drag, access) = match section {
         Section::Favourites => (
@@ -158,6 +189,11 @@ fn place_row(
                 s.move_place(section, from, to);
             }),
     };
+    let dest = target.clone();
+    let feedback_dest = dest.clone();
+    let dest_name = place.name.clone();
+    let hover_id = place.id.clone();
+    let drop_id = hover_id.clone();
     row.build(k)
         .key(format!("place-{id}"))
         .on_secondary_press(move |s: &mut App, press, _: &mut Tx| {
@@ -169,6 +205,38 @@ fn place_row(
                 tx.live_only();
             }
         })
+        // Files dropped from another app land in the place's folder; the row's edges still
+        // insert a place for a drag that starts inside this window — an icon drag-out
+        // landing on an edge inserts the dragged rows there, as the internal drag does.
+        .on_drop_files(move |s: &mut App, files, tx| {
+            if s.own_session()
+                && let Some(point) = tx.drop_point()
+                && let Some(at) = s.places_at.get(&drop_id).cloned()
+            {
+                let edge = crate::app::PLACE_EDGE_BAND;
+                if point.y < edge || point.y > at.rect[3] - edge {
+                    let index = if point.y < at.rect[3] * 0.5 {
+                        at.index
+                    } else {
+                        at.index + 1
+                    };
+                    let ids = s.own_drag_ids();
+                    // Nothing was transferred: the moved cleanup must leave the dragged
+                    // originals standing, or inserting the place deletes them.
+                    if let Some(pressed) = s.own_drag_pressed.clone()
+                        && let Some(paths) = s.drag_out_paths(&pressed)
+                    {
+                        s.record_drop_left(&paths);
+                    }
+                    s.add_places(at.section, index, &ids);
+                    return;
+                }
+            }
+            s.external_drop_into(files, &dest, tx)
+        })
+        .accepts_drag(|s: &App, _| s.ext_drag_ok())
+        .drop_feedback(move |s: &App, info| s.ext_place_feedback(info, &feedback_dest, &dest_name))
+        .on_drop_hover(move |s: &mut App, over, _| s.ext_place_hover(&hover_id, over))
 }
 
 fn favourites_drag(s: &mut App) -> &mut Reorder {

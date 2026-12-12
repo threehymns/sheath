@@ -1,7 +1,7 @@
 use crate::app::App;
 use crate::icons;
 use crate::keybinds::Action;
-use rune::{Cursor, El, col, el, icon, row, text};
+use rune::{Cursor, El, Tx, col, el, icon, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
@@ -34,30 +34,95 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
         }
         let (name, target) = &crumbs[index];
         let label = shorten(name, 24);
+        // A crumb is a drop target for ancestors: its rect is recorded for the drag aim, and
+        // it paints the highlight while a drag is over it. Archive crumbs take no registration:
+        // an archive aims at nothing.
+        let folder = match target {
+            crate::app::Location::Folder(path) => Some(path.clone()),
+            crate::app::Location::Archive { .. } => None,
+        };
+        let targeted = folder.as_ref().is_some_and(|path| {
+            s.drop_crumb() == Some(path.as_path())
+                || s.ext_drop_crumb.as_deref() == Some(path.as_path())
+        });
         if index == last {
-            bar = bar.child(
-                text(label)
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
-                    .px(5.0)
-                    .truncate(),
-            );
+            let mut crumb = text(label)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .px(5.0)
+                .py(3.0)
+                .radius(k.radius.sm)
+                .truncate();
+            if targeted {
+                crumb = crumb.fill(k.alpha(k.c.text_accent, 0.3));
+            }
+            if let Some(path) = &folder {
+                let dest = path.clone();
+                let feedback_dest = dest.clone();
+                let dest_name = name.clone();
+                let hover_path = path.clone();
+                crumb = crumb
+                    .on_drop_files(move |s: &mut App, files, tx| {
+                        s.external_drop_into(files, &dest, tx)
+                    })
+                    .accepts_drag(|s: &App, _| s.ext_drag_ok())
+                    .drop_feedback(move |s: &App, info| {
+                        s.ext_drop_feedback(info, &feedback_dest, &dest_name, false)
+                    })
+                    .on_drop_hover(move |s: &mut App, over, _| {
+                        s.ext_crumb_hover(&hover_path, over)
+                    });
+            }
+            if let Some(path) = folder {
+                crumb = crumb.on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
+                    if !s.set_crumb_at(path.clone(), rect) {
+                        tx.live_only();
+                    }
+                });
+            }
+            bar = bar.child(crumb);
         } else {
             let help = target.label();
             let target = target.clone();
-            bar = bar.child(
-                text(label)
-                    .font(k.ty.ui)
-                    .color(k.c.text_muted)
-                    .px(5.0)
-                    .py(3.0)
-                    .radius(k.radius.sm)
-                    .truncate()
-                    .hover(k.c.hover)
-                    .cursor(Cursor::Pointer)
-                    .help(help)
-                    .on_press(move |s: &mut App| s.go_location(target.clone())),
-            );
+            let mut crumb = text(label)
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .px(5.0)
+                .py(3.0)
+                .radius(k.radius.sm)
+                .truncate()
+                .hover(k.c.hover)
+                .cursor(Cursor::Pointer)
+                .help(help)
+                .on_press(move |s: &mut App| s.go_location(target.clone()));
+            if targeted {
+                crumb = crumb.fill(k.alpha(k.c.text_accent, 0.3));
+            }
+            if let Some(path) = &folder {
+                let dest = path.clone();
+                let feedback_dest = dest.clone();
+                let dest_name = name.clone();
+                let hover_path = path.clone();
+                crumb = crumb
+                    .on_drop_files(move |s: &mut App, files, tx| {
+                        s.external_drop_into(files, &dest, tx)
+                    })
+                    .accepts_drag(|s: &App, _| s.ext_drag_ok())
+                    .drop_feedback(move |s: &App, info| {
+                        s.ext_drop_feedback(info, &feedback_dest, &dest_name, false)
+                    })
+                    .on_drop_hover(move |s: &mut App, over, _| {
+                        s.ext_crumb_hover(&hover_path, over)
+                    });
+            }
+            if let Some(path) = folder {
+                crumb = crumb.on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
+                    if !s.set_crumb_at(path.clone(), rect) {
+                        tx.live_only();
+                    }
+                });
+            }
+            bar = bar.child(crumb);
         }
         previous = Some(index);
         first = false;
@@ -68,7 +133,7 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
             IconButton::new(&icons::DRIVE)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .label("Open Folder")
+                .label("Open Folder…")
                 .help("Open a folder from this computer")
                 .on_press(|_s: &mut App| crate::vfs::pick_folder())
                 .build(k)

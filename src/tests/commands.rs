@@ -4,6 +4,38 @@ use crate::keybinds::Action;
 use rune::{Key, KeyEvent, Mods};
 
 #[test]
+fn commands_that_ask_for_input_say_so_with_an_ellipsis() {
+    // The house rule (keybinds.rs): "…" when the command needs more input before it can act,
+    // none when it acts at once or merely opens a view.
+    for action in [Action::Rename, Action::Move, Action::GoToFolder] {
+        assert!(
+            action.label().ends_with('…'),
+            "{} asks for input afterwards: {}",
+            action.id(),
+            action.label()
+        );
+    }
+    for action in [
+        Action::Copy,
+        Action::Duplicate,
+        Action::Paste,
+        Action::MakeAlias,
+        Action::NewFolder,
+        Action::Trash,
+        Action::Delete,
+        Action::OpenSettings,
+        Action::ShowEntry,
+    ] {
+        assert!(
+            !action.label().ends_with('…'),
+            "{} acts at once (or only confirms, settings permitting): {}",
+            action.id(),
+            action.label()
+        );
+    }
+}
+
+#[test]
 fn ctrl_p_and_ctrl_shift_p_open_the_command_bar() {
     let dir = fixture();
     let (app, _path) = app_in_config_dir(&dir);

@@ -59,6 +59,21 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             "Destination folder",
             "A folder path. Use ~ for your home folder.",
         ),
+        SheetKind::Extract => prompt_sheet(
+            sheet,
+            k,
+            layers,
+            "extract",
+            "Extract",
+            if sheet.many() {
+                "Copy the selected items out of the archive into another folder."
+            } else {
+                "Copy the selected item out of the archive into another folder."
+            },
+            "Extract",
+            "Destination folder",
+            "A folder path. Use ~ for your home folder.",
+        ),
         SheetKind::Trash => trash_sheet(s, sheet, k, layers),
         SheetKind::Delete => delete_sheet(s, sheet, k, layers),
         SheetKind::Navigate => prompt_sheet(
