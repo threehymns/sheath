@@ -110,6 +110,10 @@ pub struct App {
     pub layout_cut: bool,
     pub marquee: Option<Marquee>,
     pub file_drag: Option<FileDrag>,
+    // The last stale-index resolution `drop_row` scanned for: the listing version and aimed
+    // path it ran under, and the row it found. Every visible row asks per commit, so an
+    // unmemoized scan at 20k rows walked the listing once per row.
+    drop_row_cache: std::cell::RefCell<Option<(u64, PathBuf, Option<usize>)>>,
     pub clipboard: Option<Clipboard>,
     pub typeahead: String,
     typeahead_at: Option<Instant>,
@@ -398,6 +402,7 @@ impl App {
             layout_cut: true,
             marquee: None,
             file_drag: None,
+            drop_row_cache: std::cell::RefCell::new(None),
             clipboard: None,
             typeahead: String::new(),
             typeahead_at: None,

@@ -330,6 +330,7 @@ fn file_rows(s: &App, k: &'static Kit, style: TableStyle) -> El {
             |s: &App, i| Cow::Borrowed(s.listing.row_id(i).unwrap_or_default()),
             move |s: &App, i| file_row(s, i, k, style, now),
         )
+        .virtual_overscan(0.5, 0.25)
         .virtual_rows_version(s.keys_version())
 }
 

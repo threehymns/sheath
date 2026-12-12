@@ -554,6 +554,92 @@ fn perf_sort() {
     }
 }
 
+fn median(samples: &mut [f64]) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+// A pointer press on a row name, left held: the file drag exists but is not travelling, which
+// is all `drop_row` and `resolve_transfer` read. The caller rewrites the drag's public row
+// fields to stage the aim it times.
+fn pressed_drag(rt: &mut Runtime<App>) {
+    let (x, y) = name_point(rt, "f:file00.txt");
+    rt.pointer_down(x, y);
+    rt.frame(0.05);
+}
+
+// Mid-drag, a reload reorders the rows under the cached index: `drop_row` rescans the whole
+// listing for the aimed path, and every visible row's version and body ask it again. The aim
+// is staged on the last of 20k rows with the cached index at 0, so each call scans all 20k.
+#[test]
+#[ignore]
+fn perf_drop_row_stale() {
+    let (_dir, mut rt) = list_runtime(20_000);
+    pressed_drag(&mut rt);
+    let last = rt.state.listing.len() - 1;
+    let path = rt
+        .state
+        .listing
+        .row(last)
+        .expect("the last row")
+        .path
+        .clone();
+    let drag = rt
+        .state
+        .file_drag
+        .as_mut()
+        .expect("the press starts a drag");
+    drag.row = Some(0);
+    drag.row_path = Some(path);
+    for _ in 0..10 {
+        black_box(rt.state.drop_row());
+    }
+    let mut samples = Vec::new();
+    for _ in 0..15 {
+        let at = Instant::now();
+        for _ in 0..1_000 {
+            black_box(rt.state.drop_row());
+        }
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "drop_row stale index, 20000 rows: {:.3} ms per 1000 calls (median of 15)",
+        median(&mut samples)
+    );
+}
+
+// `resolve_transfer` runs on every pointer move while dragging: it only needs the first
+// selected row's path, to ask whether the drop stays on this volume. With all 20k rows
+// selected, collecting every selected id just to take the first shows up in full.
+#[test]
+#[ignore]
+fn perf_resolve_transfer_first() {
+    let (dir, mut rt) = list_runtime(20_000);
+    pressed_drag(&mut rt);
+    rt.state.listing.select_all();
+    let destination = dir.path().to_path_buf();
+    let drag = rt
+        .state
+        .file_drag
+        .as_ref()
+        .expect("the press starts a drag");
+    for _ in 0..10 {
+        black_box(rt.state.resolve_transfer(drag, &destination, false));
+    }
+    let mut samples = Vec::new();
+    for _ in 0..15 {
+        let at = Instant::now();
+        for _ in 0..1_000 {
+            black_box(rt.state.resolve_transfer(drag, &destination, false));
+        }
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "resolve_transfer first selected, 20000 rows: {:.3} ms per 1000 calls (median of 15)",
+        median(&mut samples)
+    );
+}
+
 // What `file1999` completes to: the name itself first (`.` sorts before the `0` of
 // `file19990.txt`), then the next seven of the ten names it prefixes, in panel order.
 fn file1999_suggestions() -> Vec<String> {
@@ -906,6 +992,42 @@ fn perf_paste_plan_without_descendants() {
         eprintln!(
             "without_descendants paste-plan {count} files + 10 folders: \
              median {median:.3} ms, p95 {p95:.3} ms (kept {kept})"
+        );
+    }
+}
+
+// Native proxy for the redundant scan an OPFS save completion used to trigger on the web
+// build: `opfs_done` marked the browser state dirty, the next poll saw `take_dirty()` and
+// called `reload()`, which runs a full `Scan::read` and applies it — even though navigation
+// (`show`) already reloads, and a settings/keybind save changes no folder listing. There is
+// no OPFS in a native test, so this times one such scan directly: `reload()` + `settle_scan()`
+// is exactly that `Scan::read` plus its apply. Code-traced counts: before the fix, 1 redundant
+// scan per OPFS save/removal completion (2 scans per navigation that saved session first);
+// after, 0. The median below is the per-scan cost that count multiplies.
+#[test]
+#[ignore]
+fn perf_opfs_second_scan() {
+    for count in [200usize, 20_000] {
+        let (_dir, mut rt) = list_runtime(count);
+        for _ in 0..5 {
+            rt.state.reload();
+            rt.state.settle_scan();
+        }
+        let rows = rt.state.listing.folder_len();
+        let iterations = 20usize;
+        let mut samples = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let at = Instant::now();
+            rt.state.reload();
+            rt.state.settle_scan();
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        println!(
+            "perf_opfs_second_scan count={count} rows={rows} scans=1_per_iter iterations={iterations} entries_scanned={} median_ms={median:.3} mean_ms={mean:.3} redundant_scans_per_opfs_save_before=1 after=0",
+            rows * iterations
         );
     }
 }
