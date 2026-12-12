@@ -164,6 +164,52 @@ fn the_compositor_socket_in_the_runtime_folder_is_named() {
     assert_eq!(pick_display(dir.path()), Some(OsString::from("wayland-1")));
 }
 
+#[test]
+fn a_cached_display_is_reused_while_it_is_still_listening() {
+    let dir = tempfile::tempdir().unwrap();
+    let _listener = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
+    let cache: DisplayCache = Mutex::new(None);
+    assert_eq!(
+        cached_display(dir.path(), &cache),
+        Some(OsString::from("wayland-1"))
+    );
+    // A socket that sorts earlier appearing afterwards does not displace the cached one: a
+    // rescan would name wayland-0, so wayland-1 here is the cache answering, not a scan.
+    let _earlier = UnixListener::bind(dir.path().join("wayland-0")).unwrap();
+    assert_eq!(
+        cached_display(dir.path(), &cache),
+        Some(OsString::from("wayland-1")),
+        "a still-listening cached socket is reused without rescanning the runtime folder"
+    );
+    let other = tempfile::tempdir().unwrap();
+    let _other_listener = UnixListener::bind(other.path().join("wayland-7")).unwrap();
+    assert_eq!(
+        cached_display(other.path(), &cache),
+        Some(OsString::from("wayland-7")),
+        "a socket cached from another runtime folder is never trusted there"
+    );
+}
+
+#[test]
+fn a_display_whose_compositor_went_away_is_rescanned_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
+    let cache: DisplayCache = Mutex::new(None);
+    assert_eq!(
+        cached_display(dir.path(), &cache),
+        Some(OsString::from("wayland-1"))
+    );
+    // The compositor goes away (its socket file stays, with nothing listening) and its
+    // replacement listens on a new name, as after a compositor restart.
+    drop(listener);
+    let _replacement = UnixListener::bind(dir.path().join("wayland-2")).unwrap();
+    assert_eq!(
+        cached_display(dir.path(), &cache),
+        Some(OsString::from("wayland-2")),
+        "a cached socket nothing listens on is rescanned, not named again"
+    );
+}
+
 // Every picker a bus-activated backend spawns pays this resolution: when the environment lost
 // `WAYLAND_DISPLAY`, the spawn rescans the whole runtime folder, sorts every `wayland-*` name
 // in it, and connects to each in turn until one is listening. This times 2,000 resolutions

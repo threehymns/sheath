@@ -53,11 +53,34 @@ fn wayland_display(display_cache: &DisplayCache) -> Option<OsString> {
 pub(super) type DisplayCache = Mutex<Option<(PathBuf, OsString)>>;
 
 /// The display for the next picker: the cached socket while something is still listening on
-/// it, and a fresh scan of the runtime folder when it is not (a compositor restart renames
-/// its socket). Until the caching lands this forwards to the scan unchanged, so the bench
-/// that times it measures the per-spawn scan the follow-up removes.
-pub(super) fn cached_display(runtime: &Path, _cache: &DisplayCache) -> Option<OsString> {
-    pick_display(runtime)
+/// it, and a fresh scan of the runtime folder when it is not. A compositor restart renames
+/// its socket and leaves the old name with nothing listening, so a failed connect is the
+/// signal to scan again rather than naming a dead display. A folder with no listening
+/// compositor caches nothing, so a compositor that starts later is still found.
+pub(super) fn cached_display(runtime: &Path, cache: &DisplayCache) -> Option<OsString> {
+    if let Some(name) = cached_socket(runtime, cache) {
+        return Some(name);
+    }
+    let picked = pick_display(runtime);
+    let mut held = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *held = picked
+        .as_ref()
+        .map(|name| (runtime.to_path_buf(), name.clone()));
+    picked
+}
+
+/// The cached socket for `runtime`, while a connect still reaches whatever is listening on
+/// it. A socket from another runtime folder, or one nothing listens on any more, names no
+/// display here and the caller scans.
+fn cached_socket(runtime: &Path, cache: &DisplayCache) -> Option<OsString> {
+    let held = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (cached_runtime, name) = held.as_ref()?;
+    (cached_runtime.as_path() == runtime && UnixStream::connect(runtime.join(name)).is_ok())
+        .then(|| name.clone())
 }
 
 /// Whether the active session is a Wayland one, so a compositor may be looked for. logind names
