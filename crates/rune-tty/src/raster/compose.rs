@@ -7,7 +7,7 @@ use crate::grid::{Frame, ImageLayer, Line};
 use super::atlas::Atlas;
 use super::image::{Canvas, paint_image};
 use super::paint::{Surface, glyph_size, paint_line};
-use super::{Palette, band_line};
+use super::{Cache, Palette, band_line};
 
 pub(super) struct Raster {
     atlas: Atlas,
@@ -215,4 +215,75 @@ impl Raster {
             paint_image_bands(rgba, canvas, frame, pass.bands, pass.palette.bg, true);
         }
     }
+}
+
+impl Cache {
+    /// Copies the image `pixels` holds back into the retained buffer, for a stepped scroll:
+    /// shifting the pixels is only right when the buffer holds the whole image, which a whole
+    /// compose's recycled spare does not. `false` when there is nothing to copy back, so the
+    /// caller diffs band by band instead.
+    pub(super) fn restore_rgba(&mut self) -> bool {
+        let len = (self.width * self.height * 4) as usize;
+        if self.rgba_current && self.rgba.len() == len {
+            return true;
+        }
+        if self.pixels.size() != (self.width, self.height) {
+            return false;
+        }
+        let mut rgba = std::mem::take(&mut self.rgba);
+        rgba.resize(len, 0);
+        let copied = self
+            .pixels
+            .with_rgba(|_, _, bytes| {
+                if bytes.len() == rgba.len() {
+                    rgba.copy_from_slice(bytes);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        self.rgba = rgba;
+        self.rgba_current = copied;
+        copied
+    }
+}
+
+/// The rects a partial paint copies out of the retained buffer into the streamed image:
+/// one per contiguous run of the sorted, non-empty `bands`, or the whole image after a
+/// stepped scroll shifted every band of the buffer.
+pub(super) fn band_rects(
+    bands: &[usize],
+    shifted: bool,
+    width: u32,
+    height: u32,
+    line_px: u32,
+) -> Vec<[u32; 4]> {
+    if shifted {
+        return vec![[0, 0, width, height]];
+    }
+    let mut rects = Vec::new();
+    let mut first = bands[0];
+    let mut band = bands[0];
+    for &next in &bands[1..] {
+        if next == band + 1 {
+            band = next;
+        } else {
+            rects.push([
+                0,
+                first as u32 * line_px,
+                width,
+                (band + 1 - first) as u32 * line_px,
+            ]);
+            first = next;
+            band = next;
+        }
+    }
+    rects.push([
+        0,
+        first as u32 * line_px,
+        width,
+        (band + 1 - first) as u32 * line_px,
+    ]);
+    rects
 }
