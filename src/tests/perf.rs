@@ -1301,3 +1301,44 @@ fn perf_sidebar_places() {
     let slope = (reports[1].median - reports[0].median) / 150.0;
     eprintln!("sidebar_places per-place slope: {slope:.4} ms/place");
 }
+
+// A column drag lands at display rate with sub-pixel deltas: `Phase::Move` stores the raw
+// float width, so a 100/101pt wobble changed the memo key of every materialized row. The
+// resize runs inside a drag handler in the app, which marks state changed; `invalidate`
+// plays that part here, since a direct state write alone does not re-run the view. The
+// constant-width run is the floor a rebuilding frame pays when the stored width does not
+// change.
+#[test]
+#[ignore]
+fn perf_column_drag() {
+    let mut reports = Vec::new();
+    for count in [200usize, 20_000] {
+        let (_dir, mut rt) = list_runtime(count);
+        reports.push(measure(
+            &format!("list {count} drag constant"),
+            &mut rt,
+            120,
+            |rt| {
+                rt.state.resize_column("size", 100.0);
+                rt.invalidate();
+            },
+        ));
+        let tick = std::cell::Cell::new(0usize);
+        reports.push(measure(
+            &format!("list {count} drag alternate"),
+            &mut rt,
+            120,
+            |rt| {
+                let width = if tick.get().is_multiple_of(2) {
+                    100.0
+                } else {
+                    101.0
+                };
+                tick.set(tick.get() + 1);
+                rt.state.resize_column("size", width);
+                rt.invalidate();
+            },
+        ));
+    }
+    print(&reports);
+}
