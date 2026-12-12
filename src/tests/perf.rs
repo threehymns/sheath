@@ -1573,7 +1573,7 @@ fn perf_paste_plan_without_descendants() {
             samples[(samples.len() as f64 * 0.95) as usize],
         )
     }
-    for count in [200usize, 1_000] {
+    for count in [200usize, 1_000, 10_000] {
         let dir = tempfile::tempdir().unwrap();
         let mut items: Vec<PathBuf> = (0..count)
             .map(|i| {
@@ -1603,11 +1603,14 @@ fn perf_paste_plan_without_descendants() {
             kept,
             "a folder and its inner file land once, under the folder"
         );
-        for _ in 0..2 {
+        // Fewer repetitions at 10k: on the pairwise rule one run is already
+        // seconds there, and three samples still pin its median.
+        let (warmups, sample_count) = if count >= 10_000 { (1, 3) } else { (2, 5) };
+        for _ in 0..warmups {
             black_box(run());
         }
         let mut samples = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..sample_count {
             let at = Instant::now();
             black_box(run());
             samples.push(at.elapsed().as_secs_f64() * 1e3);
@@ -1618,6 +1621,96 @@ fn perf_paste_plan_without_descendants() {
              median {median:.3} ms, p95 {p95:.3} ms (kept {kept})"
         );
     }
+}
+
+// The cut-paste planning cost over a 10k-file same-volume batch: this mirrors the
+// pre-move half of the `cut` branch in `paste_paths` (src/app/files.rs) — descendant
+// drop, per-source existence, same-folder and into-itself checks, the destination
+// name probe and the folded-name claim — over flat files in one source folder headed
+// to an empty sibling destination, built once outside the timed region. The moves
+// themselves are not timed. The checks priced are the production helpers that branch
+// calls, re-exported for tests, so the samples carry the stats and canonicalizes a
+// select-all cut actually pays before anything moves.
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_paste_plan_cut -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_paste_plan_cut() {
+    let count = 10_000usize;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let destination = dir.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    let items: Vec<PathBuf> = (0..count)
+        .map(|i| {
+            let path = source.join(format!("file{i:05}.txt"));
+            std::fs::write(&path, "x").unwrap();
+            path
+        })
+        .collect();
+    let plan_once = || {
+        let sources = crate::app::without_descendants(
+            &items,
+            |path| path.as_path(),
+            |path| crate::vfs::is_dir(path) && !crate::vfs::is_symlink(path),
+        );
+        let mut claimed: HashSet<String> = HashSet::new();
+        let mut blocked = 0usize;
+        let mut plan: Vec<(PathBuf, String)> = Vec::with_capacity(sources.len());
+        for path in &sources {
+            if !crate::vfs::lexists(path) {
+                blocked += 1;
+                continue;
+            }
+            if path
+                .parent()
+                .is_some_and(|parent| crate::app::same_folder(parent, &destination))
+            {
+                blocked += 1;
+                continue;
+            }
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                blocked += 1;
+                continue;
+            };
+            if crate::app::into_itself(path, &destination) {
+                blocked += 1;
+                continue;
+            }
+            if crate::vfs::lexists(&destination.join(&name))
+                || claimed.contains(&crate::app::folded_name(&name))
+            {
+                blocked += 1;
+            }
+            claimed.insert(crate::app::folded_name(&name));
+            plan.push((path.clone(), name));
+        }
+        (plan, blocked)
+    };
+    assert_eq!(
+        plan_once().0.len(),
+        count,
+        "every flat file plans to the empty destination"
+    );
+    black_box(plan_once());
+    let mut samples = Vec::new();
+    for _ in 0..3 {
+        let at = Instant::now();
+        black_box(plan_once());
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+    eprintln!(
+        "paste-plan cut {count} files same-volume: median {median:.3} ms, p95 {p95:.3} ms \
+         (planned {count})"
+    );
 }
 
 // Native proxy for the redundant scan an OPFS save completion used to trigger on the web
