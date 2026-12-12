@@ -72,11 +72,11 @@ pub(crate) struct Cache {
     /// The pixels of the image last handed to [`Pixels`], kept so the rows that did not change
     /// keep theirs: only the bands that changed are painted again.
     rgba: Vec<u8>,
-    /// Whether `rgba` holds the image `pixels` holds. A whole compose hands its buffer to
-    /// `pixels` and recycles the one `pixels` gives back, whose bands are the previous image's,
-    /// so only the repainted bands are fresh then: a stepped scroll restores the buffer from
-    /// `pixels` before shifting it, or it would move the previous image's bands.
-    rgba_current: bool,
+    /// Physical band holding logical band 0: a ring, so a stepped scroll moves this offset
+    /// instead of the pixels. A band paints at `(band + origin) % total`.
+    origin: usize,
+    /// Logical-order staging sized like `rgba`, for rotated stepped frames and staged bands.
+    scratch: Vec<u8>,
     width: u32,
     height: u32,
     /// The geometry and palette the pixels are in. `None` until an image is drawn.
@@ -103,7 +103,8 @@ impl Cache {
             raster: Raster::new(),
             pixels: Pixels::new(),
             rgba: Vec::new(),
-            rgba_current: false,
+            origin: 0,
+            scratch: Vec::new(),
             width: 0,
             height: 0,
             drawn: None,
@@ -120,6 +121,7 @@ impl Cache {
     /// one, or is painted in another palette, is composed whole, so nothing of the old image may
     /// survive in it.
     fn reset(&mut self, width: u32, height: u32) {
+        self.origin = 0;
         self.width = width;
         self.height = height;
         let len = (width * height * 4) as usize;
@@ -184,7 +186,7 @@ impl Cache {
         let bands_total = usize::from(frame.rows) + 2;
         let row_bytes = width as usize * line_px as usize * 4;
         let mut bands: Vec<usize> = Vec::new();
-        let mut shifted = false;
+        let mut stepped_frame = false;
         if full {
             cache.reset(width, height);
             bands.extend(0..bands_total);
@@ -200,23 +202,21 @@ impl Cache {
             if cache.trail.as_ref() != frame.trail.as_ref() {
                 bands.push(bands_total - 1);
             }
-            // A viewport that stepped by whole rows is still showing the rows it was showing,
-            // one band over: a wheel notch, or a line of a program's output scrolling the
-            // screen. The pixels move with it and only the bands that have no source are
-            // painted, which is what a scroll costs instead of the whole grid. A placement is
-            // anchored to the viewport, so moving the text's pixels would move the image with
-            // it: a frame carrying one is diffed band by band instead. The retained buffer is
-            // restored from the streamed image first when a whole compose handed its buffer
-            // over, or the shift would move the previous image's bands.
+            // A viewport that stepped by whole rows shows the rows it was showing, one band
+            // over. Moving the ring offset moves every retained band at once; only bands with
+            // no source at their new place are painted. A placement anchors to the viewport,
+            // so a frame carrying one is diffed band by band instead. The ring always holds
+            // the whole image (a whole compose hands `pixels` a copy), so no restore precedes
+            // a step.
             if !has_images
                 && bands.len() * 2 > bands_total
                 && let Some((step, paints)) = stepped(cache, frame, bands_total)
                 && paints.len() + 2 < bands_total
-                && cache.restore_rgba()
             {
-                shift_pixels(&mut cache.rgba, row_bytes, bands_total, step);
+                cache.origin =
+                    (cache.origin as isize - step).rem_euclid(bands_total as isize) as usize;
                 bands = paints;
-                shifted = true;
+                stepped_frame = true;
             }
         }
         if !full && !placements_same {
@@ -237,11 +237,16 @@ impl Cache {
             cache.generation = frame.generation;
             return Some(cache.pixels.clone());
         }
+        if !full && !frame.images.is_empty() && cache.origin != 0 {
+            // Placements paint at logical rows, which the rotated ring is not: linearize it
+            // first (once, when a placement lands on a turned ring).
+            cache.linearize(row_bytes);
+        }
         if !full {
             // A repainted band starts from nothing, the way the whole image does: the pane's fill
             // shows through wherever no glyph, wash or background wrote a pixel.
             for &band in &bands {
-                let at = band * row_bytes;
+                let at = ((band + cache.origin) % bands_total) * row_bytes;
                 if let Some(band) = cache.rgba.get_mut(at..at + row_bytes) {
                     band.fill(0);
                 }
@@ -264,6 +269,7 @@ impl Cache {
                 palette,
                 bands: &bands,
                 full,
+                origin: cache.origin,
             },
             &mut cache.rgba,
         );
@@ -287,27 +293,41 @@ impl Cache {
         cache.placements.clone_from(&frame.images);
         cache.drawn = Some(stamp);
         cache.generation = frame.generation;
+        let len = (width * height * 4) as usize;
         if full {
-            // Hand the painted buffer to the image and take back the one it held, sized for
-            // the next compose, and the spare keeps its allocation. Its bands are the previous
-            // image's, so the retained buffer is not the diff master until a stepped scroll
-            // restores it; a partial repaint zeroes its bands before painting them.
+            // Hand the image a copy and keep the ring whole: a whole compose is a resize or
+            // palette change, not the scroll hot path, and a whole retained ring is what lets
+            // the next step skip restoring it. The spare `pixels` returns stages later.
+            let mut spare = cache.pixels.replace(width, height, cache.rgba.clone());
+            spare.resize(len, 0);
+            cache.scratch = spare;
+        } else if stepped_frame {
+            // The streamed texture is logical-order and `update_rects` copies the coordinates
+            // it is given, so moved bands still reach `pixels` whole: rotate the ring into
+            // the spare once and hand it over, which `replace` moves instead of copying again
+            // — one pass, where shift-plus-copy (plus a restore on the first step) was two or
+            // three. Entering-only upload waits on a shift primitive in Rune's `Pixels`.
+            cache.rotate_to_scratch(row_bytes);
             let mut spare = cache
                 .pixels
-                .replace(width, height, std::mem::take(&mut cache.rgba));
-            spare.resize((width * height * 4) as usize, 0);
-            cache.rgba = spare;
-            cache.rgba_current = false;
+                .replace(width, height, std::mem::take(&mut cache.scratch));
+            spare.resize(len, 0);
+            cache.scratch = spare;
         } else {
-            // Only the bands painted again are copied into the streamed image: the retained
-            // buffer is the source, and the bands it did not touch keep the pixels the image
-            // already holds. A stepped scroll shifted every band of the retained buffer, but
-            // paints only the bands that entered at an edge, so the whole image is copied.
+            // Only painted bands are copied into the streamed image; untouched bands keep
+            // theirs. At a nonzero origin they are staged into logical order first.
             bands.sort_unstable();
-            let rects = band_rects(&bands, shifted, width, height, line_px);
-            cache
-                .pixels
-                .update_rects(width, height, &cache.rgba, &rects);
+            let rects = band_rects(&bands, width, line_px);
+            if cache.origin != 0 {
+                cache.stage_bands(&bands, row_bytes, bands_total);
+                cache
+                    .pixels
+                    .update_rects(width, height, &cache.scratch, &rects);
+            } else {
+                cache
+                    .pixels
+                    .update_rects(width, height, &cache.rgba, &rects);
+            }
         }
         Some(cache.pixels.clone())
     }
@@ -446,15 +466,4 @@ fn stepped(cache: &Cache, frame: &Frame, total: usize) -> Option<(isize, Vec<usi
         }
     }
     None
-}
-
-/// Moves the image by `step` bands in place: what a scroll keeps is the pixels it already has.
-fn shift_pixels(rgba: &mut [u8], row_bytes: usize, total: usize, step: isize) {
-    if step > 0 {
-        let step = step as usize;
-        rgba.copy_within(0..(total - step) * row_bytes, step * row_bytes);
-    } else {
-        let step = (-step) as usize;
-        rgba.copy_within(step * row_bytes..total * row_bytes, 0);
-    }
 }
