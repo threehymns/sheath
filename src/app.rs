@@ -239,6 +239,9 @@ pub struct App {
     pub size_width: f32,
     pub date_width: f32,
     scan: Latest<Scan>,
+    // Scans landed for the folder on screen, counted for the watch-reconcile bench.
+    #[cfg(test)]
+    scan_landings: usize,
     // Big name/kind header sorts, computed on a worker and landed in poll like a scan.
     sorter: sort::Sorter,
     watch: Watch,
@@ -500,6 +503,8 @@ impl App {
             size_width: 92.0,
             date_width: 158.0,
             scan: Latest::default(),
+            #[cfg(test)]
+            scan_landings: 0,
             sorter: sort::Sorter::default(),
             watch: Watch::default(),
             reconcile_owed: false,
