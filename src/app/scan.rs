@@ -45,8 +45,8 @@ pub(super) struct Scan {
     pub(super) sort: (String, SortDir),
     pub(super) folders_first: bool,
     // When this read began on its worker, before the folder was opened: a watcher reconcile
-    // is owed only when no landed read began at or after the watcher registered, so this
-    // stamps the read itself, not the request that queued it.
+    // is owed only when no landed read began at or after opening its watcher was asked
+    // for, so this stamps the read itself, not the request that queued it.
     pub(super) began: Instant,
     // Whether `entries` were sorted by `sort` before landing. An archive's are not: they land
     // in directory order and `apply_scan` routes them through `sort_entries` like a header

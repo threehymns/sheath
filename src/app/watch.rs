@@ -20,8 +20,8 @@ pub(super) struct WatchPoll {
     /// A watcher just opened: the folder was listed before it existed, so one more read
     /// covers changes made meanwhile that no event reported.
     pub(super) installed: bool,
-    /// When a just-installed watcher registered itself, reported with `installed`: a scan
-    /// whose read began at or after this instant already covers the opening gap.
+    /// When opening a just-installed watcher was requested, reported with `installed`: a
+    /// scan whose read began at or after this instant already covers the opening gap.
     pub(super) opened_at: Option<Instant>,
     /// The folder was removed/moved, or its watcher ended while still wanted: the frame
     /// must check whether it is still there.
@@ -144,6 +144,11 @@ impl Watch {
         let (stopped_tx, stopped) = mpsc::channel();
         // The callback owns one wake clone; the worker keeps one to signal the open.
         let notify_wake = wake.clone();
+        // Opening this watcher was requested at this instant, and the worker carries it
+        // back in `Opened`: a scan read that began at or after it enqueued after the ask
+        // (a showing asks for its watcher before its read), so it covers the opening gap
+        // and owes no reconcile read when it lands.
+        let opened_at = Instant::now();
         let spawned = std::thread::Builder::new()
             .name("sheath-watch".to_owned())
             .spawn(move || {
@@ -204,9 +209,6 @@ impl Watch {
                     )));
                     return;
                 }
-                // Registration is complete at this instant: a scan read that began at or
-                // after it already covers whatever landed in the opening gap.
-                let opened_at = Instant::now();
                 // Hand changes over, then hold the watcher here until told to stop.
                 if opened_tx
                     .send(Ok((
@@ -254,9 +256,9 @@ impl Watch {
     }
 
     /// Lands a worker-opened watcher (dropping one for a folder already left) and reports
-    /// why opening failed, with the instant a landed watcher registered at. A landed
-    /// watcher asks for one more read unless a landed scan's read began at or after that
-    /// instant, which already covers the gap: the folder was listed before the watcher
+    /// why opening failed, with the instant opening a landed watcher was requested at. A
+    /// landed watcher asks for one more read unless a landed scan's read began at or
+    /// after that instant, which already covers the gap: the folder was listed before it
     /// existed, so changes meanwhile were never seen. The caller turns an owed read into
     /// `reload`, deferring it for an archive/search. Keeps `want`: the same ask is not
     /// retried, but leaving and returning asks afresh.
