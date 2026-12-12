@@ -114,24 +114,32 @@ pub(super) fn paste_name_claimed(
     }
 }
 
-/// The folded names of everything in `dir` right now, read once. A batch planner snapshots
+/// The exact names of everything in `dir` right now, read once. A batch planner snapshots
 /// its destination a single time and numbers every arrival against the snapshot by hash,
-/// instead of statting each candidate the disk still has to answer for.
-pub(super) fn folded_listing(dir: &Path) -> HashSet<String> {
+/// instead of statting each candidate the disk still has to answer for. The names stay
+/// exact — not folded — so a snapshot twin (`Notes.txt` on disk, `notes.txt` arriving)
+/// does not number the arrival on a case-sensitive volume that would hold both.
+pub(super) fn exact_listing(dir: &Path) -> HashSet<String> {
     let Ok(entries) = fs::read_dir(dir) else {
         return HashSet::new();
     };
     entries
         .filter_map(|entry| entry.ok())
-        .map(|entry| folded_name(&entry.file_name().to_string_lossy()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect()
 }
 
-/// As `paste_name_claimed`, with the names already in `dir` taken from a [`folded_listing`]
-/// snapshot rather than probed one candidate at a time: claimed and existing names are
-/// checked by hash, and the chosen name gets one final `lexists`. A hit there means the
-/// snapshot went stale while the batch planned (or could not be read), so the answer falls
-/// back to the probing `paste_name_claimed` rather than trusting the snapshot.
+/// As `paste_name_claimed`, with the names already in `dir` taken from an [`exact_listing`]
+/// snapshot rather than probed one candidate at a time: a candidate is rejected when a
+/// batch has already claimed its [`folded_name`] (planned arrivals are not on disk to be
+/// found, and a folding volume would merge the twin into the first arrival) or when the
+/// snapshot holds the candidate's exact name. Existing names are matched exactly, as the
+/// probing path's `lexists` matched them, so pasting `notes.txt` beside `Notes.txt`
+/// keeps its name on a case-sensitive volume. The chosen name still gets one final
+/// `lexists`: a hit there means the snapshot went stale while the batch planned (or
+/// could not be read), or the volume itself folds names the exact snapshot cannot see —
+/// either way the answer falls back to the probing `paste_name_claimed`, whose per-
+/// candidate `lexists` follows the volume, rather than trusting the snapshot.
 pub(super) fn paste_name_claimed_snapshot(
     dir: &Path,
     name: &str,
@@ -139,8 +147,7 @@ pub(super) fn paste_name_claimed_snapshot(
     claimed: &HashSet<String>,
     existing: &HashSet<String>,
 ) -> String {
-    let folded = folded_name(name);
-    if !claimed.contains(&folded) && !existing.contains(&folded) {
+    if !claimed.contains(&folded_name(name)) && !existing.contains(name) {
         return if fs::lexists(&dir.join(name)) {
             paste_name_claimed(dir, name, is_dir, claimed)
         } else {
@@ -151,8 +158,7 @@ pub(super) fn paste_name_claimed_snapshot(
     let mut candidate = format!("{stem} copy{extension}");
     let mut n = 2;
     loop {
-        let folded_candidate = folded_name(&candidate);
-        if !claimed.contains(&folded_candidate) && !existing.contains(&folded_candidate) {
+        if !claimed.contains(&folded_name(&candidate)) && !existing.contains(candidate.as_str()) {
             break;
         }
         candidate = format!("{stem} copy {n}{extension}");
@@ -1162,7 +1168,7 @@ impl App {
             }
         } else {
             let mut claimed: HashSet<String> = HashSet::new();
-            let existing = folded_listing(&destination);
+            let existing = exact_listing(&destination);
             for path in &sources {
                 if !fs::lexists(path) {
                     missing.push(label(path));
@@ -1547,7 +1553,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
         std::fs::write(dir.path().join("notes copy.txt"), b"").unwrap();
-        let existing = folded_listing(dir.path());
+        let existing = exact_listing(dir.path());
         assert_eq!(
             paste_name_claimed_snapshot(dir.path(), "notes.txt", false, &HashSet::new(), &existing),
             "notes copy 2.txt",
@@ -1574,7 +1580,7 @@ mod tests {
             let mut times = Vec::new();
             for _ in 0..reps {
                 let started = std::time::Instant::now();
-                let existing = folded_listing(dir.path());
+                let existing = exact_listing(dir.path());
                 let mut claimed: HashSet<String> = HashSet::new();
                 let mut names = Vec::with_capacity(batch);
                 for _ in 0..batch {

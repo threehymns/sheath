@@ -699,7 +699,7 @@ impl App {
             planned.push(folded);
             let target_name = if own_folder {
                 let existing =
-                    existing.get_or_insert_with(|| super::files::folded_listing(destination));
+                    existing.get_or_insert_with(|| super::files::exact_listing(destination));
                 super::files::paste_name_claimed_snapshot(
                     destination,
                     name,
