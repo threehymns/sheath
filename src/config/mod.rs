@@ -947,8 +947,7 @@ mod tests {
             // The no-op arms below must not touch the file: capture it whole
             // (content and mtime) before them and compare after both.
             let path = dir.path().join(CONFIG);
-            let before_text =
-                std::fs::read_to_string(&path).expect("the bench config reads back");
+            let before_text = std::fs::read_to_string(&path).expect("the bench config reads back");
             let before_modified = std::fs::metadata(&path)
                 .and_then(|meta| meta.modified())
                 .ok();
@@ -970,9 +969,7 @@ mod tests {
             // no node, so it too must leave the file alone.
             let mut clear_one = |store: &mut Store| {
                 let started = Instant::now();
-                let result = store.edit(CONFIG, |doc| {
-                    Settings::clear(doc, Setting::GridLayout)
-                });
+                let result = store.edit(CONFIG, |doc| Settings::clear(doc, Setting::GridLayout));
                 let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
                 black_box(result).expect("the bench clear edit writes");
                 elapsed
@@ -982,8 +979,7 @@ mod tests {
             }
             let mut clear_ms: Vec<f64> = (0..ITERATIONS).map(|_| clear_one(&mut store)).collect();
 
-            let after_text =
-                std::fs::read_to_string(&path).expect("the bench config reads back");
+            let after_text = std::fs::read_to_string(&path).expect("the bench config reads back");
             let after_modified = std::fs::metadata(&path)
                 .and_then(|meta| meta.modified())
                 .ok();
