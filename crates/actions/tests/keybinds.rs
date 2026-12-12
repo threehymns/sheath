@@ -81,6 +81,58 @@ fn a_chord_taken_by_another_action_is_a_conflict() {
 }
 
 #[test]
+fn taking_a_taken_chord_moves_it_to_the_other_action() {
+    let mut binds = Keybinds::<Test>::defaults();
+    let taken = binds.swap(Test::Rename, Some(&chord("ctrl+c")));
+    assert_eq!(taken, Some(Test::Copy), "Copy held Ctrl+C");
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+c")));
+    assert_eq!(
+        binds.chord(Test::Copy),
+        Some(&chord("f2")),
+        "Copy takes the chord Rename had"
+    );
+}
+
+#[test]
+fn a_free_chord_leaves_every_other_action_alone() {
+    let mut binds = Keybinds::<Test>::defaults();
+    let taken = binds.swap(Test::Rename, Some(&chord("ctrl+r")));
+    assert_eq!(taken, None, "nobody held Ctrl+R");
+    assert_eq!(binds.chord(Test::Rename), Some(&chord("ctrl+r")));
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("ctrl+c")));
+}
+
+#[test]
+fn a_command_without_a_shortcut_leaves_the_other_unbound() {
+    let mut binds = Keybinds::<Test>::defaults();
+    let taken = binds.swap(Test::Unbound, Some(&chord("f2")));
+    assert_eq!(taken, Some(Test::Rename));
+    assert_eq!(binds.chord(Test::Unbound), Some(&chord("f2")));
+    assert_eq!(
+        binds.chord(Test::Rename),
+        None,
+        "Rename had no chord to give back"
+    );
+}
+
+#[test]
+fn a_moved_chord_runs_only_its_new_action() {
+    let mut binds = Keybinds::<Test>::defaults();
+    binds.swap(Test::Rename, Some(&chord("ctrl+c")));
+    let ctrl_c = KeyEvent {
+        key: Key::Command('c'),
+        mods: chord("ctrl+c").modifiers(),
+    };
+    assert!(binds.matches(Test::Rename, &ctrl_c));
+    assert!(!binds.matches(Test::Copy, &ctrl_c), "Copy lost Ctrl+C");
+    assert!(
+        binds.matches(Test::Copy, &press(Key::Function(2))),
+        "the chord Rename had now runs Copy"
+    );
+    assert!(!binds.matches(Test::Rename, &press(Key::Function(2))));
+}
+
+#[test]
 fn reset_restores_the_default_and_clearing_unbinds() {
     let mut binds = Keybinds::<Test>::defaults();
     binds
