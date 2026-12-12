@@ -53,7 +53,7 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
         .label("Resize terminal")
         .orientation(Orientation::Horizontal)
         .focusable(true)
-        .on_key(|s: &mut App, event, _| {
+        .on_key(|s: &mut App, event, tx| {
             let step = if event.mods.shift {
                 GRIP_STEP * 4.0
             } else {
@@ -67,6 +67,7 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
                         s.term.expand(s.cwd.clone(), s.term.height() + step);
                     }
                     s.remember_terminal_height();
+                    s.terminal_frame(tx);
                     true
                 }
                 Key::Down => {
@@ -74,6 +75,7 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
                         s.term.set_height(s.term.height() - step);
                         s.remember_terminal_height();
                     }
+                    s.terminal_frame(tx);
                     true
                 }
                 _ => false,
@@ -86,8 +88,8 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
         .drop_feedback(|s: &App, info| {
             s.ext_drop_feedback(info, &s.cwd, &s.cwd.display().to_string(), false)
         })
-        .on_drag(
-            move |s: &mut App, drag: &mut Drag, _: &mut Tx| match drag.phase {
+        .on_drag(move |s: &mut App, drag: &mut Drag, tx: &mut Tx| {
+            match drag.phase {
                 Phase::Down => {
                     // A collapsed pane has no visible height: the drag up from the frame edge
                     // is measured from zero, so the height follows the pointer.
@@ -107,6 +109,7 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
                     // The drag is over either way: its final size applies on the next poll.
                     s.term.end_drag();
                     if drag.cancelled() {
+                        s.terminal_frame(tx);
                         return;
                     }
                     if s.term.is_open() {
@@ -121,8 +124,9 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
                         s.remember_terminal_height();
                     }
                 }
-            },
-        );
+            };
+            s.terminal_frame(tx);
+        });
     // The handle paints nothing but the seam line along its bottom edge, so its whole height
     // reads as the edge between the panes instead of being half swallowed by the header below
     // it. A collapsed pane has nothing below the handle, so the line goes with it.
@@ -155,17 +159,19 @@ pub(super) fn pane(s: &App, k: &'static Kit) -> El {
         // Files dragged in from another app type their paths here, as text dropped here
         // types itself: the pane is a prompt, not a folder. The same guard as every other
         // target: a picker (no pane there anyway), an archive or an open sheet takes no drop.
-        .on_drop_files(|s: &mut App, files, _| {
+        .on_drop_files(|s: &mut App, files, tx| {
             if s.ext_drag_ok() {
                 let paths: Vec<std::path::PathBuf> = files.to_vec();
                 s.record_drop_left(&paths);
                 s.insert_paths_into_terminal(&paths);
+                s.terminal_frame(tx);
             }
         })
         .accepts_drag(|s: &App, _| s.ext_drag_ok())
-        .on_drop_text(|s: &mut App, text, _| {
+        .on_drop_text(|s: &mut App, text, tx| {
             if s.ext_drag_ok() {
                 s.term.paste(text);
+                s.terminal_frame(tx);
             }
         })
         .child(header(s, k))
@@ -289,8 +295,9 @@ fn search_field(s: &App, k: &'static Kit) -> El {
             .text_style(SEARCH_TYPE.lh(18.0))
             .plain()
             .on_edit(|s: &mut App| s.term.search_text_mut())
-            .on_change(|s: &mut App, _: &mut Tx| {
+            .on_change(|s: &mut App, tx: &mut Tx| {
                 s.term.apply_search();
+                s.terminal_frame(tx);
             })
             // The focused field sees its keys before the app does, so Escape and Return are
             // handled here: Escape closes the find section, Return walks the matches.
@@ -331,8 +338,9 @@ fn search_field(s: &App, k: &'static Kit) -> El {
             .control_size(ControlSize::Small)
             .label("Previous match")
             .help("Previous match")
-            .on_press(|s: &mut App| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 s.term.search_prev();
+                s.terminal_frame(tx);
             })
             .build(k)
             .key("terminal-search-prev")
@@ -344,8 +352,9 @@ fn search_field(s: &App, k: &'static Kit) -> El {
             .control_size(ControlSize::Small)
             .label("Next match")
             .help("Next match")
-            .on_press(|s: &mut App| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 s.term.search_next();
+                s.terminal_frame(tx);
             })
             .build(k)
             .key("terminal-search-next")
@@ -357,7 +366,10 @@ fn search_field(s: &App, k: &'static Kit) -> El {
             .control_size(ControlSize::Small)
             .label("Close search")
             .help("Close the search")
-            .on_press(|s: &mut App| s.term.close_search())
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                s.term.close_search();
+                s.terminal_frame(tx);
+            })
             .build(k)
             .key("terminal-search-close")
             .transition(Transition::none()),

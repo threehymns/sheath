@@ -297,7 +297,7 @@ fn actions(s: &App, k: &Kit, entry: &crate::app::Entry) -> El {
             Button::new("Open")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
-                .on_press(|s: &mut App| s.open_selected())
+                .on_press(|s: &mut App, tx: &mut rune::Tx| s.open_selected(tx))
                 .build(k)
                 .grow(1.0),
         )

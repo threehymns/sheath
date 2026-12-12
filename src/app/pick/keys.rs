@@ -72,6 +72,7 @@ impl App {
                 }
                 pick.ask = Some(Ask::Cancel);
                 pick.accept = None;
+                tx.request_poll();
                 true
             }
             Key::Enter if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt => {
@@ -87,6 +88,7 @@ impl App {
                 }
                 pick.ask = Some(Ask::Accept);
                 pick.accept = None;
+                tx.request_poll();
                 true
             }
             Key::Backspace if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt => {
@@ -325,19 +327,23 @@ impl App {
     }
 
     /// Asks the picker to accept, for a button press or Enter: the field's answer is the choice.
-    pub fn ask_accept(&mut self) {
+    /// The poll that lands the ask is asked for here, in the setter every route shares, so the
+    /// answer does not ride on the follow-up poll a handler happens to trigger today.
+    pub fn ask_accept(&mut self, tx: &mut Tx) {
         if let Some(pick) = &mut self.pick {
             pick.ask = Some(Ask::Accept);
             pick.accept = None;
+            tx.request_poll();
         }
     }
 
     /// Asks the picker to accept one file the user activated, even when the field holds a path
     /// typed before that press.
-    pub fn ask_accept_path(&mut self, path: &Path) {
+    pub fn ask_accept_path(&mut self, path: &Path, tx: &mut Tx) {
         if let Some(pick) = &mut self.pick {
             pick.ask = Some(Ask::Accept);
             pick.accept = Some(path.to_path_buf());
+            tx.request_poll();
         }
     }
 
@@ -388,10 +394,11 @@ impl App {
     }
 
     /// Asks the picker to cancel, for the Cancel button.
-    pub fn ask_cancel(&mut self) {
+    pub fn ask_cancel(&mut self, tx: &mut Tx) {
         if let Some(pick) = &mut self.pick {
             pick.ask = Some(Ask::Cancel);
             pick.accept = None;
+            tx.request_poll();
         }
     }
 

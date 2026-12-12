@@ -472,14 +472,14 @@ impl App {
         }
     }
 
-    pub fn open_selected(&mut self) {
+    pub fn open_selected(&mut self, tx: &mut Tx) {
         let Some(id) = self.listing.focused().map(str::to_owned) else {
             return;
         };
-        self.open_id(&id);
+        self.open_id(&id, tx);
     }
 
-    pub fn open_id(&mut self, id: &str) {
+    pub fn open_id(&mut self, id: &str, tx: &mut Tx) {
         let Some(entry) = self.listing.find(id) else {
             return;
         };
@@ -494,7 +494,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|pick| pick.mode == super::pick::Mode::Folder)
             {
-                self.ask_accept();
+                self.ask_accept(tx);
             }
             return;
         }
@@ -512,7 +512,7 @@ impl App {
     /// Opens the row a double click hit: in an Open picker that file is the answer itself, even
     /// when the field still holds a path typed before the click. Enter keeps answering the
     /// field, and the other picker modes keep their own answer.
-    pub fn activate_id(&mut self, id: &str) {
+    pub fn activate_id(&mut self, id: &str, tx: &mut Tx) {
         if self
             .pick
             .as_ref()
@@ -526,11 +526,11 @@ impl App {
             if is_dir {
                 self.navigate(path);
             } else if matches {
-                self.ask_accept_path(&path);
+                self.ask_accept_path(&path, tx);
             }
             return;
         }
-        self.open_id(id);
+        self.open_id(id, tx);
     }
 
     /// Where Reveal points: inside an archive a row's path names nothing on disk, so the

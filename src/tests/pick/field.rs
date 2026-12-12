@@ -707,14 +707,14 @@ fn a_folder_picker_does_not_answer_a_file_activation() {
     rt.frame(0.0);
 
     click(&mut rt, "f:notes.md");
-    rt.state.activate_id("f:notes.md");
+    rt.state.activate_id("f:notes.md", &mut rune::Tx::default());
     rt.frame(0.1);
     assert!(
         rt.state.pick.is_some(),
         "a file is not the folder the dialog answers"
     );
 
-    rt.state.activate_id("f:alpha");
+    rt.state.activate_id("f:alpha", &mut rune::Tx::default());
     rt.frame(0.1);
     assert_eq!(
         rt.state.cwd,

@@ -62,7 +62,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             s.begin_pick_suggestions();
             false
         })
-        .on_submit(|s: &mut App, _: &mut rune::Tx| s.ask_accept())
+        .on_submit(|s: &mut App, tx: &mut rune::Tx| s.ask_accept(tx))
         // The focused field sees Escape before the app does, and a picker has no layer under it
         // to close: the completion panel, the replace question and then the dialog take it.
         .on_key(|s: &mut App, event: &rune::KeyEvent, tx: &mut rune::Tx| {
@@ -77,7 +77,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
                     return true;
                 }
                 if !s.dismiss_pick_confirmation() {
-                    s.ask_cancel();
+                    s.ask_cancel(tx);
                 }
                 return true;
             }
@@ -161,7 +161,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             Button::new("Cancel")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
-                .on_press(|s: &mut App| s.ask_cancel())
+                .on_press(|s: &mut App, tx: &mut rune::Tx| s.ask_cancel(tx))
                 .build(k)
                 .key("pick-cancel"),
         )
@@ -170,7 +170,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .disabled(chosen == 0 && !enters)
-                .on_press(|s: &mut App| s.ask_accept())
+                .on_press(|s: &mut App, tx: &mut rune::Tx| s.ask_accept(tx))
                 .build(k)
                 .key("pick-accept"),
         );

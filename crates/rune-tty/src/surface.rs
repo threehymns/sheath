@@ -263,6 +263,12 @@ pub fn wire<S: 'static>(
             move |s: &mut S, drag: &mut Drag, tx: &mut Tx| {
                 if let Some(term) = at(s) {
                     terminal_drag(term, drag, tx);
+                    // A drag that moved the selection left rows the shell knows nothing
+                    // about: ask for the frame that reads them again instead of riding on
+                    // the follow-up poll a handler happens to trigger today.
+                    if term.frame_stale() {
+                        tx.wake_after(std::time::Duration::ZERO);
+                    }
                 }
             }
         })

@@ -259,9 +259,9 @@ fn a_zip_opens_as_a_folder_and_navigates_like_one() {
     assert!(app.in_archive());
     assert_eq!(names(&app), ["src", "readme.txt"]);
 
-    app.open_id("f:src");
+    app.open_id("f:src", &mut rune::Tx::default());
     assert_eq!(names(&app), ["deep", "main.rs"]);
-    app.open_id("f:deep");
+    app.open_id("f:deep", &mut rune::Tx::default());
     assert_eq!(names(&app), ["notes.md"]);
 
     app.up();
@@ -286,7 +286,7 @@ fn back_and_forward_walk_into_and_out_of_an_archive() {
     let archive = zip_with(&dir, "bundle.zip", &[("src/main.rs", b"fn main() {}\n")]);
     let mut app = app(&dir);
     app.open_archive(archive);
-    app.open_id("f:src");
+    app.open_id("f:src", &mut rune::Tx::default());
 
     app.back();
     assert_eq!(names(&app), ["src"]);
@@ -312,7 +312,7 @@ fn a_tar_gz_lists_its_folders_and_previews_a_file() {
     app.open_archive(archive);
 
     assert_eq!(names(&app), ["docs"]);
-    app.open_id("f:docs");
+    app.open_id("f:docs", &mut rune::Tx::default());
     assert_eq!(names(&app), ["more", "guide.md"]);
 
     app.select_id("f:guide.md");
@@ -484,8 +484,8 @@ fn the_where_row_of_an_archived_entry_names_the_archive_itself() {
     let archive_path = dir.path().join("bundle.zip");
     let mut app = app(&dir);
     app.open_archive(archive);
-    app.open_id("f:src");
-    app.open_id("f:deep");
+    app.open_id("f:src", &mut rune::Tx::default());
+    app.open_id("f:deep", &mut rune::Tx::default());
     app.select_id("f:notes.md");
     app.settle_read();
 
@@ -553,7 +553,7 @@ fn the_path_bar_names_the_archive_and_the_folder_inside_it() {
     let archive = zip_with(&dir, "bundle.zip", &[("src/deep/notes.md", b"# deep\n")]);
     let mut app = app(&dir);
     app.open_archive(archive);
-    app.open_id("f:src");
+    app.open_id("f:src", &mut rune::Tx::default());
 
     let crumbs: Vec<String> = app.crumbs().into_iter().map(|(name, _)| name).collect();
     assert_eq!(
@@ -661,7 +661,7 @@ fn a_windows_drive_member_loses_its_drive() {
         ["bar", "foo.txt"],
         "no row is named for the drive the members carried"
     );
-    app.open_id("f:bar");
+    app.open_id("f:bar", &mut rune::Tx::default());
     assert_eq!(names(&app), ["baz.txt"]);
 }
 
@@ -1153,7 +1153,7 @@ fn perf_archive_navigation() {
         up_samples: Option<&mut Vec<f64>>,
     ) {
         let at = std::time::Instant::now();
-        app.open_id(&format!("f:{folder}"));
+        app.open_id(&format!("f:{folder}"), &mut rune::Tx::default());
         if let Some(open_samples) = open_samples {
             open_samples.push(at.elapsed().as_secs_f64() * 1e3);
         }

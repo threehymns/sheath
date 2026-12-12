@@ -96,7 +96,7 @@ pub fn list_drag(s: &mut App, drag: &mut Drag, tx: &mut Tx) {
         Phase::Move => s.drag_to(at, tx.mods()),
         // Rune supplies the modifiers held as the button comes up, even when no Move
         // carried a late change: the release is what resolves Copy against Move.
-        Phase::Up => s.end_drag(drag.cancelled(), tx.mods()),
+        Phase::Up => s.end_drag(drag.cancelled(), tx.mods(), tx),
     }
 }
 
@@ -254,7 +254,7 @@ impl App {
         self.marquee = Some(marquee);
     }
 
-    pub fn end_drag(&mut self, cancelled: bool, release_mods: Mods) {
+    pub fn end_drag(&mut self, cancelled: bool, release_mods: Mods, tx: &mut Tx) {
         if let Some(mut drag) = self.file_drag.take() {
             if cancelled {
                 return;
@@ -291,7 +291,7 @@ impl App {
                     }
                 }
             } else if drag.pending_open {
-                self.activate_id(&drag.press);
+                self.activate_id(&drag.press, tx);
             } else if let Some(id) = drag.pending {
                 self.select_id(&id);
                 self.pick_adopt_selection();
@@ -305,7 +305,7 @@ impl App {
             if !marquee.dragging
                 && let Some(id) = marquee.pending_open
             {
-                self.activate_id(&id);
+                self.activate_id(&id, tx);
             }
             return;
         }

@@ -354,14 +354,12 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
     let mut menu = context_menu("row-menu", el(), Some(at))
         .label("File actions")
         .min_width(240.0)
-        .item(
-            MenuItem::new("Open")
-                .icon(&glyphs::FILE)
-                .on_select(|s: &mut App| {
-                    s.close_menu();
-                    s.open_selected();
-                }),
-        );
+        .item(MenuItem::new("Open").icon(&glyphs::FILE).on_select_tx(
+            |s: &mut App, tx: &mut rune::Tx| {
+                s.close_menu();
+                s.open_selected(tx);
+            },
+        ));
     // A browser tab has no file manager to reveal in: the item stays out, like the
     // System Icons switch stays out of the web build's settings.
     if !cfg!(target_arch = "wasm32") {

@@ -86,6 +86,7 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         ] {
             if s.keybinds.matches(action, event) {
                 s.perform(action, tx);
+                s.terminal_frame(tx);
                 return true;
             }
         }
@@ -224,7 +225,7 @@ pub fn list_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             if s.listing.focused().is_none() || tx.key_repeat() {
                 return false;
             }
-            s.open_selected();
+            s.open_selected(tx);
         }
         _ => return false,
     }

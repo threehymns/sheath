@@ -632,7 +632,7 @@ pub(super) fn drag_handle(pic: El, id: &str) -> El {
             if mods.shift || mods.cmd || mods.ctrl {
                 s.click_row_id(&opened, mods, tx);
             } else {
-                s.activate_id(&opened);
+                s.activate_id(&opened, tx);
             }
         })
 }
