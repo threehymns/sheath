@@ -1118,20 +1118,41 @@ fn a_failed_archive_open_leaves_the_history_where_it_was() {
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_archive_navigation() {
+    if cfg!(debug_assertions) {
+        eprintln!(
+            "warning: perf_archive_navigation is running in a debug build \
+             (debug_assertions); timings will be inflated — rerun with --release \
+             for representative numbers"
+        );
+    }
     // One `open_id`/`up` pair between the archive root and one of its folders.
-    fn step(app: &mut crate::app::App, folder: &str, samples: Option<&mut Vec<f64>>) {
+    // `open` and `up` samples are kept separate: they take different navigation
+    // paths, so pooling them into one median would hide a regression in either.
+    fn step(
+        app: &mut crate::app::App,
+        folder: &str,
+        open_samples: Option<&mut Vec<f64>>,
+        up_samples: Option<&mut Vec<f64>>,
+    ) {
         let at = std::time::Instant::now();
         app.open_id(&format!("f:{folder}"));
-        if let Some(samples) = samples {
-            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        if let Some(open_samples) = open_samples {
+            open_samples.push(at.elapsed().as_secs_f64() * 1e3);
         }
         std::hint::black_box(app.listing.len());
         let at = std::time::Instant::now();
         app.up();
-        if let Some(samples) = samples {
-            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        if let Some(up_samples) = up_samples {
+            up_samples.push(at.elapsed().as_secs_f64() * 1e3);
         }
         std::hint::black_box(app.listing.len());
+    }
+
+    fn median_p95(samples: &mut [f64]) -> (f64, f64) {
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+        (median, p95)
     }
 
     fn report(label: &str, archive: &std::path::Path, per_folder: usize) {
@@ -1140,24 +1161,38 @@ fn perf_archive_navigation() {
         app.open_archive(archive.to_path_buf());
         assert!(app.in_archive(), "the {label} fixture opens as an archive");
         for _ in 0..5 {
-            step(&mut app, "alpha", None);
-            step(&mut app, "beta", None);
+            step(&mut app, "alpha", None, None);
+            step(&mut app, "beta", None, None);
         }
         assert_eq!(app.listing.len(), 2, "both folders sit at the {label} root");
-        let mut samples = Vec::new();
+        let mut open_samples = Vec::new();
+        let mut up_samples = Vec::new();
         for _ in 0..20 {
-            step(&mut app, "alpha", Some(&mut samples));
-            step(&mut app, "beta", Some(&mut samples));
+            step(
+                &mut app,
+                "alpha",
+                Some(&mut open_samples),
+                Some(&mut up_samples),
+            );
+            step(
+                &mut app,
+                "beta",
+                Some(&mut open_samples),
+                Some(&mut up_samples),
+            );
         }
-        samples.sort_by(f64::total_cmp);
-        let median = samples[samples.len() / 2];
-        let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+        let (open_median, open_p95) = median_p95(&mut open_samples);
+        let (up_median, up_p95) = median_p95(&mut up_samples);
         eprintln!(
             "perf_archive_navigation {label} ({per_folder} entries/folder): \
-             median {median:.3} ms, p95 {p95:.3} ms ({} navigations)",
-            samples.len()
+             open median {open_median:.3} ms, p95 {open_p95:.3} ms \
+             ({} navigations); \
+             up median {up_median:.3} ms, p95 {up_p95:.3} ms \
+             ({} navigations)",
+            open_samples.len(),
+            up_samples.len()
         );
-        std::hint::black_box(median);
+        std::hint::black_box((open_median, up_median));
     }
 
     let dir = fixture();
