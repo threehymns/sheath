@@ -7,6 +7,9 @@ pub struct Marquee {
     // Rows' distance from the viewport top at the press, so the corner moves with them.
     rows_at: f32,
     pub(super) base: BTreeSet<String>,
+    // The swept indices the applied selection was derived from, under the listing
+    // version that resolved them to rows: the same pair re-derives the same selection.
+    last_swept: Option<(u64, Vec<usize>)>,
     toggle: bool,
     extend: bool,
     pub dragging: bool,
@@ -26,6 +29,7 @@ impl Marquee {
             current: start,
             rows_at,
             base,
+            last_swept: None,
             toggle,
             extend,
             dragging: false,
@@ -35,8 +39,25 @@ impl Marquee {
 }
 
 impl App {
-    pub(super) fn sweep_box(&mut self, marquee: &Marquee) {
-        let swept = self.rows_in_box(self.marquee_start(marquee), marquee.current);
+    pub(super) fn sweep_box(&mut self, marquee: &mut Marquee) {
+        let indices = self.indices_in_box(self.marquee_start(marquee), marquee.current);
+        let version = self.listing.version();
+        // The base is the press-time snapshot and the version pins index to row, so an
+        // unchanged pair is the selection already applied. Skipping it keeps a pointer
+        // creeping inside one cell -- or a poll resting mid-drag -- from rebuilding the
+        // whole selection, every base id cloned, per event. A listing change bumps the
+        // version, and leaving the swept rows changes the indices: both re-derive.
+        if marquee
+            .last_swept
+            .as_ref()
+            .is_some_and(|(seen, swept)| *seen == version && *swept == indices)
+        {
+            return;
+        }
+        let swept: BTreeSet<String> = indices
+            .iter()
+            .filter_map(|&i| self.listing.row_id(i).map(str::to_owned))
+            .collect();
         let selection = if marquee.extend {
             marquee.base.union(&swept).cloned().collect()
         } else if marquee.toggle {
@@ -44,6 +65,7 @@ impl App {
         } else {
             swept
         };
+        marquee.last_swept = Some((version, indices));
         self.listing.set_selection(selection);
         self.sync_focus();
         // A sweep chooses the rows it covers, as a click does: the field goes back to naming
@@ -51,9 +73,9 @@ impl App {
         self.pick_adopt_selection();
     }
 
-    fn rows_in_box(&self, a: (f32, f32), b: (f32, f32)) -> BTreeSet<String> {
+    fn indices_in_box(&self, a: (f32, f32), b: (f32, f32)) -> Vec<usize> {
         if self.listing.is_empty() {
-            return BTreeSet::new();
+            return Vec::new();
         }
         let view = self.rows_view;
         let offset = self.list_scroll() - self.overshoot(FILES);
@@ -61,9 +83,9 @@ impl App {
         let top = (a.1.min(b.1) - view[1] + offset).clamp(0.0, height);
         let bottom = (a.1.max(b.1) - view[1] + offset).clamp(0.0, height);
         if top >= height {
-            return BTreeSet::new();
+            return Vec::new();
         }
-        let indices = if self.is_grid() {
+        if self.is_grid() {
             let (left, right) = (
                 a.0.min(b.0).max(view[0]) - view[0],
                 a.0.max(b.0).min(view[0] + view[2]) - view[0],
@@ -75,11 +97,7 @@ impl App {
                 .index_at((0.0, bottom))
                 .unwrap_or(self.listing.len().saturating_sub(1));
             (first..=last.min(self.listing.len() - 1)).collect()
-        };
-        indices
-            .into_iter()
-            .filter_map(|i| self.listing.row_id(i).map(str::to_owned))
-            .collect()
+        }
     }
 
     fn marquee_start(&self, marquee: &Marquee) -> (f32, f32) {

@@ -250,7 +250,7 @@ impl App {
             return;
         }
         marquee.dragging = true;
-        self.sweep_box(&marquee);
+        self.sweep_box(&mut marquee);
         self.marquee = Some(marquee);
     }
 
@@ -408,9 +408,9 @@ impl App {
                 }
             }
             self.file_drag = Some(drag);
-        } else if let Some(marquee) = self.marquee.take() {
+        } else if let Some(mut marquee) = self.marquee.take() {
             if marquee.dragging {
-                self.sweep_box(&marquee);
+                self.sweep_box(&mut marquee);
             }
             self.marquee = Some(marquee);
         }
