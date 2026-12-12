@@ -248,7 +248,7 @@ fn find() -> Option<Face> {
             continue;
         };
         if seen.insert(path.clone()) {
-            candidates.push((rank, path));
+            candidates.push((rank, path.clone()));
         }
     }
     // The monospaced face first, then any Nerd Font, each by path so a machine with several
