@@ -738,17 +738,16 @@ impl App {
             // No selection is owed on landing: the made items are outside the
             // archive on screen, and their bare names could re-select a
             // same-named archive entry instead.
-            self.extractor
-                .request_extract(super::extract::ExtractPlan {
-                    origin_cwd: self.cwd.clone(),
-                    destination: destination.clone(),
-                    owned,
-                    sheet: super::extract::SheetSnapshot {
-                        targets: sheet.targets.clone(),
-                        name: sheet.name.clone(),
-                        text: sheet.edit.text.clone(),
-                    },
-                });
+            self.extractor.request_extract(super::extract::ExtractPlan {
+                origin_cwd: self.cwd.clone(),
+                destination: destination.clone(),
+                owned,
+                sheet: super::extract::SheetSnapshot {
+                    targets: sheet.targets.clone(),
+                    name: sheet.name.clone(),
+                    text: sheet.edit.text.clone(),
+                },
+            });
             Ok(())
         }
     }
