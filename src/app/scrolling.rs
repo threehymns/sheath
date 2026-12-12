@@ -257,6 +257,10 @@ impl App {
             // refreshes it in both cases.
             if watch.installed {
                 self.reconcile_owed = true;
+                // The reconcile read is deferred while a search shows, but the
+                // hit rows cached across the opening gap must not be cloned
+                // until it lands: drop them so the next find re-stats its hits.
+                self.finder.clear_hits();
             }
             let reconcile =
                 self.reconcile_owed && !self.in_archive() && !self.listing.is_searching();

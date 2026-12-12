@@ -365,11 +365,17 @@ impl Engine {
             self.sync_prompt();
         }
         // Bytes left over from the budget, and bytes that arrived while this drain ran, get the
-        // next frame, not the one after. The wake is not recorded as pending: one sent from
-        // inside a frame is not one the next frame is guaranteed to receive, and leaving the
-        // flag set would swallow every wake the reader sends after it.
+        // next frame, not the one after. Clear pending unconditionally, before looking at what
+        // is left: a push that landed during this drain was already consumed above, so the queue
+        // reads empty here and a clear tied to bytes remaining would never run, leaving its
+        // false->true swap set to swallow the next push's wake. The ordering is safe either way
+        // round: a push completed before the store is visible to the len() lock below, so its
+        // bytes either still queue (and we wake) or were consumed (and the store clears their
+        // swap); a push after the store swaps false->true and wakes itself. The wake is not
+        // recorded as pending: leaving the flag set for it would swallow every reader wake
+        // after it.
+        self.pending.store(false, Ordering::Release);
         if self.incoming.len() > 0 {
-            self.pending.store(false, Ordering::Release);
             (self.wake)();
         }
 

@@ -363,6 +363,9 @@ impl Panes {
     pub fn balance(&mut self) {
         balance_node(&mut self.root);
         self.resizing = None;
+        for block in &mut self.blocks {
+            block.term.end_drag();
+        }
     }
 
     /// Records where the tab's layout starts in the window, which a header drag adds its local
@@ -397,6 +400,12 @@ impl Panes {
         };
         let share = *share;
         self.resizing = Some(Resizing { split, share });
+        // Every block's grid is reflowed at most a few times a second while the divider
+        // moves, not once per move: a split resizes its neighbours as surely as the pair
+        // it divides, so the throttle goes on them all.
+        for block in &mut self.blocks {
+            block.term.begin_drag();
+        }
     }
 
     /// The pointer has moved `delta` points along the split's axis since the press.
@@ -418,6 +427,10 @@ impl Panes {
 
     pub fn end_resize(&mut self) {
         self.resizing = None;
+        // The drag's final sizes apply on the next poll, throttle or not.
+        for block in &mut self.blocks {
+            block.term.end_drag();
+        }
     }
 
     /// Double-clicking a divider puts the split back to half, as Rex does.
