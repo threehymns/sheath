@@ -96,8 +96,12 @@ impl Engine {
         let mut scratch = std::mem::take(&mut self.scratch);
         let mut line = None;
         // Walking to the last row is cheap; scraping every row to keep only it was not.
-        // `rows()` failing falls back to scraping each row, as before, and `Dirty::Full`
-        // below means no row this read skipped is trusted by the next fill.
+        // `rows()` failing falls back to scraping each row. When it succeeds, `rows() - 1`
+        // is taken as the row iterator's last index — the same rows-to-iterator
+        // correspondence `fill_into` already trusts when it walks `0..rows`. If that count
+        // is ahead of the iterator, or updating the kept row fails, this returns `None`
+        // where scraping every row would have kept the last row it managed to read.
+        // `Dirty::Full` below means no row this read skipped is trusted by the next fill.
         let kept = if last {
             snapshot.rows().ok().map(|rows| rows.saturating_sub(1) as usize)
         } else {
