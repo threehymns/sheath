@@ -79,7 +79,16 @@ fn recorder_field<A: Action, H: KeybindHost<A> + 'static>(s: &H, k: &Kit, action
     let recorder = s
         .recorder(action)
         .expect("the page only draws actions it has a recorder for");
-    let labels = recorder.keycaps(s.keybinds().chord(action));
+    // Only the recording row needs the recorder's live labels (held modifiers, or the
+    // refused chord). Every other row borrows the cached menu keycaps instead of
+    // re-rendering its chord through `Shortcut::keycaps` on each rebuild.
+    let mut live_labels = Vec::new();
+    let labels: &[String] = if recorder.is_recording() {
+        live_labels = recorder.keycaps(s.keybinds().chord(action));
+        &live_labels
+    } else {
+        s.keybinds().keycaps_slice(action)
+    };
     let placeholder = if recorder.is_recording() {
         "Press shortcut"
     } else {
@@ -119,7 +128,7 @@ fn recorder_field<A: Action, H: KeybindHost<A> + 'static>(s: &H, k: &Kit, action
             tray(
                 k,
                 format!("record-{}-keys", action.id()),
-                &labels,
+                labels,
                 surface,
                 KeySize::Regular,
             )
