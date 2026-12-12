@@ -95,6 +95,11 @@ struct Item {
     // Where a hardlink entry points inside the archive (normalized), materialized on
     // extraction as a copy of the already-extracted target when there is one.
     hardlink_target: Option<String>,
+    // The entry's position in a ZIP's central directory, where the reader enumerated
+    // it: a folder extraction seeks each member by that position instead of reopening
+    // the archive (and re-parsing the whole directory) per member. None for a tar
+    // entry or a synthesized folder.
+    zip_index: Option<usize>,
 }
 
 impl Archive {
@@ -265,8 +270,8 @@ impl Archive {
     /// and everything below it, relative paths kept. Entry names were normalized when the
     /// archive was read (no `..` parts), so nothing written escapes `to` — and a relative
     /// path carrying a drive prefix or root is refused outright, since joining one would
-    /// leave `to` behind entirely on Windows. Regular content lands first (streamed, in
-    /// one tar pass when the archive is a tar), then hardlinks materialize from what
+    /// leave `to` behind entirely on Windows. Regular content lands first (streamed in
+    /// one pass, tar or ZIP alike), then hardlinks materialize from what
     /// landed, then symlinks are created last, so nothing writes through a link this
     /// extraction made. A write that fails halfway removes the tree it made for this
     /// entry; links that could not be made are reported as one skipped count in the
@@ -386,8 +391,9 @@ impl Archive {
             }
         }
         // Regular content lands first, streamed in bounded chunks and claimed
-        // exclusively. A tar is read once for all of them: restarting the reader per
-        // member would re-decompress everything before it.
+        // exclusively. Each archive is read once for all of them: restarting a tar
+        // reader per member would re-decompress everything before it, and restarting
+        // a ZIP reader would re-parse its central directory per member.
         match kind(&self.file) {
             Some(Format::Tar(gz)) => {
                 let mut targets: BTreeMap<String, (PathBuf, Option<u32>, Option<SystemTime>)> =
@@ -398,6 +404,8 @@ impl Archive {
                 stream_tar_matches(&self.file, gz, &targets)?;
             }
             Some(Format::Zip) => {
+                let mut targets: Vec<(usize, PathBuf, Option<u32>, Option<SystemTime>)> =
+                    Vec::new();
                 for (sub, rel) in &regulars {
                     let target = to.join(rel);
                     if let Some(parent) = target.parent() {
@@ -405,9 +413,12 @@ impl Archive {
                             format!("Couldn’t create “{}”: {err}", parent.display())
                         })?;
                     }
-                    self.stream_entry_to_file_exclusive(&sub.inner, &target)?;
-                    apply_metadata(&target, sub.mode, sub.modified)?;
+                    let Some(index) = sub.zip_index else {
+                        return Err(format!("“{}” is no longer in the archive.", sub.inner));
+                    };
+                    targets.push((index, target, sub.mode, sub.modified));
                 }
+                stream_zip_matches(&self.file, &targets)?;
             }
             None => return Err("That file is not an archive.".into()),
         }
@@ -781,6 +792,7 @@ fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
             Links {
                 symlink: symlink_target,
                 hardlink: None,
+                zip_index: Some(index),
             },
         )?;
     }
@@ -837,6 +849,7 @@ fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
             Links {
                 symlink: symlink_target,
                 hardlink: hardlink_target,
+                zip_index: None,
             },
         )?;
     }
@@ -844,10 +857,12 @@ fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
 }
 
 /// Where a link entry points, as its format stored it: a symlink's target verbatim, a
-/// hardlink's target normalized inside the archive.
+/// hardlink's target normalized inside the archive. A ZIP entry also carries its
+/// position in the central directory, for a folder extraction's single open.
 struct Links {
     symlink: Option<String>,
     hardlink: Option<String>,
+    zip_index: Option<usize>,
 }
 
 /// Files an entry under its normalized name, adding the folders its path passes through. Two
@@ -869,6 +884,7 @@ fn add(
     let Links {
         symlink: symlink_target,
         hardlink: hardlink_target,
+        zip_index,
     } = links;
     let inner = normalize(name);
     if inner.is_empty() {
@@ -897,6 +913,7 @@ fn add(
             source: String::new(),
             symlink_target: None,
             hardlink_target: None,
+            zip_index: None,
         });
     }
     let entry = Item {
@@ -915,6 +932,7 @@ fn add(
         },
         symlink_target,
         hardlink_target,
+        zip_index,
     };
     match items.entry(inner.clone()) {
         std::collections::btree_map::Entry::Vacant(slot) => {
@@ -1186,6 +1204,29 @@ fn copy_entry_chunks<R: Read>(
             "“{}” ended early: {written} of {declared} bytes arrived.",
             to.display()
         ));
+    }
+    Ok(())
+}
+
+/// Streams the wanted ZIP members out of one opened archive, each sought by the
+/// position the reader enumerated it at: parsing the central directory once
+/// serves every member, where restarting the reader per member would re-parse
+/// it (and reopen the file) for each one. Each member is claimed exclusively,
+/// streamed in bounded chunks, and stamped with the mode and time the archive
+/// carried it, as a single-entry extraction stamps it.
+fn stream_zip_matches(
+    file: &Path,
+    targets: &[(usize, PathBuf, Option<u32>, Option<SystemTime>)],
+) -> Result<(), String> {
+    let handle = File::open(file).map_err(|err| err.to_string())?;
+    let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
+    for (index, target, mode, modified) in targets {
+        let mut entry = archive.by_index(*index).map_err(|err| err.to_string())?;
+        let declared = entry.size();
+        let mut out = create_out(target, true)?;
+        copy_entry_chunks(&mut entry, &mut out, Some(declared), target)?;
+        drop(out);
+        apply_metadata(target, *mode, *modified)?;
     }
     Ok(())
 }
