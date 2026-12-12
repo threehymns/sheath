@@ -145,14 +145,17 @@ impl App {
         let archive = match &location {
             Location::Folder(_) => None,
             Location::Archive { file, inner } => {
-                // An archive `show_archive_location` just opened for this step is
-                // parked in `self.archive`: take it instead of parsing the file a
-                // second time for the same showing.
-                if self
+                // An archive `show_archive_location` just opened (or retargeted to
+                // this folder) for this step is parked in `self.archive`: take it
+                // instead of parsing the file a second time for the same showing.
+                // Retargeting on the way here is also what a Back/Forward step
+                // between two folders of the archive already in memory takes, so
+                // it re-parses nothing unless the file's stamp moved.
+                let parked = self
                     .archive
-                    .as_ref()
-                    .is_some_and(|opened| opened.is_showing(file, inner))
-                {
+                    .as_mut()
+                    .is_some_and(|opened| opened.retarget(file, inner));
+                if parked {
                     self.archive.take()
                 } else {
                     match super::archive::Archive::open(file.clone(), inner.clone()) {
@@ -257,9 +260,10 @@ impl App {
         self.reload();
     }
 
-    /// Lists the open archive's folder on this thread. The read `show` runs right after
-    /// opening is answered from the entries that opening just read; every later read
-    /// re-reads the archive, so a change on disk surfaces here as it does for a folder.
+    /// Lists the open archive's folder on this thread. While the archive file is
+    /// unchanged since its entries were read, they answer the read as they are; a
+    /// changed stamp re-reads the archive here, so a change on disk surfaces as it
+    /// does for a folder.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn read_archive(
         &mut self,

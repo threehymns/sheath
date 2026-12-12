@@ -278,14 +278,10 @@ impl App {
             let now = std::time::Instant::now();
             if watch.changed {
                 // A watcher change reached the folder holding the archive (or the
-                // archive file itself): the next read parses it afresh, as Refresh
-                // does. Marked on the change itself, not when the debounced reload
-                // fires, so a read landing in the wait cannot answer from the entries
-                // the change just made stale.
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(archive) = &mut self.archive {
-                    archive.mark_stale();
-                }
+                // archive file itself). An archive's next read stats its file and
+                // re-parses only when the stamp moved, so no marking is owed here:
+                // a read landing in the wait cannot answer from entries a change
+                // just made stale, because the stamp itself says so.
                 let quiet = if self.listing.is_searching() {
                     std::time::Duration::from_millis(200)
                 } else {

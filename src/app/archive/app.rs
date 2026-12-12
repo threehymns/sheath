@@ -59,14 +59,24 @@ impl App {
             return;
         }
         if let Location::Archive { file, inner } = &location {
-            match Archive::open(file.clone(), inner.clone()) {
-                // Parked in `self.archive` for `show` to take: the archive is parsed
-                // once for this navigation, not once to prove it opens and again to
-                // show it.
-                Ok(opened) => self.archive = Some(opened),
-                Err(error) => {
-                    self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
-                    return;
+            // The archive already in memory, when it is this file, is retargeted at
+            // the new folder: a step between two folders of one archive parses
+            // nothing, and the read `show` runs next re-parses only if the file's
+            // stamp moved under the window. A different (or no) archive is opened
+            // and parked in `self.archive` for `show` to take: parsed once for this
+            // navigation, not once to prove it opens and again to show it.
+            let reused = self
+                .archive
+                .as_mut()
+                .is_some_and(|parked| parked.retarget(file, inner));
+            if !reused {
+                match Archive::open(file.clone(), inner.clone()) {
+                    Ok(opened) => self.archive = Some(opened),
+                    Err(error) => {
+                        self.error =
+                            Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                        return;
+                    }
                 }
             }
         }

@@ -104,12 +104,9 @@ impl App {
     /// reloads (a landing, a write) must not invalidate — the landing itself would loop.
     pub fn refresh(&mut self) {
         crate::vfs::invalidate(&self.cwd);
-        // An explicit Refresh re-reads an archive even when its entries were just read
-        // for the showing on screen.
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(archive) = &mut self.archive {
-            archive.mark_stale();
-        }
+        // An archive's read stats its file and re-parses only when the stamp moved,
+        // so an explicit Refresh needs no marking here: an unchanged archive
+        // answers from the entries in memory, a changed one re-reads below.
         self.reload();
     }
 

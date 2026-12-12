@@ -72,17 +72,23 @@ pub(super) struct Archive {
     // Per-folder counts derived from `items`, rebuilt whenever they are: how many
     // immediate children a folder holds, and the bytes and item count below it.
     stats: HashMap<String, DirStat>,
-    /// Whether `items` were just read by [`open`](Self::open) and no read has answered
-    /// from them yet: the read `show` runs right after opening would only parse the same
-    /// archive again, so that first read takes the items as they are. A re-read asked
-    /// for on purpose (Refresh, a watcher change) clears it through `mark_stale` first,
-    /// and every later read re-reads as it always did.
-    fresh: bool,
+    /// Identity of the file `items` were read from — its modified time and size, taken
+    /// just before that read. A re-read while the file's stamp still matches answers
+    /// from `items` instead of parsing the file again ([`refresh_unless_fresh`](Self::refresh_unless_fresh));
+    /// one whose stamp moved (or that can no longer be taken, because the file is gone)
+    /// re-reads, so a watcher change or a Refresh still surfaces a changed archive,
+    /// and a deletion still errors, exactly as before. Only an unchanged file skips
+    /// the parse, whatever asked for the read.
+    stamp: Option<(SystemTime, u64)>,
 }
 
 #[derive(Default)]
 struct DirStat {
-    children: usize,
+    // The positions in `items` of this folder's immediate children, in `items` order:
+    // `listing` walks these instead of scanning every entry below the folder to
+    // filter out the deeper ones, so listing a folder costs its own row count,
+    // not the archive's subtree size.
+    child_indices: Vec<usize>,
     bytes: u64,
     items: usize,
 }
@@ -103,12 +109,12 @@ fn stat_for<'a>(stats: &'a mut HashMap<String, DirStat>, key: &str) -> &'a mut D
 /// open/refresh allocates a key only for a folder seen for the first time.
 fn dir_stats(items: &[Item]) -> HashMap<String, DirStat> {
     let mut stats: HashMap<String, DirStat> = HashMap::new();
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         let parent = match item.inner.rsplit_once('/') {
             Some((parent, _)) => parent,
             None => "",
         };
-        stat_for(&mut stats, parent).children += 1;
+        stat_for(&mut stats, parent).child_indices.push(index);
         for ancestor in std::iter::once("").chain(
             item.inner
                 .bytes()
@@ -169,8 +175,20 @@ struct Item {
     zip_index: Option<usize>,
 }
 
+/// The archive file's identity for [`Archive::stamp`]: its modified time and size, or
+/// None when either cannot be read (the file is gone, or carries no modified time).
+/// Taken with `std::fs` rather than the vfs: this module is desktop-only, and the
+/// stamp only ever compares against another stamp taken the same way.
+fn file_stamp(file: &Path) -> Option<(SystemTime, u64)> {
+    let metadata = std::fs::metadata(file).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
 impl Archive {
     pub(super) fn open(file: PathBuf, inner: String) -> Result<Archive, String> {
+        // Stamped before the read, so a file changed mid-parse stamps older than the
+        // bytes on disk and the next read parses again instead of trusting the tear.
+        let stamp = file_stamp(&file);
         let items = read_items(&file)?;
         debug_assert_sorted(&items);
         let stats = dir_stats(&items);
@@ -180,42 +198,47 @@ impl Archive {
             inner,
             items,
             stats,
-            fresh: true,
+            stamp,
         })
     }
 
-    /// Whether this is the archive `location` names, its folder normalized the way
-    /// `open` normalized it: the seat `show_archive_location` parks a just-opened
-    /// archive in, for `show` to take instead of opening the file again.
-    pub(super) fn is_showing(&self, file: &Path, inner: &str) -> bool {
-        self.file == file && self.inner == normalize(inner)
+    /// Points this archive at `inner` when it is the archive `file` names — the reuse
+    /// `show_archive_location` and `show` make of the archive already in memory for a
+    /// step between two of its folders, instead of parsing the same file again for
+    /// the folder change alone. The folder is normalized the way `open` normalized
+    /// it; whether it still exists is settled by the read that follows, exactly as
+    /// a fresh open's first read settled it. Returns whether the archive was retargeted.
+    pub(super) fn retarget(&mut self, file: &Path, inner: &str) -> bool {
+        if self.file != file {
+            return false;
+        }
+        self.inner = normalize(inner);
+        true
     }
 
     /// Reads the archive again, keeping the folder on screen when it is still there. This is what
     /// Refresh does, so an archive that changed under the window shows its new entries.
     pub(super) fn refresh(&mut self) -> Result<(), String> {
-        self.fresh = false;
+        let stamp = file_stamp(&self.file);
         let items = read_items(&self.file)?;
         debug_assert_sorted(&items);
         self.stats = dir_stats(&items);
         self.items = items;
+        self.stamp = stamp;
         self.drop_missing_inner();
         Ok(())
     }
 
-    /// The next read parses the archive afresh, however recently it was opened: what an
-    /// explicit Refresh and a watcher change to the archive file ask for.
-    pub(super) fn mark_stale(&mut self) {
-        self.fresh = false;
-    }
-
-    /// The read `show` runs after opening, answered from the items `open` just read —
-    /// parsing the file again microseconds later could only show the same entries. The
-    /// folder on screen is still dropped when those items no longer hold it, exactly as
-    /// a re-read drops it. Every read after this one re-reads the archive as before.
+    /// The read `show` runs for a showing, answered from the items already in memory
+    /// while the archive file is unchanged since they were read — parsing the same
+    /// file again (a ZIP's central directory, a tar.gz inflated whole) for an inner
+    /// step, a reload or a watcher wake could only show the same entries. The folder
+    /// on screen is still dropped when those items no longer hold it, exactly as a
+    /// re-read drops it. A changed stamp (or a vanished file) re-reads, so a Refresh
+    /// or watcher change to a changed archive surfaces here as it always did.
     pub(super) fn refresh_unless_fresh(&mut self) -> Result<(), String> {
-        if self.fresh {
-            self.fresh = false;
+        let current = file_stamp(&self.file);
+        if self.stamp.is_some() && self.stamp == current {
             self.drop_missing_inner();
             return Ok(());
         }
@@ -267,28 +290,27 @@ impl Archive {
         })
     }
 
-    /// The rows for the folder on screen: its immediate children, folders and files alike.
+    /// The rows for the folder on screen: its immediate children, folders and files alike,
+    /// taken from the child positions `dir_stats` recorded — a folder with two rows in a
+    /// 100k-entry archive lists two rows' worth of work, not a scan of its whole subtree.
+    /// A folder the items hold nothing under (or that is gone) lists nothing, as the
+    /// prefix scan this replaces did.
     pub(super) fn listing(&self) -> Vec<Entry> {
-        let prefix = if self.inner.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", self.inner)
+        let Some(stat) = self.stats.get(&self.inner) else {
+            return Vec::new();
         };
-        self.prefix_range(&prefix)
+        stat.child_indices
             .iter()
-            .filter_map(|item| {
-                let rest = item.inner.strip_prefix(&prefix)?;
-                if rest.is_empty() || rest.contains('/') {
-                    return None;
-                }
-                Some(Entry::archived(
+            .map(|&index| {
+                let item = &self.items[index];
+                Entry::archived(
                     self.file.join(&item.inner),
                     item.name.clone(),
                     item.is_dir,
                     item.size,
                     item.modified,
                     None,
-                ))
+                )
             })
             .collect()
     }
@@ -348,7 +370,9 @@ impl Archive {
 
     /// How many items the folder holds, for the inspector's folder preview.
     pub(super) fn children(&self, inner: &str) -> usize {
-        self.stats.get(inner).map_or(0, |stat| stat.children)
+        self.stats
+            .get(inner)
+            .map_or(0, |stat| stat.child_indices.len())
     }
 
     /// The entry's uncompressed size, or None when the name is not a file in here.
