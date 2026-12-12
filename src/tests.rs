@@ -15,6 +15,7 @@ mod perf;
 mod perf_find;
 mod perf_preview;
 mod perf_rules_glob;
+mod perf_rules_home;
 mod perf_selection;
 mod perf_startup;
 mod perf_wake;
