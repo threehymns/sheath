@@ -98,7 +98,7 @@ fn cached_entry(cache: &DisplayCache) -> Option<(PathBuf, OsString)> {
 /// resolving its display through the cache.
 fn cached_socket(runtime: &Path, cache: &DisplayCache) -> Option<OsString> {
     let (cached_runtime, name) = cached_entry(cache)?;
-    (cached_runtime.as_path() == runtime && UnixStream::connect(runtime.join(name)).is_ok())
+    (cached_runtime.as_path() == runtime && UnixStream::connect(runtime.join(&name)).is_ok())
         .then_some(name)
 }
 
