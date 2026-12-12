@@ -1567,6 +1567,123 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_snapshot_keeps_names_a_folded_snapshot_would_number() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Notes.txt"), b"").unwrap();
+        let existing = exact_listing(dir.path());
+        // Only a volume that tells `Notes.txt` and `notes.txt` apart can tell an exact
+        // snapshot from a folded one; on a folding volume the final `lexists` rightly
+        // numbers the arrival instead.
+        if !fs::lexists(&dir.path().join("notes.txt")) {
+            assert_eq!(
+                paste_name_claimed_snapshot(
+                    dir.path(),
+                    "notes.txt",
+                    false,
+                    &HashSet::new(),
+                    &existing
+                ),
+                "notes.txt",
+                "pasting beside a case twin keeps its own name, as the probing path did"
+            );
+        }
+        std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
+        std::fs::write(dir.path().join("Notes copy.txt"), b"").unwrap();
+        let existing = exact_listing(dir.path());
+        if !fs::lexists(&dir.path().join("notes copy.txt")) {
+            assert_eq!(
+                paste_name_claimed_snapshot(
+                    dir.path(),
+                    "notes.txt",
+                    false,
+                    &HashSet::new(),
+                    &existing
+                ),
+                "notes copy.txt",
+                "a numbered candidate matching only by folding is not rejected either"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_snapshot_falls_back_when_a_collision_lands_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
+        let existing = exact_listing(dir.path());
+        std::fs::write(dir.path().join("notes copy.txt"), b"").unwrap();
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "notes.txt", false, &HashSet::new(), &existing),
+            "notes copy 2.txt",
+            "the final lexists catches a copy that landed after the snapshot"
+        );
+        let existing = exact_listing(dir.path());
+        std::fs::write(dir.path().join("other.txt"), b"").unwrap();
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "other.txt", false, &HashSet::new(), &existing),
+            "other copy.txt",
+            "the final lexists also catches the arrival's own name landing late"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_of_an_empty_folder_keeps_the_arrivals_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = exact_listing(dir.path());
+        assert!(existing.is_empty(), "an empty folder snapshots empty");
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "notes.txt", false, &HashSet::new(), &existing),
+            "notes.txt",
+            "an empty snapshot keeps the arrival's own name"
+        );
+        assert_eq!(
+            paste_name_claimed_snapshot(
+                dir.path(),
+                "notes.txt",
+                false,
+                &HashSet::new(),
+                &HashSet::new()
+            ),
+            "notes.txt",
+            "an empty existing set passed directly does the same"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_listing_numbers_a_folder_against_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("photos.2024")).unwrap();
+        let existing = exact_listing(dir.path());
+        assert_eq!(
+            paste_name_claimed_snapshot(
+                dir.path(),
+                "photos.2024",
+                true,
+                &HashSet::new(),
+                &existing
+            ),
+            "photos.2024 copy",
+            "a folder's dots are part of its name in a snapshot numbering too"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_numbers_against_a_folded_claimed_twin() {
+        let dir = tempfile::tempdir().unwrap();
+        let claimed: HashSet<String> = [folded_name("Notes.txt")].into_iter().collect();
+        let existing = exact_listing(dir.path());
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "notes.txt", false, &claimed, &existing),
+            "notes copy.txt",
+            "a claimed twin numbers even though no exact name is on disk"
+        );
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "Notes.txt", false, &claimed, &existing),
+            "Notes copy.txt",
+            "the claim folds both ways round"
+        );
+    }
+
+    #[test]
     #[ignore = "perf bench: cargo test --release --lib perf_paste_name_collisions -- --ignored --nocapture"]
     fn perf_paste_name_collisions() {
         for (copies, batch) in [(10usize, 100usize), (10, 1000), (100, 1000), (1000, 1000)] {
