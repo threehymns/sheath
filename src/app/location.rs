@@ -7,7 +7,7 @@
 
 use super::App;
 #[cfg(not(target_arch = "wasm32"))]
-use super::scan::{Scan, sort_rows};
+use super::scan::Scan;
 #[cfg(not(target_arch = "wasm32"))]
 use rune_kit::SortDir;
 use std::path::{Component, PathBuf};
@@ -219,6 +219,8 @@ impl App {
         self.search_applied.clear();
         self.clear_selection();
         self.listing.reset();
+        // A worker sort of the folder being left must not land in this one.
+        self.sorter.cancel();
         self.name_at.clear();
         self.pending_select = None;
         self.layout_cut = true;
@@ -269,8 +271,9 @@ impl App {
         let archive = self.archive.as_mut()?;
         let error = archive.refresh_unless_fresh().err();
         let file = archive.file.display().to_string();
-        let mut entries = archive.listing();
-        sort_rows(&mut entries, &sort.0, sort.1, folders_first);
+        // Unsorted, on purpose: `apply_scan` routes these through `sort_entries`, so a big
+        // archive's name sort runs on the worker instead of this frame.
+        let entries = archive.listing();
         Some(Scan {
             path,
             entries,
@@ -279,6 +282,7 @@ impl App {
             keep,
             sort,
             folders_first,
+            sorted: false,
         })
     }
 }

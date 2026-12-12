@@ -405,6 +405,71 @@ fn perf_coast() {
     print(&reports);
 }
 
+// A header-click sort: `sort_rows` over shuffled rows, the work a sort click used to do on
+// the UI thread in the frame that took the key. The name column pays a locale collation
+// (`natural_cmp`) per comparison; the size column is a scalar compare, so the pair says how
+// much of the stall is collation. 2,000 rows is the size the worker sort gates on. Named
+// `perf_sort_rows` because `perf_sort` below (from the parked-only sort) times `Listing::sort`.
+#[test]
+#[ignore]
+fn perf_sort_rows() {
+    use crate::app::Entry;
+    use crate::app::listing::sort_rows;
+    use rune_kit::SortDir;
+
+    fn shuffled(count: usize) -> Vec<String> {
+        let mut names: Vec<String> = (0..count).map(|i| format!("file{i}.txt")).collect();
+        // Deterministic xorshift shuffle, so runs are comparable without a rand dependency.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for i in (1..names.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let j = (state % (i as u64 + 1)) as usize;
+            names.swap(i, j);
+        }
+        names
+    }
+
+    fn rows(names: &[String]) -> Vec<Entry> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut entry = Entry::fixture(name, false);
+                entry.size = (i as u64).wrapping_mul(2_654_435_761) % 1_000_003;
+                entry
+            })
+            .collect()
+    }
+
+    for count in [2_000usize, 20_000] {
+        let names = shuffled(count);
+        for column in ["name", "size"] {
+            let direction = SortDir::Ascending;
+            // One warm-up sort, then timed sorts over fresh shuffled rows each rep.
+            let mut warm = rows(&names);
+            sort_rows(&mut warm, column, direction, false);
+            black_box(&warm[0].name);
+            let reps = if count > 2_000 { 7 } else { 15 };
+            let mut samples = Vec::with_capacity(reps);
+            for _ in 0..reps {
+                let mut entries = rows(&names);
+                let at = Instant::now();
+                sort_rows(&mut entries, column, direction, false);
+                samples.push(at.elapsed().as_secs_f64() * 1e3);
+                black_box(&entries[0].name);
+                black_box(&entries[entries.len() - 1].name);
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "sort_rows {column} {count}: median {:.2} ms (reps={reps})",
+                samples[samples.len() / 2]
+            );
+        }
+    }
+}
+
 // A closed pane's content used to be built every frame and thrown away in its 0-width slot:
 // the inspector copied up to 6,000 preview characters and formatted times for a pane nobody
 // could see, and the sidebar rebuilt every section. This times whole frames with both panes
