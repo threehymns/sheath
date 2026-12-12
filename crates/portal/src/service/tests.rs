@@ -1,4 +1,5 @@
 mod contract;
+mod perf;
 
 use super::session::{pick_display, wayland_session};
 use super::*;

@@ -308,3 +308,100 @@ fn keycaps_and_menu_labels_come_from_the_chord() {
     assert!(binds.keycaps(Test::Unbound).is_empty());
     assert_eq!(binds.menu_label(Test::Unbound), "");
 }
+
+#[test]
+fn cached_labels_track_set_clear_and_reset() {
+    fn expected(text: &str) -> (Vec<String>, String, String) {
+        let chord = chord(text);
+        let caps = chord.menu_keycaps();
+        let separator = if cfg!(target_os = "macos") { "" } else { "+" };
+        (caps.clone(), chord.to_string(), caps.join(separator))
+    }
+
+    let mut binds = Keybinds::<Test>::defaults();
+    let (caps, accelerator, menu_label) = expected("f2");
+    assert_eq!(binds.keycaps_slice(Test::Rename), caps.as_slice());
+    assert_eq!(binds.accelerator(Test::Rename), accelerator);
+    assert_eq!(binds.menu_label(Test::Rename), menu_label);
+
+    binds
+        .set(Test::Rename, Some(&chord("ctrl+r")))
+        .expect("Ctrl+R is free");
+    let (caps, accelerator, menu_label) = expected("ctrl+r");
+    assert_eq!(binds.keycaps_slice(Test::Rename), caps.as_slice());
+    assert_eq!(binds.keycaps(Test::Rename), caps);
+    assert_eq!(binds.accelerator(Test::Rename), accelerator);
+    assert_eq!(binds.menu_label(Test::Rename), menu_label);
+
+    binds
+        .set(Test::Rename, None)
+        .expect("clearing always succeeds");
+    assert!(binds.keycaps_slice(Test::Rename).is_empty());
+    assert!(binds.keycaps(Test::Rename).is_empty());
+    assert_eq!(binds.accelerator(Test::Rename), "");
+    assert_eq!(binds.menu_label(Test::Rename), "");
+
+    binds.reset(Test::Rename);
+    let (caps, accelerator, menu_label) = expected("f2");
+    assert_eq!(binds.keycaps_slice(Test::Rename), caps.as_slice());
+    assert_eq!(binds.accelerator(Test::Rename), accelerator);
+    assert_eq!(binds.menu_label(Test::Rename), menu_label);
+    assert!(!binds.is_custom(Test::Rename));
+}
+
+#[test]
+#[ignore = "perf bench: run with --release --ignored --nocapture"]
+fn perf_keybinds_render() {
+    let binds = Keybinds::<Test>::defaults();
+    let work = |binds: &Keybinds<Test>| -> usize {
+        let mut total = 0usize;
+        for action in Test::ALL {
+            total += usize::from(std::hint::black_box(binds.is_custom(*action)));
+            total += binds
+                .keycaps(*action)
+                .iter()
+                .map(std::hint::black_box)
+                .map(String::len)
+                .sum::<usize>();
+            total += std::hint::black_box(binds.menu_label(*action)).len();
+            total += std::hint::black_box(binds.accelerator(*action)).len();
+        }
+        total
+    };
+    let work_slice = |binds: &Keybinds<Test>| -> usize {
+        let mut total = 0usize;
+        for action in Test::ALL {
+            total += usize::from(std::hint::black_box(binds.is_custom(*action)));
+            total += binds
+                .keycaps_slice(*action)
+                .iter()
+                .map(std::hint::black_box)
+                .map(String::len)
+                .sum::<usize>();
+            total += std::hint::black_box(binds.menu_label(*action)).len();
+            total += std::hint::black_box(binds.accelerator(*action)).len();
+        }
+        total
+    };
+    let median_ms = |work: &dyn Fn(&Keybinds<Test>) -> usize| -> f64 {
+        std::hint::black_box(work(&binds));
+        let mut samples = Vec::with_capacity(21);
+        for _ in 0..21 {
+            let at = std::time::Instant::now();
+            for _ in 0..10_000 {
+                std::hint::black_box(work(&binds));
+            }
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    };
+    println!(
+        "perf_keybinds_render median_ms_per_10k={:.3} samples=21",
+        median_ms(&work)
+    );
+    println!(
+        "perf_keybinds_render_slice median_ms_per_10k={:.3} samples=21",
+        median_ms(&work_slice)
+    );
+}

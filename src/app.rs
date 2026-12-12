@@ -29,6 +29,8 @@ mod thumbs;
 mod watch;
 
 #[cfg(test)]
+pub(crate) use files::without_descendants;
+#[cfg(test)]
 pub(crate) use scrolling::gone_target;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use watch::{changed, gone_event};
@@ -108,6 +110,10 @@ pub struct App {
     pub layout_cut: bool,
     pub marquee: Option<Marquee>,
     pub file_drag: Option<FileDrag>,
+    // The last stale-index resolution `drop_row` scanned for: the listing version and aimed
+    // path it ran under, and the row it found. Every visible row asks per commit, so an
+    // unmemoized scan at 20k rows walked the listing once per row.
+    drop_row_cache: std::cell::RefCell<Option<(u64, PathBuf, Option<usize>)>>,
     pub clipboard: Option<Clipboard>,
     pub typeahead: String,
     typeahead_at: Option<Instant>,
@@ -236,6 +242,11 @@ pub struct App {
     // A watcher that opened while a search parked the rows or an archive owned the list: the
     // one read it asks for still waits for a frame that shows the folder itself.
     reconcile_owed: bool,
+    // When a watcher change is due its one coalesced reload, and when the first change of
+    // the current storm arrived: the reload waits for a quiet spell, but never past about
+    // a second from that first change, so ceaseless churn cannot starve the refresh.
+    watch_reload_due: Option<std::time::Instant>,
+    watch_reload_first: Option<std::time::Instant>,
     // The frames that took far too long, so the next freeze leaves a line in the log.
     stalls: Stalls,
     pending_select: Option<(Vec<String>, bool)>,
@@ -391,6 +402,7 @@ impl App {
             layout_cut: true,
             marquee: None,
             file_drag: None,
+            drop_row_cache: std::cell::RefCell::new(None),
             clipboard: None,
             typeahead: String::new(),
             typeahead_at: None,
@@ -474,6 +486,8 @@ impl App {
             scan: Latest::default(),
             watch: Watch::default(),
             reconcile_owed: false,
+            watch_reload_due: None,
+            watch_reload_first: None,
             stalls: Stalls::default(),
             pending_select: None,
             search_applied: String::new(),
