@@ -404,4 +404,42 @@ fn perf_keybinds_render() {
         "perf_keybinds_render_slice median_ms_per_10k={:.3} samples=21",
         median_ms(&work_slice)
     );
+    // The keybind editor's per-row labels as `recorder_field` used to draw them: a
+    // non-recording `Recorder::keycaps` re-renders the chord on every rebuild, while the
+    // slice arm borrows the cached menu keycaps and only joins the displayed row.
+    let recorder = Recorder::default();
+    let work_recorder = |binds: &Keybinds<Test>| -> usize {
+        let mut total = 0usize;
+        for action in Test::ALL {
+            let labels = recorder.keycaps(binds.chord(*action));
+            total += std::hint::black_box(labels.join(" ")).len();
+            total += labels
+                .iter()
+                .map(std::hint::black_box)
+                .map(String::len)
+                .sum::<usize>();
+        }
+        total
+    };
+    let work_slice_join = |binds: &Keybinds<Test>| -> usize {
+        let mut total = 0usize;
+        for action in Test::ALL {
+            let labels = binds.keycaps_slice(*action);
+            total += std::hint::black_box(labels.join(" ")).len();
+            total += labels
+                .iter()
+                .map(std::hint::black_box)
+                .map(String::len)
+                .sum::<usize>();
+        }
+        total
+    };
+    println!(
+        "perf_keybinds_render_recorder median_ms_per_10k_all_actions={:.3} samples=21",
+        median_ms(&work_recorder)
+    );
+    println!(
+        "perf_keybinds_render_slice_join median_ms_per_10k_all_actions={:.3} samples=21",
+        median_ms(&work_slice_join)
+    );
 }
