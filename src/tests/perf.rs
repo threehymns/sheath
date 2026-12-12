@@ -402,8 +402,7 @@ fn perf_grid_reflow() {
     assert!(columns > 1, "the window fits several tiles across");
     let rows_width = rt.state.rows_view[2];
     assert!(rows_width > 0.0, "the rows viewport has been sized");
-    let viewport_width = rt.viewport.0;
-    let viewport_height = rt.viewport.1;
+    let (viewport_width, viewport_height) = rt.viewport();
     // `grid_columns`' band for `columns` columns starts at this rows width.
     let cell = TILE_WIDTH + TILE_GAP;
     let band_low = 2.0 * GRID_PAD - TILE_GAP + columns as f32 * cell;
@@ -416,15 +415,19 @@ fn perf_grid_reflow() {
         (crossing[0], columns - 1),
         (crossing[1], columns),
     ] {
-        rt.viewport = (width, viewport_height);
-        rt.frame(1.0 / 60.0);
+        rt.set_viewport((width, viewport_height), 2.0);
+        // Settle a few frames so the resized layout lands in `rows_view` (and thus
+        // `grid_columns`) before asserting; one frame may still be relayouting.
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
         assert_eq!(
             rt.state.grid_columns(),
             want,
             "viewport width {width} lands on {want} columns"
         );
     }
-    rt.viewport = (viewport_width, viewport_height);
+    rt.set_viewport((viewport_width, viewport_height), 2.0);
     for _ in 0..5 {
         rt.frame(1.0 / 60.0);
     }
@@ -437,7 +440,7 @@ fn perf_grid_reflow() {
         reports.push(measure(label, &mut rt, 60, |rt| {
             let width = widths[tick.get() % widths.len()];
             tick.set(tick.get() + 1);
-            rt.viewport = (width, viewport_height);
+            rt.set_viewport((width, viewport_height), 2.0);
         }));
     }
     print(&reports);
