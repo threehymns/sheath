@@ -656,8 +656,7 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
                 "not a regular file",
             ));
         }
-        copy_file(from, to)?;
-        preserve_entry_metadata(to, &meta)
+        copy_file(from, to, &meta)
     }
 }
 
@@ -696,11 +695,25 @@ fn create_restricted(to: &Path) -> io::Result<fs::File> {
 /// Copies one file to a destination claimed with `create_new`, so a name another process
 /// took first is never overwritten and a half-copy is removed only when this copy made it.
 #[cfg(not(target_arch = "wasm32"))]
-fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_file(from: &Path, to: &Path, meta: &fs::Metadata) -> io::Result<()> {
     let mut source = fs::File::open(from)?;
     let mut dest = create_restricted(to)?;
-    let copied: io::Result<()> = io::copy(&mut source, &mut dest)
-        .and_then(|_| dest.set_permissions(source.metadata()?.permissions()));
+    let copied: io::Result<()> = io::copy(&mut source, &mut dest).and_then(|_| {
+        // The time and mode land on the still-open copy: the same stamp the
+        // by-path preserve pass applied after closing it, with no extra
+        // metadata call on the source and no reopen of the destination.
+        if let Ok(modified) = meta.modified() {
+            dest.set_times(fs::FileTimes::new().set_modified(modified))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            dest.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o777))?;
+        }
+        #[cfg(not(unix))]
+        dest.set_permissions(meta.permissions())?;
+        Ok(())
+    });
     drop(dest);
     match copied {
         Ok(()) => Ok(()),
@@ -711,7 +724,7 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
 /// The web build's tree has no `create_new`: the name is checked, then the copy runs, and
 /// a failure removes what the copy may have made.
 #[cfg(target_arch = "wasm32")]
-fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_file(from: &Path, to: &Path, _meta: &fs::Metadata) -> io::Result<()> {
     if fs::lexists(to) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -747,16 +760,18 @@ fn preserve_entry_metadata(to: &Path, meta: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// Stamps `modified` as a file's or folder's mtime. A write-open is asked for first and a
-/// read-open falls back to it — folders never open for writing, and a read-only copy (the
-/// mode `fs::copy` carries over) opens only for reading, which still stamps a time the
-/// owner sets.
+/// Stamps `modified` as a folder's mtime. A read-open is asked for first — folders never
+/// open for writing, so a write-open would only fail first — and a write-only entry
+/// falls back to a write-open, which still stamps a time the owner sets.
 #[cfg(not(target_arch = "wasm32"))]
 fn set_modified_time(to: &Path, modified: SystemTime) -> io::Result<()> {
     let times = fs::FileTimes::new().set_modified(modified);
-    match fs::OpenOptions::new().write(true).open(to) {
+    match fs::File::open(to) {
         Ok(file) => file.set_times(times),
-        Err(_) => fs::File::open(to)?.set_times(times),
+        Err(_) => fs::OpenOptions::new()
+            .write(true)
+            .open(to)?
+            .set_times(times),
     }
 }
 
