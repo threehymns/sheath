@@ -102,11 +102,17 @@ impl App {
         action: Action,
         shortcut: Option<&Shortcut>,
     ) -> Result<(), ShortcutError> {
-        self.keybinds.set(action, shortcut)?;
-        // The chord is set in memory; a failed write surfaces through `keybinds_error`, so the
-        // editor does not show a chord the next launch will not have.
+        // A chord another command holds is not refused: the two commands trade shortcuts, so the
+        // row being edited takes the new chord and the other one takes the chord it had.
+        let moved = self.keybinds.swap(action, shortcut);
+        // The chords are set in memory; a failed write surfaces through `keybinds_error`, so the
+        // editor does not show a chord the next launch will not have. Both changed rows are
+        // written together, so the file always holds the whole swap.
         let _ = self.store.edit(crate::config::KEYBINDS, |doc| {
-            actions_kdl::keybinds::set(doc, &self.keybinds, action)
+            actions_kdl::keybinds::set(doc, &self.keybinds, action);
+            if let Some(other) = moved {
+                actions_kdl::keybinds::set(doc, &self.keybinds, other);
+            }
         });
         Ok(())
     }
