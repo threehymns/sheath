@@ -428,10 +428,18 @@ fn a_search_count_follows_rules_show_hidden_and_the_parked_refresh() {
     let mut listing = listing(&["alpha", "bravo", ".secret"]);
 
     listing.apply("alpha", Some(found(&["alpha"], false)), &hiding, false);
-    assert_eq!(listing.total(), 1, "bravo is ruled out, .secret is dot-hidden");
+    assert_eq!(
+        listing.total(),
+        1,
+        "bravo is ruled out, .secret is dot-hidden"
+    );
 
     listing.apply("alpha", Some(found(&["alpha"], false)), &none, false);
-    assert_eq!(listing.total(), 2, "the reloaded rules let bravo count again");
+    assert_eq!(
+        listing.total(),
+        2,
+        "the reloaded rules let bravo count again"
+    );
 
     listing.apply("alpha", Some(found(&["alpha"], false)), &none, true);
     assert_eq!(listing.total(), 3, "showing hidden counts .secret too");
