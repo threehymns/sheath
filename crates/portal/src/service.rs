@@ -158,8 +158,9 @@ impl Backend {
             eprintln!("sheath: couldn’t export the request at {handle}: {error}");
         }
 
-        // Waited for with short yields: the pause grows to a ceiling, so an idle dialog checks
-        // its window twenty times a second at most, and `Close` keeps getting through.
+        // Waited for with short yields: the pause grows to a 10ms ceiling, so an idle dialog
+        // checks its window a hundred times a second at most — negligible for a single
+        // dialog — and the reply follows the picker’s exit within 10ms of it.
         let mut pause = Duration::from_millis(2);
         let status = loop {
             let finished = {
@@ -180,7 +181,7 @@ impl Backend {
                 break code;
             }
             async_io::Timer::after(pause).await;
-            pause = (pause * 2).min(Duration::from_millis(50));
+            pause = (pause * 2).min(Duration::from_millis(10));
         };
         // The window is gone, so the readers are at their end and their buffers can be taken.
         let output = output.join().unwrap_or_default();
