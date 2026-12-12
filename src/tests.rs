@@ -13,6 +13,7 @@ mod menu;
 mod notice;
 mod perf;
 mod perf_find;
+mod perf_listing_version;
 mod perf_preview;
 mod perf_startup;
 mod pick;
