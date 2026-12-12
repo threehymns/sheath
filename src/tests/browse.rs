@@ -354,6 +354,11 @@ fn column_widths_clamp_to_a_usable_range() {
     assert_eq!(app.size_width, 92.0);
     app.resize_column("modified", 240.0);
     assert_eq!(app.date_width, 240.0);
+    app.resize_column("size", 101.0);
+    assert_eq!(
+        app.size_width, 100.0,
+        "a sub-pixel wobble snaps to the 4pt grid"
+    );
 }
 
 #[test]

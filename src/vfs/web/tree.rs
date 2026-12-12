@@ -45,10 +45,7 @@ pub(super) struct Repo {
     pub(super) listed: BTreeSet<PathBuf>,
     /// Tree requests in flight, so a frame never asks twice.
     pub(super) pending: BTreeSet<PathBuf>,
-    /// Roots whose fetch failed: not listed (the gate keeps blocking on them) and not
-    /// retried per listing read — a fast-failing fetch would otherwise loop
-    /// fetch → fail → touched → reload forever, burning quota. Explicit Refresh
-    /// (invalidate) clears the mark so the user can retry deliberately.
+    /// Roots whose fetch failed: not listed, not retried per read; Refresh clears this.
     pub(super) failed: BTreeSet<PathBuf>,
     /// Files whose bytes the browser is fetching.
     pub(super) fetching: BTreeSet<PathBuf>,
@@ -64,13 +61,13 @@ impl Tree {
     }
 
     pub(super) fn children(&self, path: &Path) -> Vec<&Item> {
-        let mut children: Vec<&Item> = self
-            .items
+        // Insertion order, unsorted: every caller sorts (display rows, search
+        // results), only counts/sums, or only checks emptiness, so the old
+        // by-full-path sort here was discarded work on every `read_dir`.
+        self.items
             .iter()
             .filter(|item| item.path != path && item.path.parent() == Some(path))
-            .collect();
-        children.sort_by(|a, b| a.path.cmp(&b.path));
-        children
+            .collect()
     }
 
     pub(super) fn stamp(&mut self) -> SystemTime {
@@ -171,10 +168,8 @@ impl Tree {
         let modified = info
             .modified
             .map(|millis| SystemTime::UNIX_EPOCH + Duration::from_millis(millis as u64));
-        // A re-listing upserts: the row may have been resized, retimed or turned from a file
-        // into a folder (or the other way round) since it was first listed, and a refresh must
-        // show that rather than the first answer forever. Bytes already fetched stay fetched
-        // when the listing carries none and neither the size nor the modified time changed.
+        // A re-listing upserts (size/time/kind may have changed); fetched bytes stay
+        // when the listing carries none and neither size nor modified time changed.
         if let Some(item) = self.find_mut(&path) {
             let same_len = item.len == info.size;
             let modified_changed = modified.is_some_and(|when| when != item.modified);
@@ -208,9 +203,8 @@ impl Tree {
         });
     }
 
-    /// Drops direct children of `dir` that a fresh listing no longer reports — and everything
-    /// below them — together with the listings remembered for them. A child the listing now
-    /// reports as a file keeps no descendants either.
+    /// Drops absent direct children (and below them) and their listings; a child now
+    /// listed as a file keeps no descendants either.
     pub(super) fn prune_absent(&mut self, dir: &Path, seen: &[PathBuf]) {
         let absent: Vec<PathBuf> = self
             .items
@@ -415,5 +409,144 @@ mod tests {
             .expect("row survives");
         assert!(item.fetched);
         assert_eq!(item.content, b"new");
+    }
+
+    fn bench_item(path: PathBuf, is_dir: bool, len: u64) -> Item {
+        Item {
+            path,
+            is_dir,
+            len,
+            content: Vec::new(),
+            modified: at(BASE),
+            readonly: false,
+            fetched: true,
+        }
+    }
+
+    /// Perf bench (ignored; no wasm test runner in repo — CI only
+    /// compile-checks it with `cargo check --target wasm32-unknown-unknown
+    /// --tests`). Times the navigation loop (`read_dir` + per-row
+    /// `metadata()`, as `Entry::read` does) and a `folder_size`-style subtree
+    /// walk (`file_type()` then `metadata()` per file, as `app/size.rs` does)
+    /// over a fixture adding ~20_000 items to the seeded tree: one folder of
+    /// k=1_000 rows (`/perfbench`) and 19 filler folders of 1_000 files under
+    /// `/perffiller` (19_000 files) for the subtree walk. Prints the median
+    /// of 5 reps.
+    ///
+    /// Deterministic operation counts this bench exists to eliminate (per
+    /// navigation of the k-row folder in an N-item tree; formula first, then
+    /// this fixture at N≈20_000, k=1_000):
+    /// - linear `find`s from per-row `metadata()`: k → 0 (fixture: 1_000 → 0),
+    ///   i.e. ~k·N/2 compares on average, ~k·N at the tree end → 0
+    ///   (fixture at tree end, filler first: ~19_500_000 → 0);
+    /// - `normalize` allocations from per-row `metadata()`: ≥k → 0
+    ///   (fixture: ≥1_000 → 0);
+    /// - discarded `children()` sort compares: ~k·log2(k) → 0 per `read_dir`
+    ///   (fixture: ~10_000 → 0), paid again per subfolder in the subtree walk;
+    /// - `folder_size` subtree: 2 `find`s per file (`file_type()` + `metadata()`)
+    ///   → 0 (fixture subtree: 38_000 → 0 finds over 19_000 files).
+    /// `children()` still scans all N items per `read_dir` (no index yet);
+    /// those parent compares remain after the fix and are not counted above.
+    #[test]
+    #[ignore = "perf bench: wasm-only tree, no wasm test runner in repo"]
+    fn perf_read_dir_metadata_and_folder_size() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const K: usize = 1_000;
+        const FILLER_DIRS: usize = 19;
+        const REPS: usize = 5;
+
+        // Filler first, so `/perfbench` rows sit at the tree end (see counts above).
+        super::super::with(|tree| {
+            tree.items
+                .push(bench_item(PathBuf::from("/perffiller"), true, 0));
+            for j in 0..FILLER_DIRS {
+                tree.items.push(bench_item(
+                    PathBuf::from(format!("/perffiller/sub{j:02}")),
+                    true,
+                    0,
+                ));
+                for i in 0..K {
+                    tree.items.push(bench_item(
+                        PathBuf::from(format!("/perffiller/sub{j:02}/file{i:04}.txt")),
+                        false,
+                        i as u64,
+                    ));
+                }
+            }
+            tree.items
+                .push(bench_item(PathBuf::from("/perfbench"), true, 0));
+            for i in 0..K {
+                tree.items.push(bench_item(
+                    PathBuf::from(format!("/perfbench/file{i:04}.txt")),
+                    false,
+                    i as u64,
+                ));
+            }
+        });
+
+        let median = |mut durations: Vec<std::time::Duration>| {
+            durations.sort();
+            durations[REPS / 2]
+        };
+
+        let navigation = || {
+            let mut total_len = 0u64;
+            let read =
+                super::super::read::read_dir(Path::new("/perfbench")).expect("bench folder lists");
+            for entry in read.flatten() {
+                total_len += entry.metadata().expect("row metadata").len();
+            }
+            total_len
+        };
+        assert_eq!(navigation(), 499_500, "warmup: every bench row counted");
+        let mut durations = Vec::new();
+        for _ in 0..REPS {
+            let started = Instant::now();
+            let total_len = navigation();
+            durations.push(started.elapsed());
+            black_box(total_len);
+        }
+        println!(
+            "perf web navigation read_dir+metadata median: {:?} (k={K}, reps={REPS})",
+            median(durations)
+        );
+
+        let subtree = || {
+            let mut bytes = 0u64;
+            let mut items = 0usize;
+            let mut stack = vec![PathBuf::from("/perffiller")];
+            while let Some(dir) = stack.pop() {
+                let read = super::super::read::read_dir(&dir).expect("filler folder lists");
+                for entry in read.flatten() {
+                    items += 1;
+                    let file_type = entry.file_type().expect("row file type");
+                    if file_type.is_dir() {
+                        stack.push(entry.path());
+                    } else if file_type.is_file() {
+                        bytes += entry.metadata().expect("row metadata").len();
+                    }
+                }
+            }
+            (bytes, items)
+        };
+        assert_eq!(
+            subtree(),
+            (9_490_500, 19_019),
+            "warmup: whole fixture walked"
+        );
+        let mut durations = Vec::new();
+        for _ in 0..REPS {
+            let started = Instant::now();
+            let walked = subtree();
+            durations.push(started.elapsed());
+            black_box(walked);
+        }
+        println!(
+            "perf web folder_size subtree median: {:?} (files={}, reps={REPS})",
+            median(durations),
+            FILLER_DIRS * K
+        );
     }
 }

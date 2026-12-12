@@ -116,7 +116,7 @@ pub(super) fn paste_name_claimed(
 /// is a component prefix, so `foo/bar` sits under `foo` but `foobar` does not. `is_dir` says
 /// which items can be ancestors: a file is never one. Archive entries pass their virtual inner
 /// paths the same way, so extraction shares the rule.
-pub(super) fn without_descendants<T>(
+pub(crate) fn without_descendants<T>(
     items: &[T],
     path: impl Fn(&T) -> &Path,
     is_dir: impl Fn(&T) -> bool,
@@ -124,6 +124,11 @@ pub(super) fn without_descendants<T>(
 where
     T: Clone,
 {
+    // `is_dir` answered once per item, not once per pair: the scan below asks it of
+    // every other item for every item, and the paste caller answers with two stats
+    // (`is_dir` and `is_symlink`), so a batch of N paid up to 2N² stats before a single
+    // file moved. Caching the flags keeps the pairwise rule itself untouched.
+    let folders: Vec<bool> = items.iter().map(|item| is_dir(item)).collect();
     items
         .iter()
         .enumerate()
@@ -131,7 +136,7 @@ where
             let own = path(item);
             !items.iter().enumerate().any(|(other_index, other)| {
                 other_index != *index
-                    && is_dir(other)
+                    && folders[other_index]
                     && !path(other).as_os_str().is_empty()
                     && path(other) != own
                     && own.starts_with(path(other))
@@ -142,10 +147,27 @@ where
 }
 
 /// Whether two paths name the same folder, spelled however they came: canonical when the disk
-/// answers, lexical otherwise.
+/// answers, lexical otherwise. Identical spellings are the same folder however the disk would
+/// answer, so they never pay for either canonicalize.
 pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// [`same_folder`] with `b`'s canonical form already computed (`None` when the disk did not
+/// answer for it): per-move feedback asks after every carried source against one destination,
+/// and re-canonicalizing that destination per source was the whole cost.
+pub(super) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), canon_b) {
+        (Ok(a), Some(b)) => a == b,
         _ => a == b,
     }
 }
@@ -157,8 +179,35 @@ pub(super) fn into_itself(source: &Path, destination: &Path) -> bool {
     if fs::is_symlink(source) || !fs::is_dir(source) {
         return false;
     }
-    match (fs::canonicalize(source), fs::canonicalize(destination)) {
-        (Ok(source), Ok(destination)) => destination.starts_with(&source),
+    into_itself_canon_dest(
+        source,
+        destination,
+        fs::canonicalize(destination).ok().as_deref(),
+    )
+}
+
+/// [`into_itself`] reusing the caller's already-computed canonical destination and the source's
+/// link metadata (`is_symlink`/`is_dir` read off it, which for a non-link is the same answer
+/// `metadata` gave): feedback runs this per carried source per pointer move.
+pub(super) fn into_itself_canon(
+    source: &Path,
+    destination: &Path,
+    canon_destination: Option<&Path>,
+    link_meta: &fs::Metadata,
+) -> bool {
+    if link_meta.file_type().is_symlink() || !link_meta.is_dir() {
+        return false;
+    }
+    into_itself_canon_dest(source, destination, canon_destination)
+}
+
+fn into_itself_canon_dest(
+    source: &Path,
+    destination: &Path,
+    canon_destination: Option<&Path>,
+) -> bool {
+    match (fs::canonicalize(source), canon_destination) {
+        (Ok(source), Some(destination)) => destination.starts_with(&source),
         _ => destination.starts_with(source),
     }
 }
@@ -488,8 +537,16 @@ fn make_link(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Copies `from` to `to`, which must not already be there: the destination is claimed
 /// exclusively (a created folder, a `create_new` file), so a failure cleans up only what
-/// this copy itself made and leaves another process's entry at `to` untouched.
+/// this copy itself made and leaves another process's entry at `to` untouched. A folder
+/// copying into itself is refused here, once per top-level copy, so the recursion below
+/// never rechecks each node it reaches.
 pub(super) fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
+    if into_itself(from, to) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a folder can't copy into itself",
+        ));
+    }
     copy_entry_inner(from, to)
 }
 
@@ -594,7 +651,11 @@ pub(super) fn rename_or_copy(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
-    if fs::is_symlink(from) {
+    // One stat per node decides the branch and, for a folder or file, is the
+    // metadata preserved at the destination; only a link's target is probed.
+    let meta = fs::symlink_metadata(from)?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
         // A link copies as a link, target stored verbatim: dereferencing would turn a link to
         // a folder into a tree of its target (and a link to an ancestor into a descent that
         // only stops at the path-length limit), and a dangling link would fail the copy.
@@ -607,24 +668,14 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
         };
         return make_link_at(&target, to, target_is_dir);
     }
-    if fs::is_dir(from) {
-        let meta = fs::metadata(from)?;
-        if into_itself(from, to) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a folder can't copy into itself",
-            ));
-        }
+    if file_type.is_dir() {
         // A granted folder the browser has not listed yet reads as empty through read_dir,
-        // which would copy (and, for a cut, then delete) an empty shell of the tree. The
-        // listing gate asks for the listings and WouldBlocks until they land, like an
-        // unfetched file copy; native builds list synchronously and it always passes.
+        // which would copy (and, for a cut, then delete) an empty shell. The listing gate
+        // asks for the listings and WouldBlocks until they land; native builds always pass.
         fs::require_listed_subtree(from)?;
-        // The destination is claimed before the source is listed, so the name check a
-        // caller made moments ago has the shortest window to be raced in; `create_dir`
-        // fails exclusive, and that failure touches nothing that was already there. (A
-        // destination inside the source never reaches the listing: `into_itself` above
-        // refused it.)
+        // The destination is claimed before the source is listed, so a caller's name
+        // check has the shortest window to be raced in; `create_dir` fails exclusive.
+        // (A destination inside the source was refused by `copy_entry` above.)
         create_restricted_dir(to)?;
         let copied = (|| {
             let entries: Vec<PathBuf> = fs::read_dir(from)?
@@ -632,7 +683,7 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
                 .collect::<io::Result<Vec<_>>>()?;
             for entry in &entries {
                 let name = entry.file_name().expect("a listed entry has a name");
-                copy_entry(entry, &to.join(name))?;
+                copy_entry_inner(entry, &to.join(name))?;
             }
             // The source's mode and time land last: filling the folder stamps its time
             // anew, and a source mode without owner write must not keep its own children
@@ -649,7 +700,6 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
     } else {
         // Only a regular file streams: a device or fifo would copy forever (or until
         // the disk fills) instead of failing like the missing file next to it.
-        let meta = fs::metadata(from)?;
         if !meta.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1464,6 +1514,33 @@ mod tests {
     }
 
     #[test]
+    fn descendant_twins_empty_paths_and_case_keep_their_items() {
+        let items: Vec<(PathBuf, bool)> = vec![
+            (PathBuf::from(""), true),
+            (PathBuf::from("foo/bar.txt"), false),
+            (PathBuf::from("/x/foo"), true),
+            (PathBuf::from("/x/foo"), true),
+            (PathBuf::from("/x/foo/bar.txt"), false),
+            (PathBuf::from("/x//foo/baz.txt"), false),
+            (PathBuf::from("/X/foo/bar.txt"), false),
+        ];
+        let kept = without_descendants(&items, |(path, _)| path.as_path(), |(_, is_dir)| *is_dir);
+        let kept: Vec<&Path> = kept.iter().map(|(path, _)| path.as_path()).collect();
+        assert_eq!(
+            kept,
+            vec![
+                Path::new(""),
+                Path::new("foo/bar.txt"),
+                Path::new("/x/foo"),
+                Path::new("/x/foo"),
+                Path::new("/X/foo/bar.txt"),
+            ],
+            "an empty folder anchors nothing, twins keep each other, a differently \
+             spelled descendant still drops, and case still decides"
+        );
+    }
+
+    #[test]
     fn a_claimed_folded_name_numbers_its_twin_before_anything_lands() {
         let dir = tempfile::tempdir().unwrap();
         let claimed: HashSet<String> = [folded_name("Notes.txt")].into_iter().collect();
@@ -1483,5 +1560,90 @@ mod tests {
     fn a_path_outside_home_is_copied_whole() {
         let path = Path::new("/somewhere/else/notes.md");
         assert_eq!(copy_path(path), path.display().to_string());
+    }
+
+    #[test]
+    fn copying_a_folder_into_itself_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("inner.txt"), b"inside").unwrap();
+        let dest = src.join("x");
+        let err = copy_entry(&src, &dest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!fs::lexists(&dest), "nothing was created inside the source");
+        assert_eq!(fs::read_to_string(src.join("inner.txt")).unwrap(), "inside");
+    }
+
+    /// Manual benchmark: copying a tree with `copy_entry`. Times only the copy
+    /// of three fixtures built once outside the timed region (a flat folder of
+    /// 2000 empty files, a nested folder of ~1100 folders, and a 60-deep
+    /// chain), each into a fresh destination that is removed after its sample
+    /// is taken, so per-node path checks in the recursion are what the samples
+    /// measure.
+    ///
+    /// ```sh
+    /// cargo test --release --lib perf_copy_tree -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_copy_tree() {
+        fn bench_copy(label: &str, src: &Path) {
+            let root = tempfile::tempdir().unwrap();
+            let dest = root.path().join("warmup");
+            copy_entry(src, &dest).unwrap();
+            std::hint::black_box(&dest);
+            fs::remove_dir_all(&dest).unwrap();
+            let mut samples = Vec::new();
+            for rep in 0..7 {
+                let dest = root.path().join(format!("copy{rep}"));
+                let at = std::time::Instant::now();
+                copy_entry(src, &dest).unwrap();
+                let elapsed = at.elapsed().as_secs_f64() * 1e3;
+                std::hint::black_box(&dest);
+                samples.push(elapsed);
+                fs::remove_dir_all(&dest).unwrap();
+            }
+            samples.sort_by(f64::total_cmp);
+            let median = samples[samples.len() / 2];
+            eprintln!(
+                "perf_copy_tree {label}: median {median:.3} ms \
+                 (samples: {samples:.3?} ms)"
+            );
+            std::hint::black_box(median);
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path();
+
+        let flat = base.join("flat-src");
+        fs::create_dir(&flat).unwrap();
+        for i in 0..2000 {
+            fs::write(flat.join(format!("f{i:04}.txt")), b"").unwrap();
+        }
+        bench_copy("flat 2000 files", &flat);
+
+        let nested = base.join("nested-src");
+        fs::create_dir(&nested).unwrap();
+        for a in 0..33 {
+            let mid = nested.join(format!("a{a:02}"));
+            fs::create_dir(&mid).unwrap();
+            for b in 0..33 {
+                let leaf = mid.join(format!("b{b:02}"));
+                fs::create_dir(&leaf).unwrap();
+                fs::write(leaf.join("leaf.txt"), b"").unwrap();
+            }
+        }
+        bench_copy("nested ~1100 dirs", &nested);
+
+        let deep = base.join("deep-src");
+        fs::create_dir(&deep).unwrap();
+        let mut cur = deep.clone();
+        for i in 0..60 {
+            cur = cur.join(format!("d{i:02}"));
+            fs::create_dir(&cur).unwrap();
+        }
+        fs::write(cur.join("bottom.txt"), b"").unwrap();
+        bench_copy("60-deep chain", &deep);
     }
 }

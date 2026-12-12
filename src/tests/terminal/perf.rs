@@ -469,3 +469,56 @@ fn perf_pty_throughput() {
         stats.queued >> 10
     );
 }
+
+/// Crossing a long OSC 8 link cell by cell: the span walk a hover asks for on every new
+/// cell, timed against the same walk over a plain row.
+#[test]
+#[ignore]
+fn perf_hyperlink_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    let (cols, rows) = (200u16, 10u16);
+    let mut engine = Engine::spawn(
+        dir.path(),
+        cols,
+        rows,
+        (8.0, 16.0),
+        2.0,
+        rune_tty::theme(true),
+        wake,
+    )
+    .unwrap();
+    let link_text = "x".repeat(190);
+    let fixture = format!(
+        "\x1b[2J\x1b[H\x1b]8;;https://example.com/long-link\x1b\\{link_text}\x1b]8;;\x1b\\\r\nplain row"
+    );
+    // The fixture is fed again before every rep, outside the timed region, so a shell
+    // prompt landing mid-bench cannot quietly turn the linked row plain.
+    engine.feed(fixture.as_bytes());
+    assert_eq!(engine.hyperlink_span((0, 0)), Some((0, 189)));
+    let mut linked = Vec::new();
+    for _ in 0..30 {
+        engine.feed(fixture.as_bytes());
+        let at = Instant::now();
+        for col in 0..cols {
+            std::hint::black_box(engine.hyperlink_span((col, 0)));
+        }
+        linked.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let mut plain = Vec::new();
+    for _ in 0..30 {
+        let at = Instant::now();
+        for col in 0..cols {
+            std::hint::black_box(engine.hyperlink_span((col, 1)));
+        }
+        plain.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let (lm, lp) = stats(linked);
+    let (pm, pp) = stats(plain);
+    println!(
+        "hyperlink span crossing a 190-cell link row {cols}x{rows}: median {lm:.3} ms, p95 {lp:.3} ms"
+    );
+    println!(
+        "hyperlink span crossing a plain row {cols}x{rows}: median {pm:.3} ms, p95 {pp:.3} ms"
+    );
+}
