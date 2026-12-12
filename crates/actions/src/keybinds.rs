@@ -68,6 +68,33 @@ impl<A: Action> Keybinds<A> {
             .is_some_and(|chord| matches(chord, event, action.ignores_shift()))
     }
 
+    /// Binds `action` to `shortcut` even when another action holds it, and trades: the action
+    /// that held it takes the shortcut `action` had, or loses its own when `action` had none.
+    /// Returns the action that traded places, so a caller that saves chords knows to save both.
+    pub fn swap(&mut self, action: A, shortcut: Option<&Shortcut>) -> Option<A> {
+        let previous = self.chords.get(&action).cloned();
+        let Some(chord) = shortcut else {
+            self.chords.remove(&action);
+            return None;
+        };
+        let holder = self
+            .chords
+            .iter()
+            .find(|(other, bound)| **other != action && *bound == chord)
+            .map(|(other, _)| *other);
+        self.chords.insert(action, chord.clone());
+        match (holder, previous) {
+            (Some(other), Some(old)) => {
+                self.chords.insert(other, old);
+            }
+            (Some(other), None) => {
+                self.chords.remove(&other);
+            }
+            (None, _) => {}
+        }
+        holder
+    }
+
     pub fn set(&mut self, action: A, shortcut: Option<&Shortcut>) -> Result<(), ShortcutError> {
         if let Some(chord) = shortcut
             && self
