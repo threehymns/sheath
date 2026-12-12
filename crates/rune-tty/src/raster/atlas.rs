@@ -146,7 +146,7 @@ impl Atlas {
     /// blank cell has no glyph, and a cluster of only format characters rasterizes to nothing
     /// anyway.
     pub fn preload(&mut self, frame: &Frame, size: u32, bands: &[usize]) {
-        self.drop_other_sizes(size);
+        self.clear_on_size_change(size);
         for &band in bands {
             let Some(line) = super::band_line(frame, band) else {
                 continue;
@@ -164,69 +164,24 @@ impl Atlas {
         }
     }
 
-    /// Drops every image, placed cluster and ASCII set drawn at a size other than `size`, and
-    /// compacts `slots` to the retained images, remapping slots. A drag-resize walks
-    /// through a new size on nearly every frame, so without this each size's rasterizations
-    /// are held until a font generation change rebuilds the cache; a dropped size is drawn
-    /// again if a resize returns to it. Shapes carry no size and stay.
-    fn drop_other_sizes(&mut self, size: u32) {
+    /// Clears every image, placed cluster and ASCII set when `size` is not the size they were
+    /// drawn at; the preload that follows re-rasterizes at `size`. A size change is a
+    /// font-size, DPR or display-scale transition: the cell and line come from the font's
+    /// metrics at the current scale, while a window drag-resize changes only the rect, hence
+    /// cols and rows, and leaves the cell — and so this size — unchanged. Without this, each
+    /// size a transition passes through stays rasterized until a font generation change
+    /// rebuilds the cache; returning to a cleared size re-rasterizes it. Shapes carry no size
+    /// and stay. Clearing wholesale, rather than retaining other sizes' entries, leaves no
+    /// slot index pointing at a dropped image.
+    fn clear_on_size_change(&mut self, size: u32) {
         if self.held_size == Some(size) {
             return;
         }
         self.held_size = Some(size);
-        self.images.retain(|key, _| key.2 == size);
-        self.ascii.retain(|set| set.size == size);
-        self.placed.retain(|_, drawn| {
-            drawn.retain(|drawn| drawn.size == size);
-            !drawn.is_empty()
-        });
-        // Every slot a placed cluster or an ASCII set points at came from `image`, so the
-        // retained images name every live slot.
-        let mut live = vec![false; self.slots.len()];
-        for slot in self.images.values() {
-            if let Some(slot) = slot
-                && *slot < live.len()
-            {
-                live[*slot] = true;
-            }
-        }
-        let mut remap = vec![usize::MAX; self.slots.len()];
-        let mut slots = Vec::new();
-        for (old, slot) in self.slots.iter_mut().enumerate() {
-            if live[old] && slot.is_some() {
-                remap[old] = slots.len();
-                slots.push(slot.take());
-            }
-        }
-        self.slots = slots;
-        for slot in self.images.values_mut() {
-            if let Some(old) = slot
-                && *old < remap.len()
-            {
-                *slot = (remap[*old] != usize::MAX).then_some(remap[*old]);
-            }
-        }
-        for drawn in self.placed.values_mut() {
-            for drawn in drawn {
-                for placed in &mut drawn.placed {
-                    if placed.slot < remap.len() && remap[placed.slot] != usize::MAX {
-                        placed.slot = remap[placed.slot];
-                    }
-                }
-            }
-        }
-        for set in &mut self.ascii {
-            for slot in &mut set.slots {
-                let old = *slot as usize;
-                if *slot != ASCII_UNLOADED
-                    && *slot != ASCII_MISSING
-                    && old < remap.len()
-                    && remap[old] != usize::MAX
-                {
-                    *slot = remap[old] as u32;
-                }
-            }
-        }
+        self.images.clear();
+        self.slots.clear();
+        self.placed.clear();
+        self.ascii.clear();
     }
 
     /// The glyphs a cell's cluster draws, as preloaded. Empty when no face has a glyph for it.
