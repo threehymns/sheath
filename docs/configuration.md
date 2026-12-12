@@ -161,8 +161,11 @@ A place is its `id`, never its position: `home`, `desktop`, `documents`, `downlo
 `folder:<path>` is a folder of your own, and `file:<path>` is one of your files, which opens
 its folder with the file selected. `name` overrides the label; a missing one is the folder's or
 file's own name. Dragging a folder or file from the list onto a place moves it inside that
-folder (or copies it there when the place is on another volume, as a mounted drive always
-copies); dropping it between places inserts it there in the section, without moving anything
+folder (or copies it there when the place is on another volume; a mounted drive copies by
+default, too). The modifier keys override either default before the volumes have their say:
+holding the copy modifier (Ctrl, or Option on macOS) copies, and holding the move modifier
+(Shift, or Command on macOS) moves — so a mounted drive moves its files when the move
+modifier is held, drive default notwithstanding. Dropping it between places inserts it there in the section, without moving anything
 and with a preview of the landing spot. `volume:<id>` names a drive the sidebar detected, and a
 place whose folder is not there — an unmounted drive, a deleted folder — keeps its row in the
 file and comes back with the folder. Right-clicking a place opens its menu: open

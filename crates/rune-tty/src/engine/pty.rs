@@ -22,9 +22,39 @@ pub const QUEUE_LIMIT: usize = 2 * 1024 * 1024;
 /// Bytes the reader takes off the pty per read.
 const CHUNK: usize = 256 * 1024;
 
+/// Which shell family the pane started, retained so later commands the pane types (a folder
+/// follow) are written in that shell's own navigation syntax.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellKind {
+    /// A POSIX-style shell: `cd -- <path>`.
+    Posix,
+    /// PowerShell: `Set-Location -LiteralPath <path>`.
+    PowerShell,
+    /// The Windows command processor: `cd /d <path>`, which also switches drives.
+    Cmd,
+    /// Elvish: `cd <path>` — its `cd` takes no `--`, and its quoting is its own.
+    Elvish,
+}
+
+/// The kind of the shell a program path names, by its file stem.
+fn shell_kind(shell: &OsStr) -> ShellKind {
+    let stem = Path::new(shell)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match stem.as_str() {
+        "cmd" => ShellKind::Cmd,
+        "pwsh" | "powershell" => ShellKind::PowerShell,
+        "elvish" => ShellKind::Elvish,
+        _ => ShellKind::Posix,
+    }
+}
+
 /// How the shell the pane started quotes a path: POSIX single-quoting for `sh`, `bash` and
 /// `zsh`, fish's single-quoting for fish, and anything else — elvish, `nu`, a Windows shell —
-/// left unknown, so a follow-up `cd` declines rather than mistype into a syntax it does not know.
+/// left unknown, so a follow-up `cd` declines rather than mistype into a syntax it does not know
+/// (the kinds above name the shells with a known navigation syntax of their own, so the
+/// follow checks those first and only the POSIX-kind remainder falls back to this).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShellFamily {
     Posix,
@@ -45,6 +75,7 @@ fn family_of(shell: &Path) -> ShellFamily {
 
 /// The shell and the two ends of its PTY, with the queue the reader thread fills.
 pub struct Session {
+    pub kind: ShellKind,
     pub master: Box<dyn MasterPty + Send>,
     pub writer: Box<dyn Write + Send>,
     pub child: Box<dyn Child + Send + Sync>,
@@ -364,6 +395,7 @@ pub fn spawn(
     let pending = Arc::new(AtomicBool::new(false));
     read_forever(reader, Arc::clone(&incoming), Arc::clone(&pending), wake);
     Ok(Session {
+        kind: shell_kind(&shell),
         master: pair.master,
         writer,
         child,

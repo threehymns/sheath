@@ -258,7 +258,7 @@ impl App {
             return Err("That place can’t be renamed on disk.".into());
         }
         let old_path = place.path.clone();
-        if crate::app::home_dir().is_some_and(|home| home == old_path) {
+        if crate::app::is_home_path(&old_path) {
             return Err("The home folder can’t be renamed on disk.".into());
         }
         let missing = || "That place can’t be renamed on disk.".to_owned();
@@ -301,13 +301,7 @@ impl App {
         match under_old {
             Ok(rest) => self.navigate(new_path.join(rest)),
             Err(_) if folder == self.cwd => {
-                self.pending_select = Some((
-                    vec![format!(
-                        "f:{}",
-                        super::entry::escape_id_component(&new_name)
-                    )],
-                    true,
-                ));
+                self.pending_select = Some((vec![super::entry::row_id(None, &new_name)], true));
                 if !self.is_scanning() {
                     self.reload();
                 }
@@ -322,7 +316,7 @@ impl App {
                 *path = new_path.join(rest);
             }
         }
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -398,10 +392,7 @@ impl App {
             return;
         };
         self.navigate(parent);
-        self.pending_select = Some((
-            vec![format!("f:{}", super::entry::escape_id_component(&name))],
-            true,
-        ));
+        self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
         if !self.is_scanning() {
             self.reload();
         }

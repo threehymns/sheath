@@ -6,7 +6,7 @@ use rune::TextEdit;
 
 use super::Terminal;
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     /// Opens the search field, or puts the keyboard back in it when it is already open.
     pub fn open_search(&mut self) {
@@ -24,7 +24,7 @@ impl Terminal {
         if self.search.take().is_none() {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             engine.end_search();
         }
@@ -61,7 +61,7 @@ impl Terminal {
             .as_ref()
             .map(|edit| edit.text.trim().to_owned())
             .unwrap_or_default();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             let ran = engine.search(&needle);
             // The search moves the terminal's viewport; the pane's own scroll follows it so the
@@ -76,7 +76,7 @@ impl Terminal {
 
     /// Walks to the next match and shows it.
     pub fn search_next(&mut self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             let moved = engine.search_next();
             self.scroll = engine.scroll_position() as f32;
@@ -88,7 +88,7 @@ impl Terminal {
 
     /// Walks to the previous match and shows it.
     pub fn search_prev(&mut self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             let moved = engine.search_prev();
             self.scroll = engine.scroll_position() as f32;
@@ -100,7 +100,7 @@ impl Terminal {
 
     /// How many matches the query has and which one is selected, for the field's "3/12".
     pub fn search_state(&self) -> Option<(usize, Option<usize>)> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_ref() {
             return engine.search_count();
         }

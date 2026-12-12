@@ -380,7 +380,7 @@ impl App {
             .map_err(|err| format!("Couldn’t rename “{old_name}”: {err}"))?;
         self.pending_select = Some((vec![self.id_for_made(&folder, &new_name)], true));
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -464,7 +464,7 @@ impl App {
             true,
         ));
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -561,7 +561,7 @@ impl App {
             }
         }
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -620,7 +620,7 @@ impl App {
             }
         }
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -671,7 +671,7 @@ impl App {
             }
         }
         self.reload();
-        self.error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -707,8 +707,10 @@ impl App {
             }
             // A folder and something inside it chosen together (a search can select both)
             // extract once, under the folder: the descendant's own copy would stray to the
-            // destination's top level. The inner paths are virtual, but the component rule
-            // is the same one the disk batches use.
+            // destination's top level. Only a selected directory suppresses its
+            // descendants — a selected file that merely shares a prefix (`match` beside
+            // `match/match.txt`) leaves the descendant to extract on its own. The inner
+            // paths are virtual, but the component rule is the same one the disk batches use.
             let plan = super::files::without_descendants(
                 &plan,
                 |(inner, _, _)| Path::new(inner.as_str()),
@@ -729,7 +731,7 @@ impl App {
             // No selection is owed: the made items are outside the archive on screen, and
             // their bare names could re-select a same-named archive entry instead.
             self.reload();
-            self.error = None;
+            self.clear_error();
             Ok(())
         }
     }
@@ -747,11 +749,14 @@ impl App {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.cwd.clone());
+            // Same-folder navigation only reloads, so an active search would survive and
+            // filter the revealed file out of its own results: clear it first (a
+            // different folder's show() clears it anyway).
+            if parent == self.cwd {
+                self.search.clear();
+            }
             self.navigate(parent);
-            self.pending_select = Some((
-                vec![format!("f:{}", super::entry::escape_id_component(&name))],
-                true,
-            ));
+            self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
             return Ok(());
         }
         if !fs::is_dir(&destination) {

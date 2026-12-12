@@ -130,11 +130,7 @@ pub(super) fn search_below(root: &Path, query: &str, limit: usize) -> Found {
             // every action that resolves a row by id would take the first of them. Slashes
             // become colons, which keeps the id clear of the `/`-separated key paths Rune uses.
             if let Some(relative) = entry.relative.clone() {
-                let folder = super::entry::escape_id_relative(&relative);
-                entry.id = format!(
-                    "f:{folder}:{}",
-                    super::entry::escape_id_component(&entry.name)
-                );
+                entry.id = super::entry::row_id(Some(&relative), &entry.name);
                 entry.name_key = format!("name-{}", entry.id);
             }
             entries.push(entry);

@@ -202,6 +202,7 @@ impl App {
         self.file_drag = None;
         self.clear_typeahead();
         self.search.clear();
+        self.search_applied.clear();
         self.clear_selection();
         self.listing.reset();
         self.name_at.clear();
@@ -235,12 +236,7 @@ impl App {
             self.term.follow(path);
         }
         self.visit = Default::default();
-        self.pending_select = select.map(|name| {
-            (
-                vec![format!("f:{}", super::entry::escape_id_component(&name))],
-                false,
-            )
-        });
+        self.pending_select = select.map(|name| (vec![super::entry::row_id(None, &name)], false));
         self.apply_rules();
         self.reload();
     }

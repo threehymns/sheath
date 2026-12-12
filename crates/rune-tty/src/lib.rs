@@ -2,8 +2,10 @@
 //! streamed texture (or, behind the `text-renderer` feature, Rune text) for the grid.
 //!
 //! [`Terminal`] is the pane's state, [`surface`] builds the grid's elements from the frame it
-//! holds, and a caller wires whatever input it has to those. The engine is native only, so the
-//! web build keeps the pane's types and says where the terminal lives.
+//! holds, and a caller wires whatever input it has to those. The engine is behind the
+//! `ghostty` feature (on by default here, so a terminal crate builds a terminal), so a build
+//! without it keeps the pane's types, says so in the pane instead of a shell, and never
+//! builds libghostty — the shape the web build always had.
 //!
 //! ```no_run
 //! use rune_tty::{Terminal, surface};
@@ -16,24 +18,24 @@
 pub mod fonts;
 pub mod grid;
 mod pane;
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 pub mod shapes;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 pub mod engine;
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "text-renderer")))]
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
 pub mod raster;
 pub mod surface;
 
 pub use surface::{layout_screen, screen_of, terminal_cell, terminal_drag, wire};
 
-#[cfg(any(feature = "text-renderer", target_arch = "wasm32"))]
+#[cfg(any(feature = "text-renderer", not(has_engine)))]
 mod rows;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 use ghostty_vt::style::RgbColor;
 
 pub use pane::{COLLAPSE_DRAG, Drain, MAX_HEIGHT, MIN_HEIGHT, Terminal, split};
@@ -52,7 +54,7 @@ pub(crate) const PAD: f32 = 6.0;
 
 /// Progress a program reported for its own work (OSC 9;4). The pane's header draws it, so a
 /// long build or download shows how far along it is without a prompt of its own.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
     pub kind: ProgressKind,
@@ -61,7 +63,7 @@ pub struct Progress {
 }
 
 /// Which state a [`Progress`] report is in.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgressKind {
     /// Determinate work.
@@ -76,19 +78,19 @@ pub enum ProgressKind {
 
 /// The colours the terminal hands libghostty as its defaults: what an unstyled cell draws in,
 /// and what `OSC 10`/`11` report. The view paints the same pair, so the grid and the pane agree.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Theme {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(has_engine)]
     pub fg: RgbColor,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(has_engine)]
     pub bg: RgbColor,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(has_engine)]
     pub cursor: RgbColor,
 }
 
 /// The theme's terminal colours, taken from the same kit the pane draws with.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(has_engine)]
 pub fn theme(dark: bool) -> Theme {
     let kit = rune_theme_opencode::kit(dark);
     Theme {
@@ -98,7 +100,14 @@ pub fn theme(dark: bool) -> Theme {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+/// A build with no engine has no cells to colour: the empty theme the pane's poll is handed
+/// and ignores, so a caller polls the same way on every build.
+#[cfg(all(not(has_engine), not(target_arch = "wasm32")))]
+pub fn theme(_dark: bool) -> Theme {
+    Theme::default()
+}
+
+#[cfg(has_engine)]
 fn rgb(color: rune::Color) -> RgbColor {
     let encode = rune::color::srgb_encode;
     let byte = |value: f32| (encode(value) * 255.0).round().clamp(0.0, 255.0) as u8;

@@ -286,7 +286,7 @@ fn place_row(
                 && let Some(point) = tx.drop_point()
                 && let Some(at) = s.places_at.get(&drop_id).cloned()
             {
-                let edge = 6.0;
+                let edge = crate::app::PLACE_EDGE_BAND;
                 if point.y < edge || point.y > at.rect[3] - edge {
                     let index = if point.y < at.rect[3] * 0.5 {
                         at.index
@@ -317,9 +317,7 @@ fn place_row(
             s.external_drop_into(files, &dest, tx)
         })
         .accepts_drag(|s: &App, _| s.ext_drag_ok())
-        .drop_feedback(move |s: &App, info| {
-            s.ext_drop_feedback(info, &feedback_dest, &dest_name, false)
-        })
+        .drop_feedback(move |s: &App, info| s.ext_place_feedback(info, &feedback_dest, &dest_name))
         .on_drop_hover(move |s: &mut App, over, _| s.ext_place_hover(&hover_id, over))
 }
 

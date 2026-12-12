@@ -69,13 +69,7 @@ impl App {
                 pick.typed = true;
                 pick.name.focused = true;
             }
-            self.pending_select = Some((
-                vec![format!(
-                    "f:{}",
-                    super::super::entry::escape_id_component(name)
-                )],
-                true,
-            ));
+            self.pending_select = Some((vec![crate::app::entry::row_id(None, name)], true));
             self.reload();
         }
         if let Some(pick) = &mut self.pick {

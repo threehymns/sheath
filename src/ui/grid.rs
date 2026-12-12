@@ -6,6 +6,7 @@ use rune::{
 };
 use rune_kit::{Kit, SortDir, file_icon, glyphs};
 use std::borrow::Cow;
+use std::path::Path;
 
 use super::entry_icon;
 use super::table::{HEADER_HEIGHT, browser_style, folder_entrance, mount, sort_label};
@@ -177,6 +178,9 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
     // with: the version names everything the tile paints.
     let version = TileVersion {
         name: &entry.name,
+        // The same-named tile in another folder wears the same id: its path is what a
+        // drop onto it lands in, so the memo must rebuild when the target moves.
+        path: &entry.path,
         is_dir: entry.is_dir,
         is_symlink: entry.is_symlink,
         thumb: s.config.show_thumbnails && s.has_thumbnail(entry),
@@ -203,6 +207,7 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
 #[derive(Hash)]
 struct TileVersion<'a> {
     name: &'a str,
+    path: &'a Path,
     is_dir: bool,
     is_symlink: bool,
     thumb: bool,

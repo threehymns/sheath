@@ -23,7 +23,7 @@ impl App {
         }
         match self.drives.mount(id) {
             Ok(Some(path)) => {
-                self.error = None;
+                self.clear_error();
                 self.navigate(path);
             }
             // A worker is mounting (or already was): remember where the window is now, so a
@@ -45,7 +45,7 @@ impl App {
         }
         match self.drives.unmount(id) {
             Ok(Some(mounted)) => {
-                self.error = None;
+                self.clear_error();
                 self.leave_drive(&mounted);
             }
             Ok(None) => {}
@@ -63,7 +63,7 @@ impl App {
         let Some(path) = finished.path else {
             return;
         };
-        self.error = None;
+        self.clear_error();
         match finished.action {
             DriveAction::Mount => {
                 // Open it only when the window is still where opening it was asked for and

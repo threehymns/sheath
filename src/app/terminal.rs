@@ -37,10 +37,13 @@ impl App {
     /// a synchronous read here stopped the event thread on the OS round-trip. A browser tab
     /// has no shell to paste into, and its clipboard asks the browser instead.
     pub fn terminal_paste(&mut self, tx: &mut Tx) {
-        tx.read_clipboard(|s: &mut App, content, _| {
+        // The read lands in a later frame, and the shell behind it may end and be replaced
+        // meanwhile: bound the result to the session it was read for.
+        let session = self.term.session_generation();
+        tx.read_clipboard(move |s: &mut App, content, _| {
             let text = content.text();
             if !text.is_empty() {
-                s.term.paste(text);
+                s.term.paste_for_session(text, session);
             }
         });
     }

@@ -4,8 +4,10 @@
 
 use std::time::Instant;
 
-use ghostty_vt::render::{CellIteration, CellIterator, CursorVisualStyle, Dirty, RowIterator};
-use ghostty_vt::screen::{CellSemanticContent, CellWide};
+use ghostty_vt::render::{
+    CellIteration, CellIterator, CursorVisualStyle, Dirty, RowIterator, Snapshot,
+};
+use ghostty_vt::screen::{CellSemanticContent, CellWide, RowSemanticPrompt};
 use ghostty_vt::style::{RgbColor, StyleColor, Underline};
 use rune::Color;
 
@@ -122,6 +124,21 @@ impl Engine {
         self.scratch = scratch;
         let _ = snapshot.set_dirty(Dirty::Full);
         line
+    }
+
+    /// Whether anything is typed on the prompt line the cursor sits on: an input cell (OSC
+    /// 133) holding a character, on the prompt row or a continuation below it up to the
+    /// cursor. `true` also when that cannot be read — unknown counts as typed, so a caller
+    /// that acts on the answer errs toward leaving the line alone.
+    pub fn prompt_has_input(&mut self) -> bool {
+        let Ok(snapshot) = self.render.update(&self.vt) else {
+            return true;
+        };
+        let found = prompt_input_in(&snapshot);
+        // Reading the rows consumed the snapshot's dirty state, as in `read_edge`: the next
+        // fill reads the screen in full rather than trusting rows this look skipped.
+        let _ = snapshot.set_dirty(Dirty::Full);
+        found.unwrap_or(true)
     }
 
     /// Reads the screen into `out`, and adds the time it took to the frame's accounting.
@@ -287,6 +304,52 @@ impl Engine {
         // snapshot's borrow of the terminal is over.
         super::find::fill_matches(self, out);
     }
+}
+
+/// Whether the prompt the cursor sits in has typed input on it, in one snapshot look: the
+/// last prompt row at or above the cursor bounds the current prompt (earlier prompts are
+/// finished commands), and any input cell from there to the cursor row is a partial line.
+fn prompt_input_in(snapshot: &Snapshot<'_>) -> Option<bool> {
+    let cursor = snapshot.cursor_viewport().ok()??;
+    let target = i32::from(cursor.y);
+    let mut rows_iter = RowIterator::new().ok()?;
+    let mut iter = rows_iter.update(snapshot).ok()?;
+    let mut start = None;
+    while let Some(row) = iter.next() {
+        let y = row.viewport_y().ok()?;
+        if y > target {
+            break;
+        }
+        if row.raw_row().ok()?.semantic_prompt().ok()? == RowSemanticPrompt::Prompt {
+            start = Some(y);
+        }
+    }
+    let start = start?;
+    let mut rows_iter = RowIterator::new().ok()?;
+    let mut iter = rows_iter.update(snapshot).ok()?;
+    let mut cells_iter = CellIterator::new().ok()?;
+    while let Some(row) = iter.next() {
+        let y = row.viewport_y().ok()?;
+        if y < start {
+            continue;
+        }
+        if y > target {
+            break;
+        }
+        let mut cells = cells_iter.update(row).ok()?;
+        while let Some(cell) = cells.next() {
+            let raw = cell.raw_cell().ok()?;
+            if raw
+                .semantic_content()
+                .unwrap_or(CellSemanticContent::Output)
+                == CellSemanticContent::Input
+                && raw.codepoint().unwrap_or(0) != 0
+            {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
 }
 
 /// The one character a cell holds, when it holds exactly one.

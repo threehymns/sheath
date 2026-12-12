@@ -4,7 +4,7 @@
 
 use super::Terminal;
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     /// Tracks the link under the pointer, or clears it when `at` is `None` (the pointer left the
     /// grid). Says whether the answer changed, which is the only thing the view has to know: a
@@ -24,14 +24,14 @@ impl Terminal {
         if !shift && let Some(at) = at {
             self.mouse(super::MouseAction::Hover, at, false);
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(has_engine)]
         let span = at.and_then(|at| {
             self.engine
                 .as_ref()
                 .and_then(|engine| engine.hyperlink_span(at))
                 .map(|(start, end)| (at.1, start, end))
         });
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(has_engine))]
         let span = {
             let _ = at;
             None

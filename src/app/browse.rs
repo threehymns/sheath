@@ -136,6 +136,20 @@ impl App {
         self.scan.is_pending()
     }
 
+    /// Clears the error a successful action leaves behind, including a deferred one for
+    /// this folder: a refusal deferred against an outstanding refresh must not resurrect
+    /// on some later refresh after the user has moved on and succeeded at something else.
+    pub(super) fn clear_error(&mut self) {
+        self.error = None;
+        if self
+            .deferred_error
+            .as_ref()
+            .is_some_and(|(folder, _)| folder == &self.cwd)
+        {
+            self.deferred_error = None;
+        }
+    }
+
     pub(super) fn land_scan(&mut self) -> bool {
         let Some(scan) = self.scan.take() else {
             return false;
@@ -153,9 +167,20 @@ impl App {
             self.apply_filter();
         }
         // A selection owed from a read that landed while the search was still walking (a
-        // renamed search hit, say) answers here, where its rows now are.
+        // renamed search hit, say) answers here, where its rows now are — but only while
+        // that search is still the one on screen: after it ends, its ids are spent rather
+        // than overriding the folder-row selection made in their place.
         if let Some((ids, reveal)) = self.pending_select.take() {
-            self.select_after_read(ids, reveal);
+            let ids: Vec<String> = if self.listing.is_searching() {
+                ids
+            } else {
+                ids.into_iter()
+                    .filter(|id| !super::entry::is_search_id(id))
+                    .collect()
+            };
+            if !ids.is_empty() {
+                self.select_after_read(ids, reveal);
+            }
         }
         true
     }
@@ -278,11 +303,29 @@ impl App {
         Listing::hidden(entry, &self.rules, self.show_hidden)
     }
 
+    /// Drops the search-carrying ids from the selection a read still owes, keeping plain
+    /// folder-row ids: they answer to the folder itself, which a query change leaves be.
+    fn drop_search_pending(&mut self) {
+        if let Some((mut ids, reveal)) = self.pending_select.take() {
+            ids.retain(|id| !super::entry::is_search_id(id));
+            if !ids.is_empty() {
+                self.pending_select = Some((ids, reveal));
+            }
+        }
+    }
+
     pub fn apply_filter(&mut self) {
         self.stop_scrolling();
         let query = self.search.text.trim().to_lowercase();
         self.watch
             .retarget_with(&self.cwd, !query.is_empty() && !self.in_archive());
+        // A query cleared or replaced retires the selection the old search parked: while
+        // the same search runs on, that selection stays owed and answers when its rows do.
+        let replaced = !self.search_applied.is_empty() && self.search_applied != query;
+        self.search_applied.clone_from(&query);
+        if replaced {
+            self.drop_search_pending();
+        }
         // A folder below takes the recursive walk; an archive's entries are already in
         // memory, so its search filters them all — as deep as the folder search reaches.
         let found = if query.is_empty() {

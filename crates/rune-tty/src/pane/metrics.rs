@@ -4,7 +4,7 @@
 
 use super::Terminal;
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     /// Reads the cell from the mono font itself, the way a terminal does: the advance is the
     /// cell's width and the font's own line box its height, both rounded to whole device pixels.
@@ -31,7 +31,7 @@ impl Terminal {
         // The shaper advances by the font's own width; tracking it to the pixel-aligned cell is
         // how the glyphs land on the same grid the pane draws and points at. Only the text
         // renderer shapes again, so the raster build does not carry it.
-        #[cfg(any(feature = "text-renderer", target_arch = "wasm32"))]
+        #[cfg(any(feature = "text-renderer", not(has_engine)))]
         {
             self.tracking = self.cell - advance;
         }
@@ -39,7 +39,7 @@ impl Terminal {
 
     /// The style the rows are drawn in: the font's own line box, tracked to the pixel-aligned
     /// cell so a glyph's advance and a cell are the same width.
-    #[cfg(any(feature = "text-renderer", target_arch = "wasm32"))]
+    #[cfg(any(feature = "text-renderer", not(has_engine)))]
     pub fn text_style(&self, style: rune::TextStyle) -> rune::TextStyle {
         style.lh(self.line).tracking(self.tracking)
     }

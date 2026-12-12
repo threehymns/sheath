@@ -179,6 +179,109 @@ fn gnome_cut(data: Option<&[u8]>) -> Option<bool> {
     }
 }
 
+/// The files a GNOME clipboard payload names: its URI lines are this offer's own file
+/// list, read beside the cut marker in the same payload so the two can never come from
+/// different clipboard offers.
+fn gnome_files(data: &[u8]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for (index, line) in data.split(|&b| b == b'\n').enumerate() {
+        if index == 0 {
+            continue;
+        }
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(rest) = line.strip_prefix(b"file://") else {
+            continue;
+        };
+        let Some(path) = uri_rest_to_path(rest) else {
+            continue;
+        };
+        files.push(path);
+    }
+    files
+}
+
+fn percent_decode(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && at + 3 <= bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[at + 1..at + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(OsString::from_vec(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The path a `file://` URI's rest (after the scheme) names, or None for a foreign host:
+/// on Unix only an empty or `localhost` authority is a local path — stripping a remote
+/// host would silently retarget the paste at a same-named local file.
+#[cfg(unix)]
+fn uri_rest_to_path(rest: &[u8]) -> Option<PathBuf> {
+    if rest.starts_with(b"/") {
+        return Some(path_from_bytes(percent_decode(rest)));
+    }
+    let at = rest.iter().position(|&b| b == b'/')?;
+    let host = &rest[..at];
+    if host.is_empty() || host == b"localhost" {
+        Some(path_from_bytes(percent_decode(&rest[at..])))
+    } else {
+        None
+    }
+}
+
+/// The Windows form of the same decoder: a drive URI's leading slash is dropped
+/// (`file:///C:/...` is `C:\...`), and a named authority becomes a UNC path.
+#[cfg(not(unix))]
+fn uri_rest_to_path(rest: &[u8]) -> Option<PathBuf> {
+    if let Some(after_slash) = rest.strip_prefix(b"/") {
+        let raw = if after_slash.len() >= 2
+            && after_slash[0].is_ascii_alphabetic()
+            && after_slash[1] == b':'
+        {
+            after_slash
+        } else {
+            rest
+        };
+        let decoded = percent_decode(raw);
+        return Some(PathBuf::from(
+            String::from_utf8_lossy(&decoded).replace('/', "\\"),
+        ));
+    }
+    let at = rest.iter().position(|&b| b == b'/')?;
+    let host = &rest[..at];
+    if host.is_empty() {
+        let decoded = percent_decode(&rest[at..]);
+        return Some(PathBuf::from(
+            String::from_utf8_lossy(&decoded).replace('/', "\\"),
+        ));
+    }
+    let tail = String::from_utf8_lossy(&percent_decode(&rest[at + 1..])).replace('/', "\\");
+    Some(PathBuf::from(format!(
+        "\\\\{}\\{}",
+        String::from_utf8_lossy(host),
+        tail
+    )))
+}
+
 /// One `file://` URI per path, percent-encoded, CRLF-terminated: the `text/uri-list` shape
 /// every file manager reads.
 fn uri_list(paths: &[PathBuf]) -> String {
@@ -190,44 +293,99 @@ fn uri_list(paths: &[PathBuf]) -> String {
     out
 }
 
-fn file_uri(path: &Path) -> String {
-    let text = path.display().to_string().replace('\\', "/");
-    let mut encoded = String::with_capacity(text.len());
-    for ch in text.chars() {
-        let keep = ch.is_ascii_alphanumeric()
+/// A `file://` URI built from raw path bytes, percent-encoding everything the text form
+/// keeps only as characters — byte for byte, so invalid UTF-8 survives intact.
+#[cfg(unix)]
+fn file_uri_bytes(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let keep = b.is_ascii_alphanumeric()
             || matches!(
-                ch,
-                ':' | '/'
-                    | '-'
-                    | '.'
-                    | '_'
-                    | '~'
-                    | '!'
-                    | '$'
-                    | '&'
-                    | '\''
-                    | '('
-                    | ')'
-                    | '*'
-                    | '+'
-                    | ','
-                    | ';'
-                    | '='
-                    | '@'
+                b,
+                b':' | b'/'
+                    | b'-'
+                    | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b'@'
             );
         if keep {
-            encoded.push(ch);
+            encoded.push(b as char);
         } else {
-            for byte in ch.to_string().bytes() {
-                encoded.push_str(&format!("%{byte:02X}"));
-            }
+            encoded.push_str(&format!("%{b:02X}"));
         }
     }
-    match text.strip_prefix("//") {
+    if bytes.starts_with(b"//") {
         // A UNC path: the server becomes the URI's authority.
-        Some(_) => format!("file://{}", encoded.trim_start_matches('/')),
-        None if text.starts_with('/') => format!("file://{encoded}"),
-        None => format!("file:///{encoded}"),
+        format!("file://{}", encoded.trim_start_matches('/'))
+    } else if bytes.first() == Some(&b'/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+fn file_uri(path: &Path) -> String {
+    // On Unix the URI is built from the path's own bytes: a name that is not valid UTF-8
+    // percent-encodes byte for byte instead of collapsing to U+FFFD, which would name a
+    // different file. Backslashes are data there and encode as `%5C`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        file_uri_bytes(path.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        // Backslashes are separators on Windows: only there are they turned into `/`.
+        let text = path.display().to_string().replace('\\', "/");
+        let mut encoded = String::with_capacity(text.len());
+        for ch in text.chars() {
+            let keep = ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    ':' | '/'
+                        | '-'
+                        | '.'
+                        | '_'
+                        | '~'
+                        | '!'
+                        | '$'
+                        | '&'
+                        | '\''
+                        | '('
+                        | ')'
+                        | '*'
+                        | '+'
+                        | ','
+                        | ';'
+                        | '='
+                        | '@'
+                );
+            if keep {
+                encoded.push(ch);
+            } else {
+                for byte in ch.to_string().bytes() {
+                    encoded.push_str(&format!("%{byte:02X}"));
+                }
+            }
+        }
+        match text.strip_prefix("//") {
+            // A UNC path: the server becomes the URI's authority.
+            Some(_) => format!("file://{}", encoded.trim_start_matches('/')),
+            None if text.starts_with('/') => format!("file://{encoded}"),
+            None => format!("file:///{encoded}"),
+        }
     }
 }
 
@@ -266,6 +424,12 @@ pub(super) fn shell_quote(path: &str) -> String {
         });
     if plain {
         return path.to_owned();
+    }
+    // A leading `~/` must stay outside the quotes or the tilde stops expanding — and the
+    // slash with it: `~'/rest'` is a literal relative path to Bash, while `~/'rest'`
+    // expands under $HOME and joins into one shell word.
+    if let Some(rest) = path.strip_prefix("~/") {
+        return format!("~/{}", shell_quote(rest));
     }
     let mut quoted = String::with_capacity(path.len() + 2);
     quoted.push('\'');
@@ -322,28 +486,73 @@ fn make_link(from: &Path, to: &Path) -> io::Result<()> {
     make_link_at(from, to, fs::is_dir(from))
 }
 
+/// Copies `from` to `to`, which must not already be there: the destination is claimed
+/// exclusively (a created folder, a `create_new` file), so a failure cleans up only what
+/// this copy itself made and leaves another process's entry at `to` untouched.
 pub(super) fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
-    let copied = copy_entry_inner(from, to);
-    if copied.is_err() {
-        // A copy that stops halfway leaves nothing behind to mistake for the whole thing.
-        remove_entry(to);
-    }
-    copied
+    copy_entry_inner(from, to)
 }
 
-pub(super) fn remove_entry(path: &Path) {
-    let _ = remove_entry_checked(path);
+/// The error a failed copy reports when removing its own partial destination also failed:
+/// the cleanup failure rides along in the message, so a caller rolling back a batch can
+/// tell a residual partial copy (this copy made it and could not remove it) from a
+/// destination that merely blocked the copy.
+fn copy_cleanup_error(to: &Path, err: io::Error) -> io::Error {
+    match remove_copied_entry(to) {
+        Ok(()) => err,
+        Err(cleanup) => io::Error::new(
+            err.kind(),
+            format!("{err}; could not remove the partial copy: {cleanup}"),
+        ),
+    }
+}
+
+/// Removes a destination this copy created, first restoring owner access on its
+/// directories: a completed child folder may already carry the source's read-only
+/// permissions, under which its partial contents could not be deleted. Source
+/// permissions on copies that complete are untouched by this.
+pub(super) fn remove_copied_entry(path: &Path) -> io::Result<()> {
+    fn restore_owner_access(path: &Path) {
+        if fs::is_symlink(path) || !fs::is_dir(path) {
+            return;
+        }
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        if let Ok(meta) = fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                path,
+                fs::Permissions::from_mode(meta.permissions().mode() | 0o700),
+            );
+        }
+        #[cfg(all(not(unix), not(target_arch = "wasm32")))]
+        if let Ok(meta) = fs::metadata(path) {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                restore_owner_access(&entry.path());
+            }
+        }
+    }
+    restore_owner_access(path);
+    remove_entry(path)
+}
+
+pub(super) fn remove_entry(path: &Path) -> io::Result<()> {
+    if fs::is_symlink(path) || !fs::is_dir(path) {
+        fs::remove_file(path)
+    } else {
+        fs::remove_dir_all(path)
+    }
 }
 
 /// Removes `path` and reports a failure instead of swallowing it, for the callers that must
 /// know the removal landed — a cross-volume move whose copy succeeded is only a move once
 /// the original is actually gone.
 pub(super) fn remove_entry_checked(path: &Path) -> io::Result<()> {
-    if fs::is_symlink(path) || !fs::is_dir(path) {
-        fs::remove_file(path)
-    } else {
-        fs::remove_dir_all(path)
-    }
+    remove_entry(path)
 }
 
 /// Whether a rename failed only because the two paths live on different volumes, which a
@@ -366,6 +575,9 @@ pub(super) fn rename_or_copy(from: &Path, to: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(err) if cross_device(&err) => {
             copy_entry(from, to)?;
+            // A removal failure is the caller's to hear about: the copy at `to` stands
+            // either way (a recursive removal may already have taken some of the source,
+            // so rolling the destination back could lose the only whole copy).
             remove_entry_checked(from).map_err(|err| {
                 io::Error::new(
                     err.kind(),
@@ -397,45 +609,120 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
     }
     if fs::is_dir(from) {
         let meta = fs::metadata(from)?;
+        if into_itself(from, to) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a folder can't copy into itself",
+            ));
+        }
         // A granted folder the browser has not listed yet reads as empty through read_dir,
         // which would copy (and, for a cut, then delete) an empty shell of the tree. The
         // listing gate asks for the listings and WouldBlocks until they land, like an
         // unfetched file copy; native builds list synchronously and it always passes.
         fs::require_listed_subtree(from)?;
-        // The entries are listed before the destination is made, so a destination that somehow
-        // sits inside the source is never its own listing.
-        let entries: Vec<PathBuf> = fs::read_dir(from)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<io::Result<Vec<_>>>()?;
-        create_copy_dir(to, &meta)?;
-        for entry in &entries {
-            let name = entry.file_name().expect("a listed entry has a name");
-            copy_entry(entry, &to.join(name))?;
+        // The destination is claimed before the source is listed, so the name check a
+        // caller made moments ago has the shortest window to be raced in; `create_dir`
+        // fails exclusive, and that failure touches nothing that was already there. (A
+        // destination inside the source never reaches the listing: `into_itself` above
+        // refused it.)
+        create_restricted_dir(to)?;
+        let copied = (|| {
+            let entries: Vec<PathBuf> = fs::read_dir(from)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<io::Result<Vec<_>>>()?;
+            for entry in &entries {
+                let name = entry.file_name().expect("a listed entry has a name");
+                copy_entry(entry, &to.join(name))?;
+            }
+            // The source's mode and time land last: filling the folder stamps its time
+            // anew, and a source mode without owner write must not keep its own children
+            // out. Created restrictive (above), the folder never stands at the umask's
+            // looser mode with copied contents inside.
+            preserve_entry_metadata(to, &meta)
+        })();
+        // Only the folder this invocation created is removed, and a failed removal is
+        // reported with the copy's own error rather than discarded.
+        match copied {
+            Ok(()) => Ok(()),
+            Err(err) => Err(copy_cleanup_error(to, err)),
         }
-        // The source's mode and time land last: filling the folder stamps its time anew, and
-        // a source mode without owner write must not keep its own children out.
-        preserve_entry_metadata(to, &meta)
     } else {
+        // Only a regular file streams: a device or fifo would copy forever (or until
+        // the disk fills) instead of failing like the missing file next to it.
         let meta = fs::metadata(from)?;
-        fs::copy(from, to)?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        copy_file(from, to)?;
         preserve_entry_metadata(to, &meta)
     }
 }
 
-/// Makes the folder a copy lands in at the source folder's mode, so the copy wears the
-/// source's permissions from the start.
-#[cfg(unix)]
-fn create_copy_dir(to: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    // Owner write and search are added whatever the source allows, so its children can be
-    // copied in; `preserve_entry_metadata` restores the exact mode once they have landed.
-    let mode = (meta.mode() & 0o777) | 0o300;
-    std::fs::DirBuilder::new().mode(mode).create(to)
+/// Creates a directory exclusively at restrictive permissions, so a copied folder never
+/// stands at the umask's mode with contents inside; the source's own permissions are
+/// applied after its children land, as the file copy does for files.
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+fn create_restricted_dir(to: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(to)
 }
 
-#[cfg(not(unix))]
-fn create_copy_dir(to: &Path, _meta: &fs::Metadata) -> io::Result<()> {
+#[cfg(not(all(not(target_arch = "wasm32"), unix)))]
+fn create_restricted_dir(to: &Path) -> io::Result<()> {
     fs::create_dir(to)
+}
+
+/// Creates `to` exclusively at restrictive permissions, so no reader can see the source's
+/// contents at a looser mode between creation and the copy tightening them (the source's
+/// own permissions are still applied after the copy).
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+fn create_restricted(to: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+fn create_restricted(to: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new().write(true).create_new(true).open(to)
+}
+
+/// Copies one file to a destination claimed with `create_new`, so a name another process
+/// took first is never overwritten and a half-copy is removed only when this copy made it.
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = fs::File::open(from)?;
+    let mut dest = create_restricted(to)?;
+    let copied: io::Result<()> = io::copy(&mut source, &mut dest)
+        .and_then(|_| dest.set_permissions(source.metadata()?.permissions()));
+    drop(dest);
+    match copied {
+        Ok(()) => Ok(()),
+        Err(err) => Err(copy_cleanup_error(to, err)),
+    }
+}
+
+/// The web build's tree has no `create_new`: the name is checked, then the copy runs, and
+/// a failure removes what the copy may have made.
+#[cfg(target_arch = "wasm32")]
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::lexists(to) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the destination already exists",
+        ));
+    }
+    let copied = fs::copy(from, to).map(|_| ());
+    match copied {
+        Ok(()) => Ok(()),
+        Err(err) => Err(copy_cleanup_error(to, err)),
+    }
 }
 
 /// Puts the source's modified time and (on unix) its mode onto the copy at `to`. The time is
@@ -502,12 +789,9 @@ impl App {
         }
         match fs::write(self.cwd.join(&name), "") {
             Ok(()) => {
-                self.pending_select = Some((
-                    vec![format!("f:{}", super::entry::escape_id_component(&name))],
-                    true,
-                ));
+                self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
                 self.reload();
-                self.error = None;
+                self.clear_error();
             }
             Err(err) => self.error = Some(format!("Couldn’t create “{name}”: {err}")),
         }
@@ -523,7 +807,7 @@ impl App {
             return;
         }
         tx.copy(names.join("\n"));
-        self.error = None;
+        self.clear_error();
     }
 
     /// The path Copy Path carries for a row. Inside an archive a row's path runs through
@@ -552,7 +836,7 @@ impl App {
             return;
         }
         tx.copy(paths.join("\n"));
-        self.error = None;
+        self.clear_error();
     }
     pub fn new_folder(&mut self, tx: &mut Tx) {
         let dir = self.cwd.clone();
@@ -577,15 +861,12 @@ impl App {
         let path = base.join(&name);
         match fs::create_dir(&path) {
             Ok(()) => {
-                self.error = None;
+                self.clear_error();
                 if in_cwd && self.pick_created_folder(path, &name, tx) {
                     return;
                 }
                 if in_cwd {
-                    self.pending_select = Some((
-                        vec![format!("f:{}", super::entry::escape_id_component(&name))],
-                        true,
-                    ));
+                    self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
                     self.reload();
                 }
             }
@@ -611,7 +892,7 @@ impl App {
         // terminal. The app's own clipboard keeps the cut-dimming and the fallback paste.
         tx.copy_formats(clipboard_offer(&paths, cut));
         self.clipboard = Some(Clipboard { paths, cut });
-        self.error = None;
+        self.clear_error();
     }
 
     pub fn is_cut(&self, path: &Path) -> bool {
@@ -658,7 +939,35 @@ impl App {
         tx.read_clipboard_format(
             GNOME_COPY_MIME,
             move |s: &mut App, data, tx| match gnome_cut(data.as_deref()) {
-                Some(cut) => s.paste_system_files(cut, destination, origin_cwd, internal, tx),
+                // Marker and file list come from this one payload: a clipboard change
+                // between two reads can never pair one offer's cut with another's files.
+                Some(cut) => {
+                    let payload = data.as_deref().unwrap_or(&[]);
+                    let files = gnome_files(payload);
+                    if files.is_empty() {
+                        // An offer was there but named nothing usable here (every URI
+                        // was a foreign host's): the held internal cut must not answer
+                        // in its place and move the wrong files.
+                        if payload.windows(7).any(|window| window == b"file://") {
+                            // Deferred against the folder this paste started in only
+                            // while a refresh is actually outstanding, so that read
+                            // cannot overwrite the refusal with its own (empty) error
+                            // when it lands; with none in flight the refusal simply
+                            // shows, and a later successful action's clear expires it.
+                            let message = "Those files are on another machine.".to_owned();
+                            if s.is_scanning() {
+                                s.deferred_error = Some((origin_cwd.clone(), message.clone()));
+                            }
+                            s.error = Some(message);
+                        } else if let Some(held) = internal {
+                            s.paste_paths(&held.paths, held.cut, destination, origin_cwd, tx);
+                        }
+                    } else {
+                        s.paste_paths(&files, cut, destination, origin_cwd, tx);
+                    }
+                }
+                // A KDE-only offer's marker carries no paths, so its files still come
+                // from the clipboard read that follows.
                 None => tx.read_clipboard_format(KDE_CUT_MIME, move |s: &mut App, data, tx| {
                     let cut = data.as_deref() == Some(b"1".as_slice());
                     s.paste_system_files(cut, destination, origin_cwd, internal, tx);
@@ -891,13 +1200,12 @@ impl App {
         if let Ok(rel) = dir.strip_prefix(cwd)
             && !rel.as_os_str().is_empty()
         {
-            // Same escaping as the row constructors (entry::escape_id_relative), so a made
+            // Same escaping as the row constructors (`entry::row_id`), so a made
             // or pasted row's id matches the id a fresh scan would build for it — a colon
             // in a folder or file name must not alias two different rows to one id.
-            let folder = super::entry::escape_id_relative(&rel.to_string_lossy());
-            return format!("f:{}:{}", folder, super::entry::escape_id_component(name));
+            return super::entry::row_id(Some(&rel.to_string_lossy()), name);
         }
-        format!("f:{}", super::entry::escape_id_component(name))
+        super::entry::row_id(None, name)
     }
 
     /// Points new names beside the chosen rows at the rows themselves.
@@ -972,7 +1280,9 @@ impl App {
             }
         }
         self.error = error;
-        if !made.is_empty() {
+        // The selection ids are relative to the folder the paste started in: install them
+        // only while that folder is still on screen, or a same-named row elsewhere wins.
+        if !made.is_empty() && self.cwd.as_path() == origin_cwd {
             self.pending_select = Some((
                 made.iter()
                     .map(|(dir, name)| self.id_for_made_in(origin_cwd, dir, name))
@@ -1014,6 +1324,62 @@ mod tests {
         assert_eq!(
             uri_list(&paths),
             "file:///home/you/a%20b.txt\r\nfile:///home/you/caf%C3%A9.txt\r\n"
+        );
+    }
+
+    #[test]
+    fn a_gnome_payload_names_its_own_files() {
+        assert_eq!(
+            gnome_files(b"cut\r\nfile:///tmp/a%20b.txt\r\nfile:///tmp/plain.txt\r\n"),
+            vec![
+                PathBuf::from("/tmp/a b.txt"),
+                PathBuf::from("/tmp/plain.txt")
+            ]
+        );
+        assert_eq!(gnome_files(b"copy\r\n"), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_foreign_host_uri_is_not_a_local_file() {
+        // Stripping a remote authority would retarget the paste at a same-named local
+        // file; only empty/localhost authorities are local here.
+        assert_eq!(
+            gnome_files(b"cut\r\nfile://remote-host/tmp/a\r\nfile://localhost/tmp/b\r\n"),
+            vec![PathBuf::from("/tmp/b")]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_and_unc_uris_decode_to_drive_paths() {
+        assert_eq!(
+            uri_rest_to_path(b"/C:/Users/u/a%20b.txt"),
+            Some(PathBuf::from(r"C:\Users\u\a b.txt"))
+        );
+        assert_eq!(
+            uri_rest_to_path(b"server/share/f.txt"),
+            Some(PathBuf::from(r"\\server\share\f.txt"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_invalid_utf8_byte_survives_a_file_uri() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/\xff.txt".to_vec()));
+        assert_eq!(file_uri(&path), "file:///tmp/%FF.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_unix_name_is_data_in_a_file_uri() {
+        // On Unix a backslash is a filename character, not a separator: it percent-encodes
+        // instead of becoming a path break that points at a different file.
+        assert_eq!(
+            file_uri(Path::new("/tmp/a\\b.txt")),
+            "file:///tmp/a%5Cb.txt"
         );
     }
 
@@ -1061,6 +1427,8 @@ mod tests {
     fn a_shell_path_is_quoted_only_when_it_needs_it() {
         assert_eq!(shell_quote("/home/you/notes.md"), "/home/you/notes.md");
         assert_eq!(shell_quote("~/notes.md"), "~/notes.md");
+        // A tilde quoted in stays literal: it stays outside the quotes, the rest inside.
+        assert_eq!(shell_quote("~/my notes.md"), "~/'my notes.md'");
         assert_eq!(
             shell_quote("/home/you/my notes.md"),
             "'/home/you/my notes.md'"
