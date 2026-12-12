@@ -1,6 +1,7 @@
-//! Finder tests: landing a vanished build, and the supplement seen beside an index.
+//! Finder tests: landing a vanished build, the supplement beside an index,
+//! and the hit-row cache's lifecycle.
 
-use super::{Finder, Found, Supplement, merge_found};
+use super::{Finder, Hit, Supplement, merge_hits};
 use crate::app::Entry;
 use std::fs;
 use std::path::PathBuf;
@@ -30,31 +31,26 @@ fn land_clears_a_building_whose_worker_vanished() {
     assert!(!idle.stale);
 }
 
-fn at(path: &str) -> Entry {
-    let mut entry = Entry::fixture(path.rsplit('/').next().unwrap(), false);
-    entry.path = PathBuf::from(path);
-    entry
+fn hit(path: &str) -> Hit {
+    Hit {
+        path: PathBuf::from(path),
+        name: path.rsplit('/').next().unwrap().to_owned(),
+        relative: None,
+    }
 }
 
 #[test]
 fn supplement_adds_only_the_paths_the_ranked_search_missed() {
-    let ranked = Found {
-        entries: vec![at("/r/notes.md"), at("/r/alpha/notes-old.md")],
-        truncated: false,
-    };
-    let extra = Found {
-        entries: vec![
-            at("/r/notes.md"),
-            at("/r/.hidden-notes.md"),
-            at("/r/ignored.log"),
-        ],
-        truncated: false,
-    };
-    let merged = merge_found(ranked, extra, 10);
+    let ranked = vec![hit("/r/notes.md"), hit("/r/alpha/notes-old.md")];
+    let extra = vec![
+        hit("/r/notes.md"),
+        hit("/r/.hidden-notes.md"),
+        hit("/r/ignored.log"),
+    ];
+    let (merged, truncated) = merge_hits(ranked, false, extra, false, 10, true);
     let paths: Vec<String> = merged
-        .entries
         .iter()
-        .map(|entry| entry.path.display().to_string())
+        .map(|hit| hit.path.display().to_string())
         .collect();
     assert_eq!(
         paths,
@@ -66,24 +62,88 @@ fn supplement_adds_only_the_paths_the_ranked_search_missed() {
         ],
         "ranked matches lead, the missed ones follow, and no path repeats"
     );
-    assert!(!merged.truncated);
+    assert!(!truncated);
 }
 
 #[test]
 fn supplement_truncates_to_the_limit_and_says_so() {
-    let ranked = Found {
-        entries: vec![at("/r/a-notes.md")],
-        truncated: false,
+    let ranked = vec![hit("/r/a-notes.md")];
+    let extra = vec![hit("/r/.b-notes.md"), hit("/r/.c-notes.md")];
+    let (merged, truncated) = merge_hits(ranked, false, extra, false, 2, true);
+    assert_eq!(merged.len(), 2);
+    assert!(truncated, "the cut drops matches, so the count is a floor");
+}
+
+#[test]
+fn hidden_paths_are_dropped_before_any_row_when_hidden_rows_are_off() {
+    let ranked = vec![
+        hit("/r/notes.md"),
+        hit("/r/.notes-hidden.md"),
+        Hit {
+            path: PathBuf::from("/r/.secret/notes.md"),
+            name: "notes.md".to_owned(),
+            relative: Some(".secret".to_owned()),
+        },
+    ];
+    let (merged, _) = merge_hits(ranked, false, Vec::new(), false, 10, false);
+    let names: Vec<&str> = merged.iter().map(|hit| hit.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["notes.md"],
+        "only the visible hit survives: {names:?}"
+    );
+
+    let (shown, _) = merge_hits(
+        vec![
+            hit("/r/notes.md"),
+            Hit {
+                path: PathBuf::from("/r/.secret/notes.md"),
+                name: "notes.md".to_owned(),
+                relative: Some(".secret".to_owned()),
+            },
+        ],
+        false,
+        Vec::new(),
+        false,
+        10,
+        true,
+    );
+    assert_eq!(shown.len(), 2, "shown hidden rows keep every hit");
+}
+
+#[test]
+fn cached_hit_rows_are_dropped_when_the_index_is_invalidated() {
+    let root = PathBuf::from("/some/root");
+    let mut finder = Finder {
+        building: Some(root.clone()),
+        hits: std::collections::HashMap::from([(
+            PathBuf::from("/some/root/notes.md"),
+            Entry::fixture("notes.md", false),
+        )]),
+        ..Finder::default()
     };
-    let extra = Found {
-        entries: vec![at("/r/.b-notes.md"), at("/r/.c-notes.md")],
-        truncated: false,
-    };
-    let merged = merge_found(ranked, extra, 2);
-    assert_eq!(merged.entries.len(), 2);
+
+    finder.invalidate(&root);
     assert!(
-        merged.truncated,
-        "the cut drops matches, so the count is a floor"
+        finder.hits.is_empty(),
+        "the same folder drops the cached rows with the invalidation"
+    );
+
+    finder.hits.insert(
+        PathBuf::from("/some/root/notes.md"),
+        Entry::fixture("notes.md", false),
+    );
+    finder.clear_hits();
+    assert!(finder.hits.is_empty(), "clear_hits drops the cached rows");
+
+    finder.hits.insert(
+        PathBuf::from("/some/root/notes.md"),
+        Entry::fixture("notes.md", false),
+    );
+    finder.invalidate(&PathBuf::from("/elsewhere"));
+    assert!(
+        finder.hits.is_empty(),
+        "a different folder drops them with the index"
     );
 }
 
@@ -99,12 +159,8 @@ fn supplement_matches_its_cached_candidates_without_rewalking() {
     // A file arriving after enumeration is not a candidate until the next generation
     // enumerates again: a query matches the cache, it never walks the tree.
     fs::write(dir.path().join("late-notes.md"), "x").unwrap();
-    let found = supplement.matching("notes", 10);
-    let names: Vec<&str> = found
-        .entries
-        .iter()
-        .map(|entry| entry.name.as_str())
-        .collect();
+    let (found, truncated) = supplement.matching("notes", 10);
+    let names: Vec<&str> = found.iter().map(|hit| hit.name.as_str()).collect();
     assert!(
         names.contains(&".notes-hidden.md"),
         "a hidden candidate matches: {names:?}"
@@ -119,17 +175,16 @@ fn supplement_matches_its_cached_candidates_without_rewalking() {
     );
     assert!(
         found
-            .entries
             .iter()
-            .all(|entry| entry.relative.as_deref() == Some("alpha")),
+            .all(|hit| hit.relative.as_deref() == Some("alpha")),
         "matches below carry the folder they were found in"
     );
-    assert!(!found.truncated);
+    assert!(!truncated);
 
-    let capped = supplement.matching("notes", 1);
-    assert_eq!(capped.entries.len(), 1);
+    let (capped, capped_truncated) = supplement.matching("notes", 1);
+    assert_eq!(capped.len(), 1);
     assert!(
-        capped.truncated,
+        capped_truncated,
         "the cut drops matches, so the count is a floor"
     );
 }

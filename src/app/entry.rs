@@ -61,6 +61,7 @@ pub(super) fn is_search_id(id: &str) -> bool {
     id.strip_prefix("f:").is_some_and(|rest| rest.contains(':'))
 }
 
+#[derive(Clone)]
 pub struct Entry {
     pub id: String,
     // The row's name element key, built once so a scrolling frame need not format it.

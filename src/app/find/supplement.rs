@@ -1,17 +1,26 @@
 //! The supplement beside a search index: the paths below the folder that fff's walker
 //! never visits (hidden and ignored names), enumerated beside the index build on a
-//! worker, then matched in memory per keystroke. Only matches are read back into rows.
-//! On the web build the same enumeration is the whole search, cached per folder instead.
+//! worker, then matched in memory per keystroke. Matches stay paths until the merge
+//! has deduped and filtered them; only survivors are read back into rows. On the web
+//! build the same enumeration is the whole search, cached per folder instead.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::super::Entry;
-use super::super::scan::Found;
-
 /// One path the supplement enumerated below a folder.
 type Candidate = super::super::scan::BelowEntry;
+
+/// One path a search found, with the name and folder it was found under, before any
+/// row is built for it: merging and filtering run on these, and only a surviving
+/// path pays for `Entry::at` (or its cached clone in `Finder`'s hit cache). The
+/// name is read by the desktop merge's hidden filter; web resolves from the path.
+#[allow(dead_code)]
+pub(super) struct Hit {
+    pub(super) path: PathBuf,
+    pub(super) name: String,
+    pub(super) relative: Option<String>,
+}
 
 /// The supplement enumerated beside one index generation. On the desktop build it is
 /// tagged with that generation ([`TaggedSupplement`]) and serves only beside the index
@@ -33,24 +42,25 @@ impl Supplement {
         }
     }
 
-    /// The candidates named like `query`, up to `limit` rows, in enumeration order.
-    pub(super) fn matching(&self, query: &str, limit: usize) -> Found {
-        let mut entries = Vec::new();
+    /// The candidates named like `query`, up to `limit` paths, in enumeration order.
+    pub(super) fn matching(&self, query: &str, limit: usize) -> (Vec<Hit>, bool) {
+        let mut hits = Vec::new();
         let mut truncated = self.truncated;
         for candidate in &self.candidates {
             if !super::super::scan::contains_folded(&candidate.name, query) {
                 continue;
             }
-            if entries.len() >= limit {
+            if hits.len() >= limit {
                 truncated = true;
                 break;
             }
-            // A path the folder lost since enumeration has no row to give.
-            if let Some(entry) = Entry::at(candidate.path.clone(), candidate.relative.clone()) {
-                entries.push(entry);
-            }
+            hits.push(Hit {
+                path: candidate.path.clone(),
+                name: candidate.name.clone(),
+                relative: candidate.relative.clone(),
+            });
         }
-        Found { entries, truncated }
+        (hits, truncated)
     }
 }
 
@@ -72,26 +82,50 @@ impl TaggedSupplement {
     }
 }
 
-/// Adds the supplement's entries to the ranked search, by path, cut to `limit`.
+/// Whether a hit is hidden by its name or by a folder it was found under — the same
+/// rule `Entry::hidden` applies to a built row, run on the path's strings so a hidden
+/// hit costs no row at all when hidden rows are off.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn merge_found(primary: Found, supplement: Found, limit: usize) -> Found {
-    let mut seen: HashSet<PathBuf> = primary
-        .entries
-        .iter()
-        .map(|entry| entry.path.clone())
-        .collect();
-    let mut entries = primary.entries;
-    let mut truncated = primary.truncated || supplement.truncated;
-    for entry in supplement.entries {
-        if seen.insert(entry.path.clone()) {
-            entries.push(entry);
+fn hit_hidden(name: &str, relative: Option<&str>) -> bool {
+    name.starts_with('.')
+        || relative.is_some_and(|relative| {
+            relative
+                .split(['/', '\\'])
+                .any(|part| part.starts_with('.') && part != "." && part != "..")
+        })
+}
+
+/// Adds the supplement's paths to the ranked search, by path: the ranked order leads
+/// and the supplement only contributes the paths the ranked search never visited.
+/// Duplicates and (when hidden rows are off) hidden paths are dropped here, before
+/// any row is built for them and before the survivors are cut to `limit`, so neither
+/// statistics nor result slots are spent on hits that will not show.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn merge_hits(
+    primary: Vec<Hit>,
+    primary_truncated: bool,
+    supplement: Vec<Hit>,
+    supplement_truncated: bool,
+    limit: usize,
+    show_hidden: bool,
+) -> (Vec<Hit>, bool) {
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(primary.len());
+    let mut hits: Vec<Hit> = Vec::with_capacity(primary.len() + supplement.len());
+    let mut truncated = primary_truncated || supplement_truncated;
+    for hit in primary.into_iter().chain(supplement) {
+        if !seen.insert(hit.path.clone()) {
+            continue;
         }
+        if !show_hidden && hit_hidden(&hit.name, hit.relative.as_deref()) {
+            continue;
+        }
+        hits.push(hit);
     }
-    if entries.len() > limit {
+    if hits.len() > limit {
         truncated = true;
-        entries.truncate(limit);
+        hits.truncate(limit);
     }
-    Found { entries, truncated }
+    (hits, truncated)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
