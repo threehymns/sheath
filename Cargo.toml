@@ -21,6 +21,19 @@ members = [
 ]
 resolver = "3"
 
+# Release builds cross many crates at frame rate, so thin LTO can inline across those
+# boundaries where codegen-units=16 cannot; a single codegen unit lets it see each crate
+# whole. The rest pins the defaults this already matched, so a future Cargo default change
+# cannot silently slow or change-check the release build. No `panic = "abort"` (libtest and
+# Rune's catch_unwind rely on unwinding) and no `strip` (native backtraces stay readable;
+# the wasm build strips via its own env in `scripts/web`).
+[profile.release]
+lto = "thin"
+codegen-units = 1
+incremental = false
+debug-assertions = false
+overflow-checks = false
+
 [workspace.dependencies]
 # The terminal, shared by the app's pane and the standalone `avar` window. `path` is what the
 # workspace builds; `version` is what a published crate needs, so the two are always in step.
