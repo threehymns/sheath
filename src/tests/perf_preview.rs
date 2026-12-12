@@ -132,6 +132,31 @@ fn time_pipeline(path: &Path) -> f64 {
     }
 }
 
+/// A 12 MP PNG decoded to a 96 px thumbnail, the size the thumbnail window asks for: the file
+/// is read and decoded only to be shrunk to the thumb.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_preview_stream_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = photo(dir.path(), "stream.png", 4000, 3000, ImageFormat::Png);
+    let warmup = crate::app::preview::bench_decode(&photo.path, 96).unwrap();
+    std::hint::black_box(&warmup);
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let at = Instant::now();
+        let decoded = crate::app::preview::bench_decode(&photo.path, 96).unwrap();
+        let elapsed = at.elapsed().as_secs_f64() * 1e3;
+        std::hint::black_box(&decoded);
+        samples.push(elapsed);
+    }
+    println!(
+        "perf_preview_stream_decode 12 MP png -> 96 px: median {:.2} ms (file {:.1} MB, runs {:?})",
+        median(samples.clone()),
+        photo.bytes as f64 / 1e6,
+        samples,
+    );
+}
+
 fn median(mut samples: Vec<f64>) -> f64 {
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
     samples[samples.len() / 2]

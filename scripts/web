@@ -85,6 +85,16 @@ if [[ -f $root/web/index.html ]]; then
   fi
 fi
 
+# Pin the wasm release profile here rather than trusting Rune's builder to keep exporting
+# it: cargo env overrides the manifest's [profile.release], so opt-level=s (not the native
+# 3 the root profile leaves) and debuginfo stripping survive a Rune rev bump that drops
+# them, and the root profile added for native LTO cannot change the bundle. `:-` defaults
+# leave a caller-set value in charge.
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s}
+export CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin}
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}
+export CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-debuginfo}
+
 bash "$builder" sheath --out "$out" ${pass[@]+"${pass[@]}"}
 
 # The shipped folder carries no comments and only the whitespace the page reads. --dev and

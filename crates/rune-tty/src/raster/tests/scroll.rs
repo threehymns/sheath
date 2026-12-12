@@ -65,6 +65,78 @@ fn an_unchanged_image_is_composited_under_the_band_that_changed() {
     assert_eq!(streamed, whole, "the band is painted over the same image");
 }
 
+/// A changed placement streams the pixels a whole compose would paint, repainting only the bands
+/// its old and new boxes cover: a new image at the same place, a move, and a move offscreen
+/// (which paints nothing but still updates the cached placements).
+#[test]
+fn a_changed_image_repaints_only_the_bands_it_covers() {
+    use crate::grid::{ImageLayer, ImagePixels, Placement};
+    use std::sync::Arc;
+
+    let solid = |rgba: [u8; 4]| {
+        Arc::new(ImagePixels {
+            width: 2,
+            height: 2,
+            rgba: rgba.repeat(4),
+        })
+    };
+    let green = solid([0, 255, 0, 255]);
+    let placement = |data, y, layer| Placement {
+        image: 1,
+        data,
+        layer,
+        z: 0,
+        x: 0.0,
+        y,
+        w: 40.0,
+        h: 32.0,
+        source: [0, 0, 2, 2],
+    };
+    let (cols, rows) = (5u16, 2u16);
+    let mut frame = Frame {
+        cols,
+        rows,
+        generation: 1,
+        lines: vec![text_line("aaaa", cols), text_line("bbbb", cols)],
+        images: vec![placement(Arc::clone(&green), 0.0, ImageLayer::BelowText)],
+        ..Frame::default()
+    };
+    let mut streamed_is_whole = |frame: &Frame| {
+        picture(frame, 8.0, 16.0, 1.0, palette()).expect("an image");
+        let (_, _, whole) = Raster::new()
+            .compose(frame, 8.0, 16.0, 1.0, palette())
+            .expect("an image");
+        assert_eq!(streamed_for_test(), whole);
+    };
+    streamed_is_whole(&frame);
+
+    // A new video frame at the same place, under the text.
+    frame.images[0] = placement(solid([255, 0, 0, 255]), 0.0, ImageLayer::BelowText);
+    frame.generation = frame.generation.wrapping_add(1);
+    streamed_is_whole(&frame);
+
+    // The sprite moves down a row and above the text.
+    frame.images[0] = placement(
+        Arc::clone(&frame.images[0].data),
+        16.0,
+        ImageLayer::AboveText,
+    );
+    frame.generation = frame.generation.wrapping_add(1);
+    streamed_is_whole(&frame);
+
+    // Offscreen, then further offscreen with new pixels: nothing is painted, the cached
+    // placements still advance, and coming back onscreen is still a whole-compose match.
+    frame.images[0].y = 1000.0;
+    frame.generation = frame.generation.wrapping_add(1);
+    streamed_is_whole(&frame);
+    frame.images[0] = placement(solid([0, 0, 255, 255]), 2000.0, ImageLayer::AboveText);
+    frame.generation = frame.generation.wrapping_add(1);
+    streamed_is_whole(&frame);
+    frame.images[0].y = 0.0;
+    frame.generation = frame.generation.wrapping_add(1);
+    streamed_is_whole(&frame);
+}
+
 /// A scrolled frame streams the pixels a whole compose would paint. A scroll keeps every row it
 /// was showing, one band over: the image moves those pixels instead of painting them again, and
 /// this is the test that the ones it moves are the ones that belong there.
@@ -109,4 +181,56 @@ fn a_scrolled_frame_streams_the_pixels_a_whole_compose_would() {
             "step {step}: the shifted image is the composed one"
         );
     }
+}
+
+/// A scrolled frame with both overscan rows carrying lines streams every band it moved.
+/// The smooth-wheel path refetches both edge rows, so a step paints only the band that
+/// entered at an edge while every interior band moved in the retained buffer; copying
+/// only the painted bands' span would leave the stale pixels in the streamed image.
+#[test]
+fn a_scrolled_frame_with_lead_and_trail_streams_every_moved_band() {
+    let (cols, rows) = (20u16, 6u16);
+    let lead = text_line("above 0", cols);
+    let lines: Vec<Line> = (0..rows)
+        .map(|row| text_line(&format!("row {row}"), cols))
+        .collect();
+    let mut frame = Frame {
+        cols,
+        rows,
+        lead: Some(lead.clone()),
+        trail: Some(text_line("below 0", cols)),
+        lines: lines.clone(),
+        ..Frame::default()
+    };
+    picture(&frame, 8.0, 16.0, 1.0, palette()).expect("an image");
+
+    // One band down into history: a fresh line enters above, every other band is the
+    // one below it in the old image, and the old last row becomes the trail.
+    let mut scrolled = lines[..lines.len() - 1].to_vec();
+    scrolled.insert(0, lead);
+    frame.lead = Some(text_line("above 1", cols));
+    frame.trail = Some(lines[rows as usize - 1].clone());
+    frame.lines = scrolled;
+    frame.generation = frame.generation.wrapping_add(1);
+    picture(&frame, 8.0, 16.0, 1.0, palette()).expect("an image");
+    let streamed = streamed_for_test();
+    let (_, _, whole) = Raster::new()
+        .compose(&frame, 8.0, 16.0, 1.0, palette())
+        .expect("an image");
+    assert_eq!(
+        streamed, whole,
+        "down one band: every moved band is streamed"
+    );
+
+    // And one band back up: the rows return to their places and a fresh trail enters.
+    frame.lead = Some(text_line("above 0", cols));
+    frame.trail = Some(text_line("below 1", cols));
+    frame.lines = lines;
+    frame.generation = frame.generation.wrapping_add(1);
+    picture(&frame, 8.0, 16.0, 1.0, palette()).expect("an image");
+    let streamed = streamed_for_test();
+    let (_, _, whole) = Raster::new()
+        .compose(&frame, 8.0, 16.0, 1.0, palette())
+        .expect("an image");
+    assert_eq!(streamed, whole, "up one band: every moved band is streamed");
 }

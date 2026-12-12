@@ -72,6 +72,7 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
                     },
                     move |s: &App, r| grid_row(s, r, columns, k),
                 )
+                .virtual_overscan(0.5, 0.25)
                 // A fetched thumbnail changes one tile, not the row keys: the tile's own
                 // memo version carries it. Bumping this version for every landing would
                 // make Rune compare every row's key to find that none moved, which on a
@@ -183,7 +184,9 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
         path: &entry.path,
         is_dir: entry.is_dir,
         is_symlink: entry.is_symlink,
-        thumb: s.config.show_thumbnails && s.has_thumbnail(entry),
+        thumb: s.config.show_thumbnails
+            && (entry.is_image || entry.is_apk)
+            && s.has_thumbnail(entry),
         icons: s.config.system_icons,
         selected: s.is_selected(&entry.id),
         focused: s.listing.focused() == Some(entry.id.as_str()),
@@ -197,8 +200,9 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
         dark: s.dark.get(),
         column,
     };
+    let picked = version.picked;
     memo(entry.id.clone(), version, || {
-        grid_tile_body(s, index, column, k)
+        grid_tile_body(s, index, column, k, picked)
     })
 }
 
@@ -223,7 +227,7 @@ struct TileVersion<'a> {
     column: usize,
 }
 
-fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
+fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit, picked: bool) -> El {
     let Some(entry) = s.listing.row(index) else {
         return row().key(format!("grid-tile-{index}"));
     };
@@ -302,7 +306,7 @@ fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
     if s.is_cut(&entry.path) {
         tile = tile.opacity(0.45);
     }
-    if !s.pick_matches(entry) {
+    if !picked {
         tile = tile.opacity(0.35);
     }
     let drop = s.drop_row() == Some(index) || s.ext_drop_row.as_deref() == Some(entry.id.as_str());
@@ -349,12 +353,8 @@ fn tile_picture(
     // tile's fixed height instead of clipping.
     thumbs_side: f32,
 ) -> El {
-    let pic = if let Some(image) = s
-        .config
-        .show_thumbnails
-        .then(|| s.thumbnail(entry))
-        .flatten()
-    {
+    let show_thumb = s.config.show_thumbnails && (entry.is_image || entry.is_apk);
+    let pic = if let Some(image) = show_thumb.then(|| s.thumbnail(entry)).flatten() {
         el().key(format!("thumb-{}", entry.id))
             .w(thumbs_side)
             .h(thumbs_side)

@@ -592,7 +592,6 @@ fn column_resize_grips_are_separators_that_resize_from_the_keyboard() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
-    let before = rt.state.kind_width;
 
     let tree = rt.accessibility_tree();
     let grip = node(&tree, "resize");
@@ -625,10 +624,11 @@ fn column_resize_grips_are_separators_that_resize_from_the_keyboard() {
         rt.key(KeyEvent { key, mods });
         rt.frame(0.1);
     };
+    // Stored widths snap to a 4pt grid, so the 150pt default takes the
+    // one-step Right to 168, not 166.
     key(&mut rt, Key::Right, Mods::default());
     assert_eq!(
-        rt.state.kind_width,
-        before + 16.0,
+        rt.state.kind_width, 168.0,
         "Right widens the column by one step"
     );
     key(
@@ -640,12 +640,11 @@ fn column_resize_grips_are_separators_that_resize_from_the_keyboard() {
         },
     );
     assert_eq!(
-        rt.state.kind_width,
-        before + 16.0 + 64.0,
+        rt.state.kind_width, 232.0,
         "Shift+Right takes the coarse step"
     );
     key(&mut rt, Key::Left, Mods::default());
-    assert_eq!(rt.state.kind_width, before + 64.0, "Left narrows it back");
+    assert_eq!(rt.state.kind_width, 216.0, "Left narrows it back");
     key(&mut rt, Key::Home, Mods::default());
     assert_eq!(
         rt.state.kind_width, 150.0,

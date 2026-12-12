@@ -1106,3 +1106,149 @@ fn a_failed_archive_open_leaves_the_history_where_it_was() {
     app.settle_scan();
     assert_eq!(app.cwd, alpha);
 }
+
+#[test]
+fn refreshing_an_archive_shows_the_entries_it_changed_to() {
+    let dir = fixture();
+    let archive = zip_with(&dir, "bundle.zip", &[("a.txt", b"a\n")]);
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    assert_eq!(names(&app), ["a.txt"]);
+
+    // The archive file changes under the window, then Refresh re-reads it.
+    // Note: deleting the `mark_stale()` calls would not fail this test — the showing
+    // read in `open_archive` above already cleared `fresh`, so this Refresh re-reads
+    // regardless. Those calls are defensive: they cover a Refresh or watcher change
+    // that arrives while `fresh` is still set, before that first read can clear it.
+    zip_with(&dir, "bundle.zip", &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
+    app.refresh();
+    assert_eq!(names(&app), ["a.txt", "b.txt"]);
+}
+
+/// Manual benchmark: navigating inside an archive. Times alternating `open_id`/`up`
+/// navigations between two large folders in a 50k-entry ZIP and a 20k-entry tar.gz,
+/// each built once outside the timed region, so the cost of parsing the archive on
+/// every navigation step is what the samples measure.
+///
+/// ```sh
+/// cargo test --release perf_archive_navigation -- --ignored --nocapture --test-threads=1
+/// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_archive_navigation() {
+    if cfg!(debug_assertions) {
+        eprintln!(
+            "warning: perf_archive_navigation is running in a debug build \
+             (debug_assertions); timings will be inflated — rerun with --release \
+             for representative numbers"
+        );
+    }
+    // One `open_id`/`up` pair between the archive root and one of its folders.
+    // `open` and `up` samples are kept separate: they take different navigation
+    // paths, so pooling them into one median would hide a regression in either.
+    fn step(
+        app: &mut crate::app::App,
+        folder: &str,
+        open_samples: Option<&mut Vec<f64>>,
+        up_samples: Option<&mut Vec<f64>>,
+    ) {
+        let at = std::time::Instant::now();
+        app.open_id(&format!("f:{folder}"));
+        if let Some(open_samples) = open_samples {
+            open_samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        std::hint::black_box(app.listing.len());
+        let at = std::time::Instant::now();
+        app.up();
+        if let Some(up_samples) = up_samples {
+            up_samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        std::hint::black_box(app.listing.len());
+    }
+
+    fn median_p95(samples: &mut [f64]) -> (f64, f64) {
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+        (median, p95)
+    }
+
+    fn report(label: &str, archive: &std::path::Path, per_folder: usize) {
+        let dir = fixture();
+        let mut app = app(&dir);
+        app.open_archive(archive.to_path_buf());
+        assert!(app.in_archive(), "the {label} fixture opens as an archive");
+        for _ in 0..5 {
+            step(&mut app, "alpha", None, None);
+            step(&mut app, "beta", None, None);
+        }
+        assert_eq!(app.listing.len(), 2, "both folders sit at the {label} root");
+        let mut open_samples = Vec::new();
+        let mut up_samples = Vec::new();
+        for _ in 0..20 {
+            step(
+                &mut app,
+                "alpha",
+                Some(&mut open_samples),
+                Some(&mut up_samples),
+            );
+            step(
+                &mut app,
+                "beta",
+                Some(&mut open_samples),
+                Some(&mut up_samples),
+            );
+        }
+        let (open_median, open_p95) = median_p95(&mut open_samples);
+        let (up_median, up_p95) = median_p95(&mut up_samples);
+        eprintln!(
+            "perf_archive_navigation {label} ({per_folder} entries/folder): \
+             open median {open_median:.3} ms, p95 {open_p95:.3} ms \
+             ({} navigations); \
+             up median {up_median:.3} ms, p95 {up_p95:.3} ms \
+             ({} navigations)",
+            open_samples.len(),
+            up_samples.len()
+        );
+        std::hint::black_box((open_median, up_median));
+    }
+
+    let dir = fixture();
+    let zip_path = dir.path().join("many.zip");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        for folder in ["alpha", "beta"] {
+            for i in 0..25_000 {
+                writer
+                    .start_file(
+                        format!("{folder}/file{i:05}.txt"),
+                        zip::write::SimpleFileOptions::default(),
+                    )
+                    .unwrap();
+                writer.write_all(b"x").unwrap();
+            }
+        }
+        writer.finish().unwrap();
+    }
+    report("zip", &zip_path, 25_000);
+
+    let tar_path = dir.path().join("many.tar.gz");
+    {
+        let file = fs::File::create(&tar_path).unwrap();
+        let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        for folder in ["alpha", "beta"] {
+            for i in 0..10_000 {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(1);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("{folder}/file{i:05}.txt"), &b"x"[..])
+                    .unwrap();
+            }
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    report("tar.gz", &tar_path, 10_000);
+}

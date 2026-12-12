@@ -1,5 +1,5 @@
-//! The `--pick` command line: the flags it reads, the filter spec, and the two helpers the
-//! answer reads from a name, its glob and the extension a save adds.
+//! The `--pick` command line: the flags it reads, the filter spec, and the helper the
+//! answer reads the extension a save adds from.
 
 use super::{Choice, Filter, Mode, Request};
 use std::path::PathBuf;
@@ -178,19 +178,19 @@ fn parse_filter(spec: &str) -> Filter {
         Some((label, globs)) => (label.trim().to_owned(), globs),
         None => (String::new(), spec),
     };
-    Filter {
-        label: if label.is_empty() {
+    Filter::new(
+        if label.is_empty() {
             "Files".to_owned()
         } else {
             label
         },
-        globs: globs
+        globs
             .split(',')
             .map(str::trim)
             .filter(|glob| !glob.is_empty())
             .map(str::to_owned)
             .collect(),
-    }
+    )
 }
 
 /// An encoded filter. Each field decodes on its own, so a literal colon or comma inside a label
@@ -201,18 +201,18 @@ fn parse_filter_encoded(spec: &str) -> Filter {
         Some((label, globs)) => (decode_text(label), globs),
         None => (String::new(), spec),
     };
-    Filter {
-        label: if label.is_empty() {
+    Filter::new(
+        if label.is_empty() {
             "Files".to_owned()
         } else {
             label
         },
-        globs: globs
+        globs
             .split(',')
             .map(decode_text)
             .filter(|glob| !glob.is_empty())
             .collect(),
-    }
+    )
 }
 
 /// An encoded choice: `ID:LABEL:SELECTED`, then one `VALUE-ID:VALUE-LABEL` pair per combo value.
@@ -328,133 +328,6 @@ pub(super) fn expand(raw: &str) -> PathBuf {
             .unwrap_or_else(|| PathBuf::from(raw));
     }
     PathBuf::from(raw)
-}
-
-/// One piece of a filter's glob: a literal character, `?`, `*`, or a bracket class.
-enum Token {
-    Char(char),
-    Any,
-    Star,
-    Class {
-        negated: bool,
-        ranges: Vec<(char, char)>,
-    },
-}
-
-impl Token {
-    fn matches(&self, character: char) -> bool {
-        match self {
-            Token::Char(wanted) => *wanted == character,
-            Token::Any => true,
-            Token::Star => false,
-            Token::Class { negated, ranges } => {
-                let inside = ranges
-                    .iter()
-                    .any(|(low, high)| (*low..=*high).contains(&character));
-                inside != *negated
-            }
-        }
-    }
-}
-
-/// Whether a name matches a filter's glob, ignoring case. `*` is any run of characters, `?` is
-/// one, and `[abc]`, `[a-z]` and `[!abc]` are the bracket classes the FileChooser contract
-/// allows its filters to use.
-pub fn glob_matches(pattern: &str, name: &str) -> bool {
-    let tokens = tokens(pattern);
-    let name: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
-    let (mut p, mut n) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while n < name.len() {
-        if p < tokens.len() && tokens[p].matches(name[n]) {
-            p += 1;
-            n += 1;
-        } else if p < tokens.len() && matches!(tokens[p], Token::Star) {
-            star = Some((p + 1, n));
-            p += 1;
-        } else if let Some((after, from)) = star {
-            p = after;
-            n = from + 1;
-            star = Some((after, from + 1));
-        } else {
-            return false;
-        }
-    }
-    while p < tokens.len() && matches!(tokens[p], Token::Star) {
-        p += 1;
-    }
-    p == tokens.len()
-}
-
-fn tokens(pattern: &str) -> Vec<Token> {
-    let characters: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
-    let mut tokens = Vec::new();
-    let mut index = 0;
-    while index < characters.len() {
-        match characters[index] {
-            '*' => {
-                tokens.push(Token::Star);
-                index += 1;
-            }
-            '?' => {
-                tokens.push(Token::Any);
-                index += 1;
-            }
-            '[' => match class_end(&characters, index) {
-                Some(end) => {
-                    tokens.push(class(&characters[index + 1..end]));
-                    index = end + 1;
-                }
-                None => {
-                    tokens.push(Token::Char('['));
-                    index += 1;
-                }
-            },
-            character => {
-                tokens.push(Token::Char(character));
-                index += 1;
-            }
-        }
-    }
-    tokens
-}
-
-/// The `]` that closes a class opened at `open`. A `]` first in the class is a member, as in the
-/// shell, so it does not close one.
-fn class_end(characters: &[char], open: usize) -> Option<usize> {
-    let mut index = open + 1;
-    if matches!(characters.get(index), Some('!' | '^')) {
-        index += 1;
-    }
-    if characters.get(index) == Some(&']') {
-        index += 1;
-    }
-    while index < characters.len() {
-        if characters[index] == ']' {
-            return Some(index);
-        }
-        index += 1;
-    }
-    None
-}
-
-fn class(members: &[char]) -> Token {
-    let (negated, members) = match members.first() {
-        Some('!' | '^') => (true, &members[1..]),
-        _ => (false, members),
-    };
-    let mut ranges = Vec::new();
-    let mut index = 0;
-    while index < members.len() {
-        if index + 2 < members.len() && members[index + 1] == '-' {
-            ranges.push((members[index], members[index + 2]));
-            index += 3;
-        } else {
-            ranges.push((members[index], members[index]));
-            index += 1;
-        }
-    }
-    Token::Class { negated, ranges }
 }
 
 /// The name to save, with a trailing separator dropped and the filter's extension added when the

@@ -69,6 +69,37 @@ fn typing_a_prefix_offers_the_names_that_start_with_it() {
 }
 
 #[test]
+fn a_changed_folder_mtime_rereads_the_completion_listing() {
+    use std::time::Duration;
+
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    type_text(&mut rt, "fil");
+    assert_eq!(suggestions(&rt), ["file10.txt", "file2.txt"]);
+    // A new name lands and the folder's time moves past the cached one: the next rebuild
+    // for the same prefix must read the folder afresh rather than filter the cached names.
+    let before = fs::metadata(dir.path()).unwrap().modified().unwrap();
+    fs::write(dir.path().join("file3.txt"), "three").unwrap();
+    fs::File::open(dir.path())
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(before + Duration::from_secs(60)))
+        .unwrap();
+
+    rt.state.pick_name().text.clear();
+    rt.frame(0.1);
+    type_text(&mut rt, "fil");
+    assert_eq!(
+        suggestions(&rt),
+        ["file10.txt", "file2.txt", "file3.txt"],
+        "the changed folder is read afresh, so its new name completes too"
+    );
+}
+
+#[test]
 fn a_folder_completion_stays_open_for_the_names_inside_it() {
     let dir = fixture();
     fs::write(dir.path().join("alpha").join("inner.txt"), "in").unwrap();

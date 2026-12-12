@@ -66,11 +66,13 @@ impl Session {
 
     /// The saved folder when it is not the one being opened and is no longer a folder, so the
     /// caller can say why the window opened elsewhere before entering the new folder rewrites
-    /// the session file.
-    pub fn dropped_folder(&self, opened: &Path) -> Option<&Path> {
-        self.folder
-            .as_deref()
-            .filter(|folder| *folder != opened && !crate::vfs::is_dir(folder))
+    /// the session file. `saved_is_dir` is the caller's already-known answer when startup
+    /// already statted the folder (`Some`); `None` stats it here when the answer is needed,
+    /// which opening the saved folder itself never does.
+    pub fn dropped_folder(&self, opened: &Path, saved_is_dir: Option<bool>) -> Option<&Path> {
+        self.folder.as_deref().filter(|folder| {
+            *folder != opened && !saved_is_dir.unwrap_or_else(|| crate::vfs::is_dir(folder))
+        })
     }
 
     pub fn columns(&self) -> Option<[f32; 3]> {
@@ -381,17 +383,27 @@ mod tests {
         let loaded = Session::at(path);
         assert_eq!(loaded.folder(), Some(gone.as_path()));
         assert_eq!(
-            loaded.dropped_folder(dir.path()),
+            loaded.dropped_folder(dir.path(), None),
             Some(gone.as_path()),
             "the folder opened instead is not the saved one, and the saved one is gone"
         );
         assert_eq!(
-            loaded.dropped_folder(&gone),
+            loaded.dropped_folder(dir.path(), Some(false)),
+            Some(gone.as_path()),
+            "a known-gone saved folder is the dropped one without re-statting it"
+        );
+        assert_eq!(
+            loaded.dropped_folder(dir.path(), Some(true)),
+            None,
+            "a saved folder startup already found standing is not dropped"
+        );
+        assert_eq!(
+            loaded.dropped_folder(&gone, None),
             None,
             "opening the saved folder itself drops nothing"
         );
         assert_eq!(
-            Session::at(dir.path().join("other.kdl")).dropped_folder(dir.path()),
+            Session::at(dir.path().join("other.kdl")).dropped_folder(dir.path(), None),
             None,
             "a session that saved no folder drops none"
         );

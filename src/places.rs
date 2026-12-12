@@ -367,6 +367,9 @@ impl Places {
             extra,
             skipped: _,
         } = parsed;
+        // Resolved once for the whole load: every home-anchored builtin, adopted or
+        // stored without a path, asks for the same home, and resolving it stats it.
+        let home = crate::app::home_dir();
         self.extra = extra;
         for section in Section::ALL {
             let stored = match section {
@@ -376,7 +379,7 @@ impl Places {
             let mut seen = BTreeSet::new();
             let mut list: Vec<Place> = Vec::new();
             for entry in stored.drain(..) {
-                if let Some(place) = entry.resolve() {
+                if let Some(place) = entry.resolve(home.as_deref()) {
                     // A later block wins over an earlier one with the same id, as views
                     // keep-last does: the hand edit closest to the end is the intent.
                     seen.insert(place.id.clone());
@@ -386,7 +389,7 @@ impl Places {
             }
             for builtin in BUILTINS.iter().filter(|builtin| builtin.section == section) {
                 if !seen.contains(builtin.id)
-                    && let Some(place) = builtin.place()
+                    && let Some(place) = builtin.place_with(home.as_deref())
                 {
                     list.push(place);
                 }
@@ -404,9 +407,9 @@ struct Stored {
 }
 
 impl Stored {
-    fn resolve(self) -> Option<Place> {
+    fn resolve(self, home: Option<&Path>) -> Option<Place> {
         if let Some(builtin) = builtin(&self.id) {
-            let path = self.path.or_else(|| builtin.path())?;
+            let path = self.path.or_else(|| builtin.path_with(home))?;
             return Some(Place {
                 id: self.id,
                 name: self.name.unwrap_or_else(|| builtin.name.to_owned()),

@@ -413,6 +413,25 @@ fn a_picker_palette_offers_no_go_to_folder_sheet() {
     rt.state.open_palette();
     rt.invalidate();
     rt.frame(0.1);
+    // The rows are virtual: only the mounted window is on screen, so arrow down to the
+    // Go to Folder row first (scroll_into_view mounts it) and let the scroll settle.
+    let go_to = rt
+        .state
+        .palette_actions()
+        .iter()
+        .position(|action| *action == Action::GoToFolder)
+        .expect("the palette offers Go to Folder");
+    let down = KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    };
+    for _ in 0..go_to {
+        rt.key(down.clone());
+        rt.frame(0.1);
+    }
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
     click(&mut rt, "command-go-to-folder");
     assert!(
         rt.state.sheet.is_none(),

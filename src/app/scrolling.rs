@@ -52,13 +52,17 @@ impl scroll::Host for App {
     fn record_area(&mut self, key: &'static str, rect: [f32; 4]) -> bool {
         let sized = key == FILES && self.rows_view != rect;
         if key == FILES {
-            // A new width reflows the grid's columns around the focused tile, so reveal it
+            // A new column count reflows the grid around the focused tile, so reveal it
             // again under the new columns instead of leaving the old offset pointing at a
-            // different row. The width before this rect is the stored `rows_view`'s.
-            if self.is_grid() && self.rows_view[2] > 0.0 && rect[2] != self.rows_view[2] {
+            // different row. A width that keeps the count reflows nothing — the tile's row
+            // is unchanged — so no reveal is owed and its whole-listing scan is skipped.
+            // The count before this rect is the stored `rows_view`'s.
+            let columns = self.grid_columns();
+            let had_width = self.rows_view[2] > 0.0;
+            self.rows_view = rect;
+            if self.is_grid() && had_width && self.grid_columns() != columns {
                 self.reveal_focused();
             }
-            self.rows_view = rect;
         }
         self.areas.set_region(key, rect);
         sized
@@ -160,6 +164,8 @@ impl App {
         let owed_reveal = self.pending_reveal.clone();
         #[cfg(test)]
         self.settle_scan();
+        #[cfg(test)]
+        self.settle_sort();
         // Everything this frame does on the main thread is timed from here to the view's end.
         self.frame_begins();
         // A toast slides in and out on the kit's transition. A poll's commit is one no input
@@ -172,6 +178,7 @@ impl App {
             .map(|entry| entry.id)
             .collect();
         let mut redraw = self.land_scan();
+        redraw |= self.land_sort();
         redraw |= self.land_pick(tx);
         redraw |= self.sync_pick_name();
         redraw |= self.sync_pick_suggestions();
@@ -237,7 +244,10 @@ impl App {
         }
         if watch.gone {
             // The folder itself went, or its watcher ended: leave it if it is really no
-            // longer there, and watch and read it again if it still is.
+            // longer there, and watch and read it again if it still is. A reload owed by
+            // the folder being left must not fire in the one landed on.
+            self.watch_reload_due = None;
+            self.watch_reload_first = None;
             redraw |= self.leave_gone_folder();
         } else {
             // A watcher that opens asks for one read: the folder was listed before it existed,
@@ -247,13 +257,50 @@ impl App {
             // refreshes it in both cases.
             if watch.installed {
                 self.reconcile_owed = true;
+                // The reconcile read is deferred while a search shows, but the
+                // hit rows cached across the opening gap must not be cloned
+                // until it lands: drop them so the next find re-stats its hits.
+                self.finder.clear_hits();
             }
             let reconcile =
                 self.reconcile_owed && !self.in_archive() && !self.listing.is_searching();
             if reconcile {
                 self.reconcile_owed = false;
             }
-            if watch.changed || reconcile {
+            // A change waits for a quiet spell before it relists the folder: a build or a
+            // formatter writes file after file, and relisting (and dropping the search
+            // index) per landing is the storm, not the cure. Searching waits longer,
+            // because its reload also rebuilds the index and its supplement; either way
+            // the wait is capped from the storm's first change, so a folder a build keeps
+            // writing still refreshes about once a second. A landed watcher's one
+            // reconcile read is not a storm: it reloads at once unless a change is
+            // already waiting, whose reload covers it.
+            let now = std::time::Instant::now();
+            if watch.changed {
+                // A watcher change reached the folder holding the archive (or the
+                // archive file itself): the next read parses it afresh, as Refresh
+                // does. Marked on the change itself, not when the debounced reload
+                // fires, so a read landing in the wait cannot answer from the entries
+                // the change just made stale.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(archive) = &mut self.archive {
+                    archive.mark_stale();
+                }
+                let quiet = if self.listing.is_searching() {
+                    std::time::Duration::from_millis(200)
+                } else {
+                    std::time::Duration::from_millis(100)
+                };
+                let first = *self.watch_reload_first.get_or_insert(now);
+                let capped = first + std::time::Duration::from_secs(1);
+                let due = (now + quiet).min(capped);
+                self.watch_reload_due = Some(due);
+                tx.wake_after(due.saturating_duration_since(now));
+            }
+            let due = self.watch_reload_due.is_some_and(|at| at <= now);
+            if due || (reconcile && self.watch_reload_due.is_none()) {
+                self.watch_reload_due = None;
+                self.watch_reload_first = None;
                 self.reload();
                 redraw = true;
             }

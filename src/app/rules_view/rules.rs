@@ -14,12 +14,22 @@ impl App {
     }
 
     pub fn short_path(path: &Path) -> String {
+        let home = crate::app::home_dir();
+        let home = home.as_ref().map(|home| {
+            home.to_string_lossy()
+                .trim_end_matches(['/', '\\'])
+                .to_owned()
+        });
+        Self::short_path_with_home(path, home.as_deref())
+    }
+
+    /// `short_path` against a home folder the caller resolved once (trailing separators
+    /// trimmed), so a batch of paths stats the home folder once, not once per path.
+    pub fn short_path_with_home(path: &Path, home: Option<&str>) -> String {
         let text = path.to_string_lossy();
-        let Some(home) = crate::app::home_dir() else {
+        let Some(home) = home else {
             return text.into_owned();
         };
-        let home = home.to_string_lossy().into_owned();
-        let home = home.trim_end_matches(['/', '\\']);
         match text.strip_prefix(home) {
             Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("~{rest}"),
             _ => text.into_owned(),

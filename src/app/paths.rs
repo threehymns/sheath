@@ -5,30 +5,29 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 
-// The folder and file named on the command line, or nothing when it names no place to open.
 pub(super) fn start_location() -> Option<(PathBuf, Option<String>)> {
     let arg = start_arg(rune::extra_args())?;
     let path = absolute(PathBuf::from(arg));
-    if vfs::is_file(&path) {
-        let parent = path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(root_dir);
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        return Some((parent, Some(name)));
+    // One stat decides file, folder or neither: asking twice would re-stat a sleeping
+    // or network volume before the first frame.
+    match vfs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            let parent = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(root_dir);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Some((parent, Some(name)))
+        }
+        Ok(meta) if meta.is_dir() => Some((path, None)),
+        _ => None,
     }
-    if vfs::is_dir(&path) {
-        return Some((path, None));
-    }
-    None
 }
 
-/// The word on the command line that names the place to open: the first word after a `--`
-/// terminator, even one spelled like a flag (a folder can be named `-notes`), else the
-/// first word that is not a flag at all.
+/// The place named on the command line: first word after `--`, else first non-flag.
 fn start_arg(args: &[String]) -> Option<&str> {
     if let Some(separator) = args.iter().position(|arg| arg == "--") {
         return args.get(separator + 1).map(|s| s.as_str());
@@ -62,9 +61,7 @@ pub(crate) fn absolute(path: PathBuf) -> PathBuf {
     }
 }
 
-/// The closest folder at or above `path` that exists now. A folder a frontend remembered can be
-/// gone by the next dialog, so a picker opens the nearest folder that survives rather than a
-/// window stuck on a place that is no longer there.
+/// The closest folder at or above `path` that exists now.
 pub(crate) fn nearest_folder(path: &Path) -> Option<PathBuf> {
     let mut candidate = if vfs::is_dir(path) {
         Some(path)
@@ -80,7 +77,6 @@ pub(crate) fn nearest_folder(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// A browser tab's home is the demo folder the web build seeds.
 #[cfg(target_arch = "wasm32")]
 pub fn home_dir() -> Option<PathBuf> {
     Some(vfs::home())
@@ -94,8 +90,7 @@ pub fn home_dir() -> Option<PathBuf> {
         .filter(|p| vfs::is_dir(p))
 }
 
-/// `path` with its parent resolved and its leaf left as spelled: `/home/me/../me` reads as
-/// `/home/me`, while a link named differently from its target stays a different leaf.
+/// `path` with its parent resolved and its leaf left as spelled (a link alias stays itself).
 fn resolved_leaf(path: &Path) -> Option<PathBuf> {
     let leaf = path.file_name()?;
     let parent = path.parent()?;
@@ -104,25 +99,57 @@ fn resolved_leaf(path: &Path) -> Option<PathBuf> {
         .map(|parent| parent.join(leaf))
 }
 
-/// Whether `path` is the home folder, spelled however it came: resolved through the parent
-/// and leaf above, so an equivalent spelling counts but a renamed-home alias does not.
-/// The candidate's leaf always stays as spelled — a link that points at home is an alias
-/// and stays renameable — while a symlinked `HOME` still protects the real directory it
-/// names, by comparing that parent-resolved candidate against the canonical home.
+/// Home's resolutions, cached under its env value (read every call; a different value
+/// recomputes): `is_home_path` runs per frame while a place menu is open.
+#[derive(Clone)]
+struct HomeCache {
+    key: PathBuf,
+    home: Option<PathBuf>,
+    resolved: Option<PathBuf>,
+    canonical: Option<PathBuf>,
+}
+
+static HOME_CACHE: std::sync::Mutex<Option<HomeCache>> = std::sync::Mutex::new(None);
+
+fn cached_home() -> Option<HomeCache> {
+    #[cfg(target_arch = "wasm32")]
+    let key = home_dir()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let key = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    let mut cache = HOME_CACHE.lock().ok()?;
+    if cache.as_ref().is_some_and(|c| c.key == key) {
+        return cache.clone();
+    }
+    let home = home_dir().filter(|h| h == &key);
+    let entry = HomeCache {
+        resolved: home.as_deref().and_then(resolved_leaf),
+        canonical: home.as_ref().and_then(|h| vfs::canonicalize(h).ok()),
+        home,
+        key,
+    };
+    *cache = Some(entry.clone());
+    Some(entry)
+}
+
+/// Whether `path` is home, spelled however it came: an equivalent spelling counts, but a
+/// link alias stays renameable; a symlinked `HOME` protects its real directory below.
 pub fn is_home_path(path: &Path) -> bool {
-    let Some(home) = home_dir() else {
+    let Some(cached) = cached_home() else {
         return false;
     };
-    if matches!(
-        (resolved_leaf(path), resolved_leaf(&home)),
-        (Some(path), Some(home)) if path == home
-    ) {
+    let Some(home) = cached.home else {
+        return false;
+    };
+    let candidate = resolved_leaf(path);
+    if matches!((&candidate, &cached.resolved), (Some(p), Some(h)) if p == h) {
         return true;
     }
     if path == home.as_path() {
         return true;
     }
-    let (Some(candidate), Ok(home)) = (resolved_leaf(path), vfs::canonicalize(&home)) else {
+    let (Some(candidate), Some(home)) = (candidate, cached.canonical) else {
         return false;
     };
     if candidate == home {
@@ -137,7 +164,6 @@ pub fn is_home_path(path: &Path) -> bool {
         && matches!(vfs::canonicalize(&candidate), Ok(resolved) if resolved == home)
 }
 
-/// A browser tab's tree hangs from `/`.
 #[cfg(target_arch = "wasm32")]
 pub fn root_dir() -> PathBuf {
     PathBuf::from("/")
@@ -167,14 +193,8 @@ pub(super) fn reveal_external(_path: &Path) -> Result<(), String> {
     Err("A browser tab has no file manager to reveal in.".into())
 }
 
-/// Starts the platform launcher and waits a short bounded while for it to declare itself: the
-/// unix launchers (`open`, `xdg-open`) exit promptly once they have handed the item over, and
-/// fail just as promptly when nothing is registered to take it — so a launcher still running
-/// when the wait runs out has done its handoff and is reaped detached, like every launch here,
-/// while one that already exited badly is an error the caller can show. (Windows' `cmd /C
-/// start` reports its own spawning, never the item's fate, so its status would mean nothing
-/// and that launch stays detached.) Stdio is nulled, as the detached spawner's is: what its
-/// children write must not land on the app's console.
+/// Starts the launcher with a bounded wait (still running then: reaped detached; exited
+/// badly: an error). Stdio is nulled, as the detached spawner's is.
 #[cfg(all(not(target_arch = "wasm32"), unix))]
 fn spawn_bounded(
     mut command: Command,
@@ -230,10 +250,7 @@ pub(super) fn open_external(path: &Path) -> Result<(), String> {
     launched
 }
 
-/// A `file://` URI for a path, percent-encoded the way the portal's own are (see
-/// `crates/portal`'s `file_uri`): alphanumerics and `-._~/` pass through, every other byte — a
-/// space, a `#`, the `%` of a literal percent, each byte of a non-ASCII name — is escaped, so the
-/// file manager reading the URI sees the name the bytes spell and no separator hides in it.
+/// A `file://` URI for a path, percent-encoded as the portal's are.
 #[cfg(target_os = "linux")]
 fn file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
@@ -249,22 +266,13 @@ fn file_uri(path: &Path) -> String {
     uri
 }
 
-/// The URI a Linux file manager is handed for `path`: made absolute first, because a relative
-/// path's URI would be resolved against a folder the file manager does not share with this
-/// process.
 #[cfg(target_os = "linux")]
 fn show_uri(path: &Path) -> String {
     file_uri(&absolute(path.to_path_buf()))
 }
 
-/// Asks the session bus's file manager to show `path` itself selected, the way macOS' `open -R`
-/// and Windows' `explorer /select` do. The bus interface is `org.freedesktop.FileManager1`'s
-/// `ShowItems`, which only some file managers (Nautilus, Dolphin, Nemo) implement, so every way
-/// it can refuse — no session bus, no provider answering, an error reply — is the `false` the
-/// caller falls back on, silently. The call runs on a spawned helper thread and the caller waits
-/// a bounded while for its answer: a provider that stalls beyond the wait is given up on (its
-/// thread is left to finish or time out against the bus's own reply deadline) and the fallback
-/// opens the folder, rather than the click holding the window hostage.
+/// Asks the session bus's file manager to show `path` selected (`ShowItems`); every refusal
+/// is the silent `false` fallback. Bounded wait on a helper thread.
 #[cfg(target_os = "linux")]
 fn show_in_file_manager(path: &Path) -> bool {
     let uri = show_uri(path);
@@ -278,9 +286,6 @@ fn show_in_file_manager(path: &Path) -> bool {
     )
 }
 
-/// One `ShowItems` call for `uri`, on the session bus unless `address` names a bus to use
-/// instead — the seam the unreachable-bus test dials. `true` only when the call was answered
-/// without error; everything else, a bus that will not connect included, is `false`.
 #[cfg(target_os = "linux")]
 fn show_items_at(address: Option<&str>, uri: &str) -> bool {
     let connection = match address {
@@ -302,8 +307,6 @@ fn show_items_at(address: Option<&str>, uri: &str) -> bool {
         .is_ok()
 }
 
-/// Shows the item in the platform's file manager, with the item itself chosen where the platform
-/// can do that.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn reveal_external(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -321,14 +324,10 @@ pub(super) fn reveal_external(path: &Path) -> Result<(), String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        // A Linux file manager that answers `ShowItems` selects the item itself, as macOS and
-        // Windows do above; one that does not — no session bus, no provider, an error, a stall —
-        // leaves the folder opening below exactly as it was.
         #[cfg(target_os = "linux")]
         if show_in_file_manager(path) {
             return Ok(());
         }
-        // A folder opens directly; a file opens the folder that holds it.
         let target = if vfs::is_dir(path) {
             path.to_path_buf()
         } else {
@@ -510,11 +509,7 @@ mod tests {
         );
     }
 
-    /// Proof against a real `org.freedesktop.FileManager1` provider (Nautilus, Dolphin,
-    /// Nemo) on the session bus: ignored by default, and inert even under `--ignored`
-    /// unless `SHEATH_TEST_FILEMANAGER=1` names the intent, so a local `--ignored` run
-    /// never dials a bus nobody meant to provide. The CI residual job sets both, with
-    /// Nautilus running under Xvfb on a private session bus.
+    /// Real-`FileManager1` proof: inert unless `SHEATH_TEST_FILEMANAGER=1`.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs a real FileManager1 provider on the session bus (SHEATH_TEST_FILEMANAGER=1)"]
@@ -537,8 +532,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reveal_still_succeeds_when_no_file_manager_selects_the_item() {
-        // `xdg-open` is the fallback's whole substance: with none on PATH there is nothing to
-        // assert, because the spawn itself is what would fail.
+        // With no `xdg-open` on PATH there is nothing to assert.
         let on_path = std::env::var_os("PATH")
             .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("xdg-open").is_file()))
             .unwrap_or(false);
@@ -549,10 +543,7 @@ mod tests {
         let file = dir.path().join("notes.md");
         fs::write(&file, "x").unwrap();
 
-        // The fallback launcher is bounded now, as `open_external` always was: where a
-        // file manager or handler takes the folder the reveal succeeds, and where
-        // `xdg-open` exits badly at once (a headless box with nothing registered) that
-        // failure is reported instead of a detached spawn pretending it worked.
+        // Bounded fallback: success, or the promptly-failing launcher's error.
         match super::reveal_external(&file) {
             Ok(()) => {}
             Err(error) => assert!(
@@ -560,5 +551,34 @@ mod tests {
                 "a promptly-failing launcher is the bounded error: {error}"
             ),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore]
+    fn perf_is_home_path() {
+        let home = tempfile::tempdir().unwrap();
+        let nested = home.path().join("a").join("b").join("c");
+        fs::create_dir_all(&nested).unwrap();
+        // SAFETY: the bench runs alone (`--test-threads=1`); HOME is restored below.
+        let previous = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let started = std::time::Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..100_000 {
+            hits += usize::from(super::is_home_path(&nested));
+        }
+        let elapsed = started.elapsed();
+        unsafe {
+            match &previous {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        println!(
+            "perf_is_home_path: 100000 calls in {elapsed:?} ({:.1} ns/call, hits={hits})",
+            elapsed.as_nanos() as f64 / 100_000.0
+        );
+        assert_eq!(hits, 0, "a folder nested under home is not home itself");
     }
 }

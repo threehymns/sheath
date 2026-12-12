@@ -3,7 +3,7 @@ use crate::app::{home_dir, root_dir};
 use crate::icons;
 use rune::Icon;
 use rune_kit::glyphs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 enum Anchor {
     Home,
@@ -74,9 +74,15 @@ pub(super) const BUILTINS: [Builtin; 7] = [
 
 impl Builtin {
     pub(super) fn path(&self) -> Option<PathBuf> {
+        self.path_with(home_dir().as_deref())
+    }
+
+    /// The builtin's folder for an already-resolved home, so resolving every builtin in
+    /// one load stats the home folder once instead of once per home-anchored place.
+    pub(super) fn path_with(&self, home: Option<&Path>) -> Option<PathBuf> {
         match self.anchor {
-            Anchor::Home => home_dir(),
-            Anchor::UnderHome(folder) => home_dir().map(|home| home.join(folder)),
+            Anchor::Home => home.map(Path::to_path_buf),
+            Anchor::UnderHome(folder) => home.map(|home| home.join(folder)),
             Anchor::Root => Some(root_dir()),
             // `std::env::temp_dir` panics on wasm; the web build's tree has a `/tmp` instead.
             Anchor::Temp => {
@@ -96,11 +102,15 @@ impl Builtin {
     // existence each frame, so recreating the folder while the app runs makes the row appear
     // again instead of the place being forgotten until the next launch.
     pub(super) fn place(&self) -> Option<Place> {
+        self.place_with(home_dir().as_deref())
+    }
+
+    pub(super) fn place_with(&self, home: Option<&Path>) -> Option<Place> {
         Some(Place {
             id: self.id.to_owned(),
             name: self.name.to_owned(),
             icon: self.icon,
-            path: self.path()?,
+            path: self.path_with(home)?,
             hidden: false,
         })
     }

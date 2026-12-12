@@ -24,10 +24,13 @@ mod scrolling;
 mod selection;
 mod sheets;
 mod size;
+mod sort;
 mod terminal;
 mod thumbs;
 mod watch;
 
+#[cfg(test)]
+pub(crate) use files::without_descendants;
 #[cfg(test)]
 pub(crate) use scrolling::gone_target;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -108,6 +111,10 @@ pub struct App {
     pub layout_cut: bool,
     pub marquee: Option<Marquee>,
     pub file_drag: Option<FileDrag>,
+    // The last stale-index resolution `drop_row` scanned for: the listing version and aimed
+    // path it ran under, and the row it found. Every visible row asks per commit, so an
+    // unmemoized scan at 20k rows walked the listing once per row.
+    drop_row_cache: std::cell::RefCell<Option<(u64, PathBuf, Option<usize>)>>,
     pub clipboard: Option<Clipboard>,
     pub typeahead: String,
     typeahead_at: Option<Instant>,
@@ -232,10 +239,17 @@ pub struct App {
     pub size_width: f32,
     pub date_width: f32,
     scan: Latest<Scan>,
+    // Big name/kind header sorts, computed on a worker and landed in poll like a scan.
+    sorter: sort::Sorter,
     watch: Watch,
     // A watcher that opened while a search parked the rows or an archive owned the list: the
     // one read it asks for still waits for a frame that shows the folder itself.
     reconcile_owed: bool,
+    // When a watcher change is due its one coalesced reload, and when the first change of
+    // the current storm arrived: the reload waits for a quiet spell, but never past about
+    // a second from that first change, so ceaseless churn cannot starve the refresh.
+    watch_reload_due: Option<std::time::Instant>,
+    watch_reload_first: Option<std::time::Instant>,
     // The frames that took far too long, so the next freeze leaves a line in the log.
     stalls: Stalls,
     pending_select: Option<(Vec<String>, bool)>,
@@ -282,19 +296,25 @@ impl App {
                     .clone()
                     .or_else(|| command_line.as_ref().map(|(dir, _)| dir.clone()))
                     .unwrap_or_else(default_location);
-                App::open_in(start, session, Some(pick::Pick::new(request)))
+                App::open_in(start, session, Some(pick::Pick::new(request)), None)
             }
             None => {
-                let start = match &command_line {
-                    Some((dir, _)) => dir.clone(),
-                    // Without a folder on the command line, the window reopens where it was left.
-                    None => session
-                        .folder()
-                        .filter(|path| crate::vfs::is_dir(path))
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(default_location),
+                // Without a folder on the command line, the window reopens where it was left.
+                // That check stats the saved folder once; its answer rides into `open_in` so
+                // reporting a dropped folder does not stat the same (gone) folder again.
+                let (start, saved_is_dir) = match &command_line {
+                    Some((dir, _)) => (dir.clone(), None),
+                    None => {
+                        let saved_is_dir = session.folder().map(|path| crate::vfs::is_dir(path));
+                        let start = session
+                            .folder()
+                            .filter(|_| saved_is_dir == Some(true))
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(default_location);
+                        (start, saved_is_dir)
+                    }
                 };
-                App::open_in(start, session, None)
+                App::open_in(start, session, None, saved_is_dir)
             }
         };
         let selected_file = match &request {
@@ -307,7 +327,12 @@ impl App {
         app
     }
 
-    fn open_in(path: PathBuf, session: Session, pick: Option<pick::Pick>) -> App {
+    fn open_in(
+        path: PathBuf,
+        session: Session,
+        pick: Option<pick::Pick>,
+        saved_is_dir: Option<bool>,
+    ) -> App {
         let store = Store::open();
         let config = Settings::from_doc(store.doc(config::CONFIG));
         let keybinds = actions_kdl::keybinds::read(store.doc(config::KEYBINDS));
@@ -336,13 +361,15 @@ impl App {
         // carried and forgets the folder it named: capture both before that, and report the
         // capture after, so a damaged session or a saved folder that is gone is not silent.
         let session_problem = app.session.error().map(str::to_owned).or_else(|| {
-            app.session.dropped_folder(&path).map(|folder| {
-                format!(
-                    "The saved folder {} is no longer a folder, so the window opened in \
+            app.session
+                .dropped_folder(&path, saved_is_dir)
+                .map(|folder| {
+                    format!(
+                        "The saved folder {} is no longer a folder, so the window opened in \
                          the default folder.",
-                    folder.display()
-                )
-            })
+                        folder.display()
+                    )
+                })
         });
         app.views = Views::load();
         app.places = Places::load();
@@ -391,6 +418,7 @@ impl App {
             layout_cut: true,
             marquee: None,
             file_drag: None,
+            drop_row_cache: std::cell::RefCell::new(None),
             clipboard: None,
             typeahead: String::new(),
             typeahead_at: None,
@@ -472,8 +500,11 @@ impl App {
             size_width: 92.0,
             date_width: 158.0,
             scan: Latest::default(),
+            sorter: sort::Sorter::default(),
             watch: Watch::default(),
             reconcile_owed: false,
+            watch_reload_due: None,
+            watch_reload_first: None,
             stalls: Stalls::default(),
             pending_select: None,
             search_applied: String::new(),
@@ -1080,6 +1111,7 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.thumbs.attach(cache.clone());
     s.system_icons.attach(cache);
     s.scan.set_waker(wake.clone());
+    s.sorter.set_waker(wake.clone());
     s.finder.set_waker(wake.clone());
     s.drives.set_waker(wake.clone());
     s.store.watch(wake.clone());

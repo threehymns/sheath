@@ -540,3 +540,48 @@ fn a_change_deep_in_the_tree_reaches_the_search_showing() {
         "a deep change reaches the showing search through the recursive watch"
     );
 }
+
+#[test]
+fn clearing_a_search_keeps_the_recursive_watcher() {
+    let dir = fixture();
+    fs::create_dir_all(dir.path().join("alpha").join("deep")).unwrap();
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    app.settle_scan();
+    assert_eq!(app.watchers(), 1, "the folder starts watched");
+
+    app.search = rune::TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    app.settle_scan();
+    assert_eq!(app.watchers(), 1, "the search watcher is open");
+
+    // Clearing flips only the callback filter: the recursive watcher stays installed,
+    // so it is still open synchronously, before any settle could land a respawn.
+    app.search.clear();
+    app.apply_filter();
+    assert_eq!(
+        app.watchers(),
+        1,
+        "clearing the search does not respawn the watcher"
+    );
+
+    // The deep coverage staying open must not deliver deep changes to the plain
+    // listing: the callback filters them out while no search is showing.
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    fs::write(
+        dir.path().join("alpha").join("deep").join("notes-late.md"),
+        "x",
+    )
+    .unwrap();
+    for _ in 0..20 {
+        rt.frame(0.1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !shown(&rt, "notes-late.md"),
+        "a deep change does not reach the plain listing"
+    );
+}

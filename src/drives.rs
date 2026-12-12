@@ -35,7 +35,30 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// How often a running window looks for a drive that was plugged in or pulled out.
-const REFRESH_EVERY: Duration = Duration::from_secs(5);
+///
+/// Trade-off: every window re-runs a platform subprocess (`lsblk`, `diskutil`, PowerShell)
+/// per probe and stays awake between probes, so the old 5s cadence forked that tool forever,
+/// per window, even on a machine where the tool is broken. At 15s a drive plugged in later
+/// appears up to 15s late, and a drive pulled out from under its mountpoint is noticed up to
+/// 15s after the pull (the probe diff is the reliable gone signal; the watcher alone misses
+/// the empty folder a Linux mount leaves behind). That latency is the price of not forking a
+/// subprocess every few seconds in every window for the life of the app.
+const REFRESH_EVERY: Duration = Duration::from_secs(15);
+
+/// Ceiling for the probe-error backoff in [`backoff_interval`].
+const MAX_REFRESH_EVERY: Duration = Duration::from_secs(60);
+
+/// How long to wait after a probe that just landed: the plain cadence after a success,
+/// doubling per consecutive failure up to [`MAX_REFRESH_EVERY`]. A broken probe tool is then
+/// re-forked at most once a minute per window instead of every cadence forever, while a
+/// healthy machine keeps the plain cadence. A success resets the count (see `poll`).
+fn backoff_interval(failures: u32) -> Duration {
+    if failures == 0 {
+        return REFRESH_EVERY;
+    }
+    let scale = 2u32.checked_pow(failures).unwrap_or(u32::MAX);
+    REFRESH_EVERY.saturating_mul(scale).min(MAX_REFRESH_EVERY)
+}
 
 /// The work a drive row can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,8 +196,10 @@ pub(super) fn detail(output: &std::process::Output) -> String {
 #[derive(Default)]
 pub struct Drives {
     drives: Vec<Drive>,
-    /// When the last probe finished, so the next one waits out [`REFRESH_EVERY`].
+    /// When the last probe finished, so the next one waits out its refresh interval.
     checked: Option<Instant>,
+    /// Consecutive probe failures, driving [`backoff_interval`]. Reset by a successful probe.
+    probe_failures: u32,
     // A blank app (tests, the settings preview) has no machine to probe until it loads.
     active: bool,
     // Mount and unmount commands in flight, by drive id. One at a time per drive.
@@ -268,6 +293,7 @@ impl Drives {
             self.checked = Some(Instant::now());
             match result {
                 Ok(found) => {
+                    self.probe_failures = 0;
                     poll.cleared = self.error.take().is_some();
                     // A drive with a mount or unmount in flight keeps the row the command
                     // started from: the probe may have read the machine before the command
@@ -310,6 +336,7 @@ impl Drives {
                     }
                 }
                 Err(error) => {
+                    self.probe_failures = self.probe_failures.saturating_add(1);
                     if self.error.as_deref() != Some(error.as_str()) {
                         poll.error = Some(error.clone());
                         self.error = Some(error);
@@ -388,7 +415,7 @@ impl Drives {
 
         let due = self
             .checked
-            .is_none_or(|checked| checked.elapsed() >= REFRESH_EVERY);
+            .is_none_or(|checked| checked.elapsed() >= self.refresh_interval());
         // A probe is due on its own cadence, jobs or no: landing one exempts the busy ids
         // (above), so a long mount no longer stalls discovery of every other drive.
         if due && !self.probe.is_pending() {
@@ -413,8 +440,14 @@ impl Drives {
             return None;
         }
         Some(self.checked.map_or(Duration::ZERO, |checked| {
-            REFRESH_EVERY.saturating_sub(checked.elapsed())
+            self.refresh_interval().saturating_sub(checked.elapsed())
         }))
+    }
+
+    /// How long the next probe waits after the last one: [`REFRESH_EVERY`] on a healthy
+    /// machine, backed off toward [`MAX_REFRESH_EVERY`] while probes keep failing.
+    fn refresh_interval(&self) -> Duration {
+        backoff_interval(self.probe_failures)
     }
 
     /// Records that opening this drive was asked for from `cwd`, for the mount worker already

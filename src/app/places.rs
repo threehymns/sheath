@@ -99,11 +99,6 @@ impl App {
         place.live_path(&self.drives)
     }
 
-    /// Whether a place's row shows, volume-aware (see `Place::is_available_on`).
-    pub fn place_visible(&self, place: &Place) -> bool {
-        place.is_available_on(&self.drives)
-    }
-
     /// The place's live folder, syncing a volume's stored path to its drive's mountpoint
     /// when the drive has remounted elsewhere. The sync goes through `move_path`, so a
     /// derived name follows and the file is written (a picker writes nothing).

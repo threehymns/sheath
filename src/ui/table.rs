@@ -330,6 +330,7 @@ fn file_rows(s: &App, k: &'static Kit, style: TableStyle) -> El {
             |s: &App, i| Cow::Borrowed(s.listing.row_id(i).unwrap_or_default()),
             move |s: &App, i| file_row(s, i, k, style, now),
         )
+        .virtual_overscan(0.5, 0.25)
         .virtual_rows_version(s.keys_version())
 }
 
@@ -345,8 +346,9 @@ fn file_row(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime
         return row().key(format!("row-{i}"));
     };
     let version = row_version(s, entry, i, &style, now);
+    let picked = version.picked;
     memo(entry.id.clone(), version, || {
-        file_row_body(s, i, k, style, now)
+        file_row_body(s, i, k, style, now, picked)
     })
 }
 
@@ -424,7 +426,9 @@ fn row_version<'a>(
         modified: entry.modified,
         relative: entry.relative.as_deref(),
         row_height: style.row_height.to_bits(),
-        thumb: s.config.show_thumbnails && s.has_thumbnail(entry),
+        thumb: s.config.show_thumbnails
+            && (entry.is_image || entry.is_apk)
+            && s.has_thumbnail(entry),
     }
 }
 
@@ -434,6 +438,7 @@ fn file_row_body(
     k: &'static Kit,
     style: TableStyle,
     now: DateTime<Local>,
+    picked: bool,
 ) -> El {
     let Some(entry) = s.listing.row(i) else {
         return row().key(format!("row-{i}"));
@@ -451,7 +456,7 @@ fn file_row_body(
     if s.is_cut(&entry.path) {
         line = line.opacity(0.45);
     }
-    if !s.pick_matches(entry) {
+    if !picked {
         line = line.opacity(0.35);
     }
     let drop = s.drop_row() == Some(i) || s.ext_drop_row.as_deref() == Some(entry.id.as_str());
@@ -580,12 +585,8 @@ fn leading(
     glyph: &'static rune::Icon,
     icon_color: rune::Color,
 ) -> El {
-    let pic = if let Some(image) = s
-        .config
-        .show_thumbnails
-        .then(|| s.thumbnail(entry))
-        .flatten()
-    {
+    let show_thumb = s.config.show_thumbnails && (entry.is_image || entry.is_apk);
+    let pic = if let Some(image) = show_thumb.then(|| s.thumbnail(entry)).flatten() {
         el().key(format!("thumb-{}", entry.id))
             .w(THUMB_BOX)
             .h(THUMB_BOX)

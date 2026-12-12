@@ -45,7 +45,16 @@ impl Areas {
     }
 
     pub fn known(&self) -> Vec<&'static str> {
-        self.told.borrow().keys().copied().collect()
+        let mut out = Vec::new();
+        self.known_into(&mut out);
+        out
+    }
+
+    /// The known keys in `out`, cleared first: a poll that walks them every frame reuses its
+    /// own buffer instead of allocating a fresh vector per frame.
+    pub fn known_into(&self, out: &mut Vec<&'static str>) {
+        out.clear();
+        out.extend(self.told.borrow().keys().copied());
     }
 
     // The areas this build drew, so a panel that closed stops pushing at once.

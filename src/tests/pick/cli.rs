@@ -630,10 +630,7 @@ fn a_save_name_drops_the_trailing_separator() {
 
 #[test]
 fn a_save_name_takes_the_filter_extension_only_when_it_has_none() {
-    let pdf = Filter {
-        label: "Documents".to_owned(),
-        globs: vec!["*.pdf".to_owned()],
-    };
+    let pdf = Filter::new("Documents", vec!["*.pdf".to_owned()]);
     assert_eq!(pick::save_name("report", Some(&pdf)), "report.pdf");
     assert_eq!(
         pick::save_name("report.txt", Some(&pdf)),
@@ -646,10 +643,7 @@ fn a_save_name_takes_the_filter_extension_only_when_it_has_none() {
         "notes",
         "no filter means no extension to add"
     );
-    let class = Filter {
-        label: "Ranged".to_owned(),
-        globs: vec!["*.[pP][dD][fF]".to_owned()],
-    };
+    let class = Filter::new("Ranged", vec!["*.[pP][dD][fF]".to_owned()]);
     assert_eq!(
         pick::save_name("report", Some(&class)),
         "report",

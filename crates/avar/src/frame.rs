@@ -28,7 +28,8 @@ pub fn view(s: &Window, cx: &mut Cx<Window>) -> El {
     s.dark.set(cx.system_dark());
     s.scale.set(cx.env().scale.max(1.0));
     s.areas.begin_view();
-    let at = Instant::now();
+    // The build-time clock only feeds the stats report, so it runs only when that is on.
+    let at = s.stats_on.then(Instant::now);
     // The tab on screen is one layout of blocks: its own tree, its own shells. A tab with no
     // blocks left (the frame between the last shell ending and the window closing) draws
     // nothing rather than reading a layout that is gone.
@@ -118,7 +119,9 @@ pub fn view(s: &Window, cx: &mut Cx<Window>) -> El {
     } else {
         main
     };
-    s.built.set(s.built.get() + at.elapsed());
+    if let Some(at) = at {
+        s.built.set(s.built.get() + at.elapsed());
+    }
     let mut layers = Vec::new();
     if s.palette.is_some() {
         let (backdrop, slot) = actions_ui::palette_layers(s, k, Action::icon);

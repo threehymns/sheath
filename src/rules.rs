@@ -376,6 +376,29 @@ impl Rules {
         self.rules.iter().any(|rule| rule.kind == Kind::Entry)
     }
 
+    /// That question plus whether any entry matcher reads a row's path, in one scan: a filter
+    /// over thousands of rows asks once per pass instead of once per row, and a rule set with
+    /// no path pattern never turns a row's path into a string at all.
+    pub fn entry_flags(&self) -> (bool, bool) {
+        let mut has_entries = false;
+        let mut needs_path = false;
+        for rule in &self.rules {
+            if rule.kind != Kind::Entry {
+                continue;
+            }
+            has_entries = true;
+            needs_path |= rule
+                .matches
+                .iter()
+                .chain(&rule.excludes)
+                .any(|matcher| matcher.path.is_some());
+            if needs_path {
+                return (true, true);
+            }
+        }
+        (has_entries, needs_path)
+    }
+
     pub fn hidden(&self, entry: &EntryRef<'_>) -> Option<bool> {
         let mut hidden = None;
         for rule in &self.rules {

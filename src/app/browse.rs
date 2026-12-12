@@ -102,6 +102,12 @@ impl App {
     /// reloads (a landing, a write) must not invalidate — the landing itself would loop.
     pub fn refresh(&mut self) {
         crate::vfs::invalidate(&self.cwd);
+        // An explicit Refresh re-reads an archive even when its entries were just read
+        // for the showing on screen.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(archive) = &mut self.archive {
+            archive.mark_stale();
+        }
         self.reload();
     }
 
@@ -212,7 +218,8 @@ impl App {
             self.error = Some(error);
         }
         self.apply_rules();
-        if scan.sort != self.sort || scan.folders_first != self.config.folders_first {
+        if !scan.sorted || scan.sort != self.sort || scan.folders_first != self.config.folders_first
+        {
             self.sort_entries();
         }
         self.apply_filter();
@@ -279,8 +286,22 @@ impl App {
 
     // The read sorted as asked; a sort change since then reorders the rows here. A search's
     // matches keep the order the search ranked them in, so the folder's parked rows are the ones
-    // a header sort reorders: clearing the field then finds the order the header shows.
+    // a header sort reorders: clearing the field then finds the order the header shows. A big
+    // name/kind sort runs on the worker (`sort::Sorter`) and lands in a later poll; the scalar
+    // size/modified columns and small listings sort here, superseding any worker sort in flight.
     pub fn sort_entries(&mut self) {
+        let collates = !matches!(self.sort.0.as_str(), "size" | "modified");
+        if collates && self.listing.sort_len() > super::sort::WORKER_THRESHOLD {
+            self.sorter.request(
+                &self.listing,
+                &self.cwd,
+                self.in_archive(),
+                self.sort.clone(),
+                self.config.folders_first,
+            );
+            return;
+        }
+        self.sorter.cancel();
         self.listing.sort(&self.sort, self.config.folders_first);
     }
 
@@ -508,10 +529,18 @@ impl App {
     }
 
     pub fn resize_column(&mut self, column: &str, width: f32) {
+        // Snap to a 4pt grid: a drag's sub-pixel wobble then stores the same
+        // width the header and every row already read, so RowVersion's
+        // `to_bits` widths keep memoizing instead of rebuilding each row.
+        // Every clamp bound is a multiple of 4, so the snapped value stays
+        // inside the clamp.
+        fn snapped(width: f32, min: f32, max: f32) -> f32 {
+            (width.clamp(min, max) / 4.0).round() * 4.0
+        }
         match column {
-            "kind" => self.kind_width = width.clamp(80.0, 320.0),
-            "size" => self.size_width = width.clamp(64.0, 320.0),
-            "modified" => self.date_width = width.clamp(100.0, 420.0),
+            "kind" => self.kind_width = snapped(width, 80.0, 320.0),
+            "size" => self.size_width = snapped(width, 64.0, 320.0),
+            "modified" => self.date_width = snapped(width, 100.0, 420.0),
             _ => {}
         }
     }
