@@ -60,7 +60,7 @@ fn free_name(dir: &Path, name: &str, is_dir: bool) -> String {
 /// stripped, so normalization twins (`café` composed and decomposed) plan as one name on a
 /// volume that would treat them as the same file. An approximation of filesystem folding,
 /// not Unicode's full case folding.
-pub(super) fn folded_name(name: &str) -> String {
+pub(crate) fn folded_name(name: &str) -> String {
     let mut folded = String::with_capacity(name.len());
     for ch in name.chars() {
         match ch {
@@ -211,7 +211,7 @@ where
 /// Whether two paths name the same folder, spelled however they came: canonical when the disk
 /// answers, lexical otherwise. Identical spellings are the same folder however the disk would
 /// answer, so they never pay for either canonicalize.
-pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -237,7 +237,7 @@ pub(super) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> b
 /// Whether copying or moving the real folder at `source` into `destination` would put it inside
 /// itself. A link is a leaf whoever copies it, so only a folder that is not a link can swallow
 /// its own destination.
-pub(super) fn into_itself(source: &Path, destination: &Path) -> bool {
+pub(crate) fn into_itself(source: &Path, destination: &Path) -> bool {
     if fs::is_symlink(source) || !fs::is_dir(source) {
         return false;
     }

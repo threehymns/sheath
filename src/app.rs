@@ -30,7 +30,7 @@ mod thumbs;
 mod watch;
 
 #[cfg(test)]
-pub(crate) use files::without_descendants;
+pub(crate) use files::{folded_name, into_itself, same_folder, without_descendants};
 #[cfg(test)]
 pub(crate) use scrolling::gone_target;
 #[cfg(all(test, not(target_arch = "wasm32")))]
