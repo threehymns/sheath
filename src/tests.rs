@@ -14,6 +14,7 @@ mod notice;
 mod perf;
 mod perf_find;
 mod perf_preview;
+mod perf_remove;
 mod perf_rules_glob;
 mod perf_startup;
 mod pick;
