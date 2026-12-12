@@ -432,6 +432,7 @@ fn a_recreated_place_folder_reappears_once_its_probe_expires_or_is_invalidated()
     );
 
     fs::create_dir(&gone).unwrap();
+    rt.invalidate();
     rt.frame(0.05);
     assert!(
         rt.find(&key).is_none(),
@@ -440,6 +441,7 @@ fn a_recreated_place_folder_reappears_once_its_probe_expires_or_is_invalidated()
     for entry in rt.state.place_probes.borrow_mut().values_mut() {
         entry.until = std::time::Instant::now();
     }
+    rt.invalidate();
     rt.frame(0.05);
     assert!(
         rt.find(&key).is_some(),
@@ -447,12 +449,14 @@ fn a_recreated_place_folder_reappears_once_its_probe_expires_or_is_invalidated()
     );
 
     fs::remove_dir(&gone).unwrap();
+    rt.invalidate();
     rt.frame(0.05);
     assert!(
         rt.find(&key).is_some(),
         "within the TTL the cached presence still answers"
     );
     rt.state.invalidate_place_probes();
+    rt.invalidate();
     rt.frame(0.05);
     assert!(
         rt.find(&key).is_none(),
