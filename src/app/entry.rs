@@ -94,7 +94,6 @@ impl Entry {
 
     /// The row for a path a search found below the folder on screen. `relative` is the folder it
     /// was found in, empty for the folder's own entries.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn at(path: PathBuf, relative: Option<String>) -> Option<Entry> {
         let name = path.file_name()?.to_string_lossy().into_owned();
         let link_meta = fs::symlink_metadata(&path).ok()?;
