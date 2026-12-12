@@ -207,6 +207,7 @@ pub(crate) struct RowCache {
 }
 
 impl RowCache {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn row(
         &mut self,
         index: usize,
