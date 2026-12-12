@@ -9,8 +9,7 @@ use super::{Decoded, Key, apk};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use rune::{Image, ImageCache, ImageId};
-use std::borrow::Cow;
-use std::io::{Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_SIDE: u32 = 8_192;
@@ -27,7 +26,7 @@ pub(super) fn decode(key: &Key) -> Decoded {
     if matches!(extension.as_str(), "svg" | "svgz") && key.archive.is_none() {
         return Decoded::ViaRune(key.path.clone());
     }
-    let bytes: Cow<'_, [u8]> = match &key.archive {
+    match &key.archive {
         // On this worker, after the size the key carries has already refused an entry too
         // large to fetch. The read itself is capped again inside the archive reader.
         Some(source) => {
@@ -39,38 +38,68 @@ pub(super) fn decode(key: &Key) -> Decoded {
                 &source.source,
                 crate::app::archive::MAX_ARCHIVE_PREVIEW_BYTES,
             ) {
-                Ok(bytes) => Cow::Owned(bytes),
-                Err(err) => return Decoded::Failed(err),
+                Ok(bytes) => embedded(&bytes, &extension, key),
+                Err(err) => Decoded::Failed(err),
             }
         }
-        None => match crate::vfs::read(&key.path) {
-            Ok(bytes) => Cow::Owned(bytes),
-            Err(err) => return Decoded::Failed(err.to_string()),
-        },
+        None => decode_file(key, &extension),
+    }
+}
+
+/// Decode a picture on disk without reading it whole: refuse an oversized or non-regular
+/// file from the metadata before it is opened, sniff its format from its first bytes, and
+/// stream the rasters the image crate decodes from there. A small PNG or JPEG still goes to
+/// Rune by path once its header says it fits the preview whole.
+fn decode_file(key: &Key, extension: &str) -> Decoded {
+    if key.size > MAX_ALLOC {
+        return Decoded::Failed("That picture is too large to preview.".into());
+    }
+    let meta = match std::fs::metadata(&key.path) {
+        Ok(meta) => meta,
+        Err(err) => return Decoded::Failed(err.to_string()),
     };
-    if key.archive.is_some() {
-        return embedded(&bytes, &extension, key);
+    if !meta.is_file() {
+        return Decoded::Failed(format!("{}: not a regular file", key.path.display()));
     }
-    let bytes = bytes.as_ref();
-    // An APK is a ZIP archive whose face is its launcher icon, not a raster to sniff.
-    if extension == "apk" {
-        return apk::icon(bytes, key.pixels);
+    if meta.len() > MAX_ALLOC {
+        return Decoded::Failed("That picture is too large to preview.".into());
     }
-    // AVIF and HEIC are ISOBMFF rasters whose codecs the image crate does not carry.
-    match extension.as_str() {
-        "avif" => return avif(bytes, key),
-        "heic" | "heif" => return heic(bytes, key),
-        _ => {}
-    }
-    match image::guess_format(bytes) {
-        Ok(ImageFormat::Jpeg) => jpeg(bytes, key),
-        // Rune decodes PNG itself, so a small one is still handed over; the formats below it
-        // cannot read, so those are decoded here whatever their size.
-        Ok(ImageFormat::Png) => raster(bytes, key, true),
-        Ok(format) if extra_raster(format) => raster(bytes, key, false),
-        // SVG (sniffed by Rune) and anything else Rune's cache either decodes or reports in
-        // the inspector as before.
-        _ => Decoded::ViaRune(key.path.clone()),
+    // An APK is a ZIP archive whose face is its launcher icon, not a raster to sniff, and
+    // AVIF and HEIC are ISOBMFF rasters whose codecs the image crate does not carry; those
+    // three keep their byte-based decoders, fed by the bounded read.
+    match extension {
+        "apk" => match read_bounded(&key.path) {
+            Ok(bytes) => apk::icon(&bytes, key.pixels),
+            Err(err) => Decoded::Failed(err),
+        },
+        "avif" => match read_bounded(&key.path) {
+            Ok(bytes) => avif(&bytes, key),
+            Err(err) => Decoded::Failed(err),
+        },
+        "heic" | "heif" => match read_bounded(&key.path) {
+            Ok(bytes) => heic(&bytes, key),
+            Err(err) => Decoded::Failed(err),
+        },
+        _ => {
+            let file = match std::fs::File::open(&key.path) {
+                Ok(file) => file,
+                Err(err) => return Decoded::Failed(err.to_string()),
+            };
+            let reader = match ImageReader::new(BufReader::new(file)).with_guessed_format() {
+                Ok(reader) => reader,
+                Err(err) => return Decoded::Failed(err.to_string()),
+            };
+            // Rune decodes PNG itself, so a small one is still handed over; the formats
+            // below it cannot read, so those are decoded here whatever their size. SVG
+            // (sniffed by Rune) and anything else Rune's cache either decodes or reports
+            // in the inspector as before.
+            match reader.format() {
+                Some(ImageFormat::Jpeg) => jpeg(reader.into_inner(), key),
+                Some(ImageFormat::Png) => raster_reader(reader, key, true),
+                Some(format) if extra_raster(format) => raster_reader(reader, key, false),
+                _ => Decoded::ViaRune(key.path.clone()),
+            }
+        }
     }
 }
 
@@ -311,8 +340,8 @@ fn extra_raster(format: ImageFormat) -> bool {
 /// Decode a JPEG with the smallest DCT scale that still covers the preview, so a large photo
 /// never becomes a full-resolution RGBA buffer. A picture too small for a half-size decode is
 /// handed to Rune: decoding whole is faster in its decoder, and needs no rewrite.
-fn jpeg(bytes: &[u8], key: &Key) -> Decoded {
-    match scaled_jpeg(bytes, key.pixels) {
+fn jpeg<R>(reader: R, key: &Key) -> Decoded where R: BufRead + Seek {
+    match scaled_jpeg(reader, key.pixels) {
         Ok(Some((width, height, pixels))) => Decoded::Rgba {
             width,
             height,
@@ -323,9 +352,16 @@ fn jpeg(bytes: &[u8], key: &Key) -> Decoded {
     }
 }
 
-fn scaled_jpeg(bytes: &[u8], max: u32) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+fn scaled_jpeg<R>(mut reader: R, max: u32) -> Result<Option<(u32, u32, Vec<u8>)>, String>
+where
+    R: BufRead + Seek,
+{
     use jpeg_decoder::PixelFormat;
-    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    let orientation = orientation_of(&mut reader);
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| err.to_string())?;
+    let mut decoder = jpeg_decoder::Decoder::new(reader);
     decoder.set_max_decoding_buffer_size(MAX_ALLOC as usize);
     decoder.read_info().map_err(|err| err.to_string())?;
     let info = decoder.info().ok_or("no JPEG header")?;
@@ -342,7 +378,6 @@ fn scaled_jpeg(bytes: &[u8], max: u32) -> Result<Option<(u32, u32, Vec<u8>)>, St
     if width.max(height) < max.saturating_mul(2) {
         return Ok(None);
     }
-    let orientation = orientation_of(bytes);
     let (target_width, target_height) = fit(width, height, max);
     decoder
         .scale(target_width as u16, target_height as u16)
@@ -367,7 +402,18 @@ fn scaled_jpeg(bytes: &[u8], max: u32) -> Result<Option<(u32, u32, Vec<u8>)>, St
 /// WebP previews as its first frame, a TIFF as its first page, and an ICO as the size its
 /// encoder picked.
 fn raster(bytes: &[u8], key: &Key, hand_off_small: bool) -> Decoded {
-    match scaled_raster(bytes, key.pixels, hand_off_small) {
+    let reader = match ImageReader::new(Cursor::new(bytes)).with_guessed_format() {
+        Ok(reader) => reader,
+        Err(err) => return Decoded::Failed(err.to_string()),
+    };
+    raster_reader(reader, key, hand_off_small)
+}
+
+fn raster_reader<R>(reader: ImageReader<R>, key: &Key, hand_off_small: bool) -> Decoded
+where
+    R: BufRead + Seek,
+{
+    match scaled_raster(reader, key.pixels, hand_off_small) {
         Ok(Some((width, height, pixels))) => Decoded::Rgba {
             width,
             height,
@@ -378,14 +424,14 @@ fn raster(bytes: &[u8], key: &Key, hand_off_small: bool) -> Decoded {
     }
 }
 
-fn scaled_raster(
-    bytes: &[u8],
+fn scaled_raster<R>(
+    mut reader: ImageReader<R>,
     max: u32,
     hand_off_small: bool,
-) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|err| err.to_string())?;
+) -> Result<Option<(u32, u32, Vec<u8>)>, String>
+where
+    R: BufRead + Seek,
+{
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
@@ -456,8 +502,8 @@ fn fit(width: u32, height: u32, max: u32) -> (u32, u32) {
 
 /// EXIF orientation from the container's header only; the pixels still come from the scaled
 /// JPEG decode, which does not read EXIF itself.
-fn orientation_of(bytes: &[u8]) -> Orientation {
-    ImageReader::new(Cursor::new(bytes))
+fn orientation_of<R>(reader: &mut R) -> Orientation where R: BufRead + Seek {
+    ImageReader::new(&mut *reader)
         .with_guessed_format()
         .ok()
         .and_then(|reader| reader.into_decoder().ok())
