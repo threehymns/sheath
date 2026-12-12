@@ -3,6 +3,7 @@ use crate::vfs as fs;
 use rune_kit::SortDir;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use super::entry::compare_time;
 
@@ -42,32 +43,78 @@ pub(super) struct Scan {
     pub(super) keep: Option<String>,
     pub(super) sort: (String, SortDir),
     pub(super) folders_first: bool,
+    // Whether `entries` were sorted by `sort` before landing. An archive's are not: they land
+    // in directory order and `apply_scan` routes them through `sort_entries` like a header
+    // click, so a big archive's name sort runs on the worker instead of the frame.
+    pub(super) sorted: bool,
 }
 
-pub(super) fn sort_rows(
+/// The fields of one row that a sort compares, borrowed or owned behind the same shape: the
+/// synchronous sort borrows them from its entries, and the worker sort's snapshot owns them,
+/// so both run this one comparator and can never drift into different orders.
+pub(super) struct SortRow<'a> {
+    pub(super) name: &'a str,
+    pub(super) kind: &'a str,
+    pub(super) is_dir: bool,
+    pub(super) size: u64,
+    pub(super) modified: Option<SystemTime>,
+}
+
+/// The order of two rows under one column: folders first when asked, then the column — the
+/// kind's name tiebreak and the default (name) arm collate with `natural_cmp`, the size and
+/// modified arms are scalar compares.
+pub(super) fn compare_rows(
+    a: &SortRow<'_>,
+    b: &SortRow<'_>,
+    column: &str,
+    direction: SortDir,
+    folders_first: bool,
+) -> Ordering {
+    let folders = if folders_first {
+        b.is_dir.cmp(&a.is_dir)
+    } else {
+        Ordering::Equal
+    };
+    folders.then_with(|| {
+        let order = match column {
+            "kind" => a
+                .kind
+                .cmp(b.kind)
+                .then_with(|| rune_kit::natural_cmp(a.name, b.name)),
+            "size" => a.size.cmp(&b.size),
+            "modified" => compare_time(a.modified, b.modified),
+            _ => rune_kit::natural_cmp(a.name, b.name),
+        };
+        direction.apply(order)
+    })
+}
+
+pub(crate) fn sort_rows(
     entries: &mut [Entry],
     column: &str,
     direction: SortDir,
     folders_first: bool,
 ) {
     entries.sort_by(|a, b| {
-        let folders = if folders_first {
-            b.is_dir.cmp(&a.is_dir)
-        } else {
-            Ordering::Equal
-        };
-        folders.then_with(|| {
-            let order = match column {
-                "kind" => a
-                    .kind()
-                    .cmp(b.kind())
-                    .then_with(|| rune_kit::natural_cmp(&a.name, &b.name)),
-                "size" => a.size.cmp(&b.size),
-                "modified" => compare_time(a.modified, b.modified),
-                _ => rune_kit::natural_cmp(&a.name, &b.name),
-            };
-            direction.apply(order)
-        })
+        compare_rows(
+            &SortRow {
+                name: &a.name,
+                kind: a.kind(),
+                is_dir: a.is_dir,
+                size: a.size,
+                modified: a.modified,
+            },
+            &SortRow {
+                name: &b.name,
+                kind: b.kind(),
+                is_dir: b.is_dir,
+                size: b.size,
+                modified: b.modified,
+            },
+            column,
+            direction,
+            folders_first,
+        )
     });
 }
 
@@ -429,6 +476,7 @@ impl Scan {
             keep,
             sort,
             folders_first,
+            sorted: true,
         }
     }
 }

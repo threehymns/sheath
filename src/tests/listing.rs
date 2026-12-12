@@ -304,6 +304,56 @@ fn sorting_while_searching_sorts_the_rows_the_clear_will_show() {
 }
 
 #[test]
+fn a_worker_permutation_reorders_the_rows_it_was_computed_for() {
+    // The permutation a worker sort lands: new order as indices into the old rows.
+    let mut listed = listing(&["file10.txt", "alpha", "file2.txt"]);
+    assert!(listed.reorder_rows(&[1, 2, 0]));
+    filter(&mut listed, "", false);
+    assert_eq!(names(&listed), ["alpha", "file2.txt", "file10.txt"]);
+
+    // The same permutation against changed rows is the caller's fingerprint guard to
+    // catch; the listing's own guard is that a malformed permutation moves nothing.
+    for bad in [
+        &[0, 1][..],
+        &[1, 2, 0, 0][..],
+        &[1, 1, 0][..],
+        &[1, 2, 9][..],
+    ] {
+        let mut listed = listing(&["file10.txt", "alpha", "file2.txt"]);
+        assert!(!listed.reorder_rows(bad), "permutation {bad:?}");
+        filter(&mut listed, "", false);
+        assert_eq!(
+            names(&listed),
+            ["file10.txt", "alpha", "file2.txt"],
+            "a rejected permutation leaves every row where it was"
+        );
+    }
+}
+
+#[test]
+fn the_fingerprint_names_the_rows_a_permutation_was_computed_for() {
+    let base = rows(&["alpha", "file2.txt"]);
+    let same = rows(&["alpha", "file2.txt"]);
+    let reordered = rows(&["file2.txt", "alpha"]);
+    let resized = {
+        let mut changed = rows(&["alpha", "file2.txt"]);
+        changed[1].size = 99;
+        changed
+    };
+    assert_eq!(Listing::fingerprint(&base), Listing::fingerprint(&same));
+    assert_ne!(
+        Listing::fingerprint(&base),
+        Listing::fingerprint(&reordered),
+        "a permutation computed for one order must not land on another"
+    );
+    assert_ne!(
+        Listing::fingerprint(&base),
+        Listing::fingerprint(&resized),
+        "the compared fields are part of the identity"
+    );
+}
+
+#[test]
 fn a_name_only_rule_hides_rows_without_a_path_pattern() {
     // No matcher reads the path, so apply passes the empty-path sentinel and the name
     // matcher alone decides: *.log rows hide, the rest show and count.

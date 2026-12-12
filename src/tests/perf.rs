@@ -9,7 +9,7 @@
 
 use super::helpers::*;
 use crate::app::pick::{Mode, Pick, Request};
-use crate::app::{App, Entry, Found, Listing};
+use crate::app::{App, Entry, Found, GRID_PAD, Listing, TILE_GAP, TILE_WIDTH};
 use crate::places::Places;
 use crate::rules::Rules;
 use rune::text::TextSystem;
@@ -405,6 +405,71 @@ fn perf_coast() {
     print(&reports);
 }
 
+// A header-click sort: `sort_rows` over shuffled rows, the work a sort click used to do on
+// the UI thread in the frame that took the key. The name column pays a locale collation
+// (`natural_cmp`) per comparison; the size column is a scalar compare, so the pair says how
+// much of the stall is collation. 2,000 rows is the size the worker sort gates on. Named
+// `perf_sort_rows` because `perf_sort` below (from the parked-only sort) times `Listing::sort`.
+#[test]
+#[ignore]
+fn perf_sort_rows() {
+    use crate::app::Entry;
+    use crate::app::listing::sort_rows;
+    use rune_kit::SortDir;
+
+    fn shuffled(count: usize) -> Vec<String> {
+        let mut names: Vec<String> = (0..count).map(|i| format!("file{i}.txt")).collect();
+        // Deterministic xorshift shuffle, so runs are comparable without a rand dependency.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for i in (1..names.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let j = (state % (i as u64 + 1)) as usize;
+            names.swap(i, j);
+        }
+        names
+    }
+
+    fn rows(names: &[String]) -> Vec<Entry> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut entry = Entry::fixture(name, false);
+                entry.size = (i as u64).wrapping_mul(2_654_435_761) % 1_000_003;
+                entry
+            })
+            .collect()
+    }
+
+    for count in [2_000usize, 20_000] {
+        let names = shuffled(count);
+        for column in ["name", "size"] {
+            let direction = SortDir::Ascending;
+            // One warm-up sort, then timed sorts over fresh shuffled rows each rep.
+            let mut warm = rows(&names);
+            sort_rows(&mut warm, column, direction, false);
+            black_box(&warm[0].name);
+            let reps = if count > 2_000 { 7 } else { 15 };
+            let mut samples = Vec::with_capacity(reps);
+            for _ in 0..reps {
+                let mut entries = rows(&names);
+                let at = Instant::now();
+                sort_rows(&mut entries, column, direction, false);
+                samples.push(at.elapsed().as_secs_f64() * 1e3);
+                black_box(&entries[0].name);
+                black_box(&entries[entries.len() - 1].name);
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "sort_rows {column} {count}: median {:.2} ms (reps={reps})",
+                samples[samples.len() / 2]
+            );
+        }
+    }
+}
+
 // A closed pane's content used to be built every frame and thrown away in its 0-width slot:
 // the inspector copied up to 6,000 preview characters and formatted times for a pane nobody
 // could see, and the sidebar rebuilt every section. This times whole frames with both panes
@@ -672,6 +737,75 @@ fn perf_typeahead() {
             samples[samples.len() / 2]
         );
     }
+}
+
+// A width change that keeps the grid's column count still reflows nothing, yet the resize
+// path queues a reveal of the focused tile, whose scan walks the whole listing on the next
+// poll. This alternates the viewport between two widths inside one column band (no reflow,
+// reveal still queued) and between widths either side of the band's edge (reflow, reveal
+// genuinely owed), with the last of 20,000 rows focused so the owed scan is at its longest.
+// The crossing scenario is the control: it pays the reveal on either side of the gate.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_grid_reflow() {
+    let (_dir, mut rt) = grid_runtime(20_000);
+    rt.frame(0.1);
+    let last = rt
+        .state
+        .listing
+        .row_id(rt.state.listing.len() - 1)
+        .expect("the folder has rows")
+        .to_owned();
+    rt.state.select_id(&last);
+    rt.frame(0.1);
+    assert_eq!(rt.state.listing.focused(), Some(last.as_str()));
+    assert!(rt.state.is_grid(), "the runtime starts in the grid");
+    let columns = rt.state.grid_columns();
+    assert!(columns > 1, "the window fits several tiles across");
+    let rows_width = rt.state.rows_view[2];
+    assert!(rows_width > 0.0, "the rows viewport has been sized");
+    let (viewport_width, viewport_height) = rt.viewport();
+    // `grid_columns`' band for `columns` columns starts at this rows width.
+    let cell = TILE_WIDTH + TILE_GAP;
+    let band_low = 2.0 * GRID_PAD - TILE_GAP + columns as f32 * cell;
+    let for_rows = |rows: f32| viewport_width + (rows - rows_width);
+    let within = [for_rows(band_low + 8.0), for_rows(band_low + 24.0)];
+    let crossing = [for_rows(band_low - 8.0), for_rows(band_low + 8.0)];
+    for (width, want) in [
+        (within[0], columns),
+        (within[1], columns),
+        (crossing[0], columns - 1),
+        (crossing[1], columns),
+    ] {
+        rt.set_viewport((width, viewport_height), 2.0);
+        // Settle a few frames so the resized layout lands in `rows_view` (and thus
+        // `grid_columns`) before asserting; one frame may still be relayouting.
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            rt.state.grid_columns(),
+            want,
+            "viewport width {width} lands on {want} columns"
+        );
+    }
+    rt.set_viewport((viewport_width, viewport_height), 2.0);
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    let mut reports = Vec::new();
+    for (label, widths) in [
+        ("grid 20000 reflow within-column", within),
+        ("grid 20000 reflow crossing", crossing),
+    ] {
+        let tick = std::cell::Cell::new(0usize);
+        reports.push(measure(label, &mut rt, 60, |rt| {
+            let width = widths[tick.get() % widths.len()];
+            tick.set(tick.get() + 1);
+            rt.set_viewport((width, viewport_height), 2.0);
+        }));
+    }
+    print(&reports);
 }
 
 // The supplement enumeration on the first search beside a ready index: fff's walker never
@@ -1493,6 +1627,93 @@ fn perf_sidebar_places() {
     print(&reports);
     let slope = (reports[1].median - reports[0].median) / 150.0;
     eprintln!("sidebar_places per-place slope: {slope:.4} ms/place");
+}
+
+// Search-mode watcher flips: entering a search upgrades the folder watcher to recursive
+// and clearing it downgrades, each respawning the worker and re-registering the whole
+// subtree (notify walks it adding a watch per folder), so on the first keystroke that
+// walk competes with the search index build. Times flip-to-search and flip-to-plain
+// (`apply_filter` plus the settle that lands the watcher) alternating over a tree of
+// 1,000 subfolders, after a pre-warm that builds the finder index and opens the
+// recursive watcher; raw navigate settles are the path-change baseline a mode flip
+// should not have to pay. Every settle asserts one watcher is open, so no sample
+// times a flip that has not landed.
+//
+// Run with:
+// cargo test --release perf_watch_retarget -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_watch_retarget() {
+    let dir = TempDir::new().unwrap();
+    for sub in 0..1_000 {
+        let folder = dir.path().join(format!("sub{sub:04}"));
+        std::fs::create_dir(&folder).unwrap();
+        for i in 0..3 {
+            std::fs::write(folder.join(format!("notes-{i}.txt")), "x").unwrap();
+        }
+    }
+    let mut app = app(&dir);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    app.settle_scan();
+    assert_eq!(app.watchers(), 1, "the folder starts watched");
+    // Pre-warm, untimed: the finder index is built and the watcher upgraded recursive.
+    app.search = TextEdit::new("notes");
+    app.apply_filter();
+    app.settle_find();
+    app.settle_scan();
+    assert_eq!(app.watchers(), 1, "the search watcher is open");
+    assert!(
+        app.listing.len() > 100,
+        "the pre-warm search found the deep notes files"
+    );
+    let settle = |app: &mut App| {
+        app.settle_find();
+        app.settle_scan();
+        assert_eq!(app.watchers(), 1, "each flip's watcher has landed");
+    };
+    let mut to_search = Vec::with_capacity(20);
+    let mut to_plain = Vec::with_capacity(20);
+    for _ in 0..20 {
+        app.search.clear();
+        let at = Instant::now();
+        app.apply_filter();
+        settle(&mut app);
+        to_plain.push(at.elapsed().as_secs_f64() * 1e3);
+        app.search = TextEdit::new("notes");
+        let at = Instant::now();
+        app.apply_filter();
+        settle(&mut app);
+        to_search.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    app.search.clear();
+    app.apply_filter();
+    settle(&mut app);
+    let sub = dir.path().join("sub0500");
+    let root = dir.path().to_path_buf();
+    let mut navigate = Vec::with_capacity(20);
+    for i in 0..20 {
+        let target = if i % 2 == 0 {
+            sub.clone()
+        } else {
+            root.clone()
+        };
+        let at = Instant::now();
+        app.navigate(target);
+        settle(&mut app);
+        navigate.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    for (label, samples) in [
+        ("flip_to_search", &mut to_search),
+        ("flip_to_plain", &mut to_plain),
+        ("navigate", &mut navigate),
+    ] {
+        eprintln!(
+            "perf_watch_retarget {label}: median {:.3} ms ({} samples)",
+            median(samples),
+            samples.len()
+        );
+    }
 }
 
 // A column drag lands at display rate with sub-pixel deltas: `Phase::Move` stores the raw

@@ -52,9 +52,8 @@ pub(super) struct Watch {
     want: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
     changes: Option<Receiver<Change>>,
-    // Per-kind flags the callback sets before sending: only false-to-true sends/wakes, so a
-    // storm queues one message per poll, not per event. `poll` clears before draining (see
-    // there). Gone is separate, so it never hides behind a pending Changed.
+    // Flags the callback sets before sending: only false-to-true sends/wakes, so a storm
+    // queues one message per poll. `poll` clears before draining; Gone stays separate.
     #[cfg(not(target_arch = "wasm32"))]
     changed_pending: Option<Arc<AtomicBool>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -63,6 +62,12 @@ pub(super) struct Watch {
     // a match can change deep in the tree while only its top folder is on screen.
     #[cfg(not(target_arch = "wasm32"))]
     recursive: bool,
+    // The open watcher's own coverage: recursive once a search asked for it here, until
+    // the folder changes. Clearing a search flips only `filter`, never this.
+    #[cfg(not(target_arch = "wasm32"))]
+    deep: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    filter: Option<Arc<AtomicBool>>,
     // The worker's answer once its watcher is open (see `Opened`).
     #[cfg(not(target_arch = "wasm32"))]
     opened: Option<Receiver<Opened>>,
@@ -85,11 +90,8 @@ impl Watch {
         self.retarget(path);
     }
 
-    /// Points the watch at `path`.
-    ///
-    /// Opening a folder on a spun-down drive or network takes seconds; the switching frame
-    /// must not wait. A worker opens the watcher and a later frame lands it, like a folder
-    /// read landing in `poll`.
+    /// Points the watch at `path`. Opening on a spun-down drive takes seconds, so the
+    /// switching frame must not wait: a worker opens it and a later frame lands it.
     pub(super) fn retarget(&mut self, path: &Path) {
         self.retarget_with(path, self.recursive);
     }
@@ -101,14 +103,23 @@ impl Watch {
             self.recursive = recursive;
             return;
         };
-        if self.recursive == recursive
-            && (self.want.as_deref() == Some(path)
-                || (self.changes.is_some() && self.path.as_deref() == Some(path)))
-        {
+        let same = self.want.as_deref() == Some(path)
+            || (self.changes.is_some() && self.path.as_deref() == Some(path));
+        if same && (self.deep || !recursive) {
+            // Same folder, mode-only ask: a watcher already covering as deep as asked
+            // stays (a recursive one covers a plain listing too, its callback filtering
+            // deep events out); only a deeper ask respawns it.
+            self.recursive = recursive;
+            if let Some(filter) = &self.filter {
+                filter.store(recursive, Ordering::SeqCst);
+            }
             return;
         }
         self.stop();
         self.recursive = recursive;
+        self.deep = recursive;
+        let filter = Arc::new(AtomicBool::new(recursive));
+        self.filter = Some(filter.clone());
         self.want = Some(path.to_path_buf());
         let watched = path.to_path_buf();
         let seen = watched.clone();
@@ -131,7 +142,7 @@ impl Watch {
                         };
                         let change = if gone_event(&event, &seen) {
                             Some(Change::Gone)
-                        } else if changed_in(&event, &seen, recursive) {
+                        } else if changed_in(&event, &seen, filter.load(Ordering::SeqCst)) {
                             Some(Change::Changed)
                         } else {
                             None
@@ -159,8 +170,8 @@ impl Watch {
                         return;
                     }
                 };
-                // Opening is slow on a resting drive/share and the window may have moved
-                // on while built: do not watch a folder already left.
+                // Opening is slow and the window may have moved on: do not watch a
+                // folder already left.
                 if matches!(stopped.try_recv(), Err(TryRecvError::Disconnected)) {
                     return;
                 }
@@ -176,8 +187,7 @@ impl Watch {
                     )));
                     return;
                 }
-                // Hand changes over, then hold the watcher here until told to stop: the
-                // platform types are not all safe to move between threads.
+                // Hand changes over, then hold the watcher here until told to stop.
                 if opened_tx
                     .send(Ok((watched, changes, changed_pending, gone_pending)))
                     .is_err()
@@ -203,6 +213,8 @@ impl Watch {
         self.changes = None;
         self.changed_pending = None;
         self.gone_pending = None;
+        self.filter = None;
+        self.deep = false;
         self.path = None;
         self.want = None;
         self.opened = None;
@@ -213,9 +225,8 @@ impl Watch {
     /// Lands a worker-opened watcher (dropping one for a folder already left) and reports
     /// why opening failed. A landed watcher asks for one more read: the folder was listed
     /// before it existed, so changes meanwhile were never seen; the caller turns that into
-    /// `reload`, deferring it for an archive/search rather than dropping it. Keeps `want`:
-    /// the same ask is not retried, but leaving and returning asks afresh; the caller
-    /// reports it once and leaves the folder unwatched until entered again.
+    /// `reload`, deferring it for an archive/search. Keeps `want`: the same ask is not
+    /// retried, but leaving and returning asks afresh.
     fn install(&mut self) -> (bool, Option<String>) {
         let Some(opened) = self.opened.take() else {
             return (false, None);
@@ -235,9 +246,8 @@ impl Watch {
                 (true, None)
             }
             Ok(Err(error)) => {
-                // Report once via the caller instead of leaving it silently unwatched.
-                // `want` stays, so re-asking in this mode is not retried (a filter sync
-                // must not respawn a doomed watcher); leaving and returning asks afresh.
+                // Report once via the caller. `want` stays, so the ask is not retried
+                // (a filter sync must not respawn a doomed watcher) until re-entered.
                 let error = self.want.is_some().then_some(error);
                 self.stopped = None;
                 (false, error)
@@ -296,10 +306,9 @@ impl Watch {
             ..WatchPoll::default()
         };
         if let Some(changes) = &self.changes {
-            // Cleared before the drain, not after. An event racing the drain may coalesce
-            // with this poll or the next rather than queueing separately; that is safe
-            // because any reload left pending by this poll starts its scan after the next
-            // clear and rereads the filesystem, seeing changes landed in between.
+            // Cleared before the drain, not after: an event racing the drain may coalesce
+            // with this poll or the next, which is safe because any reload this poll leaves
+            // pending rescans after the next clear, seeing changes landed in between.
             if let Some(pending) = &self.changed_pending {
                 pending.store(false, Ordering::SeqCst);
             }
@@ -349,9 +358,8 @@ impl Watch {
     }
 }
 
-/// Whether an event means the folder or a file in it changed. Opens/reads/closes are
-/// access events: listing and previewing both open files, so treating them as changes
-/// would reload per preview, in a loop.
+/// Whether an event means the folder or a file in it changed. Access events (opens,
+/// reads, closes) are not changes, or every preview would reload in a loop.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 pub(crate) fn changed(event: &notify::Event, dir: &Path) -> bool {
@@ -373,8 +381,8 @@ pub(crate) fn changed_in(event: &notify::Event, dir: &Path, recursive: bool) -> 
 }
 
 /// Whether an event removes/moves the watched folder itself, not something in it. Both
-/// report on the folder's path, which [`changed`] filters out (its parent is the folder
-/// above). A rename onto it also lands here; the caller rechecks before acting.
+/// report on the folder's path, which [`changed`] filters out. A rename onto it also
+/// lands here; the caller rechecks before acting.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn gone_event(event: &notify::Event, dir: &Path) -> bool {
     matches!(

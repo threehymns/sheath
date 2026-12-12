@@ -218,7 +218,8 @@ impl App {
             self.error = Some(error);
         }
         self.apply_rules();
-        if scan.sort != self.sort || scan.folders_first != self.config.folders_first {
+        if !scan.sorted || scan.sort != self.sort || scan.folders_first != self.config.folders_first
+        {
             self.sort_entries();
         }
         self.apply_filter();
@@ -285,8 +286,22 @@ impl App {
 
     // The read sorted as asked; a sort change since then reorders the rows here. A search's
     // matches keep the order the search ranked them in, so the folder's parked rows are the ones
-    // a header sort reorders: clearing the field then finds the order the header shows.
+    // a header sort reorders: clearing the field then finds the order the header shows. A big
+    // name/kind sort runs on the worker (`sort::Sorter`) and lands in a later poll; the scalar
+    // size/modified columns and small listings sort here, superseding any worker sort in flight.
     pub fn sort_entries(&mut self) {
+        let collates = !matches!(self.sort.0.as_str(), "size" | "modified");
+        if collates && self.listing.sort_len() > super::sort::WORKER_THRESHOLD {
+            self.sorter.request(
+                &self.listing,
+                &self.cwd,
+                self.in_archive(),
+                self.sort.clone(),
+                self.config.folders_first,
+            );
+            return;
+        }
+        self.sorter.cancel();
         self.listing.sort(&self.sort, self.config.folders_first);
     }
 
