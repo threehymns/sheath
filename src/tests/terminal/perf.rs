@@ -592,3 +592,71 @@ fn perf_hyperlink_span() {
         "hyperlink span crossing a plain row {cols}x{rows}: median {pm:.3} ms, p95 {pp:.3} ms"
     );
 }
+
+/// A grip drag at display rate: every move lays the screen out at a new size and the frame
+/// loop polls and repaints, alternating 140x14 with a fullscreen 274x72 so each move crosses
+/// cells. A coalesced drag would apply the resize and its repaint at most a few times in
+/// the loop, not once per move.
+#[test]
+#[ignore]
+fn perf_terminal_resize() {
+    use rune_tty::Terminal;
+    use rune_tty::raster::Palette;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    let theme = rune_tty::theme(true);
+    let kit = rune_theme_opencode::kit(true);
+    let palette = Palette {
+        bg: rune_tty::raster::rgb(kit.c.bg_base),
+        selection: rune_tty::raster::rgb(kit.c.text_accent),
+        search: rune_tty::raster::rgb(kit.c.text_accent),
+    };
+    // layout_screen insets the screen's padding (6 pt a side) from the rect it is given.
+    let rect = |cols: u16, rows: u16| {
+        [
+            0.0,
+            0.0,
+            f32::from(cols) * 8.0 + 12.0,
+            f32::from(rows) * 16.0,
+        ]
+    };
+    let mut pane = Terminal::new();
+    pane.cell = 8.0;
+    pane.line = 16.0;
+    rune_tty::layout_screen(&mut pane, rect(140, 14));
+    pane.open(dir.path().to_path_buf());
+    let settle = |pane: &mut Terminal| {
+        let mut idle = 0;
+        for _ in 0..500 {
+            if pane.drain(Some(&wake), theme).redraw {
+                idle = 0;
+            } else {
+                idle += 1;
+                if idle >= 3 {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    settle(&mut pane);
+    pane.paste("seq 1 200\n");
+    settle(&mut pane);
+    std::hint::black_box(pane.picture(2.0, palette));
+
+    pane.begin_drag();
+    let mut samples = Vec::new();
+    for i in 0..120 {
+        let (cols, rows) = if i % 2 == 0 { (274, 72) } else { (140, 14) };
+        rune_tty::layout_screen(&mut pane, rect(cols, rows));
+        let at = Instant::now();
+        std::hint::black_box(pane.drain(Some(&wake), theme).redraw);
+        std::hint::black_box(pane.picture(2.0, palette));
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let (median, p95) = stats(samples);
+    println!(
+        "terminal resize drag 140x14<->274x72 (poll+picture per move): median {median:.3} ms, p95 {p95:.3} ms"
+    );
+}

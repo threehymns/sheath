@@ -8,6 +8,7 @@ mod link;
 mod metrics;
 mod mouse;
 mod protocol;
+mod resize;
 mod scroll;
 mod search;
 mod select;
@@ -64,6 +65,13 @@ pub struct Terminal {
     /// Whether the drag in flight has shown the pane. A gesture that did is a resize, so its
     /// release is not the click that opens a collapsed pane.
     opened: bool,
+    /// A resize drag is in flight (see `resize.rs`): while it is, the poll applies a new
+    /// grid size to the engine at most once per `RESIZE_COALESCE` instead of per move.
+    resizing: bool,
+    /// When the engine last took a new grid size, and the size and cell metrics it took:
+    /// the throttle's state, and the record of what a poll can skip re-asking for.
+    last_resize: Option<Instant>,
+    applied: Option<(u16, u16, f32, f32, f32)>,
     /// The screen's rect from its layout, which the grid size comes from.
     pub rect: [f32; 4],
     /// One cell, in points: the mono font's advance and line box, measured from the font.
@@ -126,6 +134,9 @@ impl Default for Terminal {
             blink_on: true,
             blink_at: Instant::now(),
             opened: false,
+            resizing: false,
+            last_resize: None,
+            applied: None,
             rect: [0.0; 4],
             cell: 7.6,
             line: LINE_HEIGHT,
@@ -245,7 +256,22 @@ impl Terminal {
                 redraw = true;
             }
             redraw |= blinked;
-            redraw |= engine.resize(cols, rows, (self.cell, self.line), self.scale);
+            // A resize drag applies its size at most once per interval (see `resize.rs`);
+            // the want is recomputed from the rect each poll, so a deferred size needs
+            // no storing — the latest one applies when the interval passes or it ends.
+            let want = (cols, rows, self.cell, self.line, self.scale);
+            if self.applied != Some(want)
+                && resize::resize_due(self.resizing, self.last_resize, Instant::now())
+            {
+                let changed = engine.resize(cols, rows, (self.cell, self.line), self.scale);
+                // Unchanged means the engine already is this size (clamped), so
+                // recording the want spares the repeat call either way.
+                self.applied = Some(want);
+                if changed {
+                    self.last_resize = Some(Instant::now());
+                }
+                redraw |= changed;
+            }
             if engine.take_bell() {
                 redraw = true;
             }
