@@ -30,6 +30,7 @@
 use rune::TextEdit;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::SystemTime;
 
 mod answer;
 mod args;
@@ -254,6 +255,28 @@ pub struct Suggestion {
     pub dir: bool,
 }
 
+/// One name of the folder listing completion filters in memory: the raw name (a name the field
+/// cannot spell as UTF-8 is never cached, as it was never offered), its lowercase taken once
+/// when the folder was read, whether it is a folder, and whether it is a symlink — a link's
+/// folder-ness is settled where it matches, as a fresh read settled it.
+pub(crate) struct CachedName {
+    pub(super) name: String,
+    pub(super) lower: String,
+    pub(super) dir: bool,
+    pub(super) link: bool,
+}
+
+/// The last folder listing completion read, keyed by the folder and its modification time: a
+/// keystroke that changes only the typed prefix filters these names instead of reading the
+/// folder again, and a folder changed on disk reads afresh. The panel is advisory — Accept
+/// re-validates the path it answers — so a change a coarse modification time misses for a
+/// moment costs a stale suggestion, never a wrong answer.
+pub(crate) struct ListingCache {
+    pub(super) dir: PathBuf,
+    pub(super) mtime: Option<SystemTime>,
+    pub(super) names: Vec<CachedName>,
+}
+
 /// What the picker's closing decision is, taken in a handler and carried out in `poll` where a
 /// `Tx` is at hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +336,8 @@ pub struct Pick {
     pub(super) suggested_in: PathBuf,
     /// Whether hidden names were shown when the list was built: showing them changes it.
     pub(super) suggested_hidden: bool,
+    /// The folder listing the names are filtered from, read once per folder version.
+    pub(super) cached_listing: ListingCache,
     /// Whether typing has asked for completion. A row's name or a finished file turns it off.
     pub(super) suggesting: bool,
     /// Whether Up or Down moved through the list, so Return takes the row rather than answering
@@ -404,6 +429,11 @@ impl Pick {
             suggested_for: String::new(),
             suggested_in: PathBuf::new(),
             suggested_hidden: false,
+            cached_listing: ListingCache {
+                dir: PathBuf::new(),
+                mtime: None,
+                names: Vec::new(),
+            },
             suggesting: false,
             suggestion_moved: false,
             titled: false,
