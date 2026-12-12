@@ -28,6 +28,8 @@ mod wide;
 
 #[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
 mod perf;
-
 #[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
 mod perf_search;
+
+#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
+mod perf_window_resize;
