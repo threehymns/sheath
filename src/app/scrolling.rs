@@ -266,6 +266,15 @@ impl App {
             // already waiting, whose reload covers it.
             let now = std::time::Instant::now();
             if watch.changed {
+                // A watcher change reached the folder holding the archive (or the
+                // archive file itself): the next read parses it afresh, as Refresh
+                // does. Marked on the change itself, not when the debounced reload
+                // fires, so a read landing in the wait cannot answer from the entries
+                // the change just made stale.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(archive) = &mut self.archive {
+                    archive.mark_stale();
+                }
                 let quiet = if self.listing.is_searching() {
                     std::time::Duration::from_millis(200)
                 } else {
