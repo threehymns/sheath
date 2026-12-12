@@ -1,0 +1,57 @@
+# Throwaway perf bench on ci/** branches. Not part of the PR branch.
+#
+# Fresh CARGO_TARGET_DIR for the bench step: the shared/mbx target is not
+# writeable by plain cargo, so the release bench builds into a fresh dir.
+name: CI perf throwaway
+
+on:
+  push:
+    branches: ["ci/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc --version
+
+      # rav1d (via the root crate's image stack) shells out to `nasm`, which
+      # the hosted runner image does not ship.
+      - name: Install nasm
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nasm
+          nasm --version
+
+      # ghostty-vt-sys panics at build time without Zig 0.17.x on PATH.
+      # Pinned + checksum-verified, same as the residual CI workflow.
+      - name: Install Zig 0.17.1
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig-x86_64-linux-0.17.1.tar.xz" \
+            | sha256sum -c -
+          tar -xf zig-x86_64-linux-0.17.1.tar.xz
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig-x86_64-linux-0.17.1/zig" version
+
+      - name: perf_poll bench
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/perf-target"
+          cargo test --release -p avar perf_poll -- --ignored --nocapture --test-threads=1
