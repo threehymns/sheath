@@ -2,6 +2,7 @@
 //! fractional scroll that makes the wheel smooth. The engine behind it is native only; the web
 //! build keeps this type so the app compiles and the pane can say where the terminal lives.
 
+mod drain;
 mod layout;
 mod link;
 mod metrics;
@@ -11,6 +12,7 @@ mod scroll;
 mod search;
 mod select;
 
+pub use drain::Drain;
 pub(crate) use mouse::MouseAction;
 pub use scroll::split;
 
@@ -45,38 +47,6 @@ pub const COLLAPSE_DRAG: f32 = MIN_HEIGHT / 2.0;
 /// A row's height before the mono font has been measured (see [`Terminal::measure`]): the font's
 /// own line box replaces it on the first frame.
 const LINE_HEIGHT: f32 = 16.5;
-
-/// Everything one frame's [`Terminal::drain`] produced. The app turns the copies into clipboard
-/// writes and the notifications into toasts; the standalone window closes a block whose shell
-/// ended. Copies and notifications are empty on the web build.
-#[derive(Default)]
-pub struct Drain {
-    /// Whether the rows the view draws changed, so the frame is worth rebuilding.
-    pub redraw: bool,
-    /// Clipboard writes the shell asked for (OSC 52).
-    pub copies: Vec<String>,
-    /// Desktop notifications the shell sent (OSC 9, OSC 777).
-    pub notifications: Vec<(String, String)>,
-    /// Whether the shell behind the pane ended, so its caller can close it.
-    pub exited: bool,
-    /// How long until the cursor's next half, when it blinks.
-    pub blink: Option<Duration>,
-}
-
-impl Drain {
-    /// Folds another pane's poll into this one, keeping the soonest blink: a tab polls every
-    /// block it holds and reports once.
-    pub fn merge(&mut self, other: Drain) {
-        self.redraw |= other.redraw;
-        self.copies.extend(other.copies);
-        self.notifications.extend(other.notifications);
-        self.exited |= other.exited;
-        self.blink = match (self.blink, other.blink) {
-            (Some(soonest), Some(wait)) => Some(soonest.min(wait)),
-            (soonest, wait) => soonest.or(wait),
-        };
-    }
-}
 
 pub struct Terminal {
     open: bool,
@@ -136,6 +106,10 @@ pub struct Terminal {
     /// streams two images, one per shell, rather than one image they take turns writing.
     #[cfg(all(has_engine, not(feature = "text-renderer")))]
     pub(crate) raster: std::cell::RefCell<Option<crate::raster::Cache>>,
+    /// The text renderer's built rows and the lines they were built from, so a view build
+    /// over an unchanged frame reuses them instead of rebuilding every row element.
+    #[cfg(any(feature = "text-renderer", not(has_engine)))]
+    pub(crate) text_rows: std::cell::RefCell<crate::rows::RowCache>,
     #[cfg(has_engine)]
     engine: Option<Engine>,
 }
@@ -172,6 +146,8 @@ impl Default for Terminal {
             hover_cell: None,
             #[cfg(all(has_engine, not(feature = "text-renderer")))]
             raster: std::cell::RefCell::new(None),
+            #[cfg(any(feature = "text-renderer", not(has_engine)))]
+            text_rows: std::cell::RefCell::new(crate::rows::RowCache::default()),
             #[cfg(has_engine)]
             engine: None,
         }

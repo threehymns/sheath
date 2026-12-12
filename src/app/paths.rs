@@ -8,21 +8,23 @@ use std::process::Command;
 pub(super) fn start_location() -> Option<(PathBuf, Option<String>)> {
     let arg = start_arg(rune::extra_args())?;
     let path = absolute(PathBuf::from(arg));
-    if vfs::is_file(&path) {
-        let parent = path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(root_dir);
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        return Some((parent, Some(name)));
+    // One stat decides file, folder or neither: asking twice would re-stat a sleeping
+    // or network volume before the first frame.
+    match vfs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            let parent = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(root_dir);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Some((parent, Some(name)))
+        }
+        Ok(meta) if meta.is_dir() => Some((path, None)),
+        _ => None,
     }
-    if vfs::is_dir(&path) {
-        return Some((path, None));
-    }
-    None
 }
 
 /// The place named on the command line: first word after `--`, else first non-flag.

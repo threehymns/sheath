@@ -12,6 +12,7 @@ mod graphics;
 mod input;
 mod link;
 mod parse;
+mod prompt;
 mod pty;
 mod screen;
 mod selection;
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use buffers::Buffers;
 use find::SEARCH_BUDGET;
+pub use prompt::PromptProbe;
 use pty::Incoming;
 pub use pty::{ShellFamily, ShellKind};
 pub use stats::Stats;
@@ -513,27 +515,6 @@ impl Engine {
     /// The shell family running behind the pane.
     pub fn shell_kind(&self) -> ShellKind {
         self.kind
-    }
-
-    /// Whether typing at the pane would reach a shell sitting at an empty prompt: the
-    /// primary screen, no mouse-tracking program in front, the cursor in a semantic prompt
-    /// (OSC 133), and nothing typed on its line yet. Anything unknown — a shell without
-    /// prompt marks, a program holding the screen — is not ready, so a caller that types
-    /// for the user (following a folder) leaves the shell where it is instead of guessing.
-    pub fn shell_input_ready(&mut self) -> bool {
-        if self.exited || self.tracking {
-            return false;
-        }
-        if !matches!(
-            self.vt.active_screen(),
-            Ok(ghostty_vt::screen::Screen::Primary)
-        ) {
-            return false;
-        }
-        if !self.vt.is_cursor_at_prompt().unwrap_or(false) {
-            return false;
-        }
-        !self.prompt_has_input()
     }
 
     /// A fresh frame, for tests. The pane reuses one across frames instead.
