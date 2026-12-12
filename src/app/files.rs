@@ -16,6 +16,18 @@ fn free_name_with(dir: &Path, name: &str, suffix: &str, is_dir: bool) -> String 
     free_name_claimed_with(dir, name, suffix, is_dir, &HashSet::new())
 }
 
+/// A file's stem and extension split at its last dot; a folder's dots are part of its name.
+fn stem_and_extension<'a>(name: &'a str, is_dir: bool) -> (&'a str, &'a str) {
+    if is_dir {
+        (name, "")
+    } else {
+        match name.rfind('.') {
+            Some(0) | None => (name, ""),
+            Some(at) => name.split_at(at),
+        }
+    }
+}
+
 /// As `free_name_with`, with the names a batch has already claimed in `dir` counted as taken
 /// alongside what is on disk, so a planned batch numbers against its own earlier arrivals —
 /// which are not on disk yet while the batch is only being planned. The claimed set holds
@@ -30,17 +42,10 @@ fn free_name_claimed_with(
 ) -> String {
     // A folder's dots are part of its name, not an extension: `photos.2024` duplicates to
     // `photos.2024 copy`, where a file splits at its last dot and keeps the extension last.
-    let (stem, extension) = if is_dir {
-        (name, "")
-    } else {
-        match name.rfind('.') {
-            Some(0) | None => (name, ""),
-            Some(at) => name.split_at(at),
-        }
-    };
+    let (stem, extension) = stem_and_extension(name, is_dir);
     let mut candidate = format!("{stem} {suffix}{extension}");
     let mut n = 2;
-    while fs::lexists(&dir.join(&candidate)) || claimed.contains(&folded_name(&candidate)) {
+    while claimed.contains(&folded_name(&candidate)) || fs::lexists(&dir.join(&candidate)) {
         candidate = format!("{stem} {suffix} {n}{extension}");
         n += 1;
     }
@@ -102,10 +107,67 @@ pub(super) fn paste_name_claimed(
     is_dir: bool,
     claimed: &HashSet<String>,
 ) -> String {
-    if fs::lexists(&dir.join(name)) || claimed.contains(&folded_name(name)) {
+    if claimed.contains(&folded_name(name)) || fs::lexists(&dir.join(name)) {
         free_name_claimed_with(dir, name, "copy", is_dir, claimed)
     } else {
         name.to_owned()
+    }
+}
+
+/// The exact names of everything in `dir` right now, read once. A batch planner snapshots
+/// its destination a single time and numbers every arrival against the snapshot by hash,
+/// instead of statting each candidate the disk still has to answer for. The names stay
+/// exact — not folded — so a snapshot twin (`Notes.txt` on disk, `notes.txt` arriving)
+/// does not number the arrival on a case-sensitive volume that would hold both.
+pub(super) fn exact_listing(dir: &Path) -> HashSet<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return HashSet::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// As `paste_name_claimed`, with the names already in `dir` taken from an [`exact_listing`]
+/// snapshot rather than probed one candidate at a time: a candidate is rejected when a
+/// batch has already claimed its [`folded_name`] (planned arrivals are not on disk to be
+/// found, and a folding volume would merge the twin into the first arrival) or when the
+/// snapshot holds the candidate's exact name. Existing names are matched exactly, as the
+/// probing path's `lexists` matched them, so pasting `notes.txt` beside `Notes.txt`
+/// keeps its name on a case-sensitive volume. The chosen name still gets one final
+/// `lexists`: a hit there means the snapshot went stale while the batch planned (or
+/// could not be read), or the volume itself folds names the exact snapshot cannot see —
+/// either way the answer falls back to the probing `paste_name_claimed`, whose per-
+/// candidate `lexists` follows the volume, rather than trusting the snapshot.
+pub(super) fn paste_name_claimed_snapshot(
+    dir: &Path,
+    name: &str,
+    is_dir: bool,
+    claimed: &HashSet<String>,
+    existing: &HashSet<String>,
+) -> String {
+    if !claimed.contains(&folded_name(name)) && !existing.contains(name) {
+        return if fs::lexists(&dir.join(name)) {
+            paste_name_claimed(dir, name, is_dir, claimed)
+        } else {
+            name.to_owned()
+        };
+    }
+    let (stem, extension) = stem_and_extension(name, is_dir);
+    let mut candidate = format!("{stem} copy{extension}");
+    let mut n = 2;
+    loop {
+        if !claimed.contains(&folded_name(&candidate)) && !existing.contains(candidate.as_str()) {
+            break;
+        }
+        candidate = format!("{stem} copy {n}{extension}");
+        n += 1;
+    }
+    if fs::lexists(&dir.join(&candidate)) {
+        paste_name_claimed(dir, name, is_dir, claimed)
+    } else {
+        candidate
     }
 }
 
@@ -1206,6 +1268,7 @@ impl App {
             }
         } else {
             let mut claimed: HashSet<String> = HashSet::new();
+            let existing = exact_listing(&destination);
             for path in &sources {
                 if !fs::lexists(path) {
                     missing.push(label(path));
@@ -1224,7 +1287,13 @@ impl App {
                 // disk: planned arrivals are not there yet to be found. The claims are folded
                 // names, so `Notes.txt` and `notes.txt` in one batch number apart instead of
                 // the second overwriting the first on a volume that folds case.
-                let new_name = paste_name_claimed(&destination, &name, fs::is_dir(path), &claimed);
+                let new_name = paste_name_claimed_snapshot(
+                    &destination,
+                    &name,
+                    fs::is_dir(path),
+                    &claimed,
+                    &existing,
+                );
                 claimed.insert(folded_name(&new_name));
                 plan.push((path.clone(), new_name));
             }
@@ -1604,6 +1673,182 @@ mod tests {
             "other.txt",
             "an unclaimed name keeps its own"
         );
+    }
+
+    #[test]
+    fn a_snapshot_listing_numbers_against_what_is_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
+        std::fs::write(dir.path().join("notes copy.txt"), b"").unwrap();
+        let existing = exact_listing(dir.path());
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "notes.txt", false, &HashSet::new(), &existing),
+            "notes copy 2.txt",
+            "numbering follows the snapshot without probing each copy on disk"
+        );
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "other.txt", false, &HashSet::new(), &existing),
+            "other.txt",
+            "an unlisted name keeps its own"
+        );
+    }
+
+    #[test]
+    fn an_exact_snapshot_keeps_names_a_folded_snapshot_would_number() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Notes.txt"), b"").unwrap();
+        let existing = exact_listing(dir.path());
+        // Only a volume that tells `Notes.txt` and `notes.txt` apart can tell an exact
+        // snapshot from a folded one; on a folding volume the final `lexists` rightly
+        // numbers the arrival instead.
+        if !fs::lexists(&dir.path().join("notes.txt")) {
+            assert_eq!(
+                paste_name_claimed_snapshot(
+                    dir.path(),
+                    "notes.txt",
+                    false,
+                    &HashSet::new(),
+                    &existing
+                ),
+                "notes.txt",
+                "pasting beside a case twin keeps its own name, as the probing path did"
+            );
+        }
+        std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
+        std::fs::write(dir.path().join("Notes copy.txt"), b"").unwrap();
+        let existing = exact_listing(dir.path());
+        if !fs::lexists(&dir.path().join("notes copy.txt")) {
+            assert_eq!(
+                paste_name_claimed_snapshot(
+                    dir.path(),
+                    "notes.txt",
+                    false,
+                    &HashSet::new(),
+                    &existing
+                ),
+                "notes copy.txt",
+                "a numbered candidate matching only by folding is not rejected either"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_snapshot_falls_back_when_a_collision_lands_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
+        let existing = exact_listing(dir.path());
+        std::fs::write(dir.path().join("notes copy.txt"), b"").unwrap();
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "notes.txt", false, &HashSet::new(), &existing),
+            "notes copy 2.txt",
+            "the final lexists catches a copy that landed after the snapshot"
+        );
+        let existing = exact_listing(dir.path());
+        std::fs::write(dir.path().join("other.txt"), b"").unwrap();
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "other.txt", false, &HashSet::new(), &existing),
+            "other copy.txt",
+            "the final lexists also catches the arrival's own name landing late"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_of_an_empty_folder_keeps_the_arrivals_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = exact_listing(dir.path());
+        assert!(existing.is_empty(), "an empty folder snapshots empty");
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "notes.txt", false, &HashSet::new(), &existing),
+            "notes.txt",
+            "an empty snapshot keeps the arrival's own name"
+        );
+        assert_eq!(
+            paste_name_claimed_snapshot(
+                dir.path(),
+                "notes.txt",
+                false,
+                &HashSet::new(),
+                &HashSet::new()
+            ),
+            "notes.txt",
+            "an empty existing set passed directly does the same"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_listing_numbers_a_folder_against_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("photos.2024")).unwrap();
+        let existing = exact_listing(dir.path());
+        assert_eq!(
+            paste_name_claimed_snapshot(
+                dir.path(),
+                "photos.2024",
+                true,
+                &HashSet::new(),
+                &existing
+            ),
+            "photos.2024 copy",
+            "a folder's dots are part of its name in a snapshot numbering too"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_numbers_against_a_folded_claimed_twin() {
+        let dir = tempfile::tempdir().unwrap();
+        let claimed: HashSet<String> = [folded_name("Notes.txt")].into_iter().collect();
+        let existing = exact_listing(dir.path());
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "notes.txt", false, &claimed, &existing),
+            "notes copy.txt",
+            "a claimed twin numbers even though no exact name is on disk"
+        );
+        assert_eq!(
+            paste_name_claimed_snapshot(dir.path(), "Notes.txt", false, &claimed, &existing),
+            "Notes copy.txt",
+            "the claim folds both ways round"
+        );
+    }
+
+    #[test]
+    #[ignore = "perf bench: cargo test --release --lib perf_paste_name_collisions -- --ignored --nocapture"]
+    fn perf_paste_name_collisions() {
+        for (copies, batch) in [(10usize, 100usize), (10, 1000), (100, 1000), (1000, 1000)] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
+            std::fs::write(dir.path().join("notes copy.txt"), b"").unwrap();
+            for n in 2..copies {
+                std::fs::write(dir.path().join(format!("notes copy {n}.txt")), b"").unwrap();
+            }
+            let reps = if batch >= 1000 { 3 } else { 5 };
+            let mut times = Vec::new();
+            for _ in 0..reps {
+                let started = std::time::Instant::now();
+                let existing = exact_listing(dir.path());
+                let mut claimed: HashSet<String> = HashSet::new();
+                let mut names = Vec::with_capacity(batch);
+                for _ in 0..batch {
+                    let name = paste_name_claimed_snapshot(
+                        dir.path(),
+                        "notes.txt",
+                        false,
+                        &claimed,
+                        &existing,
+                    );
+                    claimed.insert(folded_name(&name));
+                    names.push(name);
+                }
+                times.push(started.elapsed());
+                assert_eq!(names.iter().collect::<HashSet<_>>().len(), batch);
+                std::hint::black_box(&names);
+            }
+            times.sort();
+            let median = times[times.len() / 2];
+            eprintln!(
+                "perf_paste_name_collisions K={copies} M={batch} median_ms={:.3}",
+                median.as_secs_f64() * 1000.0
+            );
+        }
     }
 
     #[test]

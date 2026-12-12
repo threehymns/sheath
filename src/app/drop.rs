@@ -732,6 +732,7 @@ impl App {
         let mut planned_targets: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut plan: Vec<(PathBuf, String, String)> = Vec::new();
+        let mut existing: Option<std::collections::HashSet<String>> = None;
         for (path, name, is_dir) in &items {
             if super::files::into_itself(path, destination) {
                 self.error = Some(if many {
@@ -761,7 +762,15 @@ impl App {
             }
             planned.push(folded);
             let target_name = if own_folder {
-                super::files::paste_name_claimed(destination, name, *is_dir, &planned_targets)
+                let existing =
+                    existing.get_or_insert_with(|| super::files::exact_listing(destination));
+                super::files::paste_name_claimed_snapshot(
+                    destination,
+                    name,
+                    *is_dir,
+                    &planned_targets,
+                    existing,
+                )
             } else {
                 name.clone()
             };
