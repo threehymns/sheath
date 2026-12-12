@@ -313,6 +313,47 @@ fn recording_a_chord_in_the_settings_binds_and_saves_it() {
 }
 
 #[test]
+fn recording_a_taken_chord_moves_it_between_the_rows() {
+    let dir = fixture();
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    click(&mut rt, "open-settings");
+    click(&mut rt, "settings-tab-keybinds");
+    scroll_settings_into_view(&mut rt, "record-refresh-field");
+
+    let refresh = rt.state.keybinds.chord(Action::Refresh).cloned().unwrap();
+    let back = rt.state.keybinds.chord(Action::Back).cloned().unwrap();
+
+    click(&mut rt, "record-refresh-field");
+    for pressed in [true, false] {
+        rt.physical_input(PhysicalInput::Key {
+            key: back.physical_key(),
+            mods: back.modifiers(),
+            pressed,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.1);
+    }
+
+    assert_eq!(rt.state.keybinds.chord(Action::Refresh), Some(&back));
+    assert_eq!(rt.state.keybinds.chord(Action::Back), Some(&refresh));
+    assert!(
+        rt.state.recorders[&Action::Refresh].error().is_none(),
+        "the field shows no error"
+    );
+    let first = rt.state.keybinds.keycaps(Action::Refresh)[0].clone();
+    let drawn = rt.elements().iter().any(|e| {
+        e.path.contains("/record-refresh-field/")
+            && e.path.ends_with("/keycap0/cap/face/label")
+            && e.text.as_deref() == Some(first.as_str())
+    });
+    assert!(drawn, "the row draws its new shortcut {first:?}");
+}
+
+#[test]
 fn the_recorder_shows_the_bound_chord_as_a_keycap() {
     let dir = fixture();
     let (app, _path) = app_in_config_dir(&dir);
