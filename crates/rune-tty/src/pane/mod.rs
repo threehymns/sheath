@@ -2,15 +2,19 @@
 //! fractional scroll that makes the wheel smooth. The engine behind it is native only; the web
 //! build keeps this type so the app compiles and the pane can say where the terminal lives.
 
+mod drain;
 mod layout;
 mod link;
 mod metrics;
 mod mouse;
 mod protocol;
+mod scroll;
 mod search;
 mod select;
 
+pub use drain::Drain;
 pub(crate) use mouse::MouseAction;
+pub use scroll::split;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -44,47 +48,6 @@ pub const COLLAPSE_DRAG: f32 = MIN_HEIGHT / 2.0;
 /// own line box replaces it on the first frame.
 const LINE_HEIGHT: f32 = 16.5;
 
-/// A row's place in the scroll: whole rows back from the bottom, and the fraction of a row the
-/// content is shifted by. Keeping the fraction out of libghostty's viewport is what makes a
-/// trackpad's small deltas move pixels without re-wrapping the screen.
-pub fn split(scroll: f32) -> (usize, f32) {
-    let scroll = scroll.max(0.0);
-    let whole = scroll.floor();
-    (whole as usize, scroll - whole)
-}
-
-/// Everything one frame's [`Terminal::drain`] produced. The app turns the copies into clipboard
-/// writes and the notifications into toasts; the standalone window closes a block whose shell
-/// ended. Copies and notifications are empty on the web build.
-#[derive(Default)]
-pub struct Drain {
-    /// Whether the rows the view draws changed, so the frame is worth rebuilding.
-    pub redraw: bool,
-    /// Clipboard writes the shell asked for (OSC 52).
-    pub copies: Vec<String>,
-    /// Desktop notifications the shell sent (OSC 9, OSC 777).
-    pub notifications: Vec<(String, String)>,
-    /// Whether the shell behind the pane ended, so its caller can close it.
-    pub exited: bool,
-    /// How long until the cursor's next half, when it blinks.
-    pub blink: Option<Duration>,
-}
-
-impl Drain {
-    /// Folds another pane's poll into this one, keeping the soonest blink: a tab polls every
-    /// block it holds and reports once.
-    pub fn merge(&mut self, other: Drain) {
-        self.redraw |= other.redraw;
-        self.copies.extend(other.copies);
-        self.notifications.extend(other.notifications);
-        self.exited |= other.exited;
-        self.blink = match (self.blink, other.blink) {
-            (Some(soonest), Some(wait)) => Some(soonest.min(wait)),
-            (soonest, wait) => soonest.or(wait),
-        };
-    }
-}
-
 pub struct Terminal {
     open: bool,
     height: f32,
@@ -114,6 +77,11 @@ pub struct Terminal {
     /// Extra space per glyph: the shaper's advance plus this is exactly one cell.
     #[cfg(any(feature = "text-renderer", not(has_engine)))]
     tracking: f32,
+    /// The last measure that landed, as (natural style, scale bits, font epoch, cell, line,
+    /// tracking): a poll re-measures over the same inputs every frame, so an unchanged triple
+    /// reuses the cell instead of shaping "M" again, and a new style, scale or font epoch
+    /// re-measures. The style carries the font family, and the epoch everything underneath it.
+    measured: Option<(rune::TextStyle, u32, u64, f32, f32, f32)>,
     /// The folder the shell starts in, waiting for the first poll to start it.
     pending: Option<PathBuf>,
     pub error: Option<String>,
@@ -138,6 +106,10 @@ pub struct Terminal {
     /// streams two images, one per shell, rather than one image they take turns writing.
     #[cfg(all(has_engine, not(feature = "text-renderer")))]
     pub(crate) raster: std::cell::RefCell<Option<crate::raster::Cache>>,
+    /// The text renderer's built rows and the lines they were built from, so a view build
+    /// over an unchanged frame reuses them instead of rebuilding every row element.
+    #[cfg(any(feature = "text-renderer", not(has_engine)))]
+    pub(crate) text_rows: std::cell::RefCell<crate::rows::RowCache>,
     #[cfg(has_engine)]
     engine: Option<Engine>,
 }
@@ -161,6 +133,7 @@ impl Default for Terminal {
             fixed: false,
             #[cfg(any(feature = "text-renderer", not(has_engine)))]
             tracking: 0.0,
+            measured: None,
             pending: None,
             error: None,
             notice: None,
@@ -173,6 +146,8 @@ impl Default for Terminal {
             hover_cell: None,
             #[cfg(all(has_engine, not(feature = "text-renderer")))]
             raster: std::cell::RefCell::new(None),
+            #[cfg(any(feature = "text-renderer", not(has_engine)))]
+            text_rows: std::cell::RefCell::new(crate::rows::RowCache::default()),
             #[cfg(has_engine)]
             engine: None,
         }
@@ -388,75 +363,6 @@ impl Terminal {
         if self.session == session {
             self.paste(text);
         }
-    }
-
-    /// The wheel's delta in points: a whole line per twenty points, kept fractional so a
-    /// trackpad glides and a notched wheel still lands on a line.
-    pub fn wheel(&mut self, dy: f32) -> bool {
-        if !self.open {
-            return false;
-        }
-        let lines = dy / self.line;
-        if lines == 0.0 {
-            return false;
-        }
-        self.scroll = (self.scroll + lines).max(0.0);
-        self.clamp_scroll();
-        self.sync_scroll();
-        self.refresh();
-        true
-    }
-
-    pub fn scroll_to_bottom(&mut self) {
-        if self.scroll == 0.0 {
-            return;
-        }
-        self.scroll = 0.0;
-        self.sync_scroll();
-        self.refresh();
-    }
-
-    /// How far the content is shifted down, in points.
-    pub fn offset(&self) -> f32 {
-        split(self.scroll).1 * self.line
-    }
-
-    pub fn scroll_back(&self) -> usize {
-        split(self.scroll).0
-    }
-
-    fn clamp_scroll(&mut self) {
-        let max = self.max_scroll();
-        if self.scroll > max {
-            self.scroll = max;
-            self.sync_scroll();
-        }
-    }
-
-    fn max_scroll(&self) -> f32 {
-        #[cfg(has_engine)]
-        if let Some(engine) = &self.engine {
-            return engine.scrollback() as f32;
-        }
-        0.0
-    }
-
-    fn sync_scroll(&mut self) {
-        let (rows, _) = split(self.scroll);
-        #[cfg(has_engine)]
-        if let Some(engine) = self.engine.as_mut()
-            && engine.set_scroll(rows)
-        {
-            self.fresh = true;
-        }
-        #[cfg(not(has_engine))]
-        let _ = rows;
-    }
-
-    /// Sets the scroll without a shell, so a test can check where a fractional offset draws.
-    #[cfg(feature = "text-renderer")]
-    pub fn scroll_for_test(&mut self, scroll: f32) {
-        self.scroll = scroll.max(0.0);
     }
 
     /// Shows a prepared frame without a shell, so a benchmark can time the pane's own view.

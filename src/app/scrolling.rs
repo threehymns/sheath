@@ -240,7 +240,10 @@ impl App {
         }
         if watch.gone {
             // The folder itself went, or its watcher ended: leave it if it is really no
-            // longer there, and watch and read it again if it still is.
+            // longer there, and watch and read it again if it still is. A reload owed by
+            // the folder being left must not fire in the one landed on.
+            self.watch_reload_due = None;
+            self.watch_reload_first = None;
             redraw |= self.leave_gone_folder();
         } else {
             // A watcher that opens asks for one read: the folder was listed before it existed,
@@ -256,7 +259,40 @@ impl App {
             if reconcile {
                 self.reconcile_owed = false;
             }
-            if watch.changed || reconcile {
+            // A change waits for a quiet spell before it relists the folder: a build or a
+            // formatter writes file after file, and relisting (and dropping the search
+            // index) per landing is the storm, not the cure. Searching waits longer,
+            // because its reload also rebuilds the index and its supplement; either way
+            // the wait is capped from the storm's first change, so a folder a build keeps
+            // writing still refreshes about once a second. A landed watcher's one
+            // reconcile read is not a storm: it reloads at once unless a change is
+            // already waiting, whose reload covers it.
+            let now = std::time::Instant::now();
+            if watch.changed {
+                // A watcher change reached the folder holding the archive (or the
+                // archive file itself): the next read parses it afresh, as Refresh
+                // does. Marked on the change itself, not when the debounced reload
+                // fires, so a read landing in the wait cannot answer from the entries
+                // the change just made stale.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(archive) = &mut self.archive {
+                    archive.mark_stale();
+                }
+                let quiet = if self.listing.is_searching() {
+                    std::time::Duration::from_millis(200)
+                } else {
+                    std::time::Duration::from_millis(100)
+                };
+                let first = *self.watch_reload_first.get_or_insert(now);
+                let capped = first + std::time::Duration::from_secs(1);
+                let due = (now + quiet).min(capped);
+                self.watch_reload_due = Some(due);
+                tx.wake_after(due.saturating_duration_since(now));
+            }
+            let due = self.watch_reload_due.is_some_and(|at| at <= now);
+            if due || (reconcile && self.watch_reload_due.is_none()) {
+                self.watch_reload_due = None;
+                self.watch_reload_first = None;
                 self.reload();
                 redraw = true;
             }

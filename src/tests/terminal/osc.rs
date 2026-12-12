@@ -56,6 +56,52 @@ fn an_osc8_link_comes_back_with_the_cells_it_covers() {
     );
 }
 
+/// A URI longer than the 256-byte first guess comes back whole, and walks a span: the
+/// binding grows the caller's buffer to fit, on the click answer and on every step of
+/// the span walk alike.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_link_longer_than_the_first_guess_comes_back_whole() {
+    use rune_tty::engine::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    let mut engine = Engine::spawn(
+        dir.path(),
+        40,
+        10,
+        (8.0, 16.0),
+        2.0,
+        rune_tty::theme(true),
+        wake,
+    )
+    .expect("a shell on a pty");
+    let uri = format!("https://example.com/{}", "a".repeat(300));
+    assert!(uri.len() > 256, "the URI outgrows the first-guess buffer");
+    // Written straight into the parser, so the screen is exactly this and not whatever the
+    // shell's prompt happens to print first.
+    engine.feed(format!("\x1b[2J\x1b[H\x1b]8;;{uri}\x1b\\example\x1b]8;;\x1b\\").as_bytes());
+    assert_eq!(
+        engine.hyperlink_at((0, 0)).as_deref(),
+        Some(uri.as_str()),
+        "the link is on the cell its text starts at"
+    );
+    assert_eq!(
+        engine.hyperlink_at((2, 0)).as_deref(),
+        Some(uri.as_str()),
+        "every cell of the link text carries it"
+    );
+    assert_eq!(
+        engine.hyperlink_span((2, 0)),
+        Some((0, 6)),
+        "the span walk grows its buffers and still covers the link text"
+    );
+    assert_eq!(
+        engine.hyperlink_span((8, 0)),
+        None,
+        "the cell past the link text has no span to underline"
+    );
+}
+
 /// OSC 12 sets the cursor's own colour and OSC 112 hands it back to the theme, while DECSCUSR
 /// picks the shape: the two pieces of cursor state Ghostty's renderer draws from, and the two a
 /// program like an editor uses to draw a bar cursor in its insert mode.
