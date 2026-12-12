@@ -244,13 +244,16 @@ jobs:
         run: mbx test -p actions -p actions-ui -p avar -p rune-tty -p portal -p scroll -p actions-kdl
 
       # perf_scroll/perf_coast/perf_forced_commit bench (throwaway): collectively
-      # name-filtered, never blanket --ignored. Fresh target dir like the
+      # name-filtered (three exact-name runs; cargo rejects multiple positional
+      # test-name arguments), never blanket --ignored. Fresh target dir like the
       # FileManager1 proof: the mbx-restored shared target is not writeable
       # by plain cargo.
       - if: always()
         name: perf_scroll perf_coast perf_forced_commit bench
         run: |
-          CARGO_TARGET_DIR="$RUNNER_TEMP/perf-target" cargo test --release perf_scroll perf_coast perf_forced_commit -- --ignored --nocapture --test-threads=1
+          CARGO_TARGET_DIR="$RUNNER_TEMP/perf-target" cargo test --release perf_scroll -- --ignored --nocapture --test-threads=1
+          CARGO_TARGET_DIR="$RUNNER_TEMP/perf-target" cargo test --release perf_coast -- --ignored --nocapture --test-threads=1
+          CARGO_TARGET_DIR="$RUNNER_TEMP/perf-target" cargo test --release perf_forced_commit -- --ignored --nocapture --test-threads=1
 
       # FileManager1 residual proof: the `#[ignore]`d
       # show_items_answers_through_a_real_file_manager test asserts Linux
