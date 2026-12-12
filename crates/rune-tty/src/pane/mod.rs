@@ -108,6 +108,10 @@ pub struct Terminal {
     /// streams two images, one per shell, rather than one image they take turns writing.
     #[cfg(all(has_engine, not(feature = "text-renderer")))]
     pub(crate) raster: std::cell::RefCell<Option<crate::raster::Cache>>,
+    /// The text renderer's built rows and the lines they were built from, so a view build
+    /// over an unchanged frame reuses them instead of rebuilding every row element.
+    #[cfg(any(feature = "text-renderer", not(has_engine)))]
+    pub(crate) text_rows: std::cell::RefCell<crate::rows::RowCache>,
     #[cfg(has_engine)]
     engine: Option<Engine>,
 }
@@ -143,6 +147,8 @@ impl Default for Terminal {
             hover_cell: None,
             #[cfg(all(has_engine, not(feature = "text-renderer")))]
             raster: std::cell::RefCell::new(None),
+            #[cfg(any(feature = "text-renderer", not(has_engine)))]
+            text_rows: std::cell::RefCell::new(crate::rows::RowCache::default()),
             #[cfg(has_engine)]
             engine: None,
         }

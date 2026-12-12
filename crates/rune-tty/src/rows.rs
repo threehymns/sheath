@@ -137,6 +137,147 @@ pub(crate) fn line_row(
     element.child(body)
 }
 
+/// One built row and everything it was built from: its line, its style and geometry, and the
+/// kit colours the row paints with. A later frame whose row is still all of these reuses the
+/// element instead of cloning its text, rebuilding its spans and formatting its keys again.
+struct CachedRow {
+    line: Line,
+    el: El,
+    mono: rune::TextStyle,
+    cell: f32,
+    height: f32,
+    scale: f32,
+    accent: rune::Color,
+    base: rune::Color,
+    blend: Option<rune::Color>,
+}
+
+impl CachedRow {
+    fn fresh(
+        &self,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &Kit,
+    ) -> bool {
+        self.line == *line
+            && self.mono == mono
+            && self.cell == cell
+            && self.height == height
+            && self.scale == scale
+            && self.accent == k.c.text_accent
+            && self.base == k.c.text_base
+            && self.blend == k.blend_over
+    }
+
+    fn build(
+        name: String,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &'static Kit,
+    ) -> CachedRow {
+        CachedRow {
+            line: line.clone(),
+            el: line_row(name, line, mono, cell, height, scale, k),
+            mono,
+            cell,
+            height,
+            scale,
+            accent: k.c.text_accent,
+            base: k.c.text_base,
+            blend: k.blend_over,
+        }
+    }
+}
+
+/// The text renderer's built rows, keyed by row index like the streamed image's row cache: a
+/// blink, a hover or a wheel rebuilds the view over lines that did not change, and only the
+/// rows that changed are built again. The element carries its formatted keys with it, so a
+/// reuse formats none of them.
+#[derive(Default)]
+pub(crate) struct RowCache {
+    rows: Vec<Option<CachedRow>>,
+    lead: Option<CachedRow>,
+    trail: Option<CachedRow>,
+}
+
+impl RowCache {
+    pub(crate) fn row(
+        &mut self,
+        index: usize,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &'static Kit,
+    ) -> El {
+        if self.rows.len() <= index {
+            self.rows.resize_with(index + 1, || None);
+        }
+        if let Some(cached) = &self.rows[index]
+            && cached.fresh(line, mono, cell, height, scale, k)
+        {
+            return cached.el.clone();
+        }
+        let built = CachedRow::build(format!("t{index}"), line, mono, cell, height, scale, k);
+        let el = built.el.clone();
+        self.rows[index] = Some(built);
+        el
+    }
+
+    pub(crate) fn lead(
+        &mut self,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &'static Kit,
+    ) -> El {
+        Self::edge(&mut self.lead, "lead", line, mono, cell, height, scale, k)
+    }
+
+    pub(crate) fn trail(
+        &mut self,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &'static Kit,
+    ) -> El {
+        Self::edge(&mut self.trail, "trail", line, mono, cell, height, scale, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn edge(
+        slot: &mut Option<CachedRow>,
+        name: &str,
+        line: &Line,
+        mono: rune::TextStyle,
+        cell: f32,
+        height: f32,
+        scale: f32,
+        k: &'static Kit,
+    ) -> El {
+        if let Some(cached) = slot.as_ref()
+            && cached.fresh(line, mono, cell, height, scale, k)
+        {
+            return cached.el.clone();
+        }
+        let built = CachedRow::build(name.to_owned(), line, mono, cell, height, scale, k);
+        let el = built.el.clone();
+        *slot = Some(built);
+        el
+    }
+}
+
 #[cfg(test)]
 mod perf_tests {
     use super::*;
@@ -236,7 +377,7 @@ mod perf_tests {
         }
         let mut mutated = Vec::new();
         for i in 0..200 {
-            let row = (i % usize::from(rows)) as usize;
+            let row = i % usize::from(rows);
             term.frame.lines[row]
                 .text
                 .replace_range(0..5, &format!("{i:>5}"));

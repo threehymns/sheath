@@ -6,8 +6,6 @@ use crate::PAD;
 use crate::Terminal;
 use crate::grid::CursorShape;
 use crate::pane::MouseAction;
-#[cfg(any(feature = "text-renderer", not(has_engine)))]
-use crate::rows::line_row;
 #[cfg(all(has_engine, not(feature = "text-renderer")))]
 use rune::SurfaceFit;
 use rune::{Cursor, Drag, El, Phase, Spring, Transition, Tx, col, el, text};
@@ -47,31 +45,29 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
     }
     #[cfg(any(feature = "text-renderer", not(has_engine)))]
     {
+        // Rows are reused from the terminal's cache when the line and everything it was built
+        // from are unchanged, so a blink, a hover or a wheel over the same frame costs only
+        // the rows that moved.
+        let mut cache = t.text_rows.borrow_mut();
         // The row above the viewport, hung one line up so the fraction of it the scroll shows
         // fills the top edge instead of background that fills in when the viewport steps.
         if let Some(lead) = &t.frame.lead {
             lines = lines.child(
-                line_row("lead".to_owned(), lead, mono, cell, height, scale, k)
+                cache
+                    .lead(lead, mono, cell, height, scale, k)
                     .absolute(0.0, -height),
             );
         }
         for (index, line) in t.frame.lines.iter().enumerate() {
-            lines = lines.child(line_row(
-                format!("t{index}"),
-                line,
-                mono,
-                cell,
-                height,
-                scale,
-                k,
-            ));
+            lines = lines.child(cache.row(index, line, mono, cell, height, scale, k));
         }
         // The row below the viewport, hung under the last line: the pane is seldom a whole
         // number of lines tall, and the strip the last row does not reach is this row's top.
         if let Some(trail) = &t.frame.trail {
             let top = t.frame.rows as f32 * height;
             lines = lines.child(
-                line_row("trail".to_owned(), trail, mono, cell, height, scale, k)
+                cache
+                    .trail(trail, mono, cell, height, scale, k)
                     .absolute(0.0, top),
             );
         }
