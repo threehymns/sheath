@@ -109,6 +109,9 @@ pub struct Atlas {
     /// Printable ASCII glyphs by byte, at the sizes and weights they were drawn at: ordinary
     /// terminal text, read with an index instead of a hash of a one-character string.
     ascii: Vec<AsciiGlyphs>,
+    /// The one size the images, placed clusters and ASCII sets above are held at: `None`
+    /// until the first preload.
+    held_size: Option<u32>,
 }
 
 impl Atlas {
@@ -123,6 +126,7 @@ impl Atlas {
             slots: Vec::new(),
             placed: HashMap::new(),
             ascii: Vec::new(),
+            held_size: None,
         };
         // The colour emoji face before the Nerd Font: an emoji is drawn by the font made for
         // it, and the private-use icons a prompt prints by the font patched for them.
@@ -142,6 +146,7 @@ impl Atlas {
     /// blank cell has no glyph, and a cluster of only format characters rasterizes to nothing
     /// anyway.
     pub fn preload(&mut self, frame: &Frame, size: u32, bands: &[usize]) {
+        self.clear_on_size_change(size);
         for &band in bands {
             let Some(line) = super::band_line(frame, band) else {
                 continue;
@@ -157,6 +162,26 @@ impl Atlas {
                 }
             }
         }
+    }
+
+    /// Clears every image, placed cluster and ASCII set when `size` is not the size they were
+    /// drawn at; the preload that follows re-rasterizes at `size`. A size change is a
+    /// font-size, DPR or display-scale transition: the cell and line come from the font's
+    /// metrics at the current scale, while a window drag-resize changes only the rect, hence
+    /// cols and rows, and leaves the cell — and so this size — unchanged. Without this, each
+    /// size a transition passes through stays rasterized until a font generation change
+    /// rebuilds the cache; returning to a cleared size re-rasterizes it. Shapes carry no size
+    /// and stay. Clearing wholesale, rather than retaining other sizes' entries, leaves no
+    /// slot index pointing at a dropped image.
+    fn clear_on_size_change(&mut self, size: u32) {
+        if self.held_size == Some(size) {
+            return;
+        }
+        self.held_size = Some(size);
+        self.images.clear();
+        self.slots.clear();
+        self.placed.clear();
+        self.ascii.clear();
     }
 
     /// The glyphs a cell's cluster draws, as preloaded. Empty when no face has a glyph for it.
@@ -185,6 +210,26 @@ impl Atlas {
             ASCII_UNLOADED | ASCII_MISSING => None,
             slot => Some(slot as usize),
         }
+    }
+
+    /// Cache sizes for the ignored many-sizes bench: live slots, slot list length, image
+    /// entries, distinct placed clusters, ASCII sets, drawn cluster/size/weights, and summed
+    /// glyph pixel bytes.
+    #[cfg(test)]
+    pub(crate) fn cache_sizes(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
+        (
+            self.slots.iter().filter(|slot| slot.is_some()).count(),
+            self.slots.len(),
+            self.images.len(),
+            self.placed.len(),
+            self.ascii.len(),
+            self.placed.values().map(|drawn| drawn.len()).sum(),
+            self.slots
+                .iter()
+                .flatten()
+                .map(|glyph| glyph.pixels.len())
+                .sum(),
+        )
     }
 
     /// Rasterizes the glyphs an ASCII run needs, before the row workers read the atlas.
