@@ -310,6 +310,46 @@ fn keycaps_and_menu_labels_come_from_the_chord() {
 }
 
 #[test]
+fn cached_labels_track_set_clear_and_reset() {
+    fn expected(text: &str) -> (Vec<String>, String, String) {
+        let chord = chord(text);
+        let caps = chord.menu_keycaps();
+        let separator = if cfg!(target_os = "macos") { "" } else { "+" };
+        (caps.clone(), chord.to_string(), caps.join(separator))
+    }
+
+    let mut binds = Keybinds::<Test>::defaults();
+    let (caps, accelerator, menu_label) = expected("f2");
+    assert_eq!(binds.keycaps_slice(Test::Rename), caps.as_slice());
+    assert_eq!(binds.accelerator(Test::Rename), accelerator);
+    assert_eq!(binds.menu_label(Test::Rename), menu_label);
+
+    binds
+        .set(Test::Rename, Some(&chord("ctrl+r")))
+        .expect("Ctrl+R is free");
+    let (caps, accelerator, menu_label) = expected("ctrl+r");
+    assert_eq!(binds.keycaps_slice(Test::Rename), caps.as_slice());
+    assert_eq!(binds.keycaps(Test::Rename), caps);
+    assert_eq!(binds.accelerator(Test::Rename), accelerator);
+    assert_eq!(binds.menu_label(Test::Rename), menu_label);
+
+    binds
+        .set(Test::Rename, None)
+        .expect("clearing always succeeds");
+    assert!(binds.keycaps_slice(Test::Rename).is_empty());
+    assert!(binds.keycaps(Test::Rename).is_empty());
+    assert_eq!(binds.accelerator(Test::Rename), "");
+    assert_eq!(binds.menu_label(Test::Rename), "");
+
+    binds.reset(Test::Rename);
+    let (caps, accelerator, menu_label) = expected("f2");
+    assert_eq!(binds.keycaps_slice(Test::Rename), caps.as_slice());
+    assert_eq!(binds.accelerator(Test::Rename), accelerator);
+    assert_eq!(binds.menu_label(Test::Rename), menu_label);
+    assert!(!binds.is_custom(Test::Rename));
+}
+
+#[test]
 #[ignore = "perf bench: run with --release --ignored --nocapture"]
 fn perf_keybinds_render() {
     let binds = Keybinds::<Test>::defaults();
