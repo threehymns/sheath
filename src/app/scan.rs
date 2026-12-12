@@ -241,7 +241,9 @@ pub(super) fn enumerate_below(root: &Path) -> BelowFound {
 /// type usually rides along in the directory read, so this stats only symlinks; an entry
 /// whose type the directory did not say (`DT_UNKNOWN` on some filesystems) falls back to its
 /// metadata, and an entry that cannot be statted at all is skipped, as the row read skipped
-/// it.
+/// it. The `Ok(file_type)` branch does not stat, so it may include an entry that vanished
+/// after the read, consuming a `SUPPLEMENT_LIMIT` slot in `enumerate_below`; such an entry
+/// is dropped later, when a match is read back through `Entry::at`.
 #[cfg(not(target_arch = "wasm32"))]
 fn descends(item: &fs::DirEntry, path: &Path) -> Option<bool> {
     match item.file_type() {
