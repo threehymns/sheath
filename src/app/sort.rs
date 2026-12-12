@@ -20,9 +20,11 @@ use super::Entry;
 use super::listing::Listing;
 use super::scan::{SortRow, compare_rows};
 
-/// Rows past which a name/kind sort goes to the worker: at 2,000 rows the collation sort
-/// already runs to tens of milliseconds (see `perf_sort`), past a frame, while the snapshot
-/// it replaces it with is still a few hundred microseconds of string copies.
+/// Rows past which a name/kind sort goes to the worker. `perf_sort` on CI measures the
+/// synchronous collation sort at ~4 ms at 2,000 rows and ~57 ms at 20,000 (vs ~7 ms for the
+/// scalar size sort at 20,000): 2,000 keeps the snapshot-and-worker round-trip for listings
+/// where the sync sort is at least a noticeable frame cost and growing superlinearly, while
+/// smaller listings sort synchronously faster than a worker round-trip lands.
 pub(super) const WORKER_THRESHOLD: usize = 2_000;
 
 /// One row's compared fields, owned for the trip to the worker.
