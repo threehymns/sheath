@@ -125,40 +125,90 @@ fn inside(rect: [f32; 4], x: f32, y: f32) -> bool {
     x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
 }
 
+/// The metadata of the entry at `path` itself: `symlink_metadata` natively, `metadata` in the
+/// browser tree (which holds no links, so the two spellings answer alike there).
+fn link_metadata(path: &Path) -> std::io::Result<crate::vfs::Metadata> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::vfs::symlink_metadata(path)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::vfs::metadata(path)
+    }
+}
+
+/// [`crate::vfs::same_volume_from_link`] over metadata the caller already holds, for the
+/// preflight that has asked after both sides: on Unix the volume is the device pair, which the
+/// link and destination metadata already carry.
+#[cfg(unix)]
+fn same_volume_preflight(
+    link_meta: &crate::vfs::Metadata,
+    dest_meta: &crate::vfs::Metadata,
+    _source: &Path,
+    _destination: &Path,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    link_meta.dev() == dest_meta.dev()
+}
+
+#[cfg(not(unix))]
+fn same_volume_preflight(
+    _link_meta: &crate::vfs::Metadata,
+    _dest_meta: &crate::vfs::Metadata,
+    source: &Path,
+    destination: &Path,
+) -> bool {
+    crate::vfs::same_volume_from_link(source, destination)
+}
+
 /// Whether every carried item can land in `destination`, checked before a Move is offered
 /// for it: the folder stands and is writable, every source is there, readable, and not
 /// headed into itself or already home. Deep folder contents are the transfer's to meet.
-fn move_preflight(sources: &[PathBuf], destination: &Path) -> bool {
-    if !crate::vfs::is_dir(destination)
-        || crate::vfs::metadata(destination).is_ok_and(|meta| meta.permissions().readonly())
-    {
-        return false;
-    }
+/// `canon_destination` is the destination canonicalized once by the caller (feedback runs this
+/// per pointer move), and each source is stat'ed once here for every check below.
+fn move_preflight(
+    sources: &[PathBuf],
+    destination: &Path,
+    canon_destination: Option<&Path>,
+) -> bool {
+    let dest_meta = match crate::vfs::metadata(destination) {
+        Ok(meta) if meta.is_dir() && !meta.permissions().readonly() => meta,
+        _ => return false,
+    };
     sources.iter().all(|source| {
-        crate::vfs::lexists(source)
-            && !source
-                .parent()
-                .is_some_and(|dir| super::files::same_folder(dir, destination))
-            && !super::files::into_itself(source, destination)
-            // A same-volume rename never reads the file, so an unreadable one still
-            // moves; readability only gates the cross-volume copy that must open it.
-            && (crate::vfs::same_volume_from_link(source, destination)
-                || source_readable(source))
+        let Ok(link_meta) = link_metadata(source) else {
+            return false;
+        };
+        !source
+            .parent()
+            .is_some_and(|dir| super::files::same_folder_canon(dir, destination, canon_destination))
+            && !super::files::into_itself_canon(
+                source,
+                destination,
+                canon_destination,
+                &link_meta,
+                // A same-volume rename never reads the file, so an unreadable one still
+                // moves; readability only gates the cross-volume copy that must open it.
+            )
+            && (same_volume_preflight(&link_meta, &dest_meta, source, destination)
+                || source_readable(source, &link_meta))
     })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn source_readable(source: &Path) -> bool {
-    match crate::vfs::symlink_metadata(source) {
-        // Only a regular file is opened: a folder, link, or anything else must not block
-        // (a fifo) or fail the check for the transfer's own sake.
-        Ok(meta) if meta.file_type().is_file() => std::fs::File::open(source).is_ok(),
-        _ => true,
+fn source_readable(source: &Path, meta: &crate::vfs::Metadata) -> bool {
+    // Only a regular file is opened: a folder, link, or anything else must not block
+    // (a fifo) or fail the check for the transfer's own sake.
+    if meta.file_type().is_file() {
+        std::fs::File::open(source).is_ok()
+    } else {
+        true
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn source_readable(_source: &Path) -> bool {
+fn source_readable(_source: &Path, _meta: &crate::vfs::Metadata) -> bool {
     true
 }
 
@@ -366,7 +416,7 @@ impl App {
     /// elsewhere is checked as its platform's copy key) copies, the platform's move key moves —
     /// then a drive copies, then the volumes decide: the same volume moves, another copies,
     /// as Finder and Explorer have always read a drag.
-    pub(super) fn resolve_transfer(
+    pub(crate) fn resolve_transfer(
         &self,
         drag: &FileDrag,
         destination: &Path,
@@ -386,11 +436,10 @@ impl App {
             return Transfer::Copy;
         }
         let source = self
-            .selected_ids()
-            .into_iter()
+            .listing
+            .selected_rows()
             .next()
-            .and_then(|id| self.entry_snapshot(&id))
-            .map(|(path, _, _)| path);
+            .map(|entry| entry.path.clone());
         match source {
             Some(source) if !crate::vfs::same_volume_from_link(&source, destination) => {
                 Transfer::Copy
@@ -417,19 +466,34 @@ impl App {
         let drag = self.file_drag.as_ref()?;
         // The highlight follows the folder aimed at, even if a reload has since reordered
         // the rows under the same index.
-        if let Some(path) = &drag.row_path {
-            if let Some(index) = drag.row
-                && self
-                    .listing
-                    .row(index)
-                    .is_some_and(|entry| &entry.path == path)
-            {
-                return drag.row;
-            }
-            return (0..self.listing.len())
-                .find(|&i| self.listing.row(i).is_some_and(|entry| &entry.path == path));
+        let Some(path) = &drag.row_path else {
+            return drag.row;
+        };
+        if let Some(index) = drag.row
+            && self
+                .listing
+                .row(index)
+                .is_some_and(|entry| &entry.path == path)
+        {
+            return drag.row;
         }
-        drag.row
+        // Every visible row asks again in its version and its body: memoize the scan under
+        // the listing version it ran against, so repeats are one comparison.
+        let version = self.listing.version();
+        let cached = {
+            let cache = self.drop_row_cache.borrow();
+            match &*cache {
+                Some((v, p, row)) if *v == version && p == path => Some(*row),
+                _ => None,
+            }
+        };
+        if let Some(row) = cached {
+            return row;
+        }
+        let row = (0..self.listing.len())
+            .find(|&i| self.listing.row(i).is_some_and(|entry| &entry.path == path));
+        *self.drop_row_cache.borrow_mut() = Some((version, path.clone(), row));
+        row
     }
 
     pub fn drop_place(&self) -> Option<&str> {
@@ -855,6 +919,12 @@ impl App {
         } else {
             info.default_operation()
         };
+        // One canonical destination for this evaluation, threaded through every per-source
+        // check below instead of re-resolving it per carried item on every pointer move.
+        let canon_destination = (operation == Some(DragOperation::Move)
+            && !info.paths().is_empty())
+        .then(|| crate::vfs::canonicalize(destination).ok())
+        .flatten();
         // Every carried item already sits in this folder: a move there lands nothing, and
         // offering one would negotiate a transfer that then no-ops, so it is refused —
         // but a copy there still lands, as a numbered duplicate, its arrivals numbering
@@ -862,8 +932,9 @@ impl App {
         if operation == Some(DragOperation::Move)
             && !info.paths().is_empty()
             && info.paths().iter().all(|p| {
-                p.parent()
-                    .is_some_and(|dir| super::files::same_folder(dir, destination))
+                p.parent().is_some_and(|dir| {
+                    super::files::same_folder_canon(dir, destination, canon_destination.as_deref())
+                })
             })
         {
             return DropFeedback::none();
@@ -874,7 +945,7 @@ impl App {
         // would take the unlanded originals with it. What cannot be promised as a move is
         // offered as a copy instead, which keeps every source standing.
         let operation = if operation == Some(DragOperation::Move)
-            && !move_preflight(info.paths(), destination)
+            && !move_preflight(info.paths(), destination, canon_destination.as_deref())
         {
             info.allowed()
                 .contains(DragOperation::Copy)
@@ -971,19 +1042,22 @@ impl App {
         if self.pick.is_some() || self.in_archive() {
             return None;
         }
-        let selected = self.selected_ids();
-        let pressed_only = vec![pressed.to_owned()];
-        let carried: &[String] = if selected.iter().any(|id| id == pressed) {
-            &selected
+        // One walk in view order, cloning paths only when the pressed row is among the
+        // selected; otherwise the pressed row alone is found once.
+        let mut rows = Vec::new();
+        let mut pressed_selected = false;
+        for entry in self.listing.selected_rows() {
+            pressed_selected |= entry.id == pressed;
+            rows.push(entry);
+        }
+        if pressed_selected {
+            let paths: Vec<PathBuf> = rows.iter().map(|entry| entry.path.clone()).collect();
+            if paths.is_empty() { None } else { Some(paths) }
         } else {
-            &pressed_only
-        };
-        let paths: Vec<PathBuf> = carried
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .map(|(path, _, _)| path)
-            .collect();
-        if paths.is_empty() { None } else { Some(paths) }
+            self.listing
+                .find(pressed)
+                .map(|entry| vec![entry.path.clone()])
+        }
     }
 
     /// What a drag-out element offers the system once its press travels far enough: the
@@ -1037,9 +1111,13 @@ impl App {
         record_left_global(paths);
     }
 
-    pub fn clear_own_drop_left(&mut self) {
+    fn clear_drop_left_records(&mut self) {
         self.own_drop_left.clear();
         take_left_global();
+    }
+
+    pub fn clear_own_drop_left(&mut self) {
+        self.clear_drop_left_records();
         // The drag-out handle sets `own_drag_out`/`own_drag_pressed` and then calls
         // this (`on_drag_start` in the table), so an active session here is a drag
         // beginning: publish the paths it carries for the other windows. Every other
@@ -1081,10 +1159,11 @@ impl App {
     pub fn begin_external_drag(&mut self, pressed: &str) {
         self.own_drag_out = true;
         self.own_drag_pressed = Some(pressed.to_owned());
-        self.clear_own_drop_left();
+        self.clear_drop_left_records();
         // The payload-time snapshot when there is one (it names what the receiver was
-        // actually offered); otherwise the pressed row's paths as they stand now.
-        self.own_drag_exported = take_export_snapshot(pressed).or_else(|| {
+        // actually offered); otherwise the pressed row's paths as they stand now, resolved
+        // once. Publish that same set for the sibling windows instead of resolving again.
+        let exported = take_export_snapshot(pressed).or_else(|| {
             self.drag_out_paths(pressed).map(|paths| {
                 paths
                     .into_iter()
@@ -1095,6 +1174,15 @@ impl App {
                     .collect()
             })
         });
+        let owner = self as *const Self as usize;
+        match &exported {
+            Some(items) => {
+                let paths: Vec<PathBuf> = items.iter().map(|(path, _)| path.clone()).collect();
+                record_own_drag_global(owner, &paths);
+            }
+            None => clear_own_drag_global(owner),
+        }
+        self.own_drag_exported = exported;
     }
 
     pub fn finish_external_drag(&mut self, pressed: &str, outcome: DragOutcome) {

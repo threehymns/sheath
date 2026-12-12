@@ -104,6 +104,8 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
                     }
                 }
                 Phase::Up => {
+                    // The drag is over either way: its final size applies on the next poll.
+                    s.term.end_drag();
                     if drag.cancelled() {
                         return;
                     }
