@@ -2,9 +2,18 @@
 //! A change the watcher reports is read and parsed on a worker thread, and only the finished
 //! [`Readback`] reaches the store, in a later `poll`.
 
+use super::State;
 use crate::vfs as fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+impl State {
+    /// The file this state keeps, so a caller holding the state can tell its own file
+    /// from another's without rebuilding the path.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_ref().map(PathBuf::as_path)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Stamp {

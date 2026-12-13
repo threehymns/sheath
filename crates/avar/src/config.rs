@@ -3,8 +3,10 @@
 //! file survives.
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use kdl::{KdlDocument, KdlNode};
+use kdl::{KdlDocument, KdlEntry, KdlNode};
+use rune::Appearance;
 
 /// The file the editor writes, under the platform's config folder for this app.
 pub const KEYBINDS: &str = "keybinds.kdl";
@@ -78,9 +80,7 @@ pub struct Store {
 impl Store {
     /// Opens one file of the app's config folder, which reads as absent the first time.
     pub fn open(file: &str) -> Store {
-        let path = dirs::config_dir()
-            .map(|dir| dir.join("avar").join(file))
-            .unwrap_or_else(|| PathBuf::from(file));
+        let path = config_path(file);
         let mut store = Store {
             path,
             doc: None,
@@ -134,6 +134,12 @@ impl Store {
         });
     }
 
+    /// The appearance the file names, or `None` when it leaves none: the last run's
+    /// light/dark and reduced motion, kept for the next launch's seed.
+    pub fn appearance(&self) -> Option<Appearance> {
+        self.doc.as_ref().and_then(appearance_in_doc)
+    }
+
     /// A choice the file names, such as `tab-transition "fade"`, or `None` when it leaves the
     /// setting at its default.
     pub fn choice(&self, name: &str) -> Option<String> {
@@ -185,6 +191,103 @@ impl Store {
             let _ = fs::remove_file(&temporary);
             error.to_string()
         })
+    }
+}
+
+fn config_path(file: &str) -> PathBuf {
+    dirs::config_dir()
+        .map(|dir| dir.join("avar").join(file))
+        .unwrap_or_else(|| PathBuf::from(file))
+}
+
+/// The appearance a document names, from its first `appearance` node whose properties are
+/// typed as they should be. An absent `dark` is `None` (the desktop says neither), an
+/// absent `reduced-motion` is no reduced motion, and a node with neither names nothing.
+fn appearance_in_doc(doc: &KdlDocument) -> Option<Appearance> {
+    doc.nodes()
+        .iter()
+        .filter(|node| node.name().value() == "appearance")
+        .find_map(|node| {
+            let dark = node.get("dark");
+            let reduced_motion = node.get("reduced-motion");
+            if dark.is_none() && reduced_motion.is_none() {
+                return None;
+            }
+            if dark.is_some_and(|entry| entry.as_bool().is_none())
+                || reduced_motion.is_some_and(|entry| entry.as_bool().is_none())
+            {
+                return None;
+            }
+            Some(Appearance {
+                dark: dark.and_then(|entry| entry.as_bool()),
+                reduced_motion: reduced_motion
+                    .and_then(|entry| entry.as_bool())
+                    .unwrap_or(false),
+            })
+        })
+}
+
+/// Writes one appearance as the document's `appearance` node, replacing the one it had:
+/// `dark` only when the desktop said either way, `reduced-motion` always.
+fn write_appearance(doc: &mut KdlDocument, appearance: Appearance) {
+    let mut node = KdlNode::new("appearance");
+    if let Some(dark) = appearance.dark {
+        node.push(KdlEntry::new_prop("dark", dark));
+    }
+    node.push(KdlEntry::new_prop("reduced-motion", appearance.reduced_motion));
+    match doc
+        .nodes_mut()
+        .iter_mut()
+        .find(|existing| existing.name().value() == "appearance")
+    {
+        Some(slot) => *slot = node,
+        None => doc.nodes_mut().push(node),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn appearance_seed_at(path: &Path) -> Option<Appearance> {
+    let text = fs::read_to_string(path).ok()?;
+    let doc: KdlDocument = text.parse().ok()?;
+    appearance_in_doc(&doc)
+}
+
+/// The last run's appearance from the settings file, to seed Rune with at launch.
+#[cfg(target_os = "linux")]
+pub fn appearance_seed() -> Option<Appearance> {
+    appearance_seed_at(&config_path(SETTINGS))
+}
+
+/// An appearance Rune's portal worker kept because it differs from the seed it was given
+/// (Rune only calls this on a change): record it for the settings file and let a later
+/// poll adopt it, so the file is only ever written from the thread that owns the store.
+#[cfg(target_os = "linux")]
+pub fn keep_appearance(appearance: Appearance) {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    *pending = Some((config_path(SETTINGS), appearance));
+}
+
+/// The appearance the keeper last recorded for a settings file, awaiting adoption.
+static PENDING: Mutex<Option<(PathBuf, Appearance)>> = Mutex::new(None);
+
+/// Takes an appearance the keeper recorded for this store's own file, remembers it in the
+/// window and writes it into the document: the poll that adopts it is the redraw Rune
+/// asks for when the answer differs from the seed, so the write rides that frame.
+pub fn adopt_appearance(store: &mut Store, current: &mut Option<Appearance>) {
+    let kept = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        match pending.as_ref() {
+            Some((kept_path, _)) if kept_path.as_path() == store.path() => {
+                pending.take().map(|(_, appearance)| appearance)
+            }
+            _ => None,
+        }
+    };
+    if let Some(appearance) = kept
+        && *current != Some(appearance)
+    {
+        *current = Some(appearance);
+        store.edit(|doc| write_appearance(doc, appearance));
     }
 }
 
@@ -305,6 +408,35 @@ mod tests {
             "no half-written temporary litters the config folder: {}",
             temporary.display()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_kept_appearance_is_adopted_into_its_own_settings_file() {
+        let dir =
+            std::env::temp_dir().join(format!("avar-config-test-{}-appearance", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.kdl");
+        let mut store = Store {
+            path: path.clone(),
+            doc: Some("settings {\n    horizontal-tabs #true\n}\n".parse().unwrap()),
+            error: None,
+        };
+        let kept = Appearance {
+            dark: Some(false),
+            reduced_motion: true,
+        };
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), kept));
+        let mut current = None;
+        adopt_appearance(&mut store, &mut current);
+
+        assert_eq!(current, Some(kept));
+        assert_eq!(store.appearance(), Some(kept));
+        assert_eq!(appearance_seed_at(&path), Some(kept), "the seed reads it back");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("horizontal-tabs #true"), "{text}");
+        assert!(text.contains("appearance dark=#false reduced-motion=#true"), "{text}");
         let _ = fs::remove_dir_all(&dir);
     }
 

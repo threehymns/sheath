@@ -62,6 +62,8 @@ pub struct Window {
     rail: PaneState,
     /// The appearance the last frame drew in, so the shell starts in the colours on screen.
     dark: Cell<bool>,
+    /// The desktop appearance last adopted from Rune's keeper, as the settings file has it.
+    appearance: Option<rune::Appearance>,
     /// The device scale: a terminal's cell is a whole number of its pixels.
     scale: Cell<f32>,
     /// The window's waker, which the terminal's reader thread holds to ask for a frame.
@@ -145,6 +147,7 @@ impl Window {
             tabs: Tabs::new(start_dir()),
             rail: PaneState::new(tabs::RAIL).range(tabs::RAIL_MIN, tabs::RAIL_MAX),
             dark: Cell::new(true),
+            appearance: prefs.appearance(),
             scale: Cell::new(1.0),
             wake: None,
             palette: None,
@@ -275,6 +278,7 @@ pub fn setup(s: &mut Window, wake: Waker) {
 /// Drains every pane's PTY and rebuilds the frame when it changed. Runs in the frame's poll, so
 /// the waker a reader thread holds only has to ask for the next frame.
 pub fn poll(s: &mut Window, t: f64, tx: &mut Tx) -> bool {
+    config::adopt_appearance(&mut s.prefs, &mut s.appearance);
     let dark = s.dark.get();
     let mono = theme::kit(dark).ty.mono;
     // Every tab's shells keep running, on screen or not: a build in a background tab is still a
@@ -494,6 +498,10 @@ fn main() {
         eprintln!("usage: avar [FOLDER|FILE]");
         std::process::exit(2);
     }
+    // Seed Rune with the last run's desktop appearance on Linux, where asking the portal
+    // is a wait: the first frame draws at once, and a changed answer redraws it once.
+    #[cfg(target_os = "linux")]
+    rune::last_appearance(config::appearance_seed(), config::keep_appearance);
     rune::set_app_id("dev.sheath.Avar");
     let (fonts, families) = rune_tty::fonts::spec();
     rune::run(rune::AppSpec {
