@@ -14,6 +14,7 @@
 //! cargo test --release perf_places_load -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_keybinds_read -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_stall_log_write -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_pick_saved_folder -- --ignored --nocapture --test-threads=1
 //! ```
 
 use crate::keybinds::Action;
@@ -77,6 +78,74 @@ fn perf_session_stats() {
          ({:.0} ns/call)",
         dropped_ms * 1e6 / CALLS as f64,
         baseline_ms * 1e6 / CALLS as f64
+    );
+}
+
+// The saved-folder check a picker with its own start used to pay at startup: opening in pick
+// mode handed `dropped_folder` no known answer (`None`), so it statted the browser's saved
+// folder synchronously before the first frame — but only to decide whether a “saved folder
+// is gone” notice should show in a dialog that opens where its request says, never where the
+// browser was left. `Some(true)` is the no-stat shape: the answer is already known, so the
+// filter short-circuits and nothing is statted. The gap between the two medians is the one
+// stat per launch the pick-mode skip removes.
+//
+// Stat trace around it, before the pick-mode skips: `pick::request` settles a picker's own
+// start through `nearest_folder` — one stat of the start, a second stat of that same path
+// entering the loop, then one per ancestor until one survives (`app/pick/mod.rs
+// settle_start`) — and `App::new` then called `start_location` unconditionally: zero stats
+// when no bare command-line word names a place (`paths::start_arg` returns first), otherwise
+// one `metadata` whose folder and selected file a pick carrying its own start discards.
+// `nearest_folder` itself is needed (the picker's start must exist); the wasted work beside
+// it was that `start_location` stat and this check's stat of a folder the picker never opens.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_pick_saved_folder() {
+    const CALLS: usize = 1_000;
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("gone");
+    let mut session = Session::at(dir.path().join(crate::session::FILE));
+    session.remember(&gone);
+    let loaded = Session::at(dir.path().join(crate::session::FILE));
+    assert_eq!(
+        loaded.dropped_folder(dir.path(), None),
+        Some(gone.as_path()),
+        "with no known answer the check stats the gone saved folder and reports it"
+    );
+    assert_eq!(
+        loaded.dropped_folder(dir.path(), Some(true)),
+        None,
+        "with the answer already known the check stats nothing and reports nothing"
+    );
+    assert!(
+        !crate::vfs::is_dir(&gone),
+        "the saved folder really is gone"
+    );
+    for _ in 0..CALLS {
+        black_box(loaded.dropped_folder(dir.path(), None));
+        black_box(loaded.dropped_folder(dir.path(), Some(true)));
+    }
+    let mut stat = Vec::with_capacity(21);
+    let mut known = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            black_box(loaded.dropped_folder(dir.path(), None));
+        }
+        stat.push(at.elapsed().as_secs_f64() * 1e3);
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            black_box(loaded.dropped_folder(dir.path(), Some(true)));
+        }
+        known.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let stat_ms = median_ms(&mut stat);
+    let known_ms = median_ms(&mut known);
+    eprintln!(
+        "perf_pick_saved_folder dropped_folder: median {stat_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call) sync-stat (`None`); known answer (`Some(true)`): median {known_ms:.3} \
+         ms per {CALLS} calls ({:.0} ns/call)",
+        stat_ms * 1e6 / CALLS as f64,
+        known_ms * 1e6 / CALLS as f64
     );
 }
 
