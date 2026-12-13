@@ -481,8 +481,7 @@ fn a_refilter_with_the_same_matches_keeps_the_version() {
     listing.apply("", None, &rules, false);
     let cleared = listing.version();
     assert_ne!(
-        cleared,
-        before,
+        cleared, before,
         "clearing back to the folder shows other rows"
     );
 
@@ -498,7 +497,11 @@ fn a_refilter_with_the_same_matches_keeps_the_version() {
         "a changed size repaints through the row version, not the listing's"
     );
     filter(&mut listing, "", false);
-    assert_eq!(listing.version(), cleared, "and the refilter after it does too");
+    assert_eq!(
+        listing.version(),
+        cleared,
+        "and the refilter after it does too"
+    );
 }
 
 #[test]
@@ -547,13 +550,13 @@ fn sorting_the_parked_rows_keeps_the_shown_version() {
 
 #[test]
 fn resetting_an_empty_listing_keeps_the_empty_version() {
-    let mut listing = Listing::default();
-    assert_eq!(listing.version(), 0);
-    listing.reset();
-    assert_eq!(listing.version(), 0);
+    let mut empty = Listing::default();
+    assert_eq!(empty.version(), 0);
+    empty.reset();
+    assert_eq!(empty.version(), 0);
 
-    let mut nonempty = listing(&["alpha"]);
-    nonempty.reset();
-    assert_eq!(nonempty.version(), 0, "nothing shows after a reset");
-    assert_eq!(nonempty.len(), 0);
+    let mut listing = listing(&["alpha"]);
+    listing.reset();
+    assert_eq!(listing.version(), 0, "nothing shows after a reset");
+    assert_eq!(listing.len(), 0);
 }
