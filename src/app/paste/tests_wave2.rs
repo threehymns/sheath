@@ -353,7 +353,10 @@ fn a_cross_volume_cut_does_not_remove_contents_the_copy_never_saw() {
         std::fs::write(writer_tree.join("new.txt"), "new").is_ok()
     });
     let result = crate::app::files::rename_or_copy_checked(&tree, &dest_tree, None, true);
-    assert!(writer.join().unwrap(), "the new source file landed during the copy");
+    assert!(
+        writer.join().unwrap(),
+        "the new source file landed during the copy"
+    );
 
     assert!(result.is_err(), "the move reports its incompleteness");
     assert_eq!(
@@ -397,10 +400,7 @@ fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
     app.navigate(dest.clone());
     app.settle_scan();
     assert!(
-        !app.listing
-            .rows()
-            .iter()
-            .any(|entry| entry.name == "sub"),
+        !app.listing.rows().iter().any(|entry| entry.name == "sub"),
         "the destination starts without the folder"
     );
     app.paster.request_paste(
@@ -423,7 +423,10 @@ fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
         std::fs::write(writer_sub.join("new.txt"), "new").is_ok()
     });
     app.settle_paste();
-    assert!(writer.join().unwrap(), "the new source file landed during the copy");
+    assert!(
+        writer.join().unwrap(),
+        "the new source file landed during the copy"
+    );
 
     assert_eq!(
         std::fs::metadata(dest.join("sub").join("item.bin"))
@@ -433,10 +436,7 @@ fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
         "the completed destination copy stands"
     );
     assert!(
-        app.listing
-            .rows()
-            .iter()
-            .any(|entry| entry.name == "sub"),
+        app.listing.rows().iter().any(|entry| entry.name == "sub"),
         "the destination listing refreshed despite the error"
     );
     // The error itself is deferred under the origin folder, where it shows on return.
@@ -451,69 +451,6 @@ fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
     );
 }
 
-#[test]
-fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().to_path_buf();
-    let dest = root.join("dest");
-    std::fs::create_dir(&dest).unwrap();
-    let Ok(src_dir) = tempfile::tempdir_in("/dev/shm") else {
-        return;
-    };
-    let sub = src_dir.path().join("sub");
-    std::fs::create_dir(&sub).unwrap();
-    std::fs::write(sub.join("item.txt"), "item").unwrap();
-    if !different_devices(&sub, &dest) {
-        return;
-    }
-    let mut app = super::super::App::open_with(root.clone(), Settings::default());
-    app.settle_scan();
-    app.navigate(dest.clone());
-    app.settle_scan();
-    assert!(
-        !app.listing
-            .rows()
-            .iter()
-            .any(|entry| entry.name == "item.txt"),
-        "the destination starts without the item"
-    );
-    // The copy can read the source folder, but removing from it will fail.
-    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
-    app.paster.request_paste(
-        src_dir.path().to_path_buf(),
-        dest.clone(),
-        crate::app::Clipboard::new(vec![sub.join("item.txt")], true),
-    );
-    app.settle_paste();
-    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    assert_eq!(
-        std::fs::read_to_string(dest.join("item.txt")).unwrap(),
-        "item",
-        "the completed copy stands at the destination"
-    );
-    assert!(
-        app.listing
-            .rows()
-            .iter()
-            .any(|entry| entry.name == "item.txt"),
-        "the destination listing refreshed despite the error"
-    );
-    // The error itself is deferred under the origin folder, where it shows on return.
-    app.navigate(src_dir.path().to_path_buf());
-    app.settle_scan();
-    assert!(
-        app.error
-            .as_deref()
-            .is_some_and(|error| error.contains("couldn’t remove")),
-        "the failed removal is reported: {:?}",
-        app.error
-    );
-}
-
-#[test]
 fn duplicating_a_tree_with_a_nested_collision_stops_instead_of_retrying_forever() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
