@@ -1,8 +1,9 @@
 //! Frame-time bench for the listing version Rune keys rows by. A refilter or relist that
 //! shows the same ids in the same order must leave the version alone, or the frame pays a
 //! full rekey (every row's key collected again) to learn nothing moved. Each scenario
-//! repeats the no-op change before every timed frame, so the frame is where the rekey
-//! lands; the version stability is also asserted directly, after the timings print.
+//! repeats the no-op change and invalidates before every timed frame, so the frame is a
+//! forced commit and the rekey lands inside it; the version stability is also asserted
+//! directly, after the timings print.
 //!
 //! Run with:
 //!
@@ -65,7 +66,10 @@ fn perf_listing_version_rekey() {
         matched > 10_000,
         "the query matches most of the folder: {matched}"
     );
-    let (median, p95) = frame_median(&mut rt, 60, |rt| rt.state.apply_filter());
+    let (median, p95) = frame_median(&mut rt, 60, |rt| {
+        rt.state.apply_filter();
+        rt.invalidate();
+    });
     let version_before = rt.state.listing.version();
     for _ in 0..5 {
         rt.state.apply_filter();
@@ -90,6 +94,7 @@ fn perf_listing_version_rekey() {
     let relist = |rt: &mut Runtime<App>| {
         rt.state.reload();
         rt.state.settle_scan();
+        rt.invalidate();
     };
     let (median, p95) = frame_median(&mut rt, 60, relist);
     let version_before = rt.state.listing.version();
