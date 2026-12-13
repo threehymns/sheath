@@ -217,6 +217,30 @@ fn extending_selects_the_range_from_the_anchor() {
 }
 
 #[test]
+fn extending_back_over_a_duplicate_id_keeps_the_anchor_selected() {
+    // Two non-UTF8 names lossily read to the same displayed name and id (`Entry::read`), and
+    // both rows stay on screen sharing `f:a�`.
+    let mut listing = listing(&["a\u{fffd}", "a\u{fffd}", "z"]);
+    listing.click(0, SelectMode::Extend);
+    listing.click(2, SelectMode::Extend);
+    assert_eq!(listing.selection_len(), 2, "the duplicate pair and z");
+
+    listing.click(0, SelectMode::Extend);
+
+    assert!(
+        listing.is_selected("f:a\u{fffd}"),
+        "the anchor survives extending back, as the range rebuild left it"
+    );
+    assert!(!listing.is_selected("f:z"), "z is outside the range again");
+    assert_eq!(listing.selection_len(), 1);
+    assert_eq!(
+        listing.selected_ids(),
+        ["f:a\u{fffd}", "f:a\u{fffd}"],
+        "both duplicate rows read selected through the one id"
+    );
+}
+
+#[test]
 fn removing_the_focused_row_focuses_the_nearest_selected_row() {
     let mut listing = listing(&["alpha", "bravo", "charlie"]);
     listing.select_only("f:alpha");
