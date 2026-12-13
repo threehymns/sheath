@@ -1,4 +1,3 @@
-use crate::vfs::Metadata;
 use std::borrow::Cow;
 use std::path::Path;
 use std::time::SystemTime;
@@ -174,35 +173,34 @@ pub fn kind(name: &str, is_dir: bool, is_symlink: bool) -> String {
     kind_cow(name, is_dir, is_symlink).into_owned()
 }
 
-pub fn permissions(meta: &Metadata) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode();
-        let mut out = String::with_capacity(10);
-        out.push(if meta.is_dir() {
-            'd'
-        } else if meta.file_type().is_symlink() {
-            'l'
-        } else {
-            '-'
-        });
-        for shift in [6, 3, 0] {
-            let bits = (mode >> shift) & 0o7;
-            out.push(if bits & 0o4 != 0 { 'r' } else { '-' });
-            out.push(if bits & 0o2 != 0 { 'w' } else { '-' });
-            out.push(if bits & 0o1 != 0 { 'x' } else { '-' });
-        }
-        format!("{out} · {:03o}", mode & 0o777)
-    }
-    #[cfg(not(unix))]
-    {
-        if meta.permissions().readonly() {
+pub fn permissions_from(
+    mode: Option<u32>,
+    is_dir: bool,
+    meta_symlink: bool,
+    readonly: bool,
+) -> String {
+    let Some(mode) = mode else {
+        return if readonly {
             "Read-only".into()
         } else {
             "Read & write".into()
-        }
+        };
+    };
+    let mut out = String::with_capacity(10);
+    out.push(if is_dir {
+        'd'
+    } else if meta_symlink {
+        'l'
+    } else {
+        '-'
+    });
+    for shift in [6, 3, 0] {
+        let bits = (mode >> shift) & 0o7;
+        out.push(if bits & 0o4 != 0 { 'r' } else { '-' });
+        out.push(if bits & 0o2 != 0 { 'w' } else { '-' });
+        out.push(if bits & 0o1 != 0 { 'x' } else { '-' });
     }
+    format!("{out} · {:03o}", mode & 0o777)
 }
 
 #[cfg(test)]
@@ -239,5 +237,23 @@ mod tests {
             std::borrow::Cow::Owned(ref text) if text == "WEIRD file"
         ));
         assert_eq!(kind("NOTES.MD", false, false), "Markdown document");
+    }
+
+    #[test]
+    fn permissions_read_from_the_raw_mode() {
+        assert_eq!(
+            permissions_from(Some(0o644), false, false, false),
+            "-rw-r--r-- · 644"
+        );
+        assert_eq!(
+            permissions_from(Some(0o755), true, false, false),
+            "drwxr-xr-x · 755"
+        );
+        assert_eq!(
+            permissions_from(Some(0o777), false, true, false),
+            "lrwxrwxrwx · 777"
+        );
+        assert_eq!(permissions_from(None, false, false, true), "Read-only");
+        assert_eq!(permissions_from(None, false, false, false), "Read & write");
     }
 }
