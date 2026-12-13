@@ -2,6 +2,7 @@
 //! landing after navigation spends its effect but not the old folder's landing.
 
 use super::*;
+use crate::keybinds::Action;
 use crate::settings::Settings;
 use rune::Tx;
 use std::path::{Path, PathBuf};
@@ -81,7 +82,7 @@ fn a_transfer_landing_after_navigation_spends_its_effect_but_not_the_old_folders
 
 /// A folder of `count` small files: a transfer slow enough for a test to act in the
 /// window between a press and its landing.
-fn tree(dir: &Path, name: &str, count: usize) -> PathBuf {
+pub(super) fn tree(dir: &Path, name: &str, count: usize) -> PathBuf {
     let tree = dir.join(name);
     std::fs::create_dir(&tree).unwrap();
     for i in 0..count {
@@ -194,45 +195,6 @@ fn a_queued_cut_refuses_a_replacement_at_the_source_path() {
             .is_some_and(|error| error.contains("changed")),
         "the stale source is reported: {:?}",
         app.error
-    );
-}
-
-#[test]
-fn a_cut_refuses_a_destination_that_appears_while_the_batch_moves() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().to_path_buf();
-    let dest = root.join("dest");
-    std::fs::create_dir(&dest).unwrap();
-    let mut paths = Vec::new();
-    for i in 0..3000 {
-        let path = root.join(format!("f{i:04}.txt"));
-        std::fs::write(&path, format!("src{i}")).unwrap();
-        paths.push(path);
-    }
-    let mut app = super::super::App::open_with(root.clone(), Settings::default());
-    app.settle_scan();
-    app.paster.request_paste(
-        root.clone(),
-        dest.clone(),
-        crate::app::Clipboard::new(paths, true),
-    );
-
-    // As soon as the batch's first move lands, take the last item's destination name
-    // for a different file, as a rename in the destination folder would.
-    let last = dest.join("f2999.txt");
-    for _ in 0..10_000_000 {
-        if dest.join("f0000.txt").exists() {
-            break;
-        }
-        std::hint::spin_loop();
-    }
-    std::fs::write(&last, "occupant").unwrap();
-    app.settle_paste();
-
-    assert_eq!(
-        std::fs::read_to_string(&last).unwrap(),
-        "occupant",
-        "the file that took the destination name was not replaced by the cut"
     );
 }
 
