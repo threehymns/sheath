@@ -67,6 +67,18 @@ impl actions::Setting for Setting {
     }
 }
 
+/// Everything the settings file is asked at startup, in one pass. `None` means the file left
+/// it at its default; applying defaults stays the caller's, as before.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub horizontal_tabs: Option<bool>,
+    pub pane_headers: Option<bool>,
+    pub top_bar: Option<bool>,
+    pub tab_transition: Option<String>,
+    pub tab_timing: Option<String>,
+    pub tab_direction: Option<String>,
+}
+
 pub struct Store {
     path: PathBuf,
     /// The file as last read or written. `None` until something edits it, so an app that never
@@ -76,11 +88,9 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens one file of the app's config folder, which reads as absent the first time.
-    pub fn open(file: &str) -> Store {
-        let path = dirs::config_dir()
-            .map(|dir| dir.join("avar").join(file))
-            .unwrap_or_else(|| PathBuf::from(file));
+    /// Opens the file at `path`, which reads as absent the first time. Split from
+    /// [`Store::open_in`] so resolving the config folder once stays the caller's job.
+    pub fn open_at(path: PathBuf) -> Store {
         let mut store = Store {
             path,
             doc: None,
@@ -88,6 +98,15 @@ impl Store {
         };
         store.read();
         store
+    }
+
+    /// Opens one file of the app's folder under `config_dir` — `dirs::config_dir()` resolved
+    /// once by the caller for both files — or the working folder's file when there is none.
+    pub fn open_in(config_dir: Option<&Path>, file: &str) -> Store {
+        match config_dir {
+            Some(dir) => Store::open_at(dir.join("avar").join(file)),
+            None => Store::open_at(PathBuf::from(file)),
+        }
     }
 
     fn read(&mut self) {
@@ -115,12 +134,59 @@ impl Store {
         self.error.as_deref()
     }
 
-    /// A setting the file names, or `None` for one it leaves at its default.
-    pub fn setting(&self, setting: Setting) -> Option<bool> {
-        actions_kdl::settings::read::<Setting>(self.doc())
-            .into_iter()
-            .find(|(saved, _)| *saved == setting)
-            .map(|(_, on)| on)
+    /// The switches and choices the file names, in one pass instead of six scans, keeping
+    /// both first-wins flavours: a switch takes its first bool-valued entry in any `settings`
+    /// block (non-bools skipped); a choice takes its first child in the first block only,
+    /// `None` if that child carries no string — no fallthrough.
+    pub fn snapshot(&self) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        // The choice flags: a non-string settles at `None`, like unseen in the slot alone.
+        let mut seen = [false; 3];
+        let mut first_settings = true;
+        let Some(doc) = self.doc() else {
+            return snapshot;
+        };
+        for node in doc.nodes() {
+            if node.name().value() != "settings" {
+                continue;
+            }
+            let in_first = first_settings;
+            first_settings = false;
+            let Some(children) = node.children() else {
+                continue;
+            };
+            for child in children.nodes() {
+                let name = child.name().value();
+                if let Some(setting) = <Setting as actions::Setting>::from_name(name) {
+                    let slot = match setting {
+                        Setting::HorizontalTabs => &mut snapshot.horizontal_tabs,
+                        Setting::PaneHeaders => &mut snapshot.pane_headers,
+                        Setting::TopBar => &mut snapshot.top_bar,
+                    };
+                    if slot.is_none() {
+                        *slot = child.get(0).and_then(|entry| entry.as_bool());
+                    }
+                }
+                if in_first {
+                    let choice = match name {
+                        TAB_TRANSITION => Some((&mut seen[0], &mut snapshot.tab_transition)),
+                        TAB_TIMING => Some((&mut seen[1], &mut snapshot.tab_timing)),
+                        TAB_DIRECTION => Some((&mut seen[2], &mut snapshot.tab_direction)),
+                        _ => None,
+                    };
+                    if let Some((seen, slot)) = choice
+                        && !*seen
+                    {
+                        *seen = true;
+                        *slot = child
+                            .get(0)
+                            .and_then(|entry| entry.as_string())
+                            .map(str::to_owned);
+                    }
+                }
+            }
+        }
+        snapshot
     }
 
     /// Writes one setting, taking the line out when it is back at its default.
@@ -132,12 +198,6 @@ impl Store {
                 actions_kdl::settings::write(doc, setting, on);
             }
         });
-    }
-
-    /// A choice the file names, such as `tab-transition "fade"`, or `None` when it leaves the
-    /// setting at its default.
-    pub fn choice(&self, name: &str) -> Option<String> {
-        choice_in(self.doc()?, name)
     }
 
     /// Writes one choice, taking the line out when it is back at its default.
@@ -186,20 +246,6 @@ impl Store {
             error.to_string()
         })
     }
-}
-
-/// The value of one string setting in a parsed document.
-fn choice_in(doc: &KdlDocument, name: &str) -> Option<String> {
-    doc.nodes()
-        .iter()
-        .find(|node| node.name().value() == "settings")?
-        .children()?
-        .nodes()
-        .iter()
-        .find(|node| node.name().value() == name)?
-        .get(0)?
-        .as_string()
-        .map(str::to_owned)
 }
 
 /// Rewrites one child of the `settings` block, leaving the rest of the document as it was.
@@ -261,6 +307,16 @@ fn remove_setting(doc: &mut KdlDocument, name: &str) {
 mod tests {
     use super::*;
 
+    /// The snapshot of a store holding `doc`.
+    fn snapshot_of(doc: &KdlDocument) -> Snapshot {
+        Store {
+            path: PathBuf::from(SETTINGS),
+            doc: Some(doc.clone()),
+            error: None,
+        }
+        .snapshot()
+    }
+
     #[test]
     fn a_choice_writes_reads_and_removes_beside_the_switches() {
         let mut doc: KdlDocument = "settings {\n    // keep me\n    pane-headers #true\n}\n"
@@ -268,13 +324,17 @@ mod tests {
             .unwrap();
         write_setting(&mut doc, TAB_TRANSITION, "fade");
         write_setting(&mut doc, TAB_TIMING, "spring");
-        assert_eq!(choice_in(&doc, TAB_TRANSITION).as_deref(), Some("fade"));
-        assert_eq!(choice_in(&doc, TAB_TIMING).as_deref(), Some("spring"));
-        assert_eq!(choice_in(&doc, "pane-headers"), None);
+        let snapshot = snapshot_of(&doc);
+        assert_eq!(snapshot.tab_transition.as_deref(), Some("fade"));
+        assert_eq!(snapshot.tab_timing.as_deref(), Some("spring"));
+        // The switch beside them reads as a switch, not as a choice.
+        assert_eq!(snapshot.pane_headers, Some(true));
+        assert_eq!(snapshot.tab_direction, None);
 
         remove_setting(&mut doc, TAB_TRANSITION);
-        assert_eq!(choice_in(&doc, TAB_TRANSITION), None);
-        assert_eq!(choice_in(&doc, TAB_TIMING).as_deref(), Some("spring"));
+        let snapshot = snapshot_of(&doc);
+        assert_eq!(snapshot.tab_transition, None);
+        assert_eq!(snapshot.tab_timing.as_deref(), Some("spring"));
         assert!(doc.to_string().contains("pane-headers #true"));
     }
 
@@ -313,16 +373,53 @@ mod tests {
         let mut doc: KdlDocument = "keybinds {\n    new-tab \"ctrl+t\"\n}\n".parse().unwrap();
         write_setting(&mut doc, TAB_TRANSITION, "slide-vertical");
         assert_eq!(
-            choice_in(&doc, TAB_TRANSITION).as_deref(),
+            snapshot_of(&doc).tab_transition.as_deref(),
             Some("slide-vertical")
         );
         assert!(doc.to_string().contains("keybinds"));
     }
 
-    /// What `Window::start` pays to read the settings file before a snapshot exists: the six
-    /// calls (three switches, three choices) against an empty-loop baseline, on the file as
-    /// written and on the same file stretched with filler the reads must walk past. Manual
-    /// benchmark, median of 21 samples:
+    #[test]
+    fn a_switch_takes_its_first_bool_value_in_any_settings_block() {
+        // Switch flavour: non-bools are skipped, first bool wins, any block counts.
+        let doc: KdlDocument =
+            "settings {\n    horizontal-tabs \"yes\"\n    pane-headers #true\n    \
+            pane-headers #false\n}\nsettings {\n    horizontal-tabs #true\n    top-bar #true\n}\n"
+                .parse()
+                .unwrap();
+        let snapshot = snapshot_of(&doc);
+        assert_eq!(snapshot.horizontal_tabs, Some(true));
+        assert_eq!(snapshot.pane_headers, Some(true));
+        assert_eq!(snapshot.top_bar, Some(true));
+    }
+
+    #[test]
+    fn a_choice_takes_its_first_child_in_the_first_settings_block_only() {
+        // Choice flavour: first block's first child settles it, non-string included.
+        let doc: KdlDocument = "settings {\n    tab-transition #true\n    tab-transition \"fade\"\n    \
+            tab-transition-timing \"glide\"\n}\nsettings {\n    tab-transition-direction \"fixed\"\n    \
+            tab-transition-timing \"snap\"\n}\n"
+            .parse()
+            .unwrap();
+        let snapshot = snapshot_of(&doc);
+        assert_eq!(snapshot.tab_transition, None);
+        assert_eq!(snapshot.tab_timing.as_deref(), Some("glide"));
+        assert_eq!(snapshot.tab_direction, None);
+    }
+
+    #[test]
+    fn a_missing_file_snapshots_to_defaults_left_unset() {
+        let store = Store {
+            path: PathBuf::from(SETTINGS),
+            doc: None,
+            error: None,
+        };
+        assert_eq!(store.snapshot(), Snapshot::default());
+    }
+
+    /// `Window::start`'s settings read: `snapshot()` against the six calls it made before
+    /// (kept bench-only, so one run prints before and after) and an empty-loop baseline, on
+    /// the file as written and stretched behind 500 filler children. Median of 21:
     ///
     /// ```sh
     /// cargo test --release -p avar startup_prefs_bench -- --ignored --nocapture --test-threads=1
@@ -350,41 +447,62 @@ mod tests {
                 error: None,
             }
         }
-        const SIX: &str = "    horizontal-tabs #true\n    pane-headers #false\n    \
+        fn old_switch(doc: Option<&KdlDocument>, setting: Setting) -> Option<bool> {
+            actions_kdl::settings::read::<Setting>(doc)
+                .into_iter()
+                .find(|(saved, _)| *saved == setting)
+                .map(|(_, on)| on)
+        }
+        fn old_choice(doc: Option<&KdlDocument>, name: &str) -> Option<String> {
+            doc?.nodes()
+                .iter()
+                .find(|node| node.name().value() == "settings")?
+                .children()?
+                .nodes()
+                .iter()
+                .find(|node| node.name().value() == name)?
+                .get(0)?
+                .as_string()
+                .map(str::to_owned)
+        }
+        fn old_six(prefs: &Store) -> Snapshot {
+            let doc = prefs.doc();
+            Snapshot {
+                horizontal_tabs: old_switch(doc, Setting::HorizontalTabs),
+                pane_headers: old_switch(doc, Setting::PaneHeaders),
+                top_bar: old_switch(doc, Setting::TopBar),
+                tab_transition: old_choice(doc, TAB_TRANSITION),
+                tab_timing: old_choice(doc, TAB_TIMING),
+                tab_direction: old_choice(doc, TAB_DIRECTION),
+            }
+        }
+        const SIX_TEXT: &str = "    horizontal-tabs #true\n    pane-headers #false\n    \
             top-bar #true\n    tab-transition \"fade\"\n    tab-transition-timing \"glide\"\n    \
             tab-transition-direction \"fixed\"\n";
-        let realistic = format!("settings {{\n{SIX}}}\n");
+        let realistic = format!("settings {{\n{SIX_TEXT}}}\n");
         let mut stretched = String::from("settings {\n");
         for i in 0..500 {
             stretched.push_str(&format!("    filler-{i} \"x\"\n"));
         }
-        stretched.push_str(SIX);
+        stretched.push_str(SIX_TEXT);
         stretched.push_str("}\n");
         for (label, text, iters) in [
             ("realistic", realistic.as_str(), 10_000),
             ("stretched", stretched.as_str(), 1_000),
         ] {
             let prefs = store(text);
-            assert_eq!(prefs.setting(Setting::HorizontalTabs), Some(true));
-            assert_eq!(prefs.setting(Setting::PaneHeaders), Some(false));
-            assert_eq!(prefs.setting(Setting::TopBar), Some(true));
-            assert_eq!(prefs.choice(TAB_TRANSITION).as_deref(), Some("fade"));
-            assert_eq!(prefs.choice(TAB_TIMING).as_deref(), Some("glide"));
-            assert_eq!(prefs.choice(TAB_DIRECTION).as_deref(), Some("fixed"));
+            assert_eq!(old_six(&prefs), prefs.snapshot());
             let baseline = median_ns_per_iter(iters, || {});
-            let old_six = median_ns_per_iter(iters, || {
-                std::hint::black_box((
-                    prefs.setting(Setting::HorizontalTabs),
-                    prefs.setting(Setting::PaneHeaders),
-                    prefs.setting(Setting::TopBar),
-                    prefs.choice(TAB_TRANSITION),
-                    prefs.choice(TAB_TIMING),
-                    prefs.choice(TAB_DIRECTION),
-                ));
+            let old_six_ns = median_ns_per_iter(iters, || {
+                std::hint::black_box(old_six(&prefs));
+            });
+            let snapshot_ns = median_ns_per_iter(iters, || {
+                std::hint::black_box(prefs.snapshot());
             });
             eprintln!(
-                "startup_prefs_bench {label}: old-six {old_six} ns/iter, \
-                 baseline {baseline} ns/iter (median of 21, {iters} iters/sample)"
+                "startup_prefs_bench {label}: snapshot {snapshot_ns} ns/iter, \
+                 old-six {old_six_ns} ns/iter, baseline {baseline} ns/iter \
+                 (median of 21, {iters} iters/sample)"
             );
         }
     }
