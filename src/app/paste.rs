@@ -337,3 +337,5 @@ impl Paster {
 mod tests;
 #[cfg(test)]
 mod tests_wave2;
+#[cfg(test)]
+mod tests_wave3;
