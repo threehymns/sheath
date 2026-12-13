@@ -838,6 +838,9 @@ fn perf_grid_thumb_startup() {
     eprintln!(
         "perf_grid_thumb_startup request_thumbs in the grid before layout, {ENTRIES} \
          pictures: median {median:.3} ms per fresh app (median of 21)"
+    );
+}
+
 // Opening a folder of pictures asks for the window's thumbnails in the same poll whose
 // watcher lands its one reconciliation read. Both queue on the shared pool, so which
 // submits first decides whether the reconciliation scan waits behind every decode. This
