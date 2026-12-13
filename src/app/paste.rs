@@ -266,13 +266,8 @@ fn execute_paste(
             } else {
                 meta.is_dir()
             };
-            let new_name = files::paste_name_claimed_snapshot(
-                destination,
-                &name,
-                is_dir,
-                &claimed,
-                &existing,
-            );
+            let new_name =
+                files::paste_name_claimed_snapshot(destination, &name, is_dir, &claimed, &existing);
             claimed.insert(files::folded_name(&new_name));
             plan.push((path.clone(), new_name));
         }

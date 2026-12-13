@@ -1216,11 +1216,8 @@ impl App {
         destination: PathBuf,
         origin_cwd: PathBuf,
     ) {
-        self.paster.request_paste(
-            origin_cwd,
-            destination,
-            Clipboard::new(paths.to_vec(), cut),
-        );
+        self.paster
+            .request_paste(origin_cwd, destination, Clipboard::new(paths.to_vec(), cut));
     }
 
     /// The listing id a made item answers to after the reload: its plain name in the folder
