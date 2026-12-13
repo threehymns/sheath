@@ -12,6 +12,12 @@ async-io = "2"
 # The filter the user settles on travels back through a private temp file.
 tempfile = "3"
 
+# The picker's pidfd: the wait sleeps on the child's exit itself instead of polling for it,
+# and falls back to polling where no pidfd can be had. Already in the tree transitively at
+# this version, so the lockfile gains no new crate.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
 # Joins the pending dialog with the Close that cancels it in the private-bus test.
 futures-util = "0.3"

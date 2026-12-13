@@ -13,7 +13,6 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use zbus::zvariant::{Array, OwnedObjectPath, OwnedValue, Str, Value};
 use zbus::{Connection, conn::Builder};
@@ -23,6 +22,7 @@ use crate::spec::{self, Method, Options};
 use super::{INTERFACE, NAME, PATH};
 
 mod session;
+mod wait;
 
 use session::{DisplayCache, spawn};
 
@@ -121,6 +121,11 @@ impl Backend {
                 return (spec::FAILED, HashMap::new());
             }
         };
+        // Opened now, before the child is handed to the slot `Close` can kill through, so
+        // the pidfd names this child while it is certainly still ours to reap: nothing
+        // reaps it before the wait below, so its pid cannot have been reused under us.
+        #[cfg(target_os = "linux")]
+        let exit_wait = wait::pidfd_exit(&child);
         let mut stdout = match child.stdout.take() {
             Some(stdout) => stdout,
             None => {
@@ -160,31 +165,13 @@ impl Backend {
             eprintln!("sheath: couldn’t export the request at {handle}: {error}");
         }
 
-        // Waited for with short yields: the pause grows to a 10ms ceiling, so an idle dialog
-        // checks its window a hundred times a second at most — negligible for a single
-        // dialog — and the exit is seen at the next poll within 10ms.
-        let mut pause = Duration::from_millis(2);
-        let status = loop {
-            let finished = {
-                let mut guard = match slot.lock() {
-                    Ok(guard) => guard,
-                    Err(_) => break None,
-                };
-                match guard.as_mut() {
-                    None => Some(None),
-                    Some(child) => match child.try_wait() {
-                        Ok(Some(status)) => Some(status.code()),
-                        Ok(None) => None,
-                        Err(_) => Some(None),
-                    },
-                }
-            };
-            if let Some(code) = finished {
-                break code;
-            }
-            async_io::Timer::after(pause).await;
-            pause = (pause * 2).min(Duration::from_millis(10));
-        };
+        // Waited for on the child's pidfd where one could be had: it becomes readable as
+        // the child exits (and when `Close` kills it), so the reply follows the exit at
+        // once instead of at the next poll. See `wait`.
+        #[cfg(target_os = "linux")]
+        let status = wait::wait_for_exit(&slot, exit_wait.as_ref()).await;
+        #[cfg(not(target_os = "linux"))]
+        let status = wait::wait_for_exit(&slot).await;
         // The window is gone, so the readers are at their end and their buffers can be taken.
         let output = output.join().unwrap_or_default();
         let complaints = complaints
