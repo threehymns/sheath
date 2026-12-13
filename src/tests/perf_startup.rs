@@ -1,16 +1,20 @@
 //! Startup stat benchmarks, ignored by default. They time the once-per-launch checks that run
-//! before the first frame: whether the saved folder is gone, and loading the sidebar places
-//! from a missing file (so every home-anchored builtin resolves its folder).
+//! before the first frame: whether the saved folder is gone, loading the sidebar places from a
+//! missing file (so every home-anchored builtin resolves its folder), and reading the keybinds
+//! from an empty document over the defaults.
 //!
 //! Run with:
 //!
 //! ```sh
 //! cargo test --release perf_session_stats -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_places_load -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_keybinds_read -- --ignored --nocapture --test-threads=1
 //! ```
 
+use crate::keybinds::Action;
 use crate::places::{Places, Section};
 use crate::session::Session;
+use kdl::KdlDocument;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -119,5 +123,56 @@ fn perf_places_load() {
         "perf_places_load Places::at(missing): median {median:.3} ms per {CALLS} loads \
          ({:.0} ns/load)",
         median * 1e6 / CALLS as f64
+    );
+}
+
+// Reading the keybinds from an empty document applies no entries over the defaults, so its
+// cost beyond `defaults()` is the document parse, the conflict scan, and any render the load
+// pays twice. The timed loop is that read against the `defaults()` baseline, so the gap
+// between the medians is the second render plus the scan.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_keybinds_read() {
+    const CALLS: usize = 1_000;
+    let empty_doc = KdlDocument::new();
+    let read = actions_kdl::keybinds::read::<Action>(Some(&empty_doc));
+    let defaults = actions::Keybinds::<Action>::defaults();
+    assert_eq!(
+        read.chord(Action::Rename),
+        defaults.chord(Action::Rename),
+        "an empty document leaves the default chords alone"
+    );
+    assert_eq!(
+        read.accelerator(Action::Rename),
+        defaults.accelerator(Action::Rename),
+        "and the read binds are rendered like the defaults"
+    );
+    for _ in 0..CALLS {
+        black_box(actions_kdl::keybinds::read::<Action>(Some(&empty_doc)));
+        black_box(actions::Keybinds::<Action>::defaults());
+    }
+    let mut reads = Vec::with_capacity(21);
+    let mut baselines = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            black_box(actions_kdl::keybinds::read::<Action>(Some(&empty_doc)));
+        }
+        reads.push(at.elapsed().as_secs_f64() * 1e3);
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            black_box(actions::Keybinds::<Action>::defaults());
+        }
+        baselines.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let read_ms = median_ms(&mut reads);
+    let baseline_ms = median_ms(&mut baselines);
+    eprintln!(
+        "perf_keybinds_read read(empty): median {read_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call); defaults baseline: median {baseline_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call); gap: {:.0} ns/call",
+        read_ms * 1e6 / CALLS as f64,
+        baseline_ms * 1e6 / CALLS as f64,
+        (read_ms - baseline_ms) * 1e6 / CALLS as f64
     );
 }
