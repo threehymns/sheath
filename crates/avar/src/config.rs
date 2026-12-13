@@ -87,6 +87,9 @@ pub struct Store {
     /// records a shortcut never creates the file.
     doc: Option<KdlDocument>,
     error: Option<String>,
+    /// The file as read at open did not parse (or could not be read at all): automatic
+    /// writes must not replace it, only an edit the user asks for in the window may.
+    read_failed: bool,
 }
 
 impl Store {
@@ -97,6 +100,7 @@ impl Store {
             path,
             doc: None,
             error: None,
+            read_failed: false,
         };
         store.read();
         store
@@ -115,11 +119,17 @@ impl Store {
         match fs::read_to_string(&self.path) {
             Ok(text) => match text.parse::<KdlDocument>() {
                 Ok(doc) => self.doc = Some(doc),
-                Err(error) => self.error = Some(error.to_string()),
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    self.read_failed = true;
+                }
             },
             // No file yet is the normal first run, not an error to show.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => {
+                self.error = Some(error.to_string());
+                self.read_failed = true;
+            }
         }
     }
 
@@ -339,6 +349,13 @@ static PENDING: Mutex<Option<(PathBuf, Appearance)>> = Mutex::new(None);
 /// Takes an appearance the keeper recorded for this store's own file, remembers it in the
 /// window and writes it into the document: the poll that adopts it is the redraw Rune
 /// asks for when the answer differs from the seed, so the write rides that frame.
+///
+/// The write merges into the newest document the file holds, re-read here, so settings
+/// another avar instance saved since this one opened are not reverted by an appearance
+/// change in this one: only the `appearance` node is this instance's to write, and the
+/// re-read narrows the race to the write that follows it. A file that failed to parse
+/// when this store opened is left untouched instead, contents and diagnostic alike; a
+/// missing file recreates from this store's own document, as an edit would.
 pub fn adopt_appearance(store: &mut Store, current: &mut Option<Appearance>) {
     let kept = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,7 +370,26 @@ pub fn adopt_appearance(store: &mut Store, current: &mut Option<Appearance>) {
         && *current != Some(appearance)
     {
         *current = Some(appearance);
-        store.edit(|doc| write_appearance(doc, appearance));
+        if store.read_failed {
+            return;
+        }
+        let mut doc = match fs::read_to_string(&store.path) {
+            Ok(text) => match text.parse::<KdlDocument>() {
+                Ok(doc) => doc,
+                // Broken since we opened, by another hand: leave it as it is.
+                Err(_) => return,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                store.doc.take().unwrap_or_default()
+            }
+            Err(_) => return,
+        };
+        write_appearance(&mut doc, appearance);
+        store.doc = Some(doc);
+        match store.write() {
+            Ok(()) => store.error = None,
+            Err(error) => store.error = Some(error),
+        }
     }
 }
 
@@ -422,6 +458,7 @@ mod tests {
             path: PathBuf::from(SETTINGS),
             doc: Some(doc.clone()),
             error: None,
+            read_failed: false,
         }
         .snapshot()
     }
@@ -465,6 +502,7 @@ mod tests {
                     .unwrap(),
             ),
             error: None,
+            read_failed: false,
         };
 
         assert!(store.write().is_err());
@@ -494,6 +532,7 @@ mod tests {
                     .unwrap(),
             ),
             error: None,
+            read_failed: false,
         };
         let kept = Appearance {
             dark: Some(false),
@@ -515,6 +554,85 @@ mod tests {
         assert!(
             text.contains("appearance dark=#false reduced-motion=#true"),
             "{text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An appearance change is automatic, so it must never replace a settings file that
+    /// failed to parse at open: the broken text and its diagnostic both stay put, and
+    /// only the window takes the appearance.
+    #[test]
+    fn an_appearance_adopted_over_an_unparseable_file_leaves_it_alone() {
+        let dir = std::env::temp_dir().join(format!(
+            "avar-config-test-{}-appearance-broken",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.kdl");
+        let broken = "settings {\n    horizontal-tabs #true\n";
+        fs::write(&path, broken).unwrap();
+        let mut store = Store::open_at(path.clone());
+        assert!(
+            store.read_failed && store.error.is_some(),
+            "the broken file is the store's to report, not to replace"
+        );
+        let kept = Appearance {
+            dark: Some(true),
+            reduced_motion: false,
+        };
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), kept));
+        let mut current = None;
+        adopt_appearance(&mut store, &mut current);
+
+        assert_eq!(current, Some(kept), "the window still takes the appearance");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            broken,
+            "the unparseable file is not overwritten"
+        );
+        assert!(store.error.is_some(), "and its diagnostic stays");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two instances open the same settings file: the appearance one instance adopts
+    /// merges into the newest document on disk, so the settings the other instance
+    /// saved in between survive its write.
+    #[test]
+    fn an_appearance_adopted_after_another_instance_saved_keeps_its_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "avar-config-test-{}-appearance-other",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.kdl");
+        fs::write(&path, "settings {\n    pane-headers #true\n}\n").unwrap();
+        let mut store = Store::open_at(path.clone());
+        // Another instance saves over the file while this one stays open.
+        fs::write(&path, "settings {\n    horizontal-tabs #true\n}\n").unwrap();
+        let kept = Appearance {
+            dark: Some(true),
+            reduced_motion: false,
+        };
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), kept));
+        let mut current = None;
+        adopt_appearance(&mut store, &mut current);
+
+        assert_eq!(current, Some(kept));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("horizontal-tabs #true"),
+            "the other instance's setting survives: {text}"
+        );
+        assert!(
+            text.contains("appearance dark=#true reduced-motion=#false"),
+            "and the appearance lands beside it: {text}"
+        );
+        assert_eq!(
+            store.snapshot().horizontal_tabs,
+            Some(true),
+            "this instance's document is the merged one"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -564,6 +682,7 @@ mod tests {
             path: PathBuf::from(SETTINGS),
             doc: None,
             error: None,
+            read_failed: false,
         };
         assert_eq!(store.snapshot(), Snapshot::default());
     }
@@ -596,6 +715,7 @@ mod tests {
                 path: PathBuf::from(SETTINGS),
                 doc: Some(text.parse().unwrap()),
                 error: None,
+                read_failed: false,
             }
         }
         fn old_switch(doc: Option<&KdlDocument>, setting: Setting) -> Option<bool> {
