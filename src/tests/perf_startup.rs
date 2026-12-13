@@ -1,17 +1,12 @@
 //! Startup benchmarks, ignored by default. They time the once-per-launch checks that run
 //! before the first frame: whether the saved folder is gone, loading the sidebar places
 //! from a missing file (so every home-anchored builtin resolves its folder), reading the
-//! keybinds from an empty document over the defaults, and the stall log append a slow
-//! frame used to pay inline. The later startup benches live in `perf_startup_b.rs`, and
-//! the font walk `spec()` used to start at launch is timed in rune-tty's own
+//! keybinds from an empty document over the defaults, the stall log append a slow frame
+//! used to pay inline, reading a folder's rows on the scan worker, and sorting a freshly
+//! read folder's rows at landing. The later startup benches live in `perf_startup_b.rs`,
+//! and the font walk `spec()` used to start at launch is timed in rune-tty's own
 //! `perf_fonts_startup` test binary instead, so its process-wide generation cannot be
 //! landed by another test first.
-//! Startup stat benchmarks, ignored by default. They time the once-per-launch checks that run
-//! from a missing file (so every home-anchored builtin resolves its folder), and reading a
-//! folder's rows on the scan worker.
-//! before the first frame: whether the saved folder is gone, loading the sidebar places
-//! from a missing file (so every home-anchored builtin resolves its folder), and sorting a
-//! freshly read folder's rows at landing.
 //!
 //! Run with:
 //!
@@ -22,14 +17,11 @@
 //! cargo test --release perf_stall_log_write -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_pick_saved_folder -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_apk_icon_seek -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_entry_read -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_sort_rows_index -- --ignored --nocapture --test-threads=1
 //! ```
 
 use crate::keybinds::Action;
-//! cargo test --release perf_entry_read -- --ignored --nocapture --test-threads=1
-//! ```
-
-use crate::app::Entry;
 use crate::places::{Places, Section};
 use crate::session::Session;
 use kdl::KdlDocument;
@@ -90,74 +82,6 @@ fn perf_session_stats() {
          ({:.0} ns/call)",
         dropped_ms * 1e6 / CALLS as f64,
         baseline_ms * 1e6 / CALLS as f64
-    );
-}
-
-// The saved-folder check a picker with its own start used to pay at startup: opening in pick
-// mode handed `dropped_folder` no known answer (`None`), so it statted the browser's saved
-// folder synchronously before the first frame — but only to decide whether a “saved folder
-// is gone” notice should show in a dialog that opens where its request says, never where the
-// browser was left. `Some(true)` is the no-stat shape: the answer is already known, so the
-// filter short-circuits and nothing is statted. The gap between the two medians is the one
-// stat per launch the pick-mode skip removes.
-//
-// Stat trace around it, before the pick-mode skips: `pick::request` settles a picker's own
-// start through `nearest_folder` — one stat of the start, a second stat of that same path
-// entering the loop, then one per ancestor until one survives (`app/pick/mod.rs
-// settle_start`) — and `App::new` then called `start_location` unconditionally: zero stats
-// when no bare command-line word names a place (`paths::start_arg` returns first), otherwise
-// one `metadata` whose folder and selected file a pick carrying its own start discards.
-// `nearest_folder` itself is needed (the picker's start must exist); the wasted work beside
-// it was that `start_location` stat and this check's stat of a folder the picker never opens.
-#[test]
-#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
-fn perf_pick_saved_folder() {
-    const CALLS: usize = 1_000;
-    let dir = tempfile::tempdir().unwrap();
-    let gone = dir.path().join("gone");
-    let mut session = Session::at(dir.path().join(crate::session::FILE));
-    session.remember(&gone);
-    let loaded = Session::at(dir.path().join(crate::session::FILE));
-    assert_eq!(
-        loaded.dropped_folder(dir.path(), None),
-        Some(gone.as_path()),
-        "with no known answer the check stats the gone saved folder and reports it"
-    );
-    assert_eq!(
-        loaded.dropped_folder(dir.path(), Some(true)),
-        None,
-        "with the answer already known the check stats nothing and reports nothing"
-    );
-    assert!(
-        !crate::vfs::is_dir(&gone),
-        "the saved folder really is gone"
-    );
-    for _ in 0..CALLS {
-        black_box(loaded.dropped_folder(dir.path(), None));
-        black_box(loaded.dropped_folder(dir.path(), Some(true)));
-    }
-    let mut stat = Vec::with_capacity(21);
-    let mut known = Vec::with_capacity(21);
-    for _ in 0..21 {
-        let at = Instant::now();
-        for _ in 0..CALLS {
-            black_box(loaded.dropped_folder(dir.path(), None));
-        }
-        stat.push(at.elapsed().as_secs_f64() * 1e3);
-        let at = Instant::now();
-        for _ in 0..CALLS {
-            black_box(loaded.dropped_folder(dir.path(), Some(true)));
-        }
-        known.push(at.elapsed().as_secs_f64() * 1e3);
-    }
-    let stat_ms = median_ms(&mut stat);
-    let known_ms = median_ms(&mut known);
-    eprintln!(
-        "perf_pick_saved_folder dropped_folder: median {stat_ms:.3} ms per {CALLS} calls \
-         ({:.0} ns/call) sync-stat (`None`); known answer (`Some(true)`): median {known_ms:.3} \
-         ms per {CALLS} calls ({:.0} ns/call)",
-        stat_ms * 1e6 / CALLS as f64,
-        known_ms * 1e6 / CALLS as f64
     );
 }
 
@@ -333,6 +257,9 @@ fn perf_stall_log_write() {
          ({:.0} ns/call)",
         created_ms * 1e6 / CALLS as f64,
         baseline_ms * 1e6 / CALLS as f64
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn apk_png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
     use image::codecs::png::PngEncoder;
@@ -375,193 +302,4 @@ fn write_bench_apk(path: &std::path::Path, padding: usize) {
         }
     }
     package.finish().unwrap();
-}
-
-// An APK is mostly not its icon: the decode needs only the manifest, the resource table
-// and the icon entries, so the padded package should cost what the tiny one does. Reading
-// the package whole made the padded median grow with the padding instead; seeking to the
-// entries leaves it flat. The picture is the same either way -- the densest launcher icon,
-// decoded at the thumbnail size -- so only the file size differs between the two medians.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
-fn perf_apk_icon_seek() {
-    const PADDING: usize = 64 * 1024 * 1024;
-    let dir = tempfile::tempdir().unwrap();
-    let tiny = dir.path().join("tiny.apk");
-    let padded = dir.path().join("padded.apk");
-    write_bench_apk(&tiny, 0);
-    write_bench_apk(&padded, PADDING);
-    let tiny_bytes = std::fs::metadata(&tiny).unwrap().len();
-    let padded_bytes = std::fs::metadata(&padded).unwrap().len();
-    assert!(
-        tiny_bytes < PADDING as u64,
-        "the tiny package really is tiny: {tiny_bytes} bytes"
-    );
-    assert!(
-        padded_bytes >= PADDING as u64,
-        "the stored padding really is on disk: {padded_bytes} bytes"
-    );
-    let median_decode = |path: &std::path::Path| -> f64 {
-        let warmup = crate::app::preview::bench_decode(path, 96).unwrap();
-        assert_eq!(
-            (warmup.0, warmup.1),
-            (96, 96),
-            "the densest launcher icon is the picture"
-        );
-        assert_eq!(warmup.2.len(), 96 * 96 * 4, "decoded at the thumbnail size");
-        black_box(&warmup);
-        let mut samples = Vec::with_capacity(21);
-        for _ in 0..21 {
-            let at = Instant::now();
-            let decoded = crate::app::preview::bench_decode(path, 96).unwrap();
-            samples.push(at.elapsed().as_secs_f64() * 1e3);
-            black_box(&decoded);
-        }
-        median_ms(&mut samples)
-    };
-    let tiny_ms = median_decode(&tiny);
-    let padded_ms = median_decode(&padded);
-    eprintln!(
-        "perf_apk_icon_seek bench_decode(apk, 96): median {tiny_ms:.3} ms tiny ({tiny_bytes} bytes), \
-         {padded_ms:.3} ms padded +{} MiB stored ({padded_bytes} bytes), {:.1}x",
-        PADDING / 1024 / 1024,
-        padded_ms / tiny_ms
-// Reading a folder builds one `Entry` per row on the scan worker, before the first frame
-// can show any of them: every row's kind text, permission string, name key and dates are
-// formed there. The timed loop is that read (`Entry::read` over a fresh `read_dir`, the
-// per-entry half of `Scan::read` without its sort) over a folder built once outside the
-// timed region, so the median is what forming 20k rows costs. The assertions before it pin
-// the known kinds and image flags — mixed-case extensions included — so a faster read has
-// to offer the same rows.
-#[test]
-#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
-fn perf_entry_read() {
-    const COUNT: usize = 20_000;
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    for i in 0..COUNT {
-        let ext = match i % 3 {
-            0 => "txt",
-            1 => "png",
-            _ => "weird",
-        };
-        std::fs::write(root.join(format!("file{i:05}.{ext}")), "x").unwrap();
-    }
-    std::fs::write(root.join("UPPER.TXT"), "x").unwrap();
-    std::fs::write(root.join("PHOTO.PNG"), "x").unwrap();
-    std::fs::write(root.join("blob.WeIrD"), "x").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(root.join("file00000.txt"), root.join("link-to-text")).unwrap();
-    let expected = COUNT + 3 + usize::from(cfg!(unix));
-    let read_rows = |root: &std::path::Path| -> Vec<Entry> {
-        crate::vfs::read_dir(root)
-            .unwrap()
-            .flatten()
-            .filter_map(|item| Entry::read(&item))
-            .collect()
-    };
-    let rows = read_rows(root);
-    assert_eq!(rows.len(), expected, "every fixture row reads back");
-    let by_name = |name: &str| {
-        rows.iter()
-            .find(|entry| entry.name == name)
-            .unwrap_or_else(|| panic!("the {name} row reads back"))
-    };
-    let text = by_name("file00000.txt");
-    assert_eq!(text.kind(), "Text document");
-    assert!(!text.is_image);
-    let png = by_name("file00001.png");
-    assert_eq!(png.kind(), "PNG image");
-    assert!(png.is_image);
-    let weird = by_name("file00002.weird");
-    assert_eq!(weird.kind(), "WEIRD file");
-    assert!(!weird.is_image);
-    assert_eq!(by_name("UPPER.TXT").kind(), "Text document");
-    assert!(!by_name("UPPER.TXT").is_image);
-    assert_eq!(by_name("PHOTO.PNG").kind(), "PNG image");
-    assert!(by_name("PHOTO.PNG").is_image);
-    assert_eq!(by_name("blob.WeIrD").kind(), "WEIRD file");
-    assert!(!by_name("blob.WeIrD").is_image);
-    #[cfg(unix)]
-    {
-        let link = by_name("link-to-text");
-        assert!(link.is_symlink);
-        assert_eq!(link.kind(), "Alias");
-        assert!(!link.is_image);
-    }
-    let mut samples = Vec::with_capacity(21);
-    for _ in 0..21 {
-        let at = Instant::now();
-        let rows = read_rows(root);
-        black_box(rows.len());
-        black_box(rows.iter().map(|entry| entry.kind().len()).sum::<usize>());
-        samples.push(at.elapsed().as_secs_f64() * 1e3);
-        assert_eq!(rows.len(), expected);
-    }
-    let median = median_ms(&mut samples);
-    eprintln!(
-        "perf_entry_read Entry::read loop: median {median:.3} ms per scan of {expected} entries \
-         ({:.0} ns/entry)",
-        median * 1e6 / expected as f64
-    );
-// The landing sort of a fresh scan (`sort_rows` in `Scan::read`): at 20,000 and 100,000 rows
-// the sort itself, not a header click's worker round-trip, is the startup work. The name
-// column pays a collation per comparison and the size column is a scalar compare, so the
-// pair says how much of the time is moving whole entries versus comparing their fields.
-// Each rep rebuilds the shuffled rows outside the timer; the median of 21 is reported.
-#[test]
-#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
-fn perf_sort_rows_index() {
-    use crate::app::Entry;
-    use crate::app::listing::sort_rows;
-    use rune_kit::SortDir;
-
-    fn shuffled(count: usize) -> Vec<String> {
-        let mut names: Vec<String> = (0..count).map(|i| format!("file{i}.txt")).collect();
-        // Deterministic xorshift shuffle, so runs are comparable without a rand dependency.
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        for i in (1..names.len()).rev() {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let j = (state % (i as u64 + 1)) as usize;
-            names.swap(i, j);
-        }
-        names
-    }
-
-    fn rows(names: &[String]) -> Vec<Entry> {
-        names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let mut entry = Entry::fixture(name, false);
-                entry.size = (i as u64).wrapping_mul(2_654_435_761) % 1_000_003;
-                entry
-            })
-            .collect()
-    }
-
-    for count in [20_000usize, 100_000] {
-        let names = shuffled(count);
-        for column in ["name", "size"] {
-            let mut warm = rows(&names);
-            sort_rows(&mut warm, column, SortDir::Ascending, false);
-            black_box(&warm[0].name);
-            let mut samples = Vec::with_capacity(21);
-            for _ in 0..21 {
-                let mut entries = rows(&names);
-                let at = Instant::now();
-                sort_rows(&mut entries, column, SortDir::Ascending, false);
-                samples.push(at.elapsed().as_secs_f64() * 1e3);
-                black_box(&entries[0].name);
-                black_box(&entries[entries.len() - 1].name);
-            }
-            eprintln!(
-                "perf_sort_rows_index sort_rows {column} {count}: median {:.2} ms (reps=21)",
-                median_ms(&mut samples)
-            );
-        }
-    }
 }

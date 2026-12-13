@@ -6,6 +6,8 @@
 //! cargo test --release perf_session_remember -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_config_watch_open -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_grid_thumb_startup -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_pick_saved_folder -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_apk_icon_seek -- --ignored --nocapture --test-threads=1
 //! ```
 
 use crate::session::Session;
@@ -225,5 +227,126 @@ fn perf_grid_thumb_startup() {
     eprintln!(
         "perf_grid_thumb_startup request_thumbs in the grid before layout, {ENTRIES} \
          pictures: median {median:.3} ms per fresh app (median of 21)"
+    );
+}
+
+// The saved-folder check a picker with its own start used to pay at startup: opening in pick
+// mode handed `dropped_folder` no known answer (`None`), so it statted the browser's saved
+// folder synchronously before the first frame — but only to decide whether a “saved folder
+// is gone” notice should show in a dialog that opens where its request says, never where the
+// browser was left. `Some(true)` is the no-stat shape: the answer is already known, so the
+// filter short-circuits and nothing is statted. The gap between the two medians is the one
+// stat per launch the pick-mode skip removes.
+//
+// Stat trace around it, before the pick-mode skips: `pick::request` settles a picker's own
+// start through `nearest_folder` — one stat of the start, a second stat of that same path
+// entering the loop, then one per ancestor until one survives (`app/pick/mod.rs
+// settle_start`) — and `App::new` then called `start_location` unconditionally: zero stats
+// when no bare command-line word names a place (`paths::start_arg` returns first), otherwise
+// one `metadata` whose folder and selected file a pick carrying its own start discards.
+// `nearest_folder` itself is needed (the picker's start must exist); the wasted work beside
+// it was that `start_location` stat and this check's stat of a folder the picker never opens.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_pick_saved_folder() {
+    const CALLS: usize = 1_000;
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("gone");
+    let mut session = Session::at(dir.path().join(crate::session::FILE));
+    session.remember(&gone);
+    let loaded = Session::at(dir.path().join(crate::session::FILE));
+    assert_eq!(
+        loaded.dropped_folder(dir.path(), None),
+        Some(gone.as_path()),
+        "with no known answer the check stats the gone saved folder and reports it"
+    );
+    assert_eq!(
+        loaded.dropped_folder(dir.path(), Some(true)),
+        None,
+        "with the answer already known the check stats nothing and reports nothing"
+    );
+    assert!(
+        !crate::vfs::is_dir(&gone),
+        "the saved folder really is gone"
+    );
+    for _ in 0..CALLS {
+        black_box(loaded.dropped_folder(dir.path(), None));
+        black_box(loaded.dropped_folder(dir.path(), Some(true)));
+    }
+    let mut stat = Vec::with_capacity(21);
+    let mut known = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            black_box(loaded.dropped_folder(dir.path(), None));
+        }
+        stat.push(at.elapsed().as_secs_f64() * 1e3);
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            black_box(loaded.dropped_folder(dir.path(), Some(true)));
+        }
+        known.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let stat_ms = median_ms(&mut stat);
+    let known_ms = median_ms(&mut known);
+    eprintln!(
+        "perf_pick_saved_folder dropped_folder: median {stat_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call) sync-stat (`None`); known answer (`Some(true)`): median {known_ms:.3} \
+         ms per {CALLS} calls ({:.0} ns/call)",
+        stat_ms * 1e6 / CALLS as f64,
+        known_ms * 1e6 / CALLS as f64
+    );
+}
+
+// An APK is mostly not its icon: the decode needs only the manifest, the resource table
+// and the icon entries, so the padded package should cost what the tiny one does. Reading
+// the package whole made the padded median grow with the padding instead; seeking to the
+// entries leaves it flat. The picture is the same either way -- the densest launcher icon,
+// decoded at the thumbnail size -- so only the file size differs between the two medians.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_apk_icon_seek() {
+    const PADDING: usize = 64 * 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let tiny = dir.path().join("tiny.apk");
+    let padded = dir.path().join("padded.apk");
+    write_bench_apk(&tiny, 0);
+    write_bench_apk(&padded, PADDING);
+    let tiny_bytes = std::fs::metadata(&tiny).unwrap().len();
+    let padded_bytes = std::fs::metadata(&padded).unwrap().len();
+    assert!(
+        tiny_bytes < PADDING as u64,
+        "the tiny package really is tiny: {tiny_bytes} bytes"
+    );
+    assert!(
+        padded_bytes >= PADDING as u64,
+        "the stored padding really is on disk: {padded_bytes} bytes"
+    );
+    let median_decode = |path: &std::path::Path| -> f64 {
+        let warmup = crate::app::preview::bench_decode(path, 96).unwrap();
+        assert_eq!(
+            (warmup.0, warmup.1),
+            (96, 96),
+            "the densest launcher icon is the picture"
+        );
+        assert_eq!(warmup.2.len(), 96 * 96 * 4, "decoded at the thumbnail size");
+        black_box(&warmup);
+        let mut samples = Vec::with_capacity(21);
+        for _ in 0..21 {
+            let at = Instant::now();
+            let decoded = crate::app::preview::bench_decode(path, 96).unwrap();
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+            black_box(&decoded);
+        }
+        median_ms(&mut samples)
+    };
+    let tiny_ms = median_decode(&tiny);
+    let padded_ms = median_decode(&padded);
+    eprintln!(
+        "perf_apk_icon_seek bench_decode(apk, 96): median {tiny_ms:.3} ms tiny ({tiny_bytes} bytes), \
+         {padded_ms:.3} ms padded +{} MiB stored ({padded_bytes} bytes), {:.1}x",
+        PADDING / 1024 / 1024,
+        padded_ms / tiny_ms
     );
 }
