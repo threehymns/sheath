@@ -99,7 +99,7 @@ pub(crate) fn sort_rows(
     // so a whole-entry sort's swaps memcpy fields the comparator never reads. The
     // indices start ascending and `sort_by` is stable, so equal rows keep their
     // relative order exactly as sorting the entries themselves would leave them.
-    let row = |entry: &Entry| -> SortRow<'_> {
+    fn row<'a>(entry: &'a Entry) -> SortRow<'a> {
         SortRow {
             name: &entry.name,
             kind: entry.kind(),
@@ -107,7 +107,7 @@ pub(crate) fn sort_rows(
             size: entry.size,
             modified: entry.modified,
         }
-    };
+    }
     let mut indices: Vec<usize> = (0..entries.len()).collect();
     indices.sort_by(|&a, &b| {
         compare_rows(
