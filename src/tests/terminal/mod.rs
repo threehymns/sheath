@@ -30,6 +30,7 @@ mod wide;
 mod perf;
 
 #[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
-mod perf_search;
-#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
 mod perf_prompt_scan;
+
+#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
+mod perf_search;
