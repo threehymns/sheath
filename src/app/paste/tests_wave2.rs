@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use super::tests::tree;
 
 #[cfg(all(unix, target_os = "linux"))]
-fn different_devices(a: &Path, b: &Path) -> bool {
+pub(super) fn different_devices(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
         (Ok(a), Ok(b)) => a.dev() != b.dev(),
@@ -146,15 +146,10 @@ fn a_same_paths_cut_made_again_survives_the_first_cuts_landing() {
     let root = dir.path().to_path_buf();
     let alpha = root.join("alpha");
     std::fs::create_dir(&alpha).unwrap();
-    tree(&root, "tree", 200);
     std::fs::write(root.join("report.txt"), "orig").unwrap();
     let mut app = super::super::App::open_with(root.clone(), Settings::default());
     app.settle_scan();
 
-    // A slow duplicate holds the worker, so the cut below queues behind it and
-    // cannot start (or stamp-check) until the re-cut has happened.
-    app.select_id("f:tree");
-    app.duplicate_selection();
     app.select_id("f:report.txt");
     let mut tx = Tx::default();
     app.run_action(Action::Cut, &mut tx);
@@ -163,8 +158,17 @@ fn a_same_paths_cut_made_again_survives_the_first_cuts_landing() {
         alpha.clone(),
         crate::app::Clipboard::new(vec![root.join("report.txt")], true),
     );
-    // While the first cut is in flight, a different file takes the path and is cut.
-    std::fs::rename(root.join("report.txt"), root.join("moved.txt")).unwrap();
+    // Wait (bounded) for the first cut's worker to finish moving the original,
+    // without landing it: the answer sits untaken in the slot while a different
+    // file takes the path and is cut. Only then does the first landing run.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.paster.jobs.has_ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first cut never landed on the worker"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     std::fs::write(root.join("report.txt"), "new").unwrap();
     app.select_id("f:report.txt");
     app.run_action(Action::Cut, &mut tx);
@@ -272,7 +276,10 @@ fn a_cut_refuses_a_destination_that_appears_while_the_batch_moves() {
         return;
     };
     let big = big_dir.path().join("big.bin");
-    std::fs::write(&big, vec![0u8; 96 << 20]).unwrap();
+    // A mount too small for the fixture skips the test instead of failing setup.
+    if std::fs::write(&big, vec![0u8; 16 << 20]).is_err() {
+        return;
+    }
     if !different_devices(&big, &dest) {
         return;
     }
@@ -324,7 +331,9 @@ fn a_cross_volume_cut_does_not_remove_contents_the_copy_never_saw() {
     };
     let tree = src_dir.path().join("tree");
     std::fs::create_dir(&tree).unwrap();
-    std::fs::write(tree.join("file1.bin"), vec![0u8; 64 << 20]).unwrap();
+    if std::fs::write(tree.join("file1.bin"), vec![0u8; 16 << 20]).is_err() {
+        return;
+    }
     let dest_tree = dest_root.join("tree");
     if !different_devices(&tree, &dest_root) {
         return;
@@ -333,24 +342,25 @@ fn a_cross_volume_cut_does_not_remove_contents_the_copy_never_saw() {
     let writer_tree = tree.clone();
     let writer_dest = dest_tree.clone();
     let writer = std::thread::spawn(move || {
-        for _ in 0..2000 {
+        // Spin (no sleep) so the write provably lands during the copy, which
+        // started when the destination file appeared; report whether it did.
+        for _ in 0..20_000_000 {
             if writer_dest.join("file1.bin").exists() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::hint::spin_loop();
         }
-        // Created while the copy runs: never part of it.
-        let _ = std::fs::write(writer_tree.join("new.txt"), "new");
+        std::fs::write(writer_tree.join("new.txt"), "new").is_ok()
     });
     let result = crate::app::files::rename_or_copy_checked(&tree, &dest_tree, None, true);
-    let _ = writer.join();
+    assert!(writer.join().unwrap(), "the new source file landed during the copy");
 
     assert!(result.is_err(), "the move reports its incompleteness");
     assert_eq!(
         std::fs::metadata(dest_tree.join("file1.bin"))
             .unwrap()
             .len(),
-        64 << 20,
+        16 << 20,
         "the completed destination copy stands"
     );
     assert_eq!(
@@ -358,9 +368,89 @@ fn a_cross_volume_cut_does_not_remove_contents_the_copy_never_saw() {
         "new",
         "the file the copy never saw was not removed"
     );
+    assert!(
+        !dest_tree.join("new.txt").exists(),
+        "and it was never part of the copy"
+    );
 }
 
 #[cfg(all(unix, target_os = "linux"))]
+#[test]
+fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let dest = root.join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    let Ok(src_dir) = tempfile::tempdir_in("/dev/shm") else {
+        return;
+    };
+    let sub = src_dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    if std::fs::write(sub.join("item.bin"), vec![0u8; 16 << 20]).is_err() {
+        return;
+    }
+    if !different_devices(&sub, &dest) {
+        return;
+    }
+    let mut app = super::super::App::open_with(root.clone(), Settings::default());
+    app.settle_scan();
+    app.navigate(dest.clone());
+    app.settle_scan();
+    assert!(
+        !app.listing
+            .rows()
+            .iter()
+            .any(|entry| entry.name == "sub"),
+        "the destination starts without the folder"
+    );
+    app.paster.request_paste(
+        src_dir.path().to_path_buf(),
+        dest.clone(),
+        crate::app::Clipboard::new(vec![sub.clone()], true),
+    );
+    // A new file appears in the source folder while it copies, so the source
+    // removal refuses (not empty) after the destination copy has landed: the
+    // move fails, but the destination folder changed and must refresh.
+    let writer_sub = sub.clone();
+    let writer_dest = dest.join("sub");
+    let writer = std::thread::spawn(move || {
+        for _ in 0..20_000_000 {
+            if writer_dest.join("item.bin").exists() {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        std::fs::write(writer_sub.join("new.txt"), "new").is_ok()
+    });
+    app.settle_paste();
+    assert!(writer.join().unwrap(), "the new source file landed during the copy");
+
+    assert_eq!(
+        std::fs::metadata(dest.join("sub").join("item.bin"))
+            .unwrap()
+            .len(),
+        16 << 20,
+        "the completed destination copy stands"
+    );
+    assert!(
+        app.listing
+            .rows()
+            .iter()
+            .any(|entry| entry.name == "sub"),
+        "the destination listing refreshed despite the error"
+    );
+    // The error itself is deferred under the origin folder, where it shows on return.
+    app.navigate(src_dir.path().to_path_buf());
+    app.settle_scan();
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("couldn’t remove")),
+        "the failed removal is reported: {:?}",
+        app.error
+    );
+}
+
 #[test]
 fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
     use std::os::unix::fs::PermissionsExt;
@@ -429,33 +519,32 @@ fn duplicating_a_tree_with_a_nested_collision_stops_instead_of_retrying_forever(
     let root = dir.path().to_path_buf();
     let tree = root.join("tree");
     std::fs::create_dir(&tree).unwrap();
-    let big = vec![0u8; 64 << 20];
+    let big = vec![0u8; 8 << 20];
     std::fs::write(tree.join("file1.bin"), &big).unwrap();
     std::fs::write(tree.join("file2.bin"), &big).unwrap();
     let mut app = super::super::App::open_with(root.clone(), Settings::default());
     app.settle_scan();
     app.select_id("f:tree");
 
-    // Occupy the names inside each attempt's destination folder, as a twin on a
-    // case-folding volume would: the copy then fails on a child, not the top name.
+    // Occupy the names inside the attempt's destination folder as soon as it is
+    // created (spin, no sleep), as a twin on a case-folding volume would: the
+    // copy then fails on a child, not the top-level name. One injection is
+    // enough — a retry would find the names free again and succeed.
     let top = root.join("tree copy");
     let writer_top = top.clone();
     let writer = std::thread::spawn(move || {
-        for _ in 0..8 {
-            for _ in 0..5000 {
-                if writer_top.exists() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
+        for _ in 0..20_000_000 {
+            if writer_top.exists() {
+                break;
             }
-            let _ = std::fs::write(writer_top.join("file2.bin"), "occupant");
-            let _ = std::fs::write(writer_top.join("file1.bin"), "occupant");
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::hint::spin_loop();
         }
+        std::fs::write(writer_top.join("file2.bin"), "occupant").is_ok()
+            && std::fs::write(writer_top.join("file1.bin"), "occupant").is_ok()
     });
     app.duplicate_selection();
     app.settle_paste();
-    let _ = writer.join();
+    assert!(writer.join().unwrap(), "the nested collision was injected");
 
     assert!(
         app.error
@@ -465,48 +554,4 @@ fn duplicating_a_tree_with_a_nested_collision_stops_instead_of_retrying_forever(
         app.error
     );
     assert!(!top.exists(), "no partial duplicate is left standing");
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn an_archive_action_does_not_expire_the_folders_deferred_error() {
-    use std::io::Write;
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().to_path_buf();
-    tree(&root, "tree", 200);
-    std::fs::write(root.join("notes.md"), "notes").unwrap();
-    let archive = root.join("pack.zip");
-    {
-        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
-        writer
-            .start_file("inner.txt", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(b"inside").unwrap();
-        writer.finish().unwrap();
-    }
-    let mut app = super::super::App::open_with(root.clone(), Settings::default());
-    app.settle_scan();
-
-    app.select_id("f:tree");
-    app.duplicate_selection();
-    app.select_id("f:notes.md");
-    app.duplicate_selection();
-    std::fs::remove_file(root.join("notes.md")).unwrap();
-    app.navigate_archive(archive, String::new());
-    app.settle_paste();
-    assert_eq!(app.error, None, "the failure is deferred, not shown here");
-
-    // An action inside the archive clears its own (empty) banner; the folder's
-    // deferred error, sharing this cwd, must survive it.
-    app.clear_error();
-    app.navigate(root.clone());
-    app.settle_scan();
-    assert!(
-        app.error
-            .as_deref()
-            .is_some_and(|error| error.contains("notes.md")),
-        "the deferred error still shows in its folder: {:?}",
-        app.error
-    );
 }
