@@ -247,8 +247,11 @@ impl Terminal {
             engine.set_theme(theme);
             let mut redraw = engine.drain();
             // A search scrolls the viewport from the engine's side; the pane's fractional
-            // scroll follows it so the rows drawn are the rows the match is on.
-            if engine.searching() {
+            // scroll follows it so the rows drawn are the rows the match is on. Only a moved
+            // viewport asks for a frame here: a search step that ran already set `redraw`
+            // through the drain, and an idle poll while the field is open has nothing new to
+            // draw, so it must not rebuild the frame (and read the screen back) every frame.
+            if engine.searching() && split(self.scroll).0 != engine.scroll_position() {
                 self.scroll = engine.scroll_position() as f32;
                 redraw = true;
             }
