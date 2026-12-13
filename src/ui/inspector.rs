@@ -103,9 +103,8 @@ pub(super) fn inspector(s: &App, k: &'static Kit) -> El {
 
 fn selection_inspector(s: &App, k: &Kit) -> El {
     let count = s.selection_len();
-    let folders = s.selection_folders();
+    let (folders, size) = s.selection_stats();
     let files = count - folders;
-    let size = s.selection_size();
     col()
         .key("inspector")
         .instant_changes()

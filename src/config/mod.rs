@@ -414,7 +414,8 @@ impl Store {
         // stays cached in the file's `text`, so a failed write or a panicking
         // closure restores the stored document exactly as it was — the file on
         // disk is untouched either way (the closure runs before any write, and
-        // `write_atomic` leaves the old file whole on failure).
+        // `write_atomic` leaves the old file whole on failure) — and so an edit
+        // that serializes back to that text is recognized below as a no-op.
         let Some(mut doc) = self.files.get_mut(name).and_then(|file| file.doc.take()) else {
             let error = format!(
                 "{} has not been read, so nothing is written to it",
@@ -430,6 +431,20 @@ impl Store {
             std::panic::resume_unwind(payload);
         }
         let text = doc.to_string();
+        // A closure that changed nothing (an empty edit, clearing a setting the
+        // file never named, resetting a keybind to the default it already has)
+        // serializes back to the cached pristine text. Reinstall the taken
+        // document and stop: no temp write, rename, stamp or hash — the stamp
+        // and text already on record describe exactly this text, and no write
+        // is counted, so a read already in flight stays valid. Like any
+        // successful edit, it clears the last write error.
+        if self.files.get(name).and_then(|file| file.text.as_deref()) == Some(text.as_str()) {
+            self.write_error = None;
+            if let Some(file) = self.files.get_mut(name) {
+                file.doc = Some(doc);
+            }
+            return Ok(());
+        }
         if let Err(err) = write_atomic(&path, &text) {
             self.write_error = Some(err.clone());
             self.restore_taken(name, doc);
@@ -756,7 +771,7 @@ mod tests {
         );
         store
             .edit(CONFIG, |_| {})
-            .expect("a later edit still writes");
+            .expect("a later edit still succeeds");
     }
 
     /// A failed write restores the stored document as it was: callers re-derive
@@ -789,13 +804,90 @@ mod tests {
         );
     }
 
+    /// An edit that changes nothing must not rewrite the file: clearing a
+    /// setting the file does not name (a reset of an already-default setting)
+    /// and an empty closure both serialize back to the cached pristine text,
+    /// so the store reinstalls the taken document without writing, stamping
+    /// or counting a write — while a real change still lands on disk.
+    #[test]
+    fn an_edit_that_changes_nothing_leaves_the_file_alone() {
+        use crate::settings::{Setting, Settings};
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = "settings {\n    show-hidden #false\n}\n";
+        let path = dir.path().join(CONFIG);
+        std::fs::write(&path, original).unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+        let modified = std::fs::metadata(&path)
+            .expect("the fixture file")
+            .modified()
+            .expect("its mtime");
+        let stamp = store
+            .files
+            .get(CONFIG)
+            .and_then(|file| file.stamp)
+            .expect("the read fixture is stamped");
+        store.write_error = Some("an earlier problem".to_owned());
+
+        store
+            .edit(CONFIG, |doc| Settings::clear(doc, Setting::GridLayout))
+            .expect("clearing an absent setting is a successful no-op");
+        store
+            .edit(CONFIG, |_| {})
+            .expect("an empty edit is a successful no-op");
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "the file's content is untouched"
+        );
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("the fixture file")
+                .modified()
+                .expect("its mtime"),
+            modified,
+            "and so is its mtime: nothing was rewritten"
+        );
+        assert_eq!(
+            store.files.get(CONFIG).and_then(|file| file.stamp),
+            Some(stamp),
+            "the stamp still describes the text on disk"
+        );
+        assert_eq!(store.writes, 0, "no write was counted");
+        assert!(
+            store.write_error.is_none(),
+            "a successful no-op clears the last error like any successful edit"
+        );
+        assert!(store.writable(CONFIG), "the taken document was put back");
+        assert_eq!(
+            store.doc(CONFIG).expect("the stored document").to_string(),
+            original,
+            "the stored document is as it was"
+        );
+
+        store
+            .edit(CONFIG, |doc| doc.nodes_mut().clear())
+            .expect("a real change still writes");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "",
+            "the real change reached the disk"
+        );
+        assert_eq!(store.writes, 1, "and is counted as the write it is");
+    }
+
     /// Perf bench (print-only): the wall time one `Store::edit` toggle takes on
     /// documents holding 0, 100 and 1,000 entry rules — a settings flip through
-    /// `Settings::write`, as `save_setting` drives it per click, plus an
-    /// empty-closure variant that isolates the fixed per-edit overhead (clone,
-    /// serialize, write, stamp) from the setting's own write. Every iteration
-    /// times a full edit (the file really is rewritten, as on the UI thread)
-    /// and keeps the `Result` observable. Run with:
+    /// `Settings::write`, as `save_setting` drives it per click, plus no-op
+    /// variants (an empty closure, and clearing a setting the file does not
+    /// name, as a reset of an already-default setting does) that isolate the
+    /// fixed per-edit overhead (serialize, write, stamp) from the setting's
+    /// own write. The toggle really rewrites the file every iteration, as on
+    /// the UI thread; the no-op arms must leave the file's mtime and content
+    /// alone, which is checked across both and asserted only after every
+    /// size has printed, so a baseline run still reports all its medians
+    /// before it fails. Run with:
     /// `cargo test --release perf_config_edit -- --ignored --nocapture --test-threads=1`
     #[test]
     #[ignore = "perf bench: cargo test --release perf_config_edit -- --ignored --nocapture --test-threads=1"]
@@ -813,6 +905,9 @@ mod tests {
         }
 
         const ITERATIONS: usize = 200;
+        // Checked after every size has printed (see the doc comment), so a
+        // baseline run reports all its medians before failing this.
+        let mut noop_left_file_alone = true;
         for rules in [0usize, 100, 1000] {
             let dir = tempfile::tempdir().expect("a tempdir for the bench config");
             let mut text = String::from("settings {\n    show-hidden #false\n}\n");
@@ -849,6 +944,14 @@ mod tests {
                 .map(|i| toggle_one(&mut store, i % 2 == 0))
                 .collect();
 
+            // The no-op arms below must not touch the file: capture it whole
+            // (content and mtime) before them and compare after both.
+            let path = dir.path().join(CONFIG);
+            let before_text = std::fs::read_to_string(&path).expect("the bench config reads back");
+            let before_modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok();
+
             let mut empty_one = |store: &mut Store| {
                 let started = Instant::now();
                 let result = store.edit(CONFIG, |_| {});
@@ -861,14 +964,43 @@ mod tests {
             }
             let mut empty_ms: Vec<f64> = (0..ITERATIONS).map(|_| empty_one(&mut store)).collect();
 
+            // Clearing a setting the fixture never names (only `show-hidden`
+            // is in it) is the reset-of-an-already-default path: it changes
+            // no node, so it too must leave the file alone.
+            let mut clear_one = |store: &mut Store| {
+                let started = Instant::now();
+                let result = store.edit(CONFIG, |doc| Settings::clear(doc, Setting::GridLayout));
+                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                black_box(result).expect("the bench clear edit writes");
+                elapsed
+            };
+            for _ in 0..5 {
+                clear_one(&mut store);
+            }
+            let mut clear_ms: Vec<f64> = (0..ITERATIONS).map(|_| clear_one(&mut store)).collect();
+
+            let after_text = std::fs::read_to_string(&path).expect("the bench config reads back");
+            let after_modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok();
+            let noop_unchanged = after_text == before_text && after_modified == before_modified;
+            noop_left_file_alone &= noop_unchanged;
+
             let (toggle_median, toggle_p95) = median_p95(&mut toggle_ms);
             let (empty_median, empty_p95) = median_p95(&mut empty_ms);
+            let (clear_median, clear_p95) = median_p95(&mut clear_ms);
             eprintln!(
                 "perf_config_edit rules={rules} bytes={} toggle_median_ms={toggle_median:.3} \
                  toggle_p95_ms={toggle_p95:.3} empty_median_ms={empty_median:.3} \
-                 empty_p95_ms={empty_p95:.3} iterations={ITERATIONS}",
+                 empty_p95_ms={empty_p95:.3} clear_median_ms={clear_median:.3} \
+                 clear_p95_ms={clear_p95:.3} noop_unchanged={noop_unchanged} \
+                 iterations={ITERATIONS}",
                 text.len()
             );
         }
+        assert!(
+            noop_left_file_alone,
+            "a no-op edit rewrote the config file (its mtime or content changed)"
+        );
     }
 }

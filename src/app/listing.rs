@@ -11,6 +11,8 @@ use crate::rules::{EntryRef, Rules};
 use rune_kit::SortDir;
 use std::collections::{BTreeSet, HashSet};
 
+mod stats;
+
 #[derive(Clone, Copy)]
 pub(crate) enum SelectMode {
     Replace,
@@ -37,6 +39,11 @@ pub(crate) struct Listing {
     selection: BTreeSet<String>,
     focused: Option<String>,
     anchor: Option<String>,
+    // Bumped by every mutator that can change the selection or the shown rows, so the cached
+    // selection stats never outlive the rows they summed. `Cell` because the readers that ask
+    // (`phrase_for_count`, the inspector) hold only `&self`.
+    selection_version: u64,
+    stats_cache: std::cell::Cell<Option<(u64, usize, u64)>>,
 }
 
 impl Listing {
@@ -148,6 +155,7 @@ impl Listing {
 
     // A read landing for the current location: every row is a candidate until `apply` filters it.
     pub(crate) fn adopt(&mut self, rows: Vec<Entry>) {
+        self.bump_selection();
         if self.parked.is_some() {
             // A read for the folder around a search refreshes the copy the query will restore,
             // not the matches on screen.
@@ -163,6 +171,7 @@ impl Listing {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.bump_selection();
         self.rows.clear();
         self.order.clear();
         self.parked = None;
@@ -184,6 +193,7 @@ impl Listing {
         rules: &Rules,
         show_hidden: bool,
     ) {
+        self.bump_selection();
         if query.is_empty() {
             if let Some(parked) = self.parked.take() {
                 self.rows = parked;
@@ -324,6 +334,7 @@ impl Listing {
     }
 
     pub(crate) fn toggle(&mut self, id: &str) {
+        self.bump_selection();
         if !self.selection.remove(id) {
             self.selection.insert(id.to_owned());
         }
@@ -332,6 +343,7 @@ impl Listing {
     }
 
     pub(crate) fn select_only(&mut self, id: &str) {
+        self.bump_selection();
         self.selection.clear();
         self.selection.insert(id.to_owned());
         self.anchor = Some(id.to_owned());
@@ -347,6 +359,7 @@ impl Listing {
     }
 
     pub(crate) fn clear_selection(&mut self) {
+        self.bump_selection();
         self.selection.clear();
         self.anchor = None;
         self.focused = None;
@@ -356,6 +369,7 @@ impl Listing {
         let Some(id) = self.focused.clone() else {
             return;
         };
+        self.bump_selection();
         self.selection.clear();
         if self.is_shown(&id) {
             self.selection.insert(id.clone());
@@ -364,6 +378,7 @@ impl Listing {
     }
 
     pub(crate) fn select_all(&mut self) {
+        self.bump_selection();
         self.selection = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -378,6 +393,7 @@ impl Listing {
     }
 
     pub(crate) fn invert(&mut self) {
+        self.bump_selection();
         let shown: Vec<String> = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -399,6 +415,7 @@ impl Listing {
     }
 
     pub(crate) fn replace_selection(&mut self, ids: BTreeSet<String>) {
+        self.bump_selection();
         let shown: BTreeSet<String> = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -416,6 +433,7 @@ impl Listing {
     // A box sweep gathers its ids from the shown rows and keeps the focus it had when that row
     // is still swept. The anchor is where a shift range starts, not part of the sweep.
     pub(crate) fn set_selection(&mut self, ids: BTreeSet<String>) {
+        self.bump_selection();
         self.selection = ids;
         if self.selection.is_empty() {
             self.focused = None;
@@ -431,6 +449,7 @@ impl Listing {
     }
 
     pub(crate) fn click(&mut self, index: usize, mode: SelectMode) {
+        self.bump_selection();
         let Some(id) = self.row_id(index).map(str::to_owned) else {
             if matches!(mode, SelectMode::Replace) {
                 self.clear_selection();
@@ -485,6 +504,7 @@ impl Listing {
         if self.selection.is_empty() && self.anchor.is_none() && self.focused.is_none() {
             return;
         }
+        self.bump_selection();
         // Borrow the two row fields directly: a method call here would borrow all of `self` and
         // fight the selection's mutable borrow.
         let rows = &self.rows;
