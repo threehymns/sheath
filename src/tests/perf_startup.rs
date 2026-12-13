@@ -15,6 +15,7 @@
 //! cargo test --release perf_keybinds_read -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_stall_log_write -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_pick_saved_folder -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_apk_icon_seek -- --ignored --nocapture --test-threads=1
 //! ```
 
 use crate::keybinds::Action;
@@ -321,5 +322,99 @@ fn perf_stall_log_write() {
          ({:.0} ns/call)",
         created_ms * 1e6 / CALLS as f64,
         baseline_ms * 1e6 / CALLS as f64
+#[cfg(not(target_arch = "wasm32"))]
+fn apk_png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+    use image::codecs::png::PngEncoder;
+    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+    let image = RgbaImage::from_pixel(width, height, Rgba(color));
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
+        .unwrap();
+    bytes
+}
+
+/// A tiny package whose launcher icon the name fallback picks, the shape the thumbnail
+/// tests build, plus -- for the padded one -- a stored entry the icon decode never reads,
+/// so the file on disk grows without the picture changing.
+/// `padding` is a whole number of mebibytes.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_bench_apk(path: &std::path::Path, padding: usize) {
+    use std::io::Write;
+    let small = apk_png_bytes(16, 16, [200, 40, 40, 255]);
+    let large = apk_png_bytes(96, 96, [40, 90, 200, 255]);
+    let mut package = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, picture) in [
+        ("res/mipmap-mdpi/ic_launcher.png", &small),
+        ("res/mipmap-xxxhdpi/ic_launcher.png", &large),
+    ] {
+        package.start_file(name, options).unwrap();
+        package.write_all(picture).unwrap();
+    }
+    if padding > 0 {
+        // Stored, so the padding really is on disk: a deflated entry would leave a small
+        // file, and reading it whole would cost no more for the padded package than the tiny.
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        package.start_file("assets/padding.bin", stored).unwrap();
+        let chunk = [0u8; 1024 * 1024];
+        for _ in 0..padding / chunk.len() {
+            package.write_all(&chunk).unwrap();
+        }
+    }
+    package.finish().unwrap();
+}
+
+// An APK is mostly not its icon: the decode needs only the manifest, the resource table
+// and the icon entries, so the padded package should cost what the tiny one does. Reading
+// the package whole made the padded median grow with the padding instead; seeking to the
+// entries leaves it flat. The picture is the same either way -- the densest launcher icon,
+// decoded at the thumbnail size -- so only the file size differs between the two medians.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_apk_icon_seek() {
+    const PADDING: usize = 64 * 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let tiny = dir.path().join("tiny.apk");
+    let padded = dir.path().join("padded.apk");
+    write_bench_apk(&tiny, 0);
+    write_bench_apk(&padded, PADDING);
+    let tiny_bytes = std::fs::metadata(&tiny).unwrap().len();
+    let padded_bytes = std::fs::metadata(&padded).unwrap().len();
+    assert!(
+        tiny_bytes < PADDING as u64,
+        "the tiny package really is tiny: {tiny_bytes} bytes"
+    );
+    assert!(
+        padded_bytes >= PADDING as u64,
+        "the stored padding really is on disk: {padded_bytes} bytes"
+    );
+    let median_decode = |path: &std::path::Path| -> f64 {
+        let warmup = crate::app::preview::bench_decode(path, 96).unwrap();
+        assert_eq!(
+            (warmup.0, warmup.1),
+            (96, 96),
+            "the densest launcher icon is the picture"
+        );
+        assert_eq!(warmup.2.len(), 96 * 96 * 4, "decoded at the thumbnail size");
+        black_box(&warmup);
+        let mut samples = Vec::with_capacity(21);
+        for _ in 0..21 {
+            let at = Instant::now();
+            let decoded = crate::app::preview::bench_decode(path, 96).unwrap();
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+            black_box(&decoded);
+        }
+        median_ms(&mut samples)
+    };
+    let tiny_ms = median_decode(&tiny);
+    let padded_ms = median_decode(&padded);
+    eprintln!(
+        "perf_apk_icon_seek bench_decode(apk, 96): median {tiny_ms:.3} ms tiny ({tiny_bytes} bytes), \
+         {padded_ms:.3} ms padded +{} MiB stored ({padded_bytes} bytes), {:.1}x",
+        PADDING / 1024 / 1024,
+        padded_ms / tiny_ms
     );
 }
