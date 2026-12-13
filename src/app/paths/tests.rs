@@ -205,41 +205,52 @@ fn reveal_still_succeeds_when_no_file_manager_selects_the_item() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_home_missing_at_first_resolution_expands_once_it_appears() {
-    let parent = tempfile::tempdir().unwrap();
-    let home = parent.path().join("home");
-    let row = home.join("file1");
-    // SAFETY: the test process owns its environment; HOME is restored below before any
-    // assertion can panic.
-    let previous = std::env::var_os("HOME");
-    unsafe { std::env::set_var("HOME", &home) };
-    let missing = super::cached_home_path();
-    let literal = crate::rules::path_match("~/file1", &row.to_string_lossy());
-    fs::create_dir(&home).unwrap();
-    let appeared = super::cached_home_path();
-    let expanded = crate::rules::path_match("~/file1", &row.to_string_lossy());
-    unsafe {
-        match &previous {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
+    // The case points HOME at a folder that does not exist yet, so it runs in a child
+    // test binary with its own environment: no parallel test in this process ever sees
+    // a missing home.
+    const CHILD: &str = "SHEATH_TEST_HOME_EXPANSION_CHILD";
+    const CASE: &str = "app::paths::tests::a_home_missing_at_first_resolution_expands_once_it_appears";
+    if std::env::var_os(CHILD).is_some() {
+        let Some(home) = std::env::var_os("HOME") else {
+            panic!("the parent points HOME at the missing case home");
+        };
+        let home = std::path::PathBuf::from(home);
+        let row = home.join("file1");
+        assert_eq!(super::cached_home_path(), None);
+        assert!(
+            !crate::rules::path_match("~/file1", &row.to_string_lossy()),
+            "a ~/ pattern prepared against a missing home cannot match under it"
+        );
+        fs::create_dir(&home).unwrap();
+        assert_eq!(
+            super::cached_home_path().as_deref(),
+            Some(home.as_path()),
+            "preparing again revalidates the cached miss once the folder exists"
+        );
+        assert!(
+            crate::rules::path_match("~/file1", &row.to_string_lossy()),
+            "and a ~/ pattern prepared then matches under the home"
+        );
+        return;
     }
 
-    assert_eq!(
-        missing, None,
-        "a home that does not exist yet resolves to nothing"
-    );
+    let parent = tempfile::tempdir().unwrap();
+    let home = parent.path().join("home");
+    let Ok(exe) = std::env::current_exe() else {
+        panic!("current_exe gives the test binary path");
+    };
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--exact")
+        .arg(CASE)
+        .arg("--nocapture")
+        .env("HOME", &home)
+        .env(CHILD, "1");
+    let output = command.output().unwrap();
     assert!(
-        !literal,
-        "and a ~/ pattern prepared then cannot match under the home"
-    );
-    assert_eq!(
-        appeared.as_deref(),
-        Some(home.as_path()),
-        "preparing again revalidates the cached miss once the folder exists"
-    );
-    assert!(
-        expanded,
-        "and a ~/ pattern prepared then matches under the home"
+        output.status.success(),
+        "the child home-expansion case failed:\n{}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
