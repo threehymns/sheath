@@ -257,14 +257,20 @@ fn extending_after_a_toggle_or_a_sweep_rebuilds_the_range() {
     );
 
     listing.click(0, SelectMode::Extend);
-    assert_eq!(listing.selection_len(), 4);
-    let swept: BTreeSet<String> = ["f:delta"].iter().map(|id| (*id).to_owned()).collect();
+    assert_eq!(listing.selected_ids(), ["f:alpha", "f:bravo"]);
+
+    // The sweep keeps both the anchor (bravo) and the focus (alpha): only the selection
+    // changed, so the next extend must rebuild rather than delta from the swept set.
+    let swept: BTreeSet<String> = ["f:alpha", "f:delta"]
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect();
     listing.set_selection(swept);
-    listing.click(3, SelectMode::Extend);
+    listing.click(0, SelectMode::Extend);
     assert_eq!(
         listing.selected_ids(),
-        ["f:bravo", "f:charlie", "f:delta"],
-        "a sweep kept the anchor (bravo) but replaced the selection: the range rebuilds"
+        ["f:alpha", "f:bravo"],
+        "a sweep kept the anchor and focus but replaced the selection: the range rebuilds"
     );
 }
 
