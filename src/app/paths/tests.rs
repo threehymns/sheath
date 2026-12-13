@@ -88,8 +88,8 @@ fn a_launcher_that_exits_badly_is_reported_and_one_still_running_is_handed_off()
         super::spawn_bounded(Command::new("true"), "thing", Duration::from_secs(2)).is_ok(),
         "a launcher that exits cleanly is a successful open"
     );
-    let failure = super::spawn_bounded(Command::new("false"), "thing", Duration::from_secs(2))
-        .unwrap_err();
+    let failure =
+        super::spawn_bounded(Command::new("false"), "thing", Duration::from_secs(2)).unwrap_err();
     assert!(
         failure.contains("Couldn’t open thing"),
         "a launcher that exits badly says so at once: {failure}"
@@ -224,14 +224,23 @@ fn a_home_missing_at_first_resolution_expands_once_it_appears() {
         }
     }
 
-    assert_eq!(missing, None, "a home that does not exist yet resolves to nothing");
-    assert!(!literal, "and a ~/ pattern prepared then cannot match under the home");
+    assert_eq!(
+        missing, None,
+        "a home that does not exist yet resolves to nothing"
+    );
+    assert!(
+        !literal,
+        "and a ~/ pattern prepared then cannot match under the home"
+    );
     assert_eq!(
         appeared.as_deref(),
         Some(home.as_path()),
         "preparing again revalidates the cached miss once the folder exists"
     );
-    assert!(expanded, "and a ~/ pattern prepared then matches under the home");
+    assert!(
+        expanded,
+        "and a ~/ pattern prepared then matches under the home"
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
