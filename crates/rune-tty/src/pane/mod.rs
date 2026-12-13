@@ -235,7 +235,14 @@ impl Terminal {
                 }
                 return false;
             }
-            if let Some(dir) = self.pending.take() {
+            // A shell waits for a laid-out rect: spawning at the `[0; 4]` default
+            // would start it at the clamped 2x1 grid, and the first real layout
+            // would then resize it — SIGWINCH and a forced full readback — on the
+            // next poll. The layout handler asks for that poll (`awaiting_spawn`).
+            if self.rect[2] > 0.0
+                && self.rect[3] > 0.0
+                && let Some(dir) = self.pending.take()
+            {
                 self.start(dir, wake, theme);
             }
             // The cursor's half flips before the engine is borrowed: the view draws the cursor,

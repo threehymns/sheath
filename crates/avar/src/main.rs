@@ -496,6 +496,10 @@ fn main() {
     }
     rune::set_app_id("dev.sheath.Avar");
     let (fonts, families) = rune_tty::fonts::spec();
+    // The shell's integration scripts and terminfo entry install on the first
+    // spawn; on a cold cache that is file writes inside the first poll, so warm
+    // them off-thread here. Warm, each is one stat in ghostty-vt's installer.
+    std::thread::spawn(rune_tty::prewarm_shell_resources);
     rune::run(rune::AppSpec {
         min_size: Some((480.0, 240.0)),
         fonts,

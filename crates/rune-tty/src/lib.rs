@@ -100,6 +100,18 @@ pub fn theme(dark: bool) -> Theme {
     }
 }
 
+/// Installs the shell-integration scripts and the terminfo entry a spawned shell is
+/// handed, so a cold first run does those file writes on a background thread instead
+/// of inside the first poll that starts a shell — call it from a thread spawned at
+/// launch, as the standalone window does. Warm, each install is one `.complete`
+/// stat, and ghostty-vt stages and renames, so a spawn racing the warm-up still gets
+/// the complete set either way.
+#[cfg(has_engine)]
+pub fn prewarm_shell_resources() {
+    let _ = ghostty_vt::shell_integration::resources_dir();
+    let _ = ghostty_vt::terminfo::dir();
+}
+
 /// A build with no engine has no cells to colour: the empty theme the pane's poll is handed
 /// and ignores, so a caller polls the same way on every build.
 #[cfg(all(not(has_engine), not(target_arch = "wasm32")))]
