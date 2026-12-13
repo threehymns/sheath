@@ -12,6 +12,10 @@
 //! still stuck, naming what the window was showing. A hidden window polls without painting, but
 //! its drive refresh keeps resetting the mark every few seconds, so only a stuck UI thread leaves
 //! it old enough to report.
+//!
+//! Writing a finished frame's line is the watchdog's work too, not the frame's: the frame hands
+//! the line over and paints at once, so recording the stall does not deepen it. The watchdog is
+//! spawned on the second frame rather than the first, which is still painting the window.
 
 #[cfg(not(target_arch = "wasm32"))]
 use chrono::{DateTime, Local, Utc};
@@ -42,6 +46,11 @@ const STILL: Duration = Duration::from_secs(20);
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 const LOG: &str = "sheath.log";
 
+/// The config folder the log lives in, resolved once for the process: it does not move while
+/// the app runs, and resolving it reads the environment each time.
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+static LOG_DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
 #[derive(Default)]
 pub struct Stalls {
     /// When the frame that is building began, marked by the poll hook and cleared by the view.
@@ -59,6 +68,16 @@ struct Beat {
     at: Option<Instant>,
     folder: String,
     told: Option<Instant>,
+    /// Lines finished frames handed off, drained and written by the watchdog so no frame
+    /// pays for the log's disk work before it paints.
+    #[cfg(not(test))]
+    lines: Vec<String>,
+    /// Frames marked so far; the watchdog spawns on the second (see `begin`).
+    #[cfg(not(test))]
+    begun: u32,
+    /// Whether the one watchdog spawn has been claimed.
+    #[cfg(not(test))]
+    watching: bool,
 }
 
 impl Stalls {
@@ -68,26 +87,30 @@ impl Stalls {
     pub fn begin(&self, folder: &Path) {
         let at = Instant::now();
         self.started.set(Some(at));
-        let beat = self.beat.get_or_init(|| {
-            let beat = Arc::new(Mutex::new(Beat::default()));
-            // A test drives `overdue` itself; a window needs a thread to notice a hang
-            // while its only other thread is stuck.
-            #[cfg(not(test))]
-            {
-                let watched = beat.clone();
-                let _ = std::thread::Builder::new()
-                    .name("sheath-stall".to_owned())
-                    .spawn(move || watch(watched));
-            }
-            beat
-        });
-        let mut beat = lock(beat);
+        // A test drives `overdue` itself; a window needs a thread to notice a hang while its
+        // only other thread is stuck.
+        let shared = self.beat.get_or_init(|| Arc::new(Mutex::new(Beat::default())));
+        let mut beat = lock(shared);
         beat.at = Some(at);
         beat.told = None;
         // The line reuses the string, so marking a frame does not allocate one per frame.
         beat.folder.clear();
         use std::fmt::Write as _;
         let _ = write!(beat.folder, "{}", folder.display());
+        #[cfg(not(test))]
+        {
+            beat.begun = beat.begun.saturating_add(1);
+            // Spawned on the second frame, not the first: the first frame is still painting
+            // the window, and a thread spawn there is part of the stall this log exists to
+            // catch. A finished first frame's handed-off line is written at the watchdog's
+            // first tick, and the frames after it are covered while they run.
+            if beat.begun > 1 && claim_watch(&mut *beat) {
+                let watched = shared.clone();
+                let _ = std::thread::Builder::new()
+                    .name("sheath-stall".to_owned())
+                    .spawn(move || watch(watched));
+            }
+        }
     }
 
     /// A browser tab has no log file to append to, and no frame clock the standard library can
@@ -111,12 +134,31 @@ impl Stalls {
         if spent < LONG {
             return;
         }
-        write(&format!(
+        self.hand_off(format!(
             "{} no frame finished for {:.1} s while showing {}",
             stamp(crate::clock::now()),
             spent.as_secs_f64(),
             folder.display()
         ));
+    }
+
+    /// Hands a finished frame's line to the watchdog, which writes it from there: the frame
+    /// that just built is about to paint, and it must not pay for the log's disk work first.
+    /// A test keeps the lines in this thread instead (see `write`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hand_off(&self, line: String) {
+        #[cfg(test)]
+        write(&line);
+        #[cfg(not(test))]
+        {
+            if let Some(beat) = self.beat.get() {
+                lock(beat).lines.push(line);
+            } else {
+                // A frame began, and so made the beat, before it can end; this only keeps a
+                // line from being lost if that pairing ever changes.
+                write(&line);
+            }
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -130,15 +172,31 @@ fn lock(beat: &Arc<Mutex<Beat>>) -> std::sync::MutexGuard<'_, Beat> {
     beat.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Watches the frame in progress and writes it down when it outlasts [`STILL`].
+/// Claims `beat`'s one watchdog spawn. The caller decides when the spawn is due (the second
+/// frame, in `begin`); this only makes sure it happens once.
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+fn claim_watch(beat: &mut Beat) -> bool {
+    let claimed = !beat.watching;
+    beat.watching = true;
+    claimed
+}
+
+/// Watches the frame in progress and writes it down when it outlasts [`STILL`], and writes
+/// the lines finished frames handed off. It is the only thread that appends to the log in
+/// production, so no frame pays for the disk work and lines never interleave.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 fn watch(beat: Arc<Mutex<Beat>>) {
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let line = {
+        let (queued, line) = {
             let mut beat = lock(&beat);
-            overdue(&mut beat)
+            let queued = std::mem::take(&mut beat.lines);
+            let line = overdue(&mut beat);
+            (queued, line)
         };
+        for queued in queued {
+            write(&queued);
+        }
         if let Some(line) = line {
             write(&line);
         }
@@ -168,8 +226,15 @@ fn overdue(beat: &mut Beat) -> Option<String> {
     ))
 }
 
-/// Appends one line to the log. A test keeps the lines in this thread so it can read them back
-/// without touching the config folder.
+/// The config folder the log lives in, resolved once (see `LOG_DIR`).
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+fn log_dir() -> Option<&'static std::path::PathBuf> {
+    LOG_DIR.get_or_init(crate::config::dir).as_ref()
+}
+
+/// Appends one line to the log. In production this runs only on the watchdog thread, so a
+/// frame never pays for the disk work. A test keeps the lines in this thread so it can read
+/// them back without touching the config folder.
 #[cfg(not(target_arch = "wasm32"))]
 fn write(line: &str) {
     #[cfg(test)]
@@ -179,9 +244,10 @@ fn write(line: &str) {
         // Debug builds already print Rune's own callback warnings here; a stall belongs with
         // them, and a release build started from a terminal gets the same line.
         eprintln!("sheath: {line}");
-        if let Some(dir) = crate::config::dir() {
+        if let Some(dir) = log_dir() {
             use std::io::Write;
-            let _ = std::fs::create_dir_all(&dir);
+            // No create_dir_all here: the config folder is already made by setup's
+            // `Store::watch`, before the first frame.
             if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
