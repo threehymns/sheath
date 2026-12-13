@@ -236,6 +236,42 @@ fn perf_stall_log_write() {
         "the timed sequences really append to the log"
     );
     let mut created = Vec::with_capacity(21);
+// The appearance seed at startup: one small session file read for its `appearance` node
+// alone, against the same read on a missing file (no seed). This prices the seed's own
+// cost only; it cannot measure the portal wait the seed replaces, which lives in Rune
+// behind a process-wide once (the first answer's 100 ms bound) no in-process test can
+// re-arm. That saving needs the subprocess check in the fix's commit body: time to first
+// frame with and without a seeded appearance while the portal is slow to answer.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_appearance_seed() {
+    const CALLS: usize = 1_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(crate::session::FILE);
+    std::fs::write(
+        &path,
+        format!(
+            "folder \"{}\"\ncolumns kind=150.0 size=92.0 date=158.0\n\
+             pane 200.0\nsidebar-width 240.0\ninspector-width 300.0\n\
+             sidebar-open #true\nappearance dark=#true reduced-motion=#false\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    let missing = dir.path().join("missing.kdl");
+    assert_eq!(
+        crate::session::appearance_seed_at(&path),
+        Some(rune::Appearance {
+            dark: Some(true),
+            reduced_motion: false,
+        }),
+        "the fixture seeds the appearance it names"
+    );
+    for _ in 0..CALLS {
+        black_box(crate::session::appearance_seed_at(&path));
+        black_box(crate::session::appearance_seed_at(&missing));
+    }
+    let mut seeded = Vec::with_capacity(21);
     let mut baseline = Vec::with_capacity(21);
     for _ in 0..21 {
         let at = Instant::now();
@@ -302,4 +338,23 @@ fn write_bench_apk(path: &std::path::Path, padding: usize) {
         }
     }
     package.finish().unwrap();
+}
+            black_box(crate::session::appearance_seed_at(&path));
+        }
+        seeded.push(at.elapsed().as_secs_f64() * 1e3);
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            black_box(crate::session::appearance_seed_at(&missing));
+        }
+        baseline.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let seeded_ms = median_ms(&mut seeded);
+    let baseline_ms = median_ms(&mut baseline);
+    eprintln!(
+        "perf_appearance_seed appearance_seed_at: median {seeded_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call); missing-file baseline: median {baseline_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call)",
+        seeded_ms * 1e6 / CALLS as f64,
+        baseline_ms * 1e6 / CALLS as f64
+    );
 }

@@ -1,8 +1,14 @@
 //! The folder the window was left in, so the next launch opens there. Machine-owned state in the
 //! state directory, ignored when it cannot be read.
 
+mod appearance;
+
+#[cfg(test)]
+pub(crate) use appearance::appearance_seed_at;
+
 use crate::config;
 use kdl::{KdlDocument, KdlEntry, KdlNode};
+use rune::Appearance;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -27,6 +33,9 @@ pub struct Session {
     sidebar_width: Option<f32>,
     inspector_width: Option<f32>,
     sidebar_open: Option<bool>,
+    // The desktop appearance the last run saw (light/dark and reduced motion), so the next
+    // launch can seed Rune with it instead of waiting on the portal before the first frame.
+    appearance: Option<Appearance>,
     // When a remembered value last changed and its write is still owed: `None` means the
     // file already says what the session holds. Each new change restarts the quiet spell.
     changed_at: Option<Instant>,
@@ -58,6 +67,7 @@ impl Session {
                 session.sidebar_width = parsed.sidebar_width;
                 session.inspector_width = parsed.inspector_width;
                 session.sidebar_open = parsed.sidebar_open;
+                session.appearance = parsed.appearance;
             }
             Err(err) => session
                 .state
@@ -200,6 +210,7 @@ impl Session {
             self.sidebar_width,
             self.inspector_width,
             self.sidebar_open,
+            self.appearance,
         ));
     }
 }
@@ -211,6 +222,7 @@ fn render(
     sidebar_width: Option<f32>,
     inspector_width: Option<f32>,
     sidebar_open: Option<bool>,
+    appearance: Option<Appearance>,
 ) -> String {
     let mut doc = KdlDocument::new();
     if let Some(folder) = folder {
@@ -245,6 +257,9 @@ fn render(
         node.push(KdlEntry::new(open));
         doc.nodes_mut().push(node);
     }
+    if let Some(appearance) = appearance {
+        doc.nodes_mut().push(appearance::node(appearance));
+    }
     doc.autoformat();
     format!("// What the window was last showing. Sheath owns this file.\n{doc}")
 }
@@ -256,6 +271,7 @@ struct Parsed {
     sidebar_width: Option<f32>,
     inspector_width: Option<f32>,
     sidebar_open: Option<bool>,
+    appearance: Option<Appearance>,
 }
 
 fn parse(text: &str) -> Result<Parsed, String> {
@@ -303,6 +319,7 @@ fn parse(text: &str) -> Result<Parsed, String> {
         sidebar_width: number("sidebar-width"),
         inspector_width: number("inspector-width"),
         sidebar_open,
+        appearance: appearance::appearance_in_doc(&doc),
     })
 }
 
