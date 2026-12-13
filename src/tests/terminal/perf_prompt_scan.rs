@@ -88,7 +88,7 @@ fn perf_prompt_probe_typed_echo() {
         let (median, p95) = stats(sync_samples);
         println!(
             "prompt sync_prompt via at_prompt ({cols}x{rows}, {label}): \
-             median {median:.1} us, p95 {p95:.1} us"
+             median {median:.3} us, p95 {p95:.3} us"
         );
 
         reset(&mut engine, &fixture, typed);
@@ -109,7 +109,7 @@ fn perf_prompt_probe_typed_echo() {
         let (median, p95) = stats(echo_samples);
         println!(
             "prompt sync_prompt via feed echo ({cols}x{rows}, {label}): \
-             median {median:.1} us, p95 {p95:.1} us"
+             median {median:.3} us, p95 {p95:.3} us"
         );
     }
     engine.kill();
