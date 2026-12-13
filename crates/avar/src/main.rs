@@ -502,6 +502,14 @@ fn main() {
     // is a wait: the first frame draws at once, and a changed answer redraws it once.
     #[cfg(target_os = "linux")]
     rune::last_appearance(config::appearance_seed(), config::keep_appearance);
+    // Start Rune's system-font warm-up on its background thread before the window builds: on
+    // Linux it builds the fontconfig registry and preloads the common symbol, emoji and CJK
+    // fallbacks there, so a headless `--script` run's first uncovered glyph meets a build
+    // already in flight instead of building the registry synchronously on its first frame.
+    // Cheap and once-only, and a no-op where system fonts are off and on the platforms whose
+    // registry needs no eager build. Below the `--version` block above, so standalone
+    // `--version` (and its usage error) never pay the spawn.
+    rune::text::prewarm_system_fonts();
     rune::set_app_id("dev.sheath.Avar");
     let (fonts, families) = rune_tty::fonts::spec();
     // This window is a terminal, so its font walk starts at launch rather than waiting
