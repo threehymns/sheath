@@ -1,30 +1,6 @@
 //! Startup benchmarks, ignored by default. They time the once-per-launch checks that run
-//! before the first frame: whether the saved folder is gone, loading the sidebar places
-//! from a missing file (so every home-anchored builtin resolves its folder), reading the
-//! keybinds from an empty document over the defaults, and a frame poll whose terminal pane
-//! is closed with no shell behind it. The font walk `spec()` used to start at launch is
-//! timed in rune-tty's own `perf_fonts_startup` test binary instead, so its process-wide
-//! generation cannot be landed by another test first.
-//! Startup stat benchmarks, ignored by default. They time the once-per-launch checks that run
-//! before the first frame: whether the saved folder is gone, and loading the sidebar places
-//! from a missing file (so every home-anchored builtin resolves its folder). The rules-parse
-//! bench times parsing a document of `~/` path rules against its absolute-path equivalent, so
-//! the repeated home resolution inside one parse is the gap between the two medians.
-//! before the first frame: whether the saved folder is gone, settling a picker request's start
-//! folder, and loading the sidebar places from a missing file (so every home-anchored builtin
-//! resolves its folder).
-//! from a missing file (so every home-anchored builtin resolves its folder), and the first
-//! thumbnail pass in the grid before the viewport has been sized.
-//! keybinds from an empty document over the defaults, and the stall log append a slow
-//! frame used to pay inline. The later startup benches live in `perf_startup_b.rs`, and
-//! the font walk `spec()` used to start at launch is timed in rune-tty's own
-//! `perf_fonts_startup` test binary instead, so its process-wide generation cannot be
-//! landed by another test first.
-//! from a missing file (so every home-anchored builtin resolves its folder), and reading a
-//! folder's rows on the scan worker.
-//! before the first frame: whether the saved folder is gone, loading the sidebar places
-//! from a missing file (so every home-anchored builtin resolves its folder), and sorting a
-//! freshly read folder's rows at landing.
+//! before the first frame (base side of the startup-batch CI pair: bench commits only,
+//! no fixes, so the same benches measure main here and the fixed batch there).
 //!
 //! Run with:
 //!
@@ -34,24 +10,19 @@
 //! cargo test --release perf_keybinds_read -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_stall_log_write -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_closed_pane_poll -- --ignored --nocapture --test-threads=1
-//! cargo test --release perf_rules_parse_home -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_session_remember -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_config_watch_open -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_pick_saved_folder -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_apk_icon_seek -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_entry_read -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_sort_rows_index -- --ignored --nocapture --test-threads=1
-//! ```
-
-use crate::keybinds::Action;
 //! cargo test --release perf_grid_thumb_startup -- --ignored --nocapture --test-threads=1
 //! ```
 
 use super::helpers::*;
-use crate::app::Layout;
-//! cargo test --release perf_entry_read -- --ignored --nocapture --test-threads=1
-//! ```
-
 use crate::app::Entry;
+use crate::app::Layout;
+use crate::keybinds::Action;
 use crate::places::{Places, Section};
 use crate::session::Session;
 use kdl::KdlDocument;
@@ -354,6 +325,9 @@ fn perf_stall_log_write() {
          ({:.0} ns/call)",
         created_ms * 1e6 / CALLS as f64,
         baseline_ms * 1e6 / CALLS as f64
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn apk_png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
     use image::codecs::png::PngEncoder;
@@ -448,6 +422,9 @@ fn perf_apk_icon_seek() {
          {padded_ms:.3} ms padded +{} MiB stored ({padded_bytes} bytes), {:.1}x",
         PADDING / 1024 / 1024,
         padded_ms / tiny_ms
+    );
+}
+
 // Reading a folder builds one `Entry` per row on the scan worker, before the first frame
 // can show any of them: every row's kind text, permission string, name key and dates are
 // formed there. The timed loop is that read (`Entry::read` over a fresh `read_dir`, the
@@ -526,6 +503,8 @@ fn perf_entry_read() {
          ({:.0} ns/entry)",
         median * 1e6 / expected as f64
     );
+}
+
 // The landing sort of a fresh scan (`sort_rows` in `Scan::read`): at 20,000 and 100,000 rows
 // the sort itself, not a header click's worker round-trip, is the startup work. The name
 // column pays a collation per comparison and the size column is a scalar compare, so the
@@ -634,82 +613,6 @@ fn perf_closed_pane_poll() {
     );
 }
 
-// Parsing the rules at startup compiles every matcher's path pattern, and a `~/` pattern
-// resolves the home folder (`HOME` env plus an `is_dir` stat) as it compiles. The timed
-// loop parses a document of `RULES` `~/` rules against the same document spelled with the
-// absolute home path, so the gap between the medians is the per-matcher home resolution
-// inside one parse (the document is KDL-parsed once, outside the timing, as the store's
-// cached document is by the time `reload_rules` parses it).
-#[test]
-#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
-fn perf_rules_parse_home() {
-    const RULES: usize = 1_000;
-
-    fn doc(prefix: &str, rules: usize) -> kdl::KdlDocument {
-        let mut text = String::new();
-        for i in 0..rules {
-            text.push_str(&format!(
-                "entry-rule \"bench-{i}\" {{\n    match path=\"{prefix}/proj-{i}/**\"\n    \
-                 hidden #true\n}}\n"
-            ));
-        }
-        text.parse().expect("the bench rules parse as KDL")
-    }
-
-    fn parsed(doc: &kdl::KdlDocument) -> Rules {
-        Rules::parse(doc).expect("the bench rules parse")
-    }
-
-    let home = crate::app::home_dir();
-    let absolute = home
-        .as_ref()
-        .map(|home| home.display().to_string())
-        .unwrap_or_else(|| "/home/you".to_owned());
-    let home_doc = doc("~", RULES);
-    let absolute_doc = doc(&absolute, RULES);
-    assert_eq!(parsed(&home_doc).rules.len(), RULES, "every staged ~/ rule parses");
-    assert_eq!(parsed(&absolute_doc).rules.len(), RULES, "every staged absolute rule parses");
-    if let Some(home) = &home {
-        let probe_path = home.join("proj-0").join("file");
-        let probe = probe_path.display().to_string();
-        let entry = crate::rules::EntryRef {
-            path: &probe,
-            name: "file",
-            is_dir: false,
-        };
-        assert_eq!(
-            parsed(&home_doc).hidden(&entry),
-            Some(true),
-            "~/proj-0/** covers a file under the home folder"
-        );
-    }
-    for _ in 0..3 {
-        black_box(parsed(&home_doc).rules.len());
-        black_box(parsed(&absolute_doc).rules.len());
-    }
-    let mut home_samples = Vec::with_capacity(21);
-    let mut absolute_samples = Vec::with_capacity(21);
-    for _ in 0..21 {
-        let at = Instant::now();
-        black_box(parsed(&home_doc).rules.len());
-        home_samples.push(at.elapsed().as_secs_f64() * 1e3);
-        let at = Instant::now();
-        black_box(parsed(&absolute_doc).rules.len());
-        absolute_samples.push(at.elapsed().as_secs_f64() * 1e3);
-    }
-    let home_ms = median_ms(&mut home_samples);
-    let absolute_ms = median_ms(&mut absolute_samples);
-    eprintln!(
-        "perf_rules_parse_home {RULES} rules: ~ median {home_ms:.3} ms per parse \
-         ({:.0} ns/parse, {:.0} ns/rule); absolute median {absolute_ms:.3} ms per parse \
-         ({:.0} ns/parse, {:.0} ns/rule)",
-        home_ms * 1e6,
-        home_ms * 1e6 / RULES as f64,
-        absolute_ms * 1e6,
-        absolute_ms * 1e6 / RULES as f64
-    );
-}
-
 // Remembering the folder being entered (`Session::remember`, the write entering a folder
 // used to make before the listing reloads): alternating between two folders makes every
 // call change the value, so no call can take the same-folder path -- before the write was
@@ -774,62 +677,6 @@ fn perf_session_remember() {
     );
 }
 
-// Settling a picker request stats the start folder's ancestors until one survives. The timed
-// loop is `parse` plus `settle_start` -- the work `pick::request()` did on every call before
-// it settled once per process -- against one `is_dir` per call, so the gap is the ancestor
-// walk a gone folder pays (and the stat a folder that is there used to pay twice).
-#[test]
-#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
-fn perf_pick_settle() {
-    const CALLS: usize = 1_000;
-    let dir = tempfile::tempdir().unwrap();
-    let deep = dir.path().join("a").join("b").join("c").join("d").join("e");
-    std::fs::create_dir_all(&deep).unwrap();
-    let gone = deep.join("gone").join("deeper");
-
-    let settle = |start: &std::path::Path| {
-        let args = vec![
-            "--pick".to_owned(),
-            "--in".to_owned(),
-            start.display().to_string(),
-        ];
-        crate::app::pick::settle_start(crate::app::pick::parse(&args).unwrap().unwrap())
-    };
-    assert_eq!(
-        settle(&deep).start.as_deref(),
-        Some(deep.as_path()),
-        "a deep folder that is there settles on itself"
-    );
-    assert_eq!(
-        settle(&gone).start.as_deref(),
-        Some(deep.as_path()),
-        "a deep folder that has gone settles on its nearest surviving parent"
-    );
-    assert!(crate::vfs::is_dir(&deep) && !crate::vfs::is_dir(&gone));
-
-    for _ in 0..100 {
-        black_box(settle(&deep));
-        black_box(settle(&gone));
-    }
-    let existing_ms = median_timed(CALLS, || black_box(settle(&deep)));
-    let existing_base_ms = median_timed(CALLS, || black_box(crate::vfs::is_dir(&deep)));
-    let gone_ms = median_timed(CALLS, || black_box(settle(&gone)));
-    let gone_base_ms = median_timed(CALLS, || black_box(crate::vfs::is_dir(&gone)));
-    eprintln!(
-        "perf_pick_settle existing deep: median {existing_ms:.3} ms per {CALLS} calls \
-         ({:.0} ns/call); is_dir baseline: median {existing_base_ms:.3} ms per {CALLS} calls \
-         ({:.0} ns/call)",
-        existing_ms * 1e6 / CALLS as f64,
-        existing_base_ms * 1e6 / CALLS as f64
-    );
-    eprintln!(
-        "perf_pick_settle gone deep: median {gone_ms:.3} ms per {CALLS} calls \
-         ({:.0} ns/call); is_dir baseline: median {gone_base_ms:.3} ms per {CALLS} calls \
-         ({:.0} ns/call)",
-        gone_ms * 1e6 / CALLS as f64,
-        gone_base_ms * 1e6 / CALLS as f64
-    );
-}
 // Opening the config watcher at startup: `setup` asks the store to watch its folder before
 // the first frame, and opening a watcher (making the folder, building the platform watcher
 // and watching the folder) is work the calling thread pays. Each timed call opens a watch on
