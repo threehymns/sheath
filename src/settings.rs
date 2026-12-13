@@ -93,14 +93,17 @@ settings! {
 }
 
 impl Settings {
-    /// Reads the settings a document names; every other setting keeps its default.
-    pub fn from_doc(doc: Option<&KdlDocument>) -> Settings {
+    /// Reads the settings a document names; every other setting keeps its default. The
+    /// second value names each entry the codec skipped (an unknown setting, or one whose
+    /// value is not `#true`/`#false`), in file order, for the caller to report.
+    pub fn from_doc(doc: Option<&KdlDocument>) -> (Settings, Vec<String>) {
         let mut settings = Settings::default();
-        for (setting, on) in actions_kdl::settings::read::<Setting>(doc) {
+        let (values, problems) = actions_kdl::settings::read::<Setting>(doc);
+        for (setting, on) in values {
             settings.present[setting.index()] = true;
             setting.set(&mut settings, on);
         }
-        settings
+        (settings, problems)
     }
 
     pub fn is_set(&self, setting: Setting) -> bool {

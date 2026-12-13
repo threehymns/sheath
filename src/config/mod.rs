@@ -101,6 +101,15 @@ pub fn state_dir() -> Option<PathBuf> {
 /// share one temp file and rename each other's half-written text into place.
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Counts document installs and successful edits across every store in this process, so a
+/// generation never repeats: a reader can tell the stored document it last read from the
+/// one now stored, even when the whole store was replaced underneath it.
+static GENERATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Writes a sibling temporary file, then renames it, so a failed write leaves the old file whole.
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let Some(dir) = path.parent() else {
@@ -307,6 +316,10 @@ struct Loaded {
     /// pristine text is the only untouched copy left. Set and cleared together
     /// with `doc` by every install and every successful edit.
     text: Option<String>,
+    /// Which install or successful edit put this document here. `0` until the first
+    /// one, so a never-read file (a store holding no documents) stays distinguishable
+    /// from every read one.
+    generation: u64,
 }
 
 pub struct Store {
@@ -341,6 +354,7 @@ impl Store {
                     problem: None,
                     stamp: None,
                     text: None,
+                    generation: 0,
                 },
             );
         }
@@ -382,6 +396,12 @@ impl Store {
 
     pub fn problem(&self, name: &str) -> Option<&Problem> {
         self.files.get(name).and_then(|file| file.problem.as_ref())
+    }
+
+    /// The generation of the document last stored for `name`: it changes on every
+    /// install and every successful edit, and never repeats within the process.
+    pub fn generation(&self, name: &str) -> u64 {
+        self.files.get(name).map_or(0, |file| file.generation)
     }
 
     pub fn writable(&self, name: &str) -> bool {
@@ -463,6 +483,7 @@ impl Store {
             });
             file.text = Some(text);
             file.problem = None;
+            file.generation = next_generation();
         }
         Ok(())
     }
@@ -493,6 +514,9 @@ impl Store {
             if file.doc.is_none() {
                 file.text = None;
             }
+            // A fresh document (or none) stands where the edit's did: readers must not
+            // take problems captured from the taken document as this one's.
+            file.generation = next_generation();
         }
     }
 
@@ -621,6 +645,7 @@ impl Store {
                 problem,
                 stamp,
                 text,
+                generation: next_generation(),
             },
         );
     }

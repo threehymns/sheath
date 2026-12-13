@@ -117,7 +117,8 @@ impl Store {
 
     /// A setting the file names, or `None` for one it leaves at its default.
     pub fn setting(&self, setting: Setting) -> Option<bool> {
-        actions_kdl::settings::read::<Setting>(self.doc())
+        let (values, _problems) = actions_kdl::settings::read::<Setting>(self.doc());
+        values
             .into_iter()
             .find(|(saved, _)| *saved == setting)
             .map(|(_, on)| on)

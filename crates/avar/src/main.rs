@@ -118,7 +118,7 @@ impl Window {
 
     pub fn start() -> Window {
         let store = config::Store::open(config::KEYBINDS);
-        let keybinds = actions_kdl::keybinds::read::<Action>(store.doc());
+        let (keybinds, _problems) = actions_kdl::keybinds::read::<Action>(store.doc());
         let prefs = config::Store::open(config::SETTINGS);
         let horizontal = prefs
             .setting(config::Setting::HorizontalTabs)
