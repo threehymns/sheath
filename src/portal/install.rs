@@ -137,9 +137,12 @@ const MANAGER_WAIT: Duration = Duration::from_millis(250);
 
 /// The scan folder in the systemd user manager's environment, when it can be asked
 /// within [`MANAGER_WAIT`]: the same spawn-and-poll shape as `spawn_bounded` in
-/// `app::paths`, degrading to `None` at the deadline — the child handed to a thread to
-/// reap, as there — instead of waiting on `.output()` for as long as a manager that
-/// never answers takes to say so.
+/// `app::paths`, degrading to `None` at the deadline instead of waiting on `.output()`
+/// for as long as a manager that never answers takes to say so. Stdout drains on its
+/// own thread throughout (a manager environment larger than the pipe buffer blocks
+/// `systemctl` writing until something reads, and a reader that starts only after
+/// exit never sees that exit), and the deadline kills the child rather than handing
+/// it to a reaper: a writer blocked on the pipe would hold the reaper forever.
 fn manager_portal_dir() -> Option<PathBuf> {
     let mut command = Command::new("systemctl");
     command
@@ -148,17 +151,28 @@ fn manager_portal_dir() -> Option<PathBuf> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = command.spawn().ok()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let (drained_tx, drained) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = drained_tx.send(buf);
+    });
     let deadline = Instant::now() + MANAGER_WAIT;
     loop {
         match child.try_wait() {
             Ok(Some(_status)) => {
-                let output = child.wait_with_output().ok()?;
-                return portal_dir_of(&String::from_utf8_lossy(&output.stdout));
+                let buf = drained.recv().ok()?;
+                return portal_dir_of(&String::from_utf8_lossy(&buf));
             }
             Ok(None) if Instant::now() >= deadline => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+                let _ = child.kill();
+                let _ = child.wait();
                 return None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
