@@ -24,7 +24,7 @@ use builtin::{BUILTINS, builtin};
 use kdl::{KdlDocument, KdlEntry, KdlNode};
 use rune::Icon;
 use rune_kit::glyphs;
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "places.kdl";
@@ -376,19 +376,26 @@ impl Places {
                 Section::Favourites => &mut favourites,
                 Section::Locations => &mut locations,
             };
-            let mut seen = BTreeSet::new();
-            let mut list: Vec<Place> = Vec::new();
+            let mut index: HashMap<String, usize> = HashMap::with_capacity(stored.len());
+            let mut slots: Vec<Option<Place>> = Vec::with_capacity(stored.len());
             for entry in stored.drain(..) {
                 if let Some(place) = entry.resolve(home.as_deref()) {
                     // A later block wins over an earlier one with the same id, as views
-                    // keep-last does: the hand edit closest to the end is the intent.
-                    seen.insert(place.id.clone());
-                    list.retain(|existing| existing.id != place.id);
-                    list.push(place);
+                    // keep-last does: the hand edit closest to the end is the intent. Its
+                    // slot is vacated and the new entry appended, so this one indexing pass
+                    // preserves the retain-and-push ordering (later entry, newest position)
+                    // without rescanning the list for every entry; the compaction below
+                    // drops the vacated slots.
+                    if let Some(&previous) = index.get(place.id.as_str()) {
+                        slots[previous] = None;
+                    }
+                    index.insert(place.id.clone(), slots.len());
+                    slots.push(Some(place));
                 }
             }
+            let mut list: Vec<Place> = slots.into_iter().flatten().collect();
             for builtin in BUILTINS.iter().filter(|builtin| builtin.section == section) {
-                if !seen.contains(builtin.id)
+                if !index.contains_key(builtin.id)
                     && let Some(place) = builtin.place_with(home.as_deref())
                 {
                     list.push(place);
@@ -439,24 +446,26 @@ struct Parsed {
 }
 
 fn parse(text: &str) -> Result<Parsed, String> {
-    let doc: KdlDocument = text.parse().map_err(|err: kdl::KdlError| err.to_string())?;
+    let mut doc: KdlDocument = text.parse().map_err(|err: kdl::KdlError| err.to_string())?;
     let mut parsed = Parsed::default();
-    for node in doc.nodes() {
+    // Draining the document moves each node instead of deep-cloning the unknown ones kept
+    // to be written back untouched.
+    for node in doc.nodes_mut().drain(..) {
         match node.name().value() {
             // A second block of the same kind merges into the first rather than replacing
             // it: hand-edits and merges duplicate blocks, and only the last block's places
             // showing is corruption wearing a plan.
             "favourites" => {
-                let (stored_places, skipped) = stored(node);
+                let (stored_places, skipped) = stored(&node);
                 parsed.favourites.extend(stored_places);
                 parsed.skipped += skipped;
             }
             "locations" => {
-                let (stored_places, skipped) = stored(node);
+                let (stored_places, skipped) = stored(&node);
                 parsed.locations.extend(stored_places);
                 parsed.skipped += skipped;
             }
-            _ => parsed.extra.push(node.clone()),
+            _ => parsed.extra.push(node),
         }
     }
     Ok(parsed)
@@ -572,45 +581,4 @@ fn place_node(place: &Place) -> KdlNode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn duplicate_blocks_merge_and_wrong_typed_entries_are_reported_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        std::fs::write(
-            &path,
-            "favourites {\n    place \"folder:/tmp/alpha\" path=\"/tmp/alpha\"\n}\n\
-             favourites {\n    place \"folder:/tmp/beta\" path=\"/tmp/beta\"\n}\n\
-             locations {\n    place \"folder:/tmp/gamma\" path=\"/tmp/gamma\"\n    \
-             place \"folder:/tmp/bad-path\" path=123\n    \
-             place \"folder:/tmp/bad-hidden\" path=\"/tmp/bad-hidden\" hidden=123\n}\n",
-        )
-        .unwrap();
-
-        let places = Places::at(path);
-        assert!(
-            places.get("folder:/tmp/alpha").is_some(),
-            "the first favourites block still shows"
-        );
-        assert!(
-            places.get("folder:/tmp/beta").is_some(),
-            "the second favourites block merged instead of replacing the first"
-        );
-        assert!(places.get("folder:/tmp/gamma").is_some());
-        assert!(
-            places.get("folder:/tmp/bad-path").is_none(),
-            "a numeric path is skipped, not read as no path"
-        );
-        assert!(
-            places.get("folder:/tmp/bad-hidden").is_none(),
-            "a numeric hidden is skipped, not read as visible"
-        );
-        let error = places.error().expect("the skipped entries are reported");
-        assert!(
-            error.contains("2 skipped place entries"),
-            "the report counts and names the skipped entries: {error}"
-        );
-    }
-}
+mod tests;
