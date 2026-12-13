@@ -282,8 +282,15 @@ impl App {
         let request = pick::request();
         let session = Session::load();
         // A picker starts where its request says, even when the browser would reopen the folder
-        // it was left in.
-        let command_line = start_location();
+        // it was left in. Only a picker without a start of its own consults the command line:
+        // with one, the folder it names and any file it selects are both discarded — the start
+        // fallback and the selection below never read them — so `start_location`, and the one
+        // stat it pays when a bare word names a place, is not called at all. The browser
+        // always consults it, for its start folder and its selected file alike.
+        let command_line = match &request {
+            Some(request) if request.start.is_some() => None,
+            _ => start_location(),
+        };
         // A file named on the command line selects its row in the picker too, when no
         // `--in` overrode the start: the browser does this, and the dialog should start
         // on the file the caller named rather than merely beside it.
@@ -363,6 +370,7 @@ impl App {
         if let Some(open) = app.session.sidebar_open() {
             app.sidebar.set_open(open);
         }
+<<<<<<< HEAD
         // Entering the first folder replaces the saved folder in memory (the write it
         // owes lands settled, clearing the error the file carried): capture both before
         // that, and report the capture after, so a damaged session or a saved folder
@@ -378,9 +386,46 @@ impl App {
                     )
                 })
         });
+=======
+        // Entering the first folder rewrites the session file, which clears the error it
+        // carried and forgets the folder it named: capture both before that, and report the
+        // capture after, so a damaged session or a saved folder that is gone is not silent.
+        // A picker opens where its request says, not where the browser was left, so neither
+        // capture is taken there: the saved-folder half would stat the saved folder (pick
+        // mode hands it no known answer) purely for a notice the dialog should not show, and
+        // the folder it names is never the one being opened. Its only consumer is the
+        // session notice below, which a picker likewise does not raise for the capture.
+        let session_problem = if app.pick.is_some() {
+            None
+        } else {
+            app.session.error().map(str::to_owned).or_else(|| {
+                app.session
+                    .dropped_folder(&path, saved_is_dir)
+                    .map(|folder| {
+                        format!(
+                            "The saved folder {} is no longer a folder, so the window opened in \
+                             the default folder.",
+                            folder.display()
+                        )
+                    })
+            })
+        };
+>>>>>>> a565190 (perf(pick): skip browser-only startup work in pick mode)
         app.views = Views::load();
         app.places = Places::load();
-        app.drives = Drives::load();
+        // A picker never mounts or unmounts a drive and lives only until the user answers, so
+        // it never probes for them: a probe runs `lsblk`/`diskutil`/PowerShell on the shared
+        // worker pool from the first poll, competing with the gating first folder scan.
+        // Inactive — the blank app's shape — `poll` and `next_refresh` stay no-ops, the
+        // sidebar shows no Drives section, and its volume places fall back to their stored
+        // paths (`Place::is_available_on`/`live_path`), as they do whenever a probe finds
+        // nothing. A picker cannot mount an unmounted volume in any case, so the fallback
+        // loses it nothing it could act on.
+        app.drives = if app.pick.is_some() {
+            Drives::default()
+        } else {
+            Drives::load()
+        };
         app.reload_rules();
         app.history.push(Location::Folder(path.clone()));
         app.at = 0;
