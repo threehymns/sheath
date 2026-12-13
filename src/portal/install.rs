@@ -13,6 +13,8 @@
 //! there instead of under the config home the portal would not consult.
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The portal id, which is what `portals.conf` names and what the `.portal` file is called.
 pub const ID: &str = "sheath";
@@ -50,10 +52,24 @@ struct Layout {
     /// somewhere else now: uninstalling takes it too, or a session that stops setting
     /// `XDG_DESKTOP_PORTAL_DIR` would resurrect a backend the user removed.
     legacy_portal: Option<PathBuf>,
-    /// The `portals.conf` to add the snippet to.
-    conf: PathBuf,
+    /// The folder `xdg-desktop-portal` scans, when `XDG_DESKTOP_PORTAL_DIR` named one:
+    /// install reads its `portals.conf` from there. Held rather than resolved to that
+    /// file, so resolving it — a folder listing — is install's alone to pay; uninstall
+    /// never names a `portals.conf`.
+    scan: Option<PathBuf>,
     /// Whether the scan folder came from `XDG_DESKTOP_PORTAL_DIR`.
     from_env: bool,
+}
+
+impl Layout {
+    /// The `portals.conf` to add the snippet to, resolved when asked: in the scan
+    /// folder when the session named one, else under the config home.
+    fn conf(&self) -> PathBuf {
+        match &self.scan {
+            Some(dir) => conf_in(dir),
+            None => portals_conf(),
+        }
+    }
 }
 
 /// The layout for a data folder, under the session as it stands.
@@ -73,14 +89,14 @@ fn layout_with(data: &Path, scan: Option<&Path>) -> Layout {
                 legacy_portal: (portal != legacy).then_some(legacy),
                 portal,
                 service,
-                conf: conf_in(dir),
+                scan: Some(dir.to_path_buf()),
                 from_env: true,
             }
         }
         None => Layout {
             portal: legacy,
             service,
-            conf: portals_conf(),
+            scan: None,
             legacy_portal: None,
             from_env: false,
         },
@@ -96,7 +112,9 @@ fn layout_with(data: &Path, scan: Option<&Path>) -> Layout {
 /// The session's own environment is read first, then the systemd user manager's: that is the
 /// environment `xdg-desktop-portal.service` itself runs with, and a session that sets the
 /// variable there for its services need not export it to the terminal install runs from. A
-/// manager that cannot be asked — no systemd user session — simply names nothing.
+/// manager that cannot be asked — no systemd user session, or none answering within
+/// [`MANAGER_WAIT`] — simply names nothing, and the data folder's own portals folder is
+/// used instead.
 fn portal_dir_env() -> Option<PathBuf> {
     std::env::var_os("XDG_DESKTOP_PORTAL_DIR")
         .map(PathBuf::from)
@@ -108,13 +126,45 @@ fn absolute_dir(dir: PathBuf) -> Option<PathBuf> {
     (!dir.as_os_str().is_empty() && dir.is_absolute()).then_some(dir)
 }
 
-/// The scan folder in the systemd user manager's environment, when it can be asked.
+/// How long [`manager_portal_dir`] waits for the user manager to answer before treating
+/// it as naming no scan folder. The manager is already running and this is one local
+/// round trip, so it answers in milliseconds; 250 ms — as long as the stall a person
+/// would call a freeze (`stall::LONG`), and a third of the 750 ms the launchers in
+/// `app::paths` wait in `spawn_bounded` before handing a still-running child off to a
+/// reaper thread — leaves a loaded machine generous headroom while keeping a manager
+/// that never answers from stalling an install that only asked it a question.
+const MANAGER_WAIT: Duration = Duration::from_millis(250);
+
+/// The scan folder in the systemd user manager's environment, when it can be asked
+/// within [`MANAGER_WAIT`]: the same spawn-and-poll shape as `spawn_bounded` in
+/// `app::paths`, degrading to `None` at the deadline — the child handed to a thread to
+/// reap, as there — instead of waiting on `.output()` for as long as a manager that
+/// never answers takes to say so.
 fn manager_portal_dir() -> Option<PathBuf> {
-    let output = std::process::Command::new("systemctl")
+    let mut command = Command::new("systemctl");
+    command
         .args(["--user", "show-environment"])
-        .output()
-        .ok()?;
-    portal_dir_of(&String::from_utf8_lossy(&output.stdout))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + MANAGER_WAIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let output = child.wait_with_output().ok()?;
+                return portal_dir_of(&String::from_utf8_lossy(&output.stdout));
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => return None,
+        }
+    }
 }
 
 /// The absolute `XDG_DESKTOP_PORTAL_DIR` in a `KEY=value` environment listing.
@@ -155,7 +205,7 @@ fn install_in(layout: &Layout) -> Result<(), String> {
     println!("installed {}", layout.service.display());
     println!();
     println!("To make Sheath the file picker, add this to");
-    println!("{}", layout.conf.display());
+    println!("{}", layout.conf().display());
     println!();
     println!("[preferred]");
     // The key is the interface xdg-desktop-portal implements, not the short name: a file
@@ -174,13 +224,6 @@ fn install_in(layout: &Layout) -> Result<(), String> {
     // session's own scan folder is the older arrangement and needs no such floor.
     if !layout.from_env {
         println!("User-local backend definitions are read by xdg-desktop-portal 1.20.1 and later.");
-        if let Some((major, minor, patch)) = portal_version()
-            && (major, minor, patch) < (1, 20, 1)
-        {
-            println!(
-                "This system has xdg-desktop-portal {major}.{minor}.{patch}, which will not list {ID}."
-            );
-        }
         println!();
     }
     println!(
@@ -247,29 +290,6 @@ fn portals_conf() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("~/.config"))
         .join("xdg-desktop-portal")
         .join("portals.conf")
-}
-
-/// The installed `xdg-desktop-portal`'s version, when it can say.
-fn portal_version() -> Option<(u32, u32, u32)> {
-    let output = std::process::Command::new("xdg-desktop-portal")
-        .arg("--version")
-        .output()
-        .ok()?;
-    version_of(&String::from_utf8_lossy(&output.stdout))
-}
-
-/// The first `major.minor.patch` in a version banner.
-fn version_of(text: &str) -> Option<(u32, u32, u32)> {
-    text.split(|character: char| !character.is_ascii_digit() && character != '.')
-        .filter(|part| part.matches('.').count() == 2)
-        .find_map(|part| {
-            let mut numbers = part.split('.').map(str::parse::<u32>);
-            Some((
-                numbers.next()?.ok()?,
-                numbers.next()?.ok()?,
-                numbers.next()?.ok()?,
-            ))
-        })
 }
 
 fn portal_body() -> String {
