@@ -1,7 +1,6 @@
 //! One entry of the filter dropdown: a label and the globs it accepts.
 
 use super::glob;
-use super::glob::glob_matches;
 
 /// One entry of the filter dropdown: a label and the name globs it accepts.
 #[derive(Clone, Debug)]
@@ -35,7 +34,7 @@ impl Filter {
             return true;
         }
         if self.compiled.len() != self.globs.len() {
-            return self.globs.iter().any(|glob| glob_matches(glob, name));
+            return self.globs.iter().any(|glob| super::glob_matches(glob, name));
         }
         if name.is_ascii() {
             // An ASCII-compiled glob matches byte-wise with no allocation. A non-ASCII glob
@@ -47,7 +46,7 @@ impl Filter {
                     if glob.is_ascii() {
                         glob.matches(name)
                     } else {
-                        glob_matches(pattern, name)
+                        super::glob_matches(pattern, name)
                     }
                 })
         } else {
