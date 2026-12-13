@@ -6,6 +6,7 @@ use std::path::Path;
 mod pattern;
 mod prop;
 
+pub(crate) use pattern::{CompiledGlob, CompiledPathGlob};
 pub use pattern::{glob, path_match, quote};
 pub use prop::{Prop, PropId, Props};
 
@@ -82,7 +83,7 @@ impl SortKey {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct Matcher {
     pub path: Option<String>,
     pub name: Option<String>,
@@ -90,7 +91,39 @@ pub struct Matcher {
     pub extension: Option<String>,
     pub min_items: Option<usize>,
     pub max_items: Option<usize>,
+    // The patterns above, compiled once at parse. A cache, not part of a matcher's identity:
+    // equality and the debug form see only the pattern text, and a matcher built or edited
+    // without compiling re-derives its form from the text it currently carries.
+    pub(crate) path_glob: Option<CompiledPathGlob>,
+    pub(crate) name_glob: Option<CompiledGlob>,
+    pub(crate) extension_glob: Option<CompiledGlob>,
 }
+
+impl std::fmt::Debug for Matcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Matcher")
+            .field("path", &self.path)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("extension", &self.extension)
+            .field("min_items", &self.min_items)
+            .field("max_items", &self.max_items)
+            .finish()
+    }
+}
+
+impl PartialEq for Matcher {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.name == other.name
+            && self.kind == other.kind
+            && self.extension == other.extension
+            && self.min_items == other.min_items
+            && self.max_items == other.max_items
+    }
+}
+
+impl Eq for Matcher {}
 
 pub struct EntryRef<'a> {
     pub path: &'a str,
@@ -111,7 +144,7 @@ impl Matcher {
     fn matches_folder(&self, path: &str, count: usize) -> bool {
         self.path
             .as_ref()
-            .is_none_or(|pattern| path_match(pattern, path))
+            .is_none_or(|pattern| self.path_matches(pattern, path))
             && self.min_items.is_none_or(|min| count >= min)
             && self.max_items.is_none_or(|max| count <= max)
     }
@@ -119,18 +152,48 @@ impl Matcher {
     fn matches_entry(&self, entry: &EntryRef<'_>) -> bool {
         self.path
             .as_ref()
-            .is_none_or(|pattern| path_match(pattern, entry.path))
+            .is_none_or(|pattern| self.path_matches(pattern, entry.path))
             && self
                 .name
                 .as_ref()
-                .is_none_or(|pattern| glob(pattern, entry.name))
+                .is_none_or(|pattern| self.name_matches(pattern, entry.name))
             && self
                 .extension
                 .as_ref()
-                .is_none_or(|pattern| glob(pattern, entry.extension()))
+                .is_none_or(|pattern| self.extension_matches(pattern, entry.extension()))
             && self
                 .kind
                 .is_none_or(|kind| (kind == EntryKind::Folder) == entry.is_dir)
+    }
+
+    // The compiled form of the pattern as parsed, unless the text has since been edited (or
+    // the matcher was built without compiling), in which case compile the current text.
+    fn path_matches(&self, pattern: &str, path: &str) -> bool {
+        match &self.path_glob {
+            Some(compiled) if compiled.source() == pattern => compiled.matches(path),
+            _ => path_match(pattern, path),
+        }
+    }
+
+    fn name_matches(&self, pattern: &str, name: &str) -> bool {
+        Self::glob_matches(&self.name_glob, pattern, name)
+    }
+
+    fn extension_matches(&self, pattern: &str, extension: &str) -> bool {
+        Self::glob_matches(&self.extension_glob, pattern, extension)
+    }
+
+    fn glob_matches(compiled: &Option<CompiledGlob>, pattern: &str, text: &str) -> bool {
+        match compiled {
+            Some(compiled) if compiled.source() == pattern => compiled.matches(text.as_bytes()),
+            _ => glob(pattern, text),
+        }
+    }
+
+    fn compile(&mut self) {
+        self.path_glob = self.path.as_deref().map(CompiledPathGlob::compile);
+        self.name_glob = self.name.as_deref().map(CompiledGlob::compile);
+        self.extension_glob = self.extension.as_deref().map(CompiledGlob::compile);
     }
 
     pub fn summary(&self) -> String {
@@ -510,6 +573,7 @@ fn parse_matcher(node: &KdlNode, kind: Kind) -> Result<Matcher, String> {
                 .to_owned(),
         );
     }
+    matcher.compile();
     Ok(matcher)
 }
 
