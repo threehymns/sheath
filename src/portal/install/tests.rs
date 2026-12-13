@@ -190,3 +190,72 @@ fn a_version_banner_yields_its_numbers() {
     assert_eq!(version_of("1.18.4-1"), Some((1, 18, 4)));
     assert_eq!(version_of("unknown"), None);
 }
+
+fn median_ms(samples: &mut [f64]) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+// The two subprocess probes an install with `XDG_DESKTOP_PORTAL_DIR` unset pays before it
+// writes anything: asking the systemd user manager for its environment, and asking
+// `xdg-desktop-portal` its version for the advisory warning in `install_in`. Each sample is
+// one call — a subprocess per sample is the cost being measured, so there is no inner loop —
+// and the baseline is `portal_dir_env` with the variable set in-process, which answers from
+// the environment alone and spawns nothing.
+//
+// Run with:
+// cargo test --release perf_portal_install_probes -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_portal_install_probes() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    // Warm up, untimed: the first spawn of each also pays the loader's first-touch cost.
+    black_box(manager_portal_dir());
+    black_box(portal_version());
+
+    let mut manager = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = Instant::now();
+        black_box(manager_portal_dir());
+        manager.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let mut version = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = Instant::now();
+        black_box(portal_version());
+        version.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+
+    // SAFETY: the bench runs alone (`--test-threads=1`); the variable is restored below,
+    // as in `perf_is_home_path` in `app::paths`.
+    let previous = std::env::var_os("XDG_DESKTOP_PORTAL_DIR");
+    unsafe { std::env::set_var("XDG_DESKTOP_PORTAL_DIR", "/tmp/sheath-portal-probes") };
+    black_box(portal_dir_env());
+    let mut env_set = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = Instant::now();
+        black_box(portal_dir_env());
+        env_set.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    unsafe {
+        match &previous {
+            Some(value) => std::env::set_var("XDG_DESKTOP_PORTAL_DIR", value),
+            None => std::env::remove_var("XDG_DESKTOP_PORTAL_DIR"),
+        }
+    }
+
+    let manager_ms = median_ms(&mut manager);
+    let version_ms = median_ms(&mut version);
+    let env_ms = median_ms(&mut env_set);
+    eprintln!(
+        "perf_portal_install_probes manager_portal_dir: median {manager_ms:.3} ms/call \
+         ({:.0} ns/call); portal_version: median {version_ms:.3} ms/call ({:.0} ns/call); \
+         portal_dir_env (XDG_DESKTOP_PORTAL_DIR set) baseline: median {env_ms:.3} ms/call \
+         ({:.0} ns/call)",
+        manager_ms * 1e6,
+        version_ms * 1e6,
+        env_ms * 1e6
+    );
+}
