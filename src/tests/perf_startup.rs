@@ -304,6 +304,30 @@ fn perf_stall_log_write() {
         "the timed sequences really append to the log"
     );
     let mut created = Vec::with_capacity(21);
+    let mut baseline = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            with_create(&config, LINE);
+        }
+        created.push(at.elapsed().as_secs_f64() * 1e3);
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            open_append(&config, LINE);
+        }
+        baseline.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let created_ms = median_ms(&mut created);
+    let baseline_ms = median_ms(&mut baseline);
+    eprintln!(
+        "perf_stall_log_write create+open+append: median {created_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call); open-append baseline: median {baseline_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call)",
+        created_ms * 1e6 / CALLS as f64,
+        baseline_ms * 1e6 / CALLS as f64
+    );
+}
+
 // The appearance seed at startup: one small session file read for its `appearance` node
 // alone, against the same read on a missing file (no seed). This prices the seed's own
 // cost only; it cannot measure the portal wait the seed replaces, which lives in Rune
@@ -344,22 +368,22 @@ fn perf_appearance_seed() {
     for _ in 0..21 {
         let at = Instant::now();
         for _ in 0..CALLS {
-            with_create(&config, LINE);
+            black_box(crate::session::appearance_seed_at(&path));
         }
-        created.push(at.elapsed().as_secs_f64() * 1e3);
+        seeded.push(at.elapsed().as_secs_f64() * 1e3);
         let at = Instant::now();
         for _ in 0..CALLS {
-            open_append(&config, LINE);
+            black_box(crate::session::appearance_seed_at(&missing));
         }
         baseline.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    let created_ms = median_ms(&mut created);
+    let seeded_ms = median_ms(&mut seeded);
     let baseline_ms = median_ms(&mut baseline);
     eprintln!(
-        "perf_stall_log_write create+open+append: median {created_ms:.3} ms per {CALLS} calls \
-         ({:.0} ns/call); open-append baseline: median {baseline_ms:.3} ms per {CALLS} calls \
+        "perf_appearance_seed appearance_seed_at: median {seeded_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call); missing-file baseline: median {baseline_ms:.3} ms per {CALLS} calls \
          ({:.0} ns/call)",
-        created_ms * 1e6 / CALLS as f64,
+        seeded_ms * 1e6 / CALLS as f64,
         baseline_ms * 1e6 / CALLS as f64
     );
 }
@@ -810,24 +834,5 @@ fn perf_grid_thumb_startup() {
     eprintln!(
         "perf_grid_thumb_startup request_thumbs in the grid before layout, {ENTRIES} \
          pictures: median {median:.3} ms per fresh app (median of 21)"
-    );
-}
-            black_box(crate::session::appearance_seed_at(&path));
-        }
-        seeded.push(at.elapsed().as_secs_f64() * 1e3);
-        let at = Instant::now();
-        for _ in 0..CALLS {
-            black_box(crate::session::appearance_seed_at(&missing));
-        }
-        baseline.push(at.elapsed().as_secs_f64() * 1e3);
-    }
-    let seeded_ms = median_ms(&mut seeded);
-    let baseline_ms = median_ms(&mut baseline);
-    eprintln!(
-        "perf_appearance_seed appearance_seed_at: median {seeded_ms:.3} ms per {CALLS} calls \
-         ({:.0} ns/call); missing-file baseline: median {baseline_ms:.3} ms per {CALLS} calls \
-         ({:.0} ns/call)",
-        seeded_ms * 1e6 / CALLS as f64,
-        baseline_ms * 1e6 / CALLS as f64
     );
 }
