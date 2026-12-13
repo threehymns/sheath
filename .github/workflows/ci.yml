@@ -253,6 +253,18 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/perf-target"
           cargo test --release --features terminal perf_terminal_idle_drain -- --ignored --nocapture --test-threads=1
 
+      # Exit/blink proof (throwaway): the EOF-gated exit check must still report
+      # a shell that exited, an idle drain must still report no change, and the
+      # blink test beside them. Regular (non-ignored) tests, exact-name filters;
+      # reuses the bench step's release target dir above.
+      - if: always()
+        name: shell-exit and blink proof
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/perf-target"
+          cargo test --release --features terminal a_shell_that_exits_is_reported -- --nocapture --test-threads=1
+          cargo test --release --features terminal a_plain_screen_settles_with_nothing_to_redraw -- --nocapture --test-threads=1
+          cargo test --release --features terminal the_cursor_blinks_only_while_the_program_asked_and_the_pane_is_focused -- --nocapture --test-threads=1
+
       # FileManager1 residual proof: the `#[ignore]`d
       # show_items_answers_through_a_real_file_manager test asserts Linux
       # reveal's ShowItems call is answered Ok by a real provider. Run it
