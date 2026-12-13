@@ -74,7 +74,10 @@ fn perf_pick_answer_frame() {
     multi.sync_pick_name();
     assert_eq!(multi.pick_answer().len(), 20_000, "every file chosen");
     assert!(!multi.pick_would_enter(), "the mirror list names no folder");
-    report("open multi untyped, 20000 rows", frame_median_ms(&mut multi));
+    report(
+        "open multi untyped, 20000 rows",
+        frame_median_ms(&mut multi),
+    );
 
     let mut single = app(&dir);
     single.pick = Some(Pick::new(&request(Mode::Open, false)));
