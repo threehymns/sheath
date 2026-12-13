@@ -178,7 +178,6 @@ pub(super) fn search_below(root: &Path, query: &str, limit: usize) -> Found {
             // become colons, which keeps the id clear of the `/`-separated key paths Rune uses.
             if let Some(relative) = entry.relative.clone() {
                 entry.id = super::entry::row_id(Some(&relative), &entry.name);
-                entry.name_key = format!("name-{}", entry.id);
             }
             entries.push(entry);
             if entries.len() >= limit {
