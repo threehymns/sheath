@@ -108,9 +108,19 @@ impl Stalls {
             // first tick, and the frames after it are covered while they run.
             if beat.begun > 1 && claim_watch(&mut *beat) {
                 let watched = shared.clone();
-                let _ = std::thread::Builder::new()
+                let spawned = std::thread::Builder::new()
                     .name("sheath-stall".to_owned())
                     .spawn(move || watch(watched));
+                if spawned.is_err() {
+                    // No watchdog claimed the lines: unclaim, so the next frame retries
+                    // the spawn, and write what is queued now rather than lose it.
+                    beat.watching = false;
+                    let queued = std::mem::take(&mut beat.lines);
+                    drop(beat);
+                    for line in &queued {
+                        write(line);
+                    }
+                }
             }
         }
     }
@@ -248,8 +258,11 @@ fn write(line: &str) {
         eprintln!("sheath: {line}");
         if let Some(dir) = log_dir() {
             use std::io::Write;
-            // No create_dir_all here: the config folder is already made by setup's
-            // `Store::watch`, before the first frame.
+            // Made again before each append: setup's `Store::watch` made it once,
+            // before the first frame, and the folder can go away while the app runs.
+            // This writes only stall lines, on the watchdog (or the spawn-failure
+            // fallback), so the mkdir never delays a frame.
+            let _ = std::fs::create_dir_all(dir);
             if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
