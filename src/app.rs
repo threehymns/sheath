@@ -370,31 +370,15 @@ impl App {
         if let Some(open) = app.session.sidebar_open() {
             app.sidebar.set_open(open);
         }
-<<<<<<< HEAD
         // Entering the first folder replaces the saved folder in memory (the write it
         // owes lands settled, clearing the error the file carried): capture both before
         // that, and report the capture after, so a damaged session or a saved folder
-        // that is gone is not silent.
-        let session_problem = app.session.error().map(str::to_owned).or_else(|| {
-            app.session
-                .dropped_folder(&path, saved_is_dir)
-                .map(|folder| {
-                    format!(
-                        "The saved folder {} is no longer a folder, so the window opened in \
-                         the default folder.",
-                        folder.display()
-                    )
-                })
-        });
-=======
-        // Entering the first folder rewrites the session file, which clears the error it
-        // carried and forgets the folder it named: capture both before that, and report the
-        // capture after, so a damaged session or a saved folder that is gone is not silent.
-        // A picker opens where its request says, not where the browser was left, so neither
-        // capture is taken there: the saved-folder half would stat the saved folder (pick
-        // mode hands it no known answer) purely for a notice the dialog should not show, and
-        // the folder it names is never the one being opened. Its only consumer is the
-        // session notice below, which a picker likewise does not raise for the capture.
+        // that is gone is not silent. A picker opens where its request says, not where
+        // the browser was left, so neither capture is taken there: the saved-folder
+        // half would stat the saved folder (pick mode hands it no known answer) purely
+        // for a notice the dialog should not show, and the folder it names is never the
+        // one being opened. Its only consumer is the session notice below, which a
+        // picker likewise does not raise for the capture.
         let session_problem = if app.pick.is_some() {
             None
         } else {
@@ -410,7 +394,6 @@ impl App {
                     })
             })
         };
->>>>>>> a565190 (perf(pick): skip browser-only startup work in pick mode)
         app.views = Views::load();
         app.places = Places::load();
         // A picker never mounts or unmounts a drive and lives only until the user answers, so
