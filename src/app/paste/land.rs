@@ -58,11 +58,17 @@ impl super::super::App {
                         tx.read_clipboard_format(
                             files::KDE_CUT_MIME,
                             move |_s: &mut super::super::App, marker, tx| {
-                                tx.read_clipboard(move |_s: &mut super::super::App, content, tx| {
-                                    if kde_still_ours(marker.as_deref(), content.files(), &spent) {
-                                        tx.copy_formats(files::clipboard_offer(&spent, false));
-                                    }
-                                });
+                                tx.read_clipboard(
+                                    move |_s: &mut super::super::App, content, tx| {
+                                        if kde_still_ours(
+                                            marker.as_deref(),
+                                            content.files(),
+                                            &spent,
+                                        ) {
+                                            tx.copy_formats(files::clipboard_offer(&spent, false));
+                                        }
+                                    },
+                                );
                             },
                         );
                     },
@@ -199,7 +205,10 @@ mod tests {
     #[test]
     fn only_the_spent_cuts_own_offer_is_still_ours() {
         let spent = [PathBuf::from("/a/report.txt")];
-        assert!(still_ours(Some(&payload("cut", &["/a/report.txt"])), &spent));
+        assert!(still_ours(
+            Some(&payload("cut", &["/a/report.txt"])),
+            &spent
+        ));
         assert!(
             !still_ours(Some(&payload("copy", &["/a/report.txt"])), &spent),
             "a copy of the same paths is not the cut's offer"

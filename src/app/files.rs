@@ -850,12 +850,7 @@ pub(super) fn rename_or_copy_checked(
     move_entry(from, to, expect, no_replace)
 }
 
-fn move_entry(
-    from: &Path,
-    to: &Path,
-    expect: SourceStamp,
-    no_replace: bool,
-) -> io::Result<()> {
+fn move_entry(from: &Path, to: &Path, expect: SourceStamp, no_replace: bool) -> io::Result<()> {
     if !stamp_matches(expect, from) {
         return Err(stale_source());
     }
