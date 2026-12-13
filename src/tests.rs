@@ -6,7 +6,7 @@ mod drag;
 mod drives;
 mod files;
 mod grid;
-mod helpers;
+pub(crate) mod helpers;
 mod listing;
 mod marquee;
 mod menu;
