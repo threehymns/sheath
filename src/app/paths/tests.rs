@@ -209,7 +209,8 @@ fn a_home_missing_at_first_resolution_expands_once_it_appears() {
     // test binary with its own environment: no parallel test in this process ever sees
     // a missing home.
     const CHILD: &str = "SHEATH_TEST_HOME_EXPANSION_CHILD";
-    const CASE: &str = "app::paths::tests::a_home_missing_at_first_resolution_expands_once_it_appears";
+    const CASE: &str =
+        "app::paths::tests::a_home_missing_at_first_resolution_expands_once_it_appears";
     if std::env::var_os(CHILD).is_some() {
         let Some(home) = std::env::var_os("HOME") else {
             panic!("the parent points HOME at the missing case home");
