@@ -452,7 +452,11 @@ mod tests {
         .unwrap();
 
         let theme = Theme::at(root.clone());
-        assert_eq!(theme.find("folder"), Some(near), "128 wins over 16, list order aside");
+        assert_eq!(
+            theme.find("folder"),
+            Some(near),
+            "128 wins over 16, list order aside"
+        );
 
         let vector = root.join("scalable/apps/folder.svg");
         std::fs::write(&vector, b"").unwrap();
@@ -503,7 +507,13 @@ mod tests {
             "scalable",
         ];
         let contexts = [
-            "actions", "apps", "categories", "devices", "emblems", "mimetypes", "places",
+            "actions",
+            "apps",
+            "categories",
+            "devices",
+            "emblems",
+            "mimetypes",
+            "places",
             "status",
         ];
         let mut directories = Vec::new();
@@ -517,11 +527,8 @@ mod tests {
         for sub in &directories {
             for i in 0..84 {
                 let ext = if i % 2 == 0 { "png" } else { "svg" };
-                std::fs::write(
-                    theme_dir.join(sub).join(format!("icon-{i:04}.{ext}")),
-                    b"",
-                )
-                .unwrap();
+                std::fs::write(theme_dir.join(sub).join(format!("icon-{i:04}.{ext}")), b"")
+                    .unwrap();
             }
         }
         let vector = theme_dir.join("scalable/apps/folder.svg");

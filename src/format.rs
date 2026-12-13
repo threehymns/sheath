@@ -60,11 +60,7 @@ pub fn full_time(time: Option<SystemTime>) -> String {
 
 pub fn kind_cow(name: &str, is_dir: bool, is_symlink: bool) -> Cow<'static, str> {
     if is_dir {
-        return Cow::Borrowed(if is_symlink {
-            "Folder alias"
-        } else {
-            "Folder"
-        });
+        return Cow::Borrowed(if is_symlink { "Folder alias" } else { "Folder" });
     }
     if is_symlink {
         return Cow::Borrowed("Alias");
@@ -165,7 +161,10 @@ pub fn kind_cow(name: &str, is_dir: bool, is_symlink: bool) -> Cow<'static, str>
     } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
         Cow::Borrowed("HTML document")
     } else {
-        Cow::Owned(format!("{} file", ext.to_string_lossy().to_ascii_uppercase()))
+        Cow::Owned(format!(
+            "{} file",
+            ext.to_string_lossy().to_ascii_uppercase()
+        ))
     }
 }
 

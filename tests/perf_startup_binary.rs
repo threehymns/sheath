@@ -36,7 +36,10 @@ fn perf_version_spawn() {
             .output()
             .expect("spawn sheath --version");
         let elapsed_ms = at.elapsed().as_secs_f64() * 1e3;
-        assert!(output.status.success(), "sheath --version failed: {output:?}");
+        assert!(
+            output.status.success(),
+            "sheath --version failed: {output:?}"
+        );
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             stdout.starts_with("sheath "),

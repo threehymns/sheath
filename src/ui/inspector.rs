@@ -235,7 +235,11 @@ fn info_section(s: &App, k: &Kit, entry: &crate::app::Entry, parent: &str) -> El
         .w_full()
         .gap(6.0)
         .child(info_row(k, "Size", size_label(s, entry)))
-        .child(info_row(k, "Created", format::full_time(entry.display_created())))
+        .child(info_row(
+            k,
+            "Created",
+            format::full_time(entry.display_created()),
+        ))
         .child(info_row(k, "Modified", format::full_time(entry.modified)))
         .child(info_row(
             k,

@@ -234,7 +234,10 @@ fn write_appearance(doc: &mut KdlDocument, appearance: Appearance) {
     if let Some(dark) = appearance.dark {
         node.push(KdlEntry::new_prop("dark", dark));
     }
-    node.push(KdlEntry::new_prop("reduced-motion", appearance.reduced_motion));
+    node.push(KdlEntry::new_prop(
+        "reduced-motion",
+        appearance.reduced_motion,
+    ));
     match doc
         .nodes_mut()
         .iter_mut()
@@ -413,14 +416,20 @@ mod tests {
 
     #[test]
     fn a_kept_appearance_is_adopted_into_its_own_settings_file() {
-        let dir =
-            std::env::temp_dir().join(format!("avar-config-test-{}-appearance", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "avar-config-test-{}-appearance",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.kdl");
         let mut store = Store {
             path: path.clone(),
-            doc: Some("settings {\n    horizontal-tabs #true\n}\n".parse().unwrap()),
+            doc: Some(
+                "settings {\n    horizontal-tabs #true\n}\n"
+                    .parse()
+                    .unwrap(),
+            ),
             error: None,
         };
         let kept = Appearance {
@@ -433,10 +442,17 @@ mod tests {
 
         assert_eq!(current, Some(kept));
         assert_eq!(store.appearance(), Some(kept));
-        assert_eq!(appearance_seed_at(&path), Some(kept), "the seed reads it back");
+        assert_eq!(
+            appearance_seed_at(&path),
+            Some(kept),
+            "the seed reads it back"
+        );
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("horizontal-tabs #true"), "{text}");
-        assert!(text.contains("appearance dark=#false reduced-motion=#true"), "{text}");
+        assert!(
+            text.contains("appearance dark=#false reduced-motion=#true"),
+            "{text}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

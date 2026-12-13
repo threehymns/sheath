@@ -89,7 +89,9 @@ impl Stalls {
         self.started.set(Some(at));
         // A test drives `overdue` itself; a window needs a thread to notice a hang while its
         // only other thread is stuck.
-        let shared = self.beat.get_or_init(|| Arc::new(Mutex::new(Beat::default())));
+        let shared = self
+            .beat
+            .get_or_init(|| Arc::new(Mutex::new(Beat::default())));
         let mut beat = lock(shared);
         beat.at = Some(at);
         beat.told = None;
