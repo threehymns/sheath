@@ -49,29 +49,32 @@ static RESOLVED: AtomicU64 = AtomicU64::new(0);
 /// it is already known) and the sans and mono family lists. Every window, the app and the
 /// standalone terminal alike, opens from this one spec, so the fallback is wired the same way.
 ///
-/// This does not wait for the walk. The default renderer rasterizes the grid itself, so the face
-/// can arrive after launch and the atlas picks it up; the text renderer shapes rows with Rune,
-/// which only takes a family at launch, so that build resolves first.
+/// This does not wait for the walk, and outside the text renderer does not start it either.
+/// The default renderer rasterizes the grid itself, so the face can arrive after launch and
+/// the atlas picks it up when the generation moves; whoever actually opens a terminal
+/// therefore starts the walk with [`start`] — the standalone terminal at launch, and a pane
+/// on the poll that starts its first shell. A window that never opens a terminal (a picker,
+/// a file-manager session that stays closed) never pays for the walk or the font reads
+/// behind it. The text renderer shapes rows with Rune, which only takes a family at launch,
+/// so that build resolves first, synchronously, here instead.
 pub fn spec() -> (&'static [&'static [u8]], (&'static str, &'static str)) {
     #[cfg(feature = "text-renderer")]
     {
         let _ = face();
     }
-    #[cfg(not(feature = "text-renderer"))]
-    start();
     (fonts(), families())
 }
 
 /// Looks for the Nerd Font on a thread of its own, once per process: a few thousand directory
 /// entries and an `fc-list` are not something the first frame should wait behind. A thread that
 /// cannot be spawned falls back to resolving here, slow walk and all, so the feature still works.
-/// The text renderer resolves before launch instead, so it never starts this.
-#[cfg(not(feature = "text-renderer"))]
+/// Exists on every build so a caller can ask unconditionally: the text renderer resolves before
+/// launch in [`spec`] instead, and a build with no engine has no glyphs to fall back for (the
+/// web build's fonts are the theme's, and a native build without the terminal feature keeps it
+/// that way rather than walking the font directories for a pane that will only ever show its
+/// notice), so there it starts nothing.
 pub fn start() {
-    // No engine, no glyphs to fall back for: the web build's fonts are the theme's, and a
-    // native build without the terminal feature keeps it that way rather than walking the
-    // font directories for a pane that will only ever show its notice.
-    #[cfg(has_engine)]
+    #[cfg(all(has_engine, not(feature = "text-renderer")))]
     {
         static STARTED: OnceLock<()> = OnceLock::new();
         STARTED.get_or_init(|| {

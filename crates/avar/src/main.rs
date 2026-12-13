@@ -496,6 +496,9 @@ fn main() {
     }
     rune::set_app_id("dev.sheath.Avar");
     let (fonts, families) = rune_tty::fonts::spec();
+    // This window is a terminal, so its font walk starts at launch rather than waiting
+    // for a pane's first shell to ask: the walk runs behind the window opening either way.
+    rune_tty::fonts::start();
     rune::run(rune::AppSpec {
         min_size: Some((480.0, 240.0)),
         fonts,
