@@ -392,6 +392,15 @@ fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
     if std::fs::write(sub.join("item.bin"), vec![0u8; 16 << 20]).is_err() {
         return;
     }
+    // Hundreds of small siblings stretch the copy phase: the writer below
+    // creates its file while the copy is provably still running (the
+    // destination folder exists, the removal phase has not begun), instead
+    // of racing a single file's copy duration.
+    for i in 0..300 {
+        if std::fs::write(sub.join(format!("f{i:03}.txt")), "x").is_err() {
+            return;
+        }
+    }
     if !different_devices(&sub, &dest) {
         return;
     }
@@ -410,12 +419,15 @@ fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
     );
     // A new file appears in the source folder while it copies, so the source
     // removal refuses (not empty) after the destination copy has landed: the
-    // move fails, but the destination folder changed and must refresh.
+    // move fails, but the destination folder changed and must refresh. The
+    // writer spins on the destination folder itself appearing — created before
+    // the first child copies — so its write lands during the copy phase while
+    // 300 siblings remain, provably before the removal phase begins.
     let writer_sub = sub.clone();
     let writer_dest = dest.join("sub");
     let writer = std::thread::spawn(move || {
         for _ in 0..20_000_000 {
-            if writer_dest.join("item.bin").exists() {
+            if writer_dest.exists() {
                 break;
             }
             std::hint::spin_loop();
@@ -451,6 +463,7 @@ fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
     );
 }
 
+#[test]
 fn duplicating_a_tree_with_a_nested_collision_stops_instead_of_retrying_forever() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
