@@ -1,4 +1,5 @@
 use crate::vfs::Metadata;
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -58,59 +59,119 @@ pub fn full_time(time: Option<SystemTime>) -> String {
     )
 }
 
-pub fn kind(name: &str, is_dir: bool, is_symlink: bool) -> String {
+pub fn kind_cow(name: &str, is_dir: bool, is_symlink: bool) -> Cow<'static, str> {
     if is_dir {
-        return if is_symlink {
-            "Folder alias".into()
+        return Cow::Borrowed(if is_symlink {
+            "Folder alias"
         } else {
-            "Folder".into()
-        };
+            "Folder"
+        });
     }
     if is_symlink {
-        return "Alias".into();
+        return Cow::Borrowed("Alias");
     }
-    let ext = Path::new(name)
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let known = match ext.as_str() {
-        "md" | "markdown" => "Markdown document",
-        "txt" | "log" => "Text document",
-        "rs" => "Rust source",
-        "ts" | "tsx" => "TypeScript source",
-        "js" | "jsx" | "mjs" | "cjs" => "JavaScript source",
-        "py" => "Python source",
-        "go" => "Go source",
-        "swift" => "Swift source",
-        "c" | "h" => "C source",
-        "cc" | "cpp" | "hpp" => "C++ source",
-        "json" => "JSON file",
-        "toml" => "TOML file",
-        "yaml" | "yml" => "YAML file",
-        "png" => "PNG image",
-        "jpg" | "jpeg" => "JPEG image",
-        "gif" => "GIF image",
-        "webp" => "WebP image",
-        "bmp" => "BMP image",
-        "avif" => "AVIF image",
-        "heic" | "heif" => "HEIC image",
-        "tif" | "tiff" => "TIFF image",
-        "ico" => "Icon",
-        "svg" => "SVG image",
-        "pdf" => "PDF document",
-        "zip" => "ZIP archive",
-        "apk" => "Android package",
-        "tar" => "Tar archive",
-        "tgz" | "gz" | "xz" | "zst" => "Archive",
-        "mp3" | "wav" | "flac" | "ogg" => "Audio",
-        "mp4" | "mov" | "mkv" | "webm" => "Video",
-        "sh" | "bash" | "zsh" | "fish" => "Shell script",
-        "css" | "scss" => "Stylesheet",
-        "html" | "htm" => "HTML document",
-        _ if ext.is_empty() => "Document",
-        _ => return format!("{} file", ext.to_ascii_uppercase()),
+    let Some(ext) = Path::new(name).extension() else {
+        return Cow::Borrowed("Document");
     };
-    known.into()
+    if ext.is_empty() {
+        return Cow::Borrowed("Document");
+    }
+    if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+        Cow::Borrowed("Markdown document")
+    } else if ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("log") {
+        Cow::Borrowed("Text document")
+    } else if ext.eq_ignore_ascii_case("rs") {
+        Cow::Borrowed("Rust source")
+    } else if ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("tsx") {
+        Cow::Borrowed("TypeScript source")
+    } else if ext.eq_ignore_ascii_case("js")
+        || ext.eq_ignore_ascii_case("jsx")
+        || ext.eq_ignore_ascii_case("mjs")
+        || ext.eq_ignore_ascii_case("cjs")
+    {
+        Cow::Borrowed("JavaScript source")
+    } else if ext.eq_ignore_ascii_case("py") {
+        Cow::Borrowed("Python source")
+    } else if ext.eq_ignore_ascii_case("go") {
+        Cow::Borrowed("Go source")
+    } else if ext.eq_ignore_ascii_case("swift") {
+        Cow::Borrowed("Swift source")
+    } else if ext.eq_ignore_ascii_case("c") || ext.eq_ignore_ascii_case("h") {
+        Cow::Borrowed("C source")
+    } else if ext.eq_ignore_ascii_case("cc")
+        || ext.eq_ignore_ascii_case("cpp")
+        || ext.eq_ignore_ascii_case("hpp")
+    {
+        Cow::Borrowed("C++ source")
+    } else if ext.eq_ignore_ascii_case("json") {
+        Cow::Borrowed("JSON file")
+    } else if ext.eq_ignore_ascii_case("toml") {
+        Cow::Borrowed("TOML file")
+    } else if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
+        Cow::Borrowed("YAML file")
+    } else if ext.eq_ignore_ascii_case("png") {
+        Cow::Borrowed("PNG image")
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Cow::Borrowed("JPEG image")
+    } else if ext.eq_ignore_ascii_case("gif") {
+        Cow::Borrowed("GIF image")
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Cow::Borrowed("WebP image")
+    } else if ext.eq_ignore_ascii_case("bmp") {
+        Cow::Borrowed("BMP image")
+    } else if ext.eq_ignore_ascii_case("avif") {
+        Cow::Borrowed("AVIF image")
+    } else if ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif") {
+        Cow::Borrowed("HEIC image")
+    } else if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
+        Cow::Borrowed("TIFF image")
+    } else if ext.eq_ignore_ascii_case("ico") {
+        Cow::Borrowed("Icon")
+    } else if ext.eq_ignore_ascii_case("svg") {
+        Cow::Borrowed("SVG image")
+    } else if ext.eq_ignore_ascii_case("pdf") {
+        Cow::Borrowed("PDF document")
+    } else if ext.eq_ignore_ascii_case("zip") {
+        Cow::Borrowed("ZIP archive")
+    } else if ext.eq_ignore_ascii_case("apk") {
+        Cow::Borrowed("Android package")
+    } else if ext.eq_ignore_ascii_case("tar") {
+        Cow::Borrowed("Tar archive")
+    } else if ext.eq_ignore_ascii_case("tgz")
+        || ext.eq_ignore_ascii_case("gz")
+        || ext.eq_ignore_ascii_case("xz")
+        || ext.eq_ignore_ascii_case("zst")
+    {
+        Cow::Borrowed("Archive")
+    } else if ext.eq_ignore_ascii_case("mp3")
+        || ext.eq_ignore_ascii_case("wav")
+        || ext.eq_ignore_ascii_case("flac")
+        || ext.eq_ignore_ascii_case("ogg")
+    {
+        Cow::Borrowed("Audio")
+    } else if ext.eq_ignore_ascii_case("mp4")
+        || ext.eq_ignore_ascii_case("mov")
+        || ext.eq_ignore_ascii_case("mkv")
+        || ext.eq_ignore_ascii_case("webm")
+    {
+        Cow::Borrowed("Video")
+    } else if ext.eq_ignore_ascii_case("sh")
+        || ext.eq_ignore_ascii_case("bash")
+        || ext.eq_ignore_ascii_case("zsh")
+        || ext.eq_ignore_ascii_case("fish")
+    {
+        Cow::Borrowed("Shell script")
+    } else if ext.eq_ignore_ascii_case("css") || ext.eq_ignore_ascii_case("scss") {
+        Cow::Borrowed("Stylesheet")
+    } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+        Cow::Borrowed("HTML document")
+    } else {
+        Cow::Owned(format!("{} file", ext.to_string_lossy().to_ascii_uppercase()))
+    }
+}
+
+pub fn kind(name: &str, is_dir: bool, is_symlink: bool) -> String {
+    kind_cow(name, is_dir, is_symlink).into_owned()
 }
 
 pub fn permissions(meta: &Metadata) -> String {
@@ -165,5 +226,18 @@ mod tests {
         assert_eq!(kind("archive.weird", false, false), "WEIRD file");
         assert_eq!(kind("LICENSE", false, false), "Document");
         assert_eq!(kind("link", false, true), "Alias");
+    }
+
+    #[test]
+    fn known_kinds_borrow_and_unknown_kinds_own() {
+        assert!(matches!(
+            kind_cow("notes.TXT", false, false),
+            std::borrow::Cow::Borrowed("Text document")
+        ));
+        assert!(matches!(
+            kind_cow("archive.weird", false, false),
+            std::borrow::Cow::Owned(ref text) if text == "WEIRD file"
+        ));
+        assert_eq!(kind("NOTES.MD", false, false), "Markdown document");
     }
 }

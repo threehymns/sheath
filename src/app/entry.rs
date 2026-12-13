@@ -1,4 +1,5 @@
 use crate::vfs as fs;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -67,7 +68,7 @@ pub struct Entry {
     pub name: String,
     pub path: PathBuf,
     // Read once, so sorting and the Kind column need no per-frame work.
-    kind: String,
+    kind: Cow<'static, str>,
     pub is_dir: bool,
     pub is_symlink: bool,
     // Whether the name says the file is a picture, so the rows can ask for a thumbnail while
@@ -166,7 +167,7 @@ impl Entry {
         let is_dir = meta.is_dir();
         // The id's `:` separators keep it clear of the `/`-separated key paths Rune uses.
         let id = row_id(None, &name);
-        let kind = crate::format::kind(&name, is_dir, is_symlink);
+        let kind = crate::format::kind_cow(&name, is_dir, is_symlink);
         let is_image = !is_dir && is_image(&path);
         // A shared folder's APK is not unzipped by the browser that decodes its pictures.
         #[cfg(not(target_arch = "wasm32"))]
@@ -214,7 +215,7 @@ impl Entry {
         modified: Option<SystemTime>,
         relative: Option<String>,
     ) -> Entry {
-        let kind = crate::format::kind(&name, is_dir, false);
+        let kind = crate::format::kind_cow(&name, is_dir, false);
         let is_image = !is_dir && is_image(&path);
         let is_apk = !is_dir && is_apk(&path);
         // A search hit from below carries its folder in its id, as Entry::at does on disk: a
@@ -253,6 +254,12 @@ impl Entry {
     pub fn kind(&self) -> &str {
         &self.kind
     }
+
+    /// The kind label as a `Cow`, for the worker sort's snapshot: cloning it is free for
+    /// every known kind and copies only an unknown extension's uppercased label.
+    pub(crate) fn kind_cow(&self) -> Cow<'static, str> {
+        self.kind.clone()
+    }
 }
 
 pub enum Preview {
@@ -284,9 +291,9 @@ impl Entry {
             name: name.to_owned(),
             path: PathBuf::from(name),
             kind: if is_dir {
-                "Folder".into()
+                Cow::Borrowed("Folder")
             } else {
-                "Text document".into()
+                Cow::Borrowed("Text document")
             },
             is_dir,
             is_symlink: false,
