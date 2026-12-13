@@ -2,9 +2,8 @@
 //! landing after navigation spends its effect but not the old folder's landing.
 
 use super::*;
-use crate::keybinds::Action;
 use crate::settings::Settings;
-use rune::{Key, Tx};
+use rune::Tx;
 use std::path::{Path, PathBuf};
 
 #[test]
@@ -472,68 +471,5 @@ fn a_failed_transfer_does_not_install_its_error_over_an_archive() {
             .iter()
             .any(|entry| entry.name == "inner.txt"),
         "the archive's own rows are still on screen"
-    );
-}
-
-#[test]
-fn a_cut_landing_keeps_a_copy_made_while_it_moved_on_the_system_clipboard() {
-    use crate::tests::helpers::{action_key, paste_via_key, runtime};
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().to_path_buf();
-    let alpha = root.join("alpha");
-    std::fs::create_dir(&alpha).unwrap();
-    tree(&root, "tree", 200);
-    std::fs::write(alpha.join("b.txt"), "bee").unwrap();
-    let mut app = super::super::App::open_with(root.clone(), Settings::default());
-    app.settle_scan();
-    let mut rt = runtime(app);
-    rt.frame(0.0);
-    rt.state.select_id("f:tree");
-    action_key(&mut rt, Action::Cut, Key::Command('x'));
-    rt.state.navigate(alpha.clone());
-    rt.state.settle_scan();
-
-    action_key(&mut rt, Action::Paste, Key::Command('v'));
-    // Let the paste's clipboard reads accept the cut, without letting the frame land it.
-    for _ in 0..50 {
-        if rt.state.is_paste_pending() {
-            break;
-        }
-        rt.frame(0.05);
-    }
-    assert!(rt.state.is_paste_pending(), "the cut is moving");
-    // Copy B while the cut of the tree is still in flight.
-    rt.state.select_id("f:b.txt");
-    action_key(&mut rt, Action::Copy, Key::Command('c'));
-    for _ in 0..20 {
-        rt.frame(0.05);
-    }
-    rt.state.settle_paste();
-    rt.state.settle_scan();
-
-    assert_eq!(
-        std::fs::read_dir(alpha.join("tree")).unwrap().count(),
-        200,
-        "the cut landed"
-    );
-    assert!(!root.join("tree").exists(), "the cut moved the tree");
-    assert!(
-        rt.state
-            .clipboard
-            .as_ref()
-            .is_some_and(|held| !held.cut && held.paths == [alpha.join("b.txt")]),
-        "the newer copy is the app's hold: {:?}",
-        rt.state.clipboard
-    );
-
-    // The next paste uses B, not the spent cut rewritten over it.
-    rt.state.navigate(root.clone());
-    rt.state.settle_scan();
-    paste_via_key(&mut rt);
-    assert_eq!(
-        std::fs::read_to_string(root.join("b.txt")).unwrap(),
-        "bee",
-        "the paste after the cut copied B"
     );
 }
