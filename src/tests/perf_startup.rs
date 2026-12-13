@@ -44,6 +44,7 @@ fn perf_session_stats() {
     let gone = dir.path().join("gone");
     let mut session = Session::at(dir.path().join(crate::session::FILE));
     session.remember(&gone);
+    session.flush();
     let loaded = Session::at(dir.path().join(crate::session::FILE));
     assert_eq!(
         loaded.dropped_folder(dir.path(), Some(false)),
@@ -270,13 +271,15 @@ fn perf_appearance_seed() {
     const CALLS: usize = 1_000;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(crate::session::FILE);
+    // The folder path is Debug-escaped into its KDL string: raw on Windows its
+    // backslashes would be invalid KDL escapes and nothing in the file would parse.
     std::fs::write(
         &path,
         format!(
-            "folder \"{}\"\ncolumns kind=150.0 size=92.0 date=158.0\n\
+            "folder {:?}\ncolumns kind=150.0 size=92.0 date=158.0\n\
              pane 200.0\nsidebar-width 240.0\ninspector-width 300.0\n\
              sidebar-open #true\nappearance dark=#true reduced-motion=#false\n",
-            dir.path().display()
+            dir.path().display().to_string()
         ),
     )
     .unwrap();
