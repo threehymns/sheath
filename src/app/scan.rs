@@ -95,27 +95,46 @@ pub(crate) fn sort_rows(
     direction: SortDir,
     folders_first: bool,
 ) {
-    entries.sort_by(|a, b| {
+    // Sort indices, not the entries: an `Entry` carries several heap strings and a path,
+    // so a whole-entry sort's swaps memcpy fields the comparator never reads. The
+    // indices start ascending and `sort_by` is stable, so equal rows keep their
+    // relative order exactly as sorting the entries themselves would leave them.
+    let row = |entry: &Entry| SortRow {
+        name: &entry.name,
+        kind: entry.kind(),
+        is_dir: entry.is_dir,
+        size: entry.size,
+        modified: entry.modified,
+    };
+    let mut indices: Vec<usize> = (0..entries.len()).collect();
+    indices.sort_by(|&a, &b| {
         compare_rows(
-            &SortRow {
-                name: &a.name,
-                kind: a.kind(),
-                is_dir: a.is_dir,
-                size: a.size,
-                modified: a.modified,
-            },
-            &SortRow {
-                name: &b.name,
-                kind: b.kind(),
-                is_dir: b.is_dir,
-                size: b.size,
-                modified: b.modified,
-            },
+            &row(&entries[a]),
+            &row(&entries[b]),
             column,
             direction,
             folders_first,
         )
     });
+    // Apply the permutation once, in place, cycle by cycle: successive swaps along a
+    // cycle put each old row where `indices` wants it in turn.
+    let mut visited = vec![false; indices.len()];
+    let mut cycle = Vec::new();
+    for (i, &source) in indices.iter().enumerate() {
+        if visited[i] || source == i {
+            continue;
+        }
+        cycle.clear();
+        let mut j = i;
+        while !visited[j] {
+            visited[j] = true;
+            cycle.push(j);
+            j = indices[j];
+        }
+        for pair in cycle.windows(2) {
+            entries.swap(pair[0], pair[1]);
+        }
+    }
 }
 
 // How many matches a search below the folder collects before it stops walking.
