@@ -556,6 +556,8 @@ fn opening_a_folder_remembers_it_for_the_next_launch() {
     app.session = crate::session::Session::at(file.clone());
 
     app.navigate(dir.path().join("alpha"));
+    // The navigation owes the write; the flush a close makes lands it.
+    app.flush_session();
 
     let remembered = crate::session::Session::at(file);
     assert_eq!(

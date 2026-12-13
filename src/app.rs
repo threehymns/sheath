@@ -200,6 +200,12 @@ pub struct App {
     /// The window's waker, which the terminal's reader thread holds to ask for a frame.
     wake: Option<Waker>,
     pub session: Session,
+    /// Whether the startup problem reported for the session file (a damaged file, or a
+    /// saved folder that is gone) is still standing: the write entering the first folder
+    /// now owes lands on the settled flush, and that landing must not take the startup
+    /// toast away with it -- it reports a file the entering write has already fixed, so
+    /// it keeps the reading time it was shown with.
+    session_notice_held: bool,
     pub recorders: BTreeMap<Action, Recorder>,
     /// The `--pick` window's own state: `None` in the ordinary browser.
     pub pick: Option<pick::Pick>,
@@ -357,9 +363,10 @@ impl App {
         if let Some(open) = app.session.sidebar_open() {
             app.sidebar.set_open(open);
         }
-        // Entering the first folder rewrites the session file, which clears the error it
-        // carried and forgets the folder it named: capture both before that, and report the
-        // capture after, so a damaged session or a saved folder that is gone is not silent.
+        // Entering the first folder replaces the saved folder in memory (the write it
+        // owes lands settled, clearing the error the file carried): capture both before
+        // that, and report the capture after, so a damaged session or a saved folder
+        // that is gone is not silent.
         let session_problem = app.session.error().map(str::to_owned).or_else(|| {
             app.session
                 .dropped_folder(&path, saved_is_dir)
@@ -379,6 +386,7 @@ impl App {
         app.at = 0;
         app.enter(path);
         let session_error = session_problem.or_else(|| app.session.error().map(str::to_owned));
+        app.session_notice_held = session_error.is_some();
         for (file, error) in [
             (crate::session::FILE, session_error),
             (crate::views::FILE, app.views.error().map(str::to_owned)),
@@ -477,6 +485,7 @@ impl App {
             scale: std::cell::Cell::new(1.0),
             wake: None,
             session: Session::default(),
+            session_notice_held: false,
             pick: None,
             recorders,
             store,
