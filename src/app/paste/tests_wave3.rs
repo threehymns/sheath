@@ -8,6 +8,7 @@ use rune::Tx;
 use std::path::{Path, PathBuf};
 
 use super::tests::tree;
+#[cfg(all(unix, target_os = "linux"))]
 use super::tests_wave2::different_devices;
 
 #[cfg(all(unix, target_os = "linux"))]
@@ -121,8 +122,7 @@ fn a_cut_of_a_replacement_made_before_paste_still_spends_the_held_cut() {
     std::fs::rename(root.join("report.txt"), root.join("gone.txt")).unwrap();
     std::fs::write(root.join("report.txt"), "replacement").unwrap();
     let held = app.clipboard.clone().expect("the cut is held");
-    app.paster
-        .request_paste(root.clone(), alpha.clone(), held);
+    app.paster.request_paste(root.clone(), alpha.clone(), held);
     app.settle_paste();
 
     assert_eq!(
