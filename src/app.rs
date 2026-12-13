@@ -206,6 +206,8 @@ pub struct App {
     pub store: Store,
     pub rows_view: [f32; 4],
     areas: scroll::Areas,
+    // The scroll areas' keys, refilled per poll instead of allocated per poll.
+    known_areas: Vec<&'static str>,
     pub places_at: BTreeMap<String, PlaceAt>,
     pub drives_at: BTreeMap<String, DriveAt>,
     // Where each path-bar crumb was laid out, by the folder it goes to.
@@ -482,6 +484,7 @@ impl App {
             store,
             rows_view: [0.0; 4],
             areas: scroll::Areas::default(),
+            known_areas: Vec::new(),
             places_at: BTreeMap::new(),
             drives_at: BTreeMap::new(),
             crumbs_at: BTreeMap::new(),

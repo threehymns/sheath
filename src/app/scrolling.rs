@@ -18,6 +18,8 @@ pub const FILES: &str = "files-table";
 pub(super) const DRIVES_WAKE: WakeKey = WakeKey::new(1);
 pub(super) const WATCH_WAKE: WakeKey = WakeKey::new(2);
 pub(super) const TOAST_WAKE: WakeKey = WakeKey::new(3);
+// 4 is the terminal blink's token (`terminal.rs`): ids are unique per window.
+pub(super) const SESSION_WAKE: WakeKey = WakeKey::new(5);
 
 pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
     let redraw = s.poll(t, tx);
@@ -176,14 +178,20 @@ impl App {
     /// keyboard step just changed, restarting their quiet spell for this same write.
     fn flush_settled_session(&mut self, tx: &mut Tx) {
         if self.pick.is_some() {
+            tx.cancel_wake(SESSION_WAKE);
             return;
         }
         if self.session.flush_settled() {
             let error = self.session.error().map(str::to_owned);
             self.report_state(crate::session::FILE, error);
         }
+        // Keyed, as for the drives: every poll re-asks with a slightly shorter
+        // wait, and the key replaces the one pending entry instead of stacking
+        // one per frame while the value settles.
         if let Some(wait) = self.session.settle_wait() {
-            tx.wake_after(wait);
+            tx.wake_after_key(SESSION_WAKE, wait);
+        } else {
+            tx.cancel_wake(SESSION_WAKE);
         }
     }
 
@@ -411,7 +419,8 @@ impl App {
         // must rebuild. Everything else paints the moved viewport itself and skips the view.
         let tracking =
             self.file_drag.is_some() || self.marquee.as_ref().is_some_and(|m| m.dragging);
-        for key in self.areas.known() {
+        self.areas.known_into(&mut self.known_areas);
+        for &key in &self.known_areas {
             let dt = self.areas.begin_frame(key, t);
             let limits = self.scroll_limits(key);
             // A drag pushes the area under the pointer; the other areas stand still.
