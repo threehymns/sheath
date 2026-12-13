@@ -377,7 +377,7 @@ fn perf_startup_watch_order() {
         let mut tx = rune::Tx::default();
         black_box(crate::app::poll(&mut app, clock, &mut tx));
         assert!(
-            app.is_scanning(),
+            app.is_scanning() || app.scan_ready(),
             "the landed watcher owes its reconciliation read in this poll"
         );
         let enqueued = Instant::now();

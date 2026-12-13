@@ -262,6 +262,13 @@ impl App {
         }
     }
 
+    /// Whether a finished scan is ready for a poll to land, so a scan that beat its
+    /// caller to finishing still counts as enqueued.
+    #[cfg(test)]
+    pub(crate) fn scan_ready(&self) -> bool {
+        self.scan.has_ready()
+    }
+
     #[cfg(test)]
     pub(crate) fn settle_scan(&mut self) {
         while self.scan.is_pending() {
