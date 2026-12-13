@@ -33,13 +33,13 @@ fn service_file_name() -> String {
 
 /// Writes both files, replacing any earlier install, and prints what to add to `portals.conf`.
 pub fn install() -> Result<(), String> {
-    install_in(&layout(&data_dir()?))
+    install_in(&layout(&data_dir()?)?)
 }
 
 /// Removes both files. A file that is already gone is not an error: the install may have been
 /// removed by hand, and the request still did what it asked.
 pub fn uninstall() -> Result<(), String> {
-    uninstall_in(&layout(&data_dir()?))
+    uninstall_in(&layout(&data_dir()?)?)
 }
 
 /// Where an install puts its files, and where its `portals.conf` snippet belongs.
@@ -72,9 +72,27 @@ impl Layout {
     }
 }
 
+/// How the scan-folder lookup ended. Only a completed query that found no folder set
+/// ([`ScanFolder::Unset`]) takes the data-folder fallback: no answer within
+/// [`MANAGER_WAIT`] must not guess a folder for install to write to, or for uninstall
+/// to remove from while leaving the real one behind.
+enum ScanFolder {
+    Named(PathBuf),
+    Unset,
+    Unanswered,
+}
+
 /// The layout for a data folder, under the session as it stands.
-fn layout(data: &Path) -> Layout {
-    layout_with(data, portal_dir_env().as_deref())
+fn layout(data: &Path) -> Result<Layout, String> {
+    match portal_dir_env() {
+        ScanFolder::Named(dir) => Ok(layout_with(data, Some(dir.as_path()))),
+        ScanFolder::Unset => Ok(layout_with(data, None)),
+        ScanFolder::Unanswered => Err(format!(
+            "could not ask the user manager for XDG_DESKTOP_PORTAL_DIR within {} ms; \
+             set XDG_DESKTOP_PORTAL_DIR or try again",
+            MANAGER_WAIT.as_millis()
+        )),
+    }
 }
 
 /// The layout for a data folder and a scan folder: `Some` is the folder
@@ -112,22 +130,25 @@ fn layout_with(data: &Path, scan: Option<&Path>) -> Layout {
 /// The session's own environment is read first, then the systemd user manager's: that is the
 /// environment `xdg-desktop-portal.service` itself runs with, and a session that sets the
 /// variable there for its services need not export it to the terminal install runs from. A
-/// manager that cannot be asked — no systemd user session, or none answering within
-/// [`MANAGER_WAIT`] — simply names nothing, and the data folder's own portals folder is
-/// used instead.
-fn portal_dir_env() -> Option<PathBuf> {
-    std::env::var_os("XDG_DESKTOP_PORTAL_DIR")
+/// manager with no answer to give — no `systemctl`, or one that exits without naming the
+/// variable — names nothing and the data folder's own portals folder is used; a manager
+/// that does not answer within [`MANAGER_WAIT`] is [`ScanFolder::Unanswered`].
+fn portal_dir_env() -> ScanFolder {
+    match std::env::var_os("XDG_DESKTOP_PORTAL_DIR")
         .map(PathBuf::from)
         .and_then(absolute_dir)
-        .or_else(manager_portal_dir)
+    {
+        Some(dir) => ScanFolder::Named(dir),
+        None => manager_portal_dir(),
+    }
 }
 
 fn absolute_dir(dir: PathBuf) -> Option<PathBuf> {
     (!dir.as_os_str().is_empty() && dir.is_absolute()).then_some(dir)
 }
 
-/// How long [`manager_portal_dir`] waits for the user manager to answer before treating
-/// it as naming no scan folder. The manager is already running and this is one local
+/// How long [`manager_portal_dir`] waits for the user manager to answer before giving
+/// up on it. The manager is already running and this is one local
 /// round trip, so it answers in milliseconds; 250 ms — as long as the stall a person
 /// would call a freeze (`stall::LONG`), and a third of the 750 ms the launchers in
 /// `app::paths` wait in `spawn_bounded` before handing a still-running child off to a
@@ -137,24 +158,29 @@ const MANAGER_WAIT: Duration = Duration::from_millis(250);
 
 /// The scan folder in the systemd user manager's environment, when it can be asked
 /// within [`MANAGER_WAIT`]: the same spawn-and-poll shape as `spawn_bounded` in
-/// `app::paths`, degrading to `None` at the deadline instead of waiting on `.output()`
-/// for as long as a manager that never answers takes to say so. Stdout drains on its
-/// own thread throughout (a manager environment larger than the pipe buffer blocks
-/// `systemctl` writing until something reads, and a reader that starts only after
-/// exit never sees that exit), and the deadline kills the child rather than handing
-/// it to a reaper: a writer blocked on the pipe would hold the reaper forever.
-fn manager_portal_dir() -> Option<PathBuf> {
+/// `app::paths`, degrading to [`ScanFolder::Unanswered`] at the deadline instead of
+/// waiting on `.output()` for as long as a manager that never answers takes to say so.
+/// Stdout drains on its own thread throughout (a manager environment larger than the
+/// pipe buffer blocks `systemctl` writing until something reads, and a reader that
+/// starts only after exit never sees that exit), and the deadline kills the child
+/// rather than handing it to a reaper: a writer blocked on the pipe would hold the
+/// reaper forever.
+fn manager_portal_dir() -> ScanFolder {
     let mut command = Command::new("systemctl");
     command
         .args(["--user", "show-environment"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
+    // No `systemctl` to ask: no user manager holds a scan folder to find.
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => return ScanFolder::Unset,
+    };
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return None;
+        return ScanFolder::Unanswered;
     };
     let (drained_tx, drained) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -167,16 +193,22 @@ fn manager_portal_dir() -> Option<PathBuf> {
     loop {
         match child.try_wait() {
             Ok(Some(_status)) => {
-                let buf = drained.recv().ok()?;
-                return portal_dir_of(&String::from_utf8_lossy(&buf));
+                let buf = match drained.recv() {
+                    Ok(buf) => buf,
+                    Err(_) => return ScanFolder::Unanswered,
+                };
+                return match portal_dir_of(&String::from_utf8_lossy(&buf)) {
+                    Some(dir) => ScanFolder::Named(dir),
+                    None => ScanFolder::Unset,
+                };
             }
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return ScanFolder::Unanswered;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => return None,
+            Err(_) => return ScanFolder::Unanswered,
         }
     }
 }
