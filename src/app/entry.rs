@@ -87,7 +87,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub(super) fn read(dir_entry: &fs::DirEntry) -> Option<Entry> {
+    pub(crate) fn read(dir_entry: &fs::DirEntry) -> Option<Entry> {
         let path = dir_entry.path();
         let name = dir_entry.file_name().to_string_lossy().into_owned();
         // `file_type` comes from the directory read itself on native builds, so it names a
