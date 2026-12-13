@@ -32,15 +32,25 @@ impl super::super::App {
             // answer on later turns; the rewrite rides them, so no later copy can slip
             // between the check and the write. A same-paths cut made again while this
             // one moved supersedes it (see `cut_superseded`): neither hold is spent.
-            let superseded = self
-                .clipboard
-                .as_ref()
-                .is_some_and(|held| cut_superseded(held, clipboard));
-            if !superseded {
-                if self.clipboard.as_ref().is_some_and(|held| {
+            // The held cut is spent by offer token, not by paths or source stamps:
+            // a newer cut of the same paths carries a new token and survives. A
+            // tokenless (system-sourced) paste cannot token-match, so there the
+            // stamp supersede check above is the guard, with paths as the match.
+            let held = self.clipboard.as_ref();
+            let newer_cut = held.is_some_and(|held| {
+                held.cut
+                    && held.paths == clipboard.paths
+                    && clipboard.token != 0
+                    && held.token != clipboard.token
+            });
+            let superseded =
+                held.is_some_and(|held| cut_superseded(held, clipboard));
+            if !newer_cut && !superseded {
+                if held.is_some_and(|held| {
                     held.cut
                         && held.paths == clipboard.paths
-                        && (!held.sources_stamped() || held.sources == clipboard.sources)
+                        && ((held.token == clipboard.token && clipboard.token != 0)
+                            || clipboard.token == 0)
                 }) {
                     self.clipboard = None;
                 }
@@ -52,25 +62,19 @@ impl super::super::App {
                             tx.copy_formats(files::clipboard_offer(&spent, false));
                             return;
                         }
-                        // A KDE-only offer carries no GNOME payload: its marker says
-                        // cut or not, and its file list is read beside it, so the two
-                        // cannot come from different offers.
-                        tx.read_clipboard_format(
-                            files::KDE_CUT_MIME,
-                            move |_s: &mut super::super::App, marker, tx| {
-                                tx.read_clipboard(
-                                    move |_s: &mut super::super::App, content, tx| {
-                                        if kde_still_ours(
-                                            marker.as_deref(),
-                                            content.files(),
-                                            &spent,
-                                        ) {
-                                            tx.copy_formats(files::clipboard_offer(&spent, false));
-                                        }
-                                    },
-                                );
-                            },
-                        );
+                        // A KDE-only offer carries no GNOME payload. Its marker and
+                        // file list come from this one clipboard read — a single
+                        // snapshot, so the two cannot come from different offers —
+                        // and the rewrite rides it in the same turn.
+                        tx.read_clipboard(move |_s: &mut super::super::App, content, tx| {
+                            if kde_still_ours(
+                                content.custom_type(files::KDE_CUT_MIME),
+                                content.files(),
+                                &spent,
+                            ) {
+                                tx.copy_formats(files::clipboard_offer(&spent, false));
+                            }
+                        });
                     },
                 );
             }
@@ -88,8 +92,10 @@ impl super::super::App {
         } else {
             match &finished.error {
                 Some(message) => {
+                    // Never shown in its folder (the window is elsewhere): this one
+                    // waits keyed by its origin for the folder's return.
                     self.deferred_errors
-                        .insert(origin_cwd.clone(), message.clone());
+                        .insert(origin_cwd.clone(), (message.clone(), false));
                 }
                 None => {
                     self.deferred_errors.remove(&origin_cwd);
