@@ -534,7 +534,7 @@ fn file_uri(path: &Path) -> String {
 
 /// The offer a Copy or Cut writes to the system clipboard: the files as a URI list, the
 /// cut/copy markers other file managers read, and the paths as text for a terminal paste.
-fn clipboard_offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
+pub(super) fn clipboard_offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
     // Resolve home once for the whole batch: `home_dir` stats the folder, and tilde
     // shortening every path would otherwise pay that stat per path.
     let home = crate::app::home_dir().map(|home| {
@@ -1122,10 +1122,10 @@ impl App {
                             }
                             s.error = Some(message);
                         } else if let Some(held) = internal {
-                            s.paste_paths(&held.paths, held.cut, destination, origin_cwd, tx);
+                            s.paste_paths(&held.paths, held.cut, destination, origin_cwd);
                         }
                     } else {
-                        s.paste_paths(&files, cut, destination, origin_cwd, tx);
+                        s.paste_paths(&files, cut, destination, origin_cwd);
                     }
                 }
                 // A KDE-only offer's marker carries no paths, so its files still come
@@ -1146,215 +1146,37 @@ impl App {
         internal: Option<Clipboard>,
         tx: &mut Tx,
     ) {
-        tx.read_clipboard(move |s: &mut App, content, tx| {
+        tx.read_clipboard(move |s: &mut App, content, _tx| {
             let files: Vec<PathBuf> = content.files().to_vec();
             if files.is_empty() {
                 if let Some(held) = internal {
-                    s.paste_paths(&held.paths, held.cut, destination, origin_cwd, tx);
+                    s.paste_paths(&held.paths, held.cut, destination, origin_cwd);
                 }
             } else {
-                s.paste_paths(&files, cut, destination, origin_cwd, tx);
+                s.paste_paths(&files, cut, destination, origin_cwd);
             }
         });
     }
 
+    /// Snapshots the paste and hands the batch to the transfer worker
+    /// (`paste::Paster`): planning and copying/moving run there, so this press returns in
+    /// milliseconds however large the tree is, and the landing poll spends a landed cut
+    /// and runs `finish_paste` when the worker reports back.
     fn paste_paths(
         &mut self,
         paths: &[PathBuf],
         cut: bool,
         destination: PathBuf,
         origin_cwd: PathBuf,
-        tx: &mut Tx,
     ) {
-        let clipboard = Clipboard {
-            paths: paths.to_vec(),
-            cut,
-        };
-        let mut made: Vec<(PathBuf, String)> = Vec::new();
-        let mut error = None;
-        // Sources a paste stepped over without landing anything for them: gone from
-        // the disk, or (for a cut) already in the destination. When every source is
-        // one of these the paste landed nothing at all, which is an error to say —
-        // not a success that quietly spends a cut.
-        let mut missing: Vec<String> = Vec::new();
-        let mut already_here: Vec<String> = Vec::new();
-        let label = |path: &Path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string())
-        };
-        let quoted = |names: &[String]| {
-            names
-                .iter()
-                .map(|name| format!("“{name}”"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        // The whole batch is planned before anything moves: every (source, target name) pair
-        // is settled — gone and already-here sources stepped over, a folder headed into
-        // itself refused, a cut's collisions named — so a batch that cannot land whole
-        // lands nothing, rather than stopping halfway with the earlier items already moved.
-        // A folder and something inside it held together land once, under the folder.
-        let sources = without_descendants(
-            &clipboard.paths,
-            |path| path.as_path(),
-            |path| fs::is_dir(path) && !fs::is_symlink(path),
+        self.paster.request_paste(
+            origin_cwd,
+            destination,
+            Clipboard {
+                paths: paths.to_vec(),
+                cut,
+            },
         );
-        let mut plan: Vec<(PathBuf, String)> = Vec::new();
-        if clipboard.cut {
-            let mut claimed: HashSet<String> = HashSet::new();
-            let mut existing: Vec<String> = Vec::new();
-            let mut duplicates: Vec<String> = Vec::new();
-            for path in &sources {
-                if !fs::lexists(path) {
-                    missing.push(label(path));
-                    continue;
-                }
-                if path
-                    .parent()
-                    .is_some_and(|dir| same_folder(dir, &destination))
-                {
-                    already_here.push(label(path));
-                    continue;
-                }
-                let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                    missing.push(label(path));
-                    continue;
-                };
-                if into_itself(path, &destination) {
-                    error =
-                        Some("A folder can’t move into itself or one of its folders.".to_owned());
-                    continue;
-                }
-                if fs::lexists(&destination.join(&name)) {
-                    if !existing.contains(&name) {
-                        existing.push(name.clone());
-                    }
-                } else if claimed.contains(&folded_name(&name)) && !duplicates.contains(&name) {
-                    duplicates.push(name.clone());
-                }
-                claimed.insert(folded_name(&name));
-                plan.push((path.clone(), name));
-            }
-            if error.is_none() && (!existing.is_empty() || !duplicates.is_empty()) {
-                let mut parts = Vec::new();
-                if existing.len() == 1 {
-                    parts.push(format!(
-                        "An item named {} already exists in “{}”.",
-                        quoted(&existing),
-                        destination.display()
-                    ));
-                } else if !existing.is_empty() {
-                    parts.push(format!(
-                        "Items named {} already exist in “{}”.",
-                        quoted(&existing),
-                        destination.display()
-                    ));
-                }
-                if duplicates.len() == 1 {
-                    parts.push(format!(
-                        "Two items named {} can’t both land in “{}”.",
-                        quoted(&duplicates),
-                        destination.display()
-                    ));
-                } else if !duplicates.is_empty() {
-                    parts.push(format!(
-                        "Items named {} can’t all land in “{}”.",
-                        quoted(&duplicates),
-                        destination.display()
-                    ));
-                }
-                error = Some(parts.join(" "));
-            }
-        } else {
-            let mut claimed: HashSet<String> = HashSet::new();
-            let existing = exact_listing(&destination);
-            for path in &sources {
-                if !fs::lexists(path) {
-                    missing.push(label(path));
-                    continue;
-                }
-                let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                    missing.push(label(path));
-                    continue;
-                };
-                if into_itself(path, &destination) {
-                    error =
-                        Some("A folder can’t copy into itself or one of its folders.".to_owned());
-                    break;
-                }
-                // Numbered against the names this batch has already claimed, not only the
-                // disk: planned arrivals are not there yet to be found. The claims are folded
-                // names, so `Notes.txt` and `notes.txt` in one batch number apart instead of
-                // the second overwriting the first on a volume that folds case.
-                let new_name = paste_name_claimed_snapshot(
-                    &destination,
-                    &name,
-                    fs::is_dir(path),
-                    &claimed,
-                    &existing,
-                );
-                claimed.insert(folded_name(&new_name));
-                plan.push((path.clone(), new_name));
-            }
-        }
-        if error.is_none() {
-            for (path, name) in &plan {
-                let target = destination.join(name);
-                let moved = if clipboard.cut {
-                    rename_or_copy(path, &target)
-                } else {
-                    copy_entry(path, &target)
-                };
-                match moved {
-                    Ok(()) => made.push((destination.clone(), name.clone())),
-                    Err(err) => {
-                        error = Some(format!(
-                            "Couldn’t {} “{}”: {err}",
-                            if clipboard.cut { "move" } else { "copy" },
-                            label(path)
-                        ));
-                        break;
-                    }
-                }
-            }
-        }
-        if clipboard.cut && error.is_none() && !made.is_empty() {
-            // A cut is pasted once: the app's own hold of it, when this paste was its,
-            // and the system offer with it — rewritten as a copy of the same paths, so
-            // a second paste reads a copy, never the spent cut again.
-            if self
-                .clipboard
-                .as_ref()
-                .is_some_and(|held| held.cut && held.paths == clipboard.paths)
-            {
-                self.clipboard = None;
-            }
-            tx.copy_formats(clipboard_offer(&clipboard.paths, false));
-        }
-        if error.is_none() && made.is_empty() && (!missing.is_empty() || !already_here.is_empty()) {
-            let mut parts = Vec::new();
-            if !missing.is_empty() {
-                parts.push(format!(
-                    "{} no longer {}.",
-                    quoted(&missing),
-                    if missing.len() == 1 {
-                        "exists"
-                    } else {
-                        "exist"
-                    }
-                ));
-            }
-            if !already_here.is_empty() {
-                parts.push(format!(
-                    "{} {} already in this folder.",
-                    quoted(&already_here),
-                    if already_here.len() == 1 { "is" } else { "are" }
-                ));
-            }
-            error = Some(parts.join(" "));
-        }
-        self.finish_paste(made, error, &origin_cwd);
     }
 
     /// The listing id a made item answers to after the reload: its plain name in the folder
@@ -1406,8 +1228,13 @@ impl App {
         if self.archive_read_only() {
             return;
         }
-        let mut made = Vec::new();
-        let mut error = None;
+        // Naming is a stat per chosen row; the copies themselves are the transfer
+        // worker's (`paste::Paster`), and its landing runs `finish_paste` as this
+        // press used to. Names are settled now, against the disk as it stands:
+        // chosen rows never share a name in one folder, so no duplicate's name
+        // depends on an earlier duplicate's arrival.
+        let origin_cwd = self.cwd.clone();
+        let mut items = Vec::new();
         for id in self.selected_ids() {
             let Some((path, name, is_dir)) = self.entry_snapshot(&id) else {
                 continue;
@@ -1417,18 +1244,17 @@ impl App {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.cwd.clone());
             let new_name = free_name(&dir, &name, is_dir);
-            match copy_entry(&path, &dir.join(&new_name)) {
-                Ok(()) => made.push((dir, new_name)),
-                Err(err) => {
-                    error = Some(format!("Couldn’t duplicate “{name}”: {err}"));
-                    break;
-                }
-            }
+            items.push(super::paste::DuplicateItem {
+                path,
+                dir,
+                new_name,
+                name,
+            });
         }
-        self.finish_paste(made, error, &self.cwd.clone());
+        self.paster.request_duplicate(origin_cwd, items);
     }
 
-    fn finish_paste(
+    pub(super) fn finish_paste(
         &mut self,
         made: Vec<(PathBuf, String)>,
         error: Option<String>,

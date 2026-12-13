@@ -13,6 +13,7 @@ mod input;
 pub(crate) mod listing;
 mod location;
 mod marquee;
+mod paste;
 pub(crate) mod paths;
 pub mod pick;
 mod places;
@@ -241,6 +242,8 @@ pub struct App {
     scan: Latest<Scan>,
     // Big name/kind header sorts, computed on a worker and landed in poll like a scan.
     sorter: sort::Sorter,
+    // Paste and duplicate transfers, executed on a worker and landed in poll.
+    paster: paste::Paster,
     watch: Watch,
     // A watcher that opened while a search parked the rows or an archive owned the list: the
     // one read it asks for still waits for a frame that shows the folder itself.
@@ -501,6 +504,7 @@ impl App {
             date_width: 158.0,
             scan: Latest::default(),
             sorter: sort::Sorter::default(),
+            paster: paste::Paster::default(),
             watch: Watch::default(),
             reconcile_owed: false,
             watch_reload_due: None,
@@ -1112,6 +1116,7 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.system_icons.attach(cache);
     s.scan.set_waker(wake.clone());
     s.sorter.set_waker(wake.clone());
+    s.paster.set_waker(wake.clone());
     s.finder.set_waker(wake.clone());
     s.drives.set_waker(wake.clone());
     s.store.watch(wake.clone());
