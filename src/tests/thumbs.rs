@@ -213,6 +213,36 @@ fn only_the_window_pictures_are_asked_for() {
 }
 
 #[test]
+fn before_the_first_layout_the_grid_asks_only_for_the_first_page() {
+    let dir = fixture();
+    for i in 0..120 {
+        write_png(&dir.path().join(format!("img{i:03}.png")), 32, 32);
+    }
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.layout = crate::app::Layout::Grid;
+    app.rows_view = [0.0; 4];
+    app.settle_thumbs();
+    let entry = app.listing.find("f:img000.png").unwrap();
+    assert!(
+        app.thumbnail(entry).is_some(),
+        "a picture on the first page decodes before layout"
+    );
+    let entry = app.listing.find("f:img060.png").unwrap();
+    assert!(
+        app.thumbnail(entry).is_none(),
+        "a picture past the first page is not asked for before layout"
+    );
+    app.rows_view = [0.0, 0.0, 800.0, 100_000.0];
+    app.settle_thumbs();
+    let entry = app.listing.find("f:img060.png").unwrap();
+    assert!(
+        app.thumbnail(entry).is_some(),
+        "once the viewport is sized, the wider window asks for it"
+    );
+}
+
+#[test]
 fn the_window_keeps_its_thumbnails_past_the_offscreen_cache_limit() {
     let dir = fixture();
     for i in 0..280 {

@@ -244,15 +244,15 @@ impl App {
         let offset = self.told_offset();
         let height = self.rows_view[3];
         if self.is_grid() {
+            // Before the first layout the grid reads one column, so a row-based window
+            // would name every entry in the folder. Ask for one page of entries, as the
+            // list does, until the viewport sizes the columns.
+            if height <= 0.0 {
+                return (0, self.listing.len().min(FIRST_PAGE));
+            }
             let columns = self.grid_columns().max(1);
-            let (first, last) = if height <= 0.0 {
-                (0, self.grid_rows())
-            } else {
-                (
-                    ((offset / GRID_ROW_HEIGHT).floor() as usize).saturating_sub(OVERSCAN),
-                    ((offset + height) / GRID_ROW_HEIGHT).ceil() as usize + OVERSCAN,
-                )
-            };
+            let first = ((offset / GRID_ROW_HEIGHT).floor() as usize).saturating_sub(OVERSCAN);
+            let last = ((offset + height) / GRID_ROW_HEIGHT).ceil() as usize + OVERSCAN;
             (first * columns, last * columns)
         } else {
             let (first, last) = if height <= 0.0 {
