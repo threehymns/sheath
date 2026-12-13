@@ -1,8 +1,9 @@
 //! Frame-time bench for the listing version Rune keys rows by. A refilter or relist that
 //! shows the same ids in the same order must leave the version alone, or the frame pays a
 //! full rekey (every row's key collected again) to learn nothing moved. Each scenario
-//! repeats the no-op change before every timed frame, so the frame is where the rekey
-//! lands; the version stability is also asserted directly, after the timings print.
+//! repeats the no-op change and invalidates before every timed frame, so the frame is a
+//! forced commit and the rekey lands inside it; the version stability is also asserted
+//! directly, after the timings print.
 //!
 //! Run with:
 //!
@@ -35,7 +36,10 @@ fn frame_median(
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
     samples.sort_by(f64::total_cmp);
-    (samples[samples.len() / 2], samples[(samples.len() as f64 * 0.95) as usize])
+    (
+        samples[samples.len() / 2],
+        samples[(samples.len() as f64 * 0.95) as usize],
+    )
 }
 
 #[test]
@@ -44,7 +48,11 @@ fn perf_listing_version_rekey() {
     let dir = long_folder(20_000);
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
-    assert_eq!(rt.state.listing.len(), 20_000, "the whole folder is realized");
+    assert_eq!(
+        rt.state.listing.len(),
+        20_000,
+        "the whole folder is realized"
+    );
 
     // A search keystroke whose query leaves the match set standing: the same ranked
     // results land again, so the frame should not rekey them.
@@ -54,8 +62,14 @@ fn perf_listing_version_rekey() {
     rt.state.apply_filter();
     rt.frame(1.0 / 60.0);
     let matched = rt.state.listing.len();
-    assert!(matched > 10_000, "the query matches most of the folder: {matched}");
-    let (median, p95) = frame_median(&mut rt, 60, |rt| rt.state.apply_filter());
+    assert!(
+        matched > 10_000,
+        "the query matches most of the folder: {matched}"
+    );
+    let (median, p95) = frame_median(&mut rt, 60, |rt| {
+        rt.state.apply_filter();
+        rt.invalidate();
+    });
     let version_before = rt.state.listing.version();
     for _ in 0..5 {
         rt.state.apply_filter();
@@ -80,6 +94,7 @@ fn perf_listing_version_rekey() {
     let relist = |rt: &mut Runtime<App>| {
         rt.state.reload();
         rt.state.settle_scan();
+        rt.invalidate();
     };
     let (median, p95) = frame_median(&mut rt, 60, relist);
     let version_before = rt.state.listing.version();
