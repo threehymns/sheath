@@ -50,6 +50,9 @@ pub(super) struct Finished {
 pub(super) struct DuplicateItem {
     pub(super) path: PathBuf,
     pub(super) dir: PathBuf,
+    /// The destination folder's stamp at acceptance: a replacement folder at `dir`
+    /// must not receive the copy.
+    pub(super) dir_stamp: files::SourceStamp,
     pub(super) name: String,
     pub(super) is_dir: bool,
     pub(super) identity: files::SourceStamp,
@@ -60,6 +63,8 @@ enum Job {
         generation: u64,
         origin_cwd: PathBuf,
         destination: PathBuf,
+        /// The destination folder's stamp at acceptance (see [`DuplicateItem::dir_stamp`]).
+        dest_stamp: files::SourceStamp,
         clipboard: Clipboard,
         search: Option<String>,
     },
@@ -86,10 +91,12 @@ fn run(job: Job) -> Finished {
             generation,
             origin_cwd,
             destination,
+            dest_stamp,
             clipboard,
             search,
         } => {
-            let (made, affected, error) = execute::execute_paste(&clipboard, &destination);
+            let (made, affected, error) =
+                execute::execute_paste(&clipboard, &destination, dest_stamp);
             Finished {
                 generation,
                 origin_cwd,
@@ -109,16 +116,6 @@ fn run(job: Job) -> Finished {
             let mut made = Vec::new();
             let mut error = None;
             for item in &items {
-                // The entry this press chose, or a replacement that took its path
-                // while the job queued: only the chosen entry duplicates.
-                if !files::stamp_matches(item.identity, &item.path) {
-                    error = Some(format!(
-                        "Couldn’t duplicate “{}”: {}",
-                        item.name,
-                        files::stale_source()
-                    ));
-                    break;
-                }
                 // Naming at the copy's start, against the disk as it stands: an
                 // earlier duplicate that has landed since the press holds the first
                 // copy name, so this one numbers past it. Exclusive creation stays
@@ -126,9 +123,27 @@ fn run(job: Job) -> Finished {
                 // only when the top-level name itself is the collision (the failed
                 // copy cleans up its own partial destination, so the name standing
                 // afterwards is someone else's): a collision inside the copied tree
-                // stops this item instead of retrying the same name forever.
+                // stops this item instead of retrying the same name forever. The
+                // source and destination stamps are rechecked before every attempt,
+                // so a retry cannot copy a replacement through either path.
                 let mut attempts = 0;
                 loop {
+                    if !files::stamp_matches(item.identity, &item.path) {
+                        error = Some(format!(
+                            "Couldn’t duplicate “{}”: {}",
+                            item.name,
+                            files::stale_source()
+                        ));
+                        break;
+                    }
+                    if !files::stamp_matches(item.dir_stamp, &item.dir) {
+                        error = Some(format!(
+                            "Couldn’t duplicate “{}”: the destination folder changed \
+                             since the duplicate was requested",
+                            item.name
+                        ));
+                        break;
+                    }
                     let new_name = files::free_name(&item.dir, &item.name, item.is_dir);
                     let dest = item.dir.join(&new_name);
                     match files::copy_entry(&item.path, &dest) {
@@ -214,12 +229,16 @@ impl Paster {
         // Stamped here, at acceptance: the worker validates these before planning, so
         // a paste queued behind another transfer cannot act on a replacement a later
         // rename put at a source path (the synchronous paste left no such window).
+        // The destination folder is stamped too: its path alone cannot tell the folder
+        // the press chose from a replacement created at the same path while queued.
         clipboard.stamp_sources();
+        let dest_stamp = files::stamp_source(&destination);
         self.generation = self.generation.wrapping_add(1);
         let job = Job::Paste {
             generation: self.generation,
             origin_cwd,
             destination,
+            dest_stamp,
             clipboard,
             search,
         };
@@ -240,6 +259,9 @@ impl Paster {
         for item in &mut items {
             if item.identity.is_none() {
                 item.identity = files::stamp_source(&item.path);
+            }
+            if item.dir_stamp.is_none() {
+                item.dir_stamp = files::stamp_source(&item.dir);
             }
         }
         self.generation = self.generation.wrapping_add(1);

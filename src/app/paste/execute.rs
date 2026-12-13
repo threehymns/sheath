@@ -13,9 +13,19 @@ use super::super::files::{self, Clipboard};
 pub(super) fn execute_paste(
     clipboard: &Clipboard,
     destination: &Path,
+    dest_stamp: files::SourceStamp,
 ) -> (Vec<(PathBuf, String)>, Vec<PathBuf>, Option<String>) {
     use crate::vfs as fs;
 
+    // The destination the press chose, or a replacement folder at its path: refuse
+    // the batch whole before anything is planned against the wrong folder.
+    if !files::stamp_matches(dest_stamp, destination) {
+        return (
+            Vec::new(),
+            Vec::new(),
+            Some("The destination folder changed since the paste was requested.".to_owned()),
+        );
+    }
     let mut made: Vec<(PathBuf, String)> = Vec::new();
     let mut affected: Vec<PathBuf> = Vec::new();
     let mut error = None;
@@ -191,6 +201,13 @@ pub(super) fn execute_paste(
     }
     if error.is_none() {
         for (path, name, expect) in &plan {
+            if !files::stamp_matches(dest_stamp, destination) {
+                error = Some(
+                    "The destination folder changed since the paste was requested."
+                        .to_owned(),
+                );
+                break;
+            }
             // Rechecked per item, not only at planning: an earlier item's move took
             // time in which this source's path could have been given to a replacement
             // (the guarded move rechecks again before its cross-volume removal).
@@ -231,6 +248,23 @@ pub(super) fn execute_paste(
                         && !affected.iter().any(|dir| dir.as_path() == destination)
                     {
                         affected.push(destination.to_path_buf());
+                    }
+                    // The removal side may have changed the source folder tree
+                    // before failing partway (some entries already gone): refresh
+                    // the source's own folder and its parent too, like the
+                    // destination above.
+                    if clipboard.cut {
+                        if let Some(parent) = path.parent()
+                            && !affected.iter().any(|dir| dir.as_path() == parent)
+                        {
+                            affected.push(parent.to_path_buf());
+                        }
+                        if fs::symlink_metadata(path).is_ok_and(|meta| {
+                            meta.is_dir() && !meta.file_type().is_symlink()
+                        }) && !affected.iter().any(|dir| dir.as_path() == path)
+                        {
+                            affected.push(path.clone());
+                        }
                     }
                     error = Some(format!(
                         "Couldn’t {} “{}”: {err}",
