@@ -306,7 +306,12 @@ impl App {
             return;
         }
         let (first, last) = self.thumb_window();
-        let sig = (first, last, self.keys_version(), self.thumb_window_version(first, last));
+        let sig = (
+            first,
+            last,
+            self.keys_version(),
+            self.thumb_window_version(first, last),
+        );
         if self.thumbs.window == Some(sig) && !self.thumbs.retry {
             return;
         }
