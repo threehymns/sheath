@@ -16,12 +16,10 @@
 //! cargo test --release perf_keybinds_read -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_stall_log_write -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_appearance_seed -- --ignored --nocapture --test-threads=1
-//! ```
-
-use crate::keybinds::Action;
 //! cargo test --release perf_startup_watch_order -- --ignored --nocapture --test-threads=1
 //! ```
 
+use crate::keybinds::Action;
 use super::helpers::*;
 use crate::places::{Places, Section};
 use crate::session::Session;
