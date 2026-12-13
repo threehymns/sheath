@@ -284,19 +284,16 @@ impl App {
         self.listing.selection_len()
     }
 
+    pub fn selection_stats(&self) -> (usize, u64) {
+        self.listing.selection_stats()
+    }
+
     pub fn selection_folders(&self) -> usize {
-        self.listing
-            .selected_rows()
-            .filter(|entry| entry.is_dir)
-            .count()
+        self.selection_stats().0
     }
 
     pub fn selection_size(&self) -> u64 {
-        self.listing
-            .selected_rows()
-            .filter(|entry| !entry.is_dir)
-            .map(|entry| entry.size)
-            .sum()
+        self.selection_stats().1
     }
 
     pub fn collapse_selection(&mut self) {
