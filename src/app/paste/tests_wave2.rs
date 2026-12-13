@@ -13,10 +13,7 @@ use super::tests::tree;
 #[cfg(all(unix, target_os = "linux"))]
 fn different_devices(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    match (
-        std::fs::symlink_metadata(a),
-        std::fs::symlink_metadata(b),
-    ) {
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
         (Ok(a), Ok(b)) => a.dev() != b.dev(),
         _ => false,
     }
@@ -149,10 +146,15 @@ fn a_same_paths_cut_made_again_survives_the_first_cuts_landing() {
     let root = dir.path().to_path_buf();
     let alpha = root.join("alpha");
     std::fs::create_dir(&alpha).unwrap();
+    tree(&root, "tree", 200);
     std::fs::write(root.join("report.txt"), "orig").unwrap();
     let mut app = super::super::App::open_with(root.clone(), Settings::default());
     app.settle_scan();
 
+    // A slow duplicate holds the worker, so the cut below queues behind it and
+    // cannot start (or stamp-check) until the re-cut has happened.
+    app.select_id("f:tree");
+    app.duplicate_selection();
     app.select_id("f:report.txt");
     let mut tx = Tx::default();
     app.run_action(Action::Cut, &mut tx);
@@ -174,8 +176,9 @@ fn a_same_paths_cut_made_again_survives_the_first_cuts_landing() {
         "the first cut landed"
     );
     assert!(
-        app.clipboard.as_ref().is_some_and(|held| held.cut
-            && held.paths == [root.join("report.txt")]),
+        app.clipboard
+            .as_ref()
+            .is_some_and(|held| held.cut && held.paths == [root.join("report.txt")]),
         "the newer same-paths cut was not spent by the first landing: {:?}",
         app.clipboard
     );
@@ -188,19 +191,19 @@ fn a_duplicate_search_selection_is_not_installed_after_the_query_clears() {
     let deep = root.join("deep");
     std::fs::create_dir(&deep).unwrap();
     std::fs::create_dir(root.join("alpha")).unwrap();
-    tree(&root, "tree", 200);
-    std::fs::write(deep.join("dup.txt"), "deep").unwrap();
+    // The hit is a folder of 200 files: its copy takes long enough that clearing
+    // the query right after the press provably precedes the landing, with no
+    // blocker transfer whose own landing would install a selection of its own.
+    tree(&deep, "tree2", 200);
     let mut app = super::super::App::open_with(root.clone(), Settings::default());
     app.settle_scan();
 
-    app.select_id("f:tree");
-    app.duplicate_selection();
-    app.search.text = "dup".into();
+    app.search.text = "tree2".into();
     app.apply_filter();
     app.settle_find();
     let hit = (0..app.listing.len())
         .filter_map(|i| app.listing.row(i))
-        .find(|entry| entry.name == "dup.txt")
+        .find(|entry| entry.name == "tree2")
         .map(|entry| entry.id.clone())
         .expect("the deep match is listed");
     app.select_id(&hit);
@@ -214,8 +217,8 @@ fn a_duplicate_search_selection_is_not_installed_after_the_query_clears() {
     app.settle_scan();
 
     assert_eq!(
-        std::fs::read_to_string(deep.join("dup copy.txt")).unwrap(),
-        "deep",
+        std::fs::read_dir(deep.join("tree2 copy")).unwrap().count(),
+        200,
         "the copy landed beside the hit"
     );
     assert_eq!(
@@ -339,13 +342,14 @@ fn a_cross_volume_cut_does_not_remove_contents_the_copy_never_saw() {
         // Created while the copy runs: never part of it.
         let _ = std::fs::write(writer_tree.join("new.txt"), "new");
     });
-    let result =
-        crate::app::files::rename_or_copy_checked(&tree, &dest_tree, None, true);
+    let result = crate::app::files::rename_or_copy_checked(&tree, &dest_tree, None, true);
     let _ = writer.join();
 
     assert!(result.is_err(), "the move reports its incompleteness");
     assert_eq!(
-        std::fs::metadata(dest_tree.join("file1.bin")).unwrap().len(),
+        std::fs::metadata(dest_tree.join("file1.bin"))
+            .unwrap()
+            .len(),
         64 << 20,
         "the completed destination copy stands"
     );
@@ -379,7 +383,10 @@ fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
     app.navigate(dest.clone());
     app.settle_scan();
     assert!(
-        !app.listing.rows().iter().any(|entry| entry.name == "item.txt"),
+        !app.listing
+            .rows()
+            .iter()
+            .any(|entry| entry.name == "item.txt"),
         "the destination starts without the item"
     );
     // The copy can read the source folder, but removing from it will fail.
@@ -398,18 +405,21 @@ fn a_move_that_copies_but_cannot_remove_refreshes_the_destination() {
         "the completed copy stands at the destination"
     );
     assert!(
-        app.error
-            .as_deref()
-            .is_some_and(|error| error.contains("couldn’t remove")),
-        "the failed removal is reported: {:?}",
-        app.error
-    );
-    assert!(
         app.listing
             .rows()
             .iter()
             .any(|entry| entry.name == "item.txt"),
         "the destination listing refreshed despite the error"
+    );
+    // The error itself is deferred under the origin folder, where it shows on return.
+    app.navigate(src_dir.path().to_path_buf());
+    app.settle_scan();
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("couldn’t remove")),
+        "the failed removal is reported: {:?}",
+        app.error
     );
 }
 
@@ -454,8 +464,5 @@ fn duplicating_a_tree_with_a_nested_collision_stops_instead_of_retrying_forever(
         "the nested collision is an error, reached and reported: {:?}",
         app.error
     );
-    assert!(
-        !top.exists(),
-        "no partial duplicate is left standing"
-    );
+    assert!(!top.exists(), "no partial duplicate is left standing");
 }
