@@ -72,6 +72,16 @@ pub fn launch() {
     // branches below, so no launch path drops it.
     #[cfg(target_arch = "wasm32")]
     let app = app.font_url(rune_tty::MONO_URL);
+    // A picker is a short-lived dialog that opens and is gone: it stays on the CPU renderer
+    // (`CpuFirst::Only`) rather than starting Rune's idle GPU handover, so no GPU device is
+    // created just to hand over to and discard. A frame that hits a GPU-only feature still
+    // escalates. Browser launches keep the default, as below: picker requests are native-only.
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = if app::pick::requested() {
+        app.cpu_first(rune::CpuFirst::Only)
+    } else {
+        app
+    };
     // Rune reads its developer flags from the process command line. The picker's own arguments
     // are kept apart from them and read here, so a dialog titled `--help` is a title rather than
     // the tooling parser's help, and a title is never mistaken for one of Rune's flags.
