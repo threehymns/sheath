@@ -256,6 +256,7 @@ impl Store {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn config_path(file: &str) -> PathBuf {
     dirs::config_dir()
         .map(|dir| dir.join("avar").join(file))

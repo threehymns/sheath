@@ -19,8 +19,8 @@
 //! cargo test --release perf_startup_watch_order -- --ignored --nocapture --test-threads=1
 //! ```
 
-use crate::keybinds::Action;
 use super::helpers::*;
+use crate::keybinds::Action;
 use crate::places::{Places, Section};
 use crate::session::Session;
 use kdl::KdlDocument;
