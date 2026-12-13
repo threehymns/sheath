@@ -8,6 +8,8 @@
 //! separator at every split point, so a multi-star pattern against a long non-matching name
 //! (or path) cost combinatorial time on the thread applying the rules.
 
+use std::path::Path;
+
 pub fn quote(text: &str) -> String {
     kdl::KdlValue::String(text.to_owned()).to_string()
 }
@@ -164,7 +166,14 @@ pub(crate) struct CompiledPathGlob {
 
 impl CompiledPathGlob {
     pub(crate) fn compile(pattern: &str) -> Self {
-        let expanded = expand_home(pattern).replace('\\', "/");
+        let home = crate::app::home_dir();
+        Self::compile_with_home(pattern, home.as_deref())
+    }
+
+    /// Compile against an already-resolved home folder, so a document with many `~/`
+    /// matchers pays the home lookup once, not per pattern.
+    pub(crate) fn compile_with_home(pattern: &str, home: Option<&Path>) -> Self {
+        let expanded = expand_home(pattern, home).replace('\\', "/");
         let base = expanded.strip_suffix("/**").map(CompiledGlob::compile);
         Self {
             source: pattern.to_owned(),
@@ -194,11 +203,11 @@ pub fn path_match(pattern: &str, path: &str) -> bool {
     CompiledPathGlob::compile(pattern).matches(path)
 }
 
-pub fn expand_home(pattern: &str) -> String {
+pub fn expand_home(pattern: &str, home: Option<&Path>) -> String {
     let Some(rest) = pattern.strip_prefix('~') else {
         return pattern.to_owned();
     };
-    let Some(home) = crate::app::home_dir() else {
+    let Some(home) = home else {
         return pattern.to_owned();
     };
     format!(

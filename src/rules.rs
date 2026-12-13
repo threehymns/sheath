@@ -190,8 +190,11 @@ impl Matcher {
         }
     }
 
-    fn compile(&mut self) {
-        self.path_glob = self.path.as_deref().map(CompiledPathGlob::compile);
+    fn compile_with_home(&mut self, home: Option<&Path>) {
+        self.path_glob = self
+            .path
+            .as_deref()
+            .map(|pattern| CompiledPathGlob::compile_with_home(pattern, home));
         self.name_glob = self.name.as_deref().map(CompiledGlob::compile);
         self.extension_glob = self.extension.as_deref().map(CompiledGlob::compile);
     }
@@ -381,11 +384,17 @@ fn merge<T: Copy>(slot: &mut Option<T>, prop: Prop<T>) {
 
 impl Rules {
     pub fn parse(doc: &KdlDocument) -> Result<Rules, String> {
+        // `~` expands against the home folder, resolved once here for the whole
+        // document: each matcher used to resolve it (`HOME` env plus an `is_dir`
+        // stat) as it compiled, so a thousand `~/` rules paid a thousand stats
+        // before the first frame. Every matcher expands against this one result,
+        // exactly what each would have resolved on its own.
+        let home = crate::app::home_dir();
         let mut rules = Vec::new();
         for node in doc.nodes() {
             let name = node.name().value();
             match Kind::from_node(name) {
-                Some(kind) => rules.push(parse_rule(node, kind)?),
+                Some(kind) => rules.push(parse_rule(node, kind, home.as_deref())?),
                 // The config schema admits exactly `settings`, `folder-rule` and
                 // `entry-rule` at the top level; anything else (a typo'd
                 // `foldr-rule` above all) is an error, never a silently skipped node.
@@ -473,7 +482,7 @@ impl Rules {
     }
 }
 
-fn parse_rule(node: &KdlNode, kind: Kind) -> Result<Rule, String> {
+fn parse_rule(node: &KdlNode, kind: Kind, home: Option<&Path>) -> Result<Rule, String> {
     let name = node
         .get(0)
         .and_then(|entry| entry.as_string())
@@ -490,8 +499,8 @@ fn parse_rule(node: &KdlNode, kind: Kind) -> Result<Rule, String> {
     };
     for child in children.nodes() {
         match child.name().value() {
-            "match" => rule.matches.push(parse_matcher(child, kind)?),
-            "exclude" => rule.excludes.push(parse_matcher(child, kind)?),
+            "match" => rule.matches.push(parse_matcher(child, kind, home)?),
+            "exclude" => rule.excludes.push(parse_matcher(child, kind, home)?),
             other => {
                 let Some(prop) = PropId::from_name(other) else {
                     let names = PropId::ALL
@@ -526,7 +535,7 @@ fn parse_rule(node: &KdlNode, kind: Kind) -> Result<Rule, String> {
     Ok(rule)
 }
 
-fn parse_matcher(node: &KdlNode, kind: Kind) -> Result<Matcher, String> {
+fn parse_matcher(node: &KdlNode, kind: Kind, home: Option<&Path>) -> Result<Matcher, String> {
     let mut matcher = Matcher::default();
     if let Some(path) = node.get(0).and_then(|entry| entry.as_string()) {
         matcher.path = Some(path.to_owned());
@@ -573,7 +582,7 @@ fn parse_matcher(node: &KdlNode, kind: Kind) -> Result<Matcher, String> {
                 .to_owned(),
         );
     }
-    matcher.compile();
+    matcher.compile_with_home(home);
     Ok(matcher)
 }
 
