@@ -79,6 +79,8 @@ mod tests {
     /// caller would wake for it.
     #[test]
     fn a_deferral_captured_inside_the_interval_keeps_its_wait_past_the_deadline() {
+        use crate::Terminal;
+
         let last = std::time::Instant::now();
         let deferred_at = last + RESIZE_COALESCE - std::time::Duration::from_millis(1);
         assert!(!resize_due(Some(last), deferred_at));
