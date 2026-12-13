@@ -269,7 +269,7 @@ impl App {
 
     /// Queues the thumbnails the window shows and the rows it is scrolling into, once per
     /// window. An unchanged window is skipped entirely, so an idle scroll does no work here.
-    pub(super) fn request_thumbs(&mut self) {
+    pub(crate) fn request_thumbs(&mut self) {
         // An archive's pictures have no path a decoder could read; the inspector previews one
         // from its bytes, and rows inside a package keep their file icon.
         if !self.config.show_thumbnails || self.in_archive() {

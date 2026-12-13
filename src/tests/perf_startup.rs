@@ -5,6 +5,16 @@
 //! is closed with no shell behind it. The font walk `spec()` used to start at launch is
 //! timed in rune-tty's own `perf_fonts_startup` test binary instead, so its process-wide
 //! generation cannot be landed by another test first.
+//! Startup stat benchmarks, ignored by default. They time the once-per-launch checks that run
+//! before the first frame: whether the saved folder is gone, and loading the sidebar places
+//! from a missing file (so every home-anchored builtin resolves its folder). The rules-parse
+//! bench times parsing a document of `~/` path rules against its absolute-path equivalent, so
+//! the repeated home resolution inside one parse is the gap between the two medians.
+//! before the first frame: whether the saved folder is gone, settling a picker request's start
+//! folder, and loading the sidebar places from a missing file (so every home-anchored builtin
+//! resolves its folder).
+//! from a missing file (so every home-anchored builtin resolves its folder), and the first
+//! thumbnail pass in the grid before the viewport has been sized.
 //!
 //! Run with:
 //!
@@ -20,6 +30,11 @@
 //! ```
 
 use crate::keybinds::Action;
+//! cargo test --release perf_grid_thumb_startup -- --ignored --nocapture --test-threads=1
+//! ```
+
+use super::helpers::*;
+use crate::app::Layout;
 use crate::places::{Places, Section};
 use crate::session::Session;
 use kdl::KdlDocument;
@@ -538,5 +553,64 @@ fn perf_config_watch_open() {
         "perf_config_watch_open Store::watch+drop: median {median:.3} ms per {CALLS} calls \
          ({:.0} ns/call)",
         median * 1e6 / CALLS as f64
+    );
+}
+
+// The first thumbnail pass in the grid, before layout has sized the viewport: the rows view
+// is still all zeros, so the grid reads one column and its row count is the folder's entry
+// count. Each sample times the one request pass a fresh app makes, so the median is what
+// landing in a large folder of pictures pays to queue thumbnails on the poll thread before
+// the first frame sizes the window for real.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_grid_thumb_startup() {
+    const ENTRIES: usize = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let png = {
+        use image::codecs::png::PngEncoder;
+        use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+        let picture = RgbaImage::from_pixel(32, 32, Rgba([30, 160, 200, 255]));
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(picture.as_raw(), 32, 32, ExtendedColorType::Rgba8)
+            .unwrap();
+        bytes
+    };
+    for i in 0..ENTRIES {
+        std::fs::write(dir.path().join(format!("img{i:05}.png")), &png).unwrap();
+    }
+    let probe = {
+        let mut app = app(&dir);
+        app.layout = Layout::Grid;
+        app
+    };
+    assert_eq!(probe.listing.len(), ENTRIES, "every picture is listed");
+    assert!(probe.is_grid(), "the probe app is in the grid");
+    assert_eq!(
+        probe.rows_view, [0.0; 4],
+        "no layout has sized the viewport yet"
+    );
+    assert_eq!(
+        (0..probe.listing.len())
+            .filter_map(|i| probe.listing.row(i))
+            .filter(|entry| entry.is_image)
+            .count(),
+        ENTRIES,
+        "every entry is a picture"
+    );
+    let mut samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let mut app = app(&dir);
+        app.layout = Layout::Grid;
+        app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+        let at = Instant::now();
+        app.request_thumbs();
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+        black_box(&app);
+    }
+    let median = median_ms(&mut samples);
+    eprintln!(
+        "perf_grid_thumb_startup request_thumbs in the grid before layout, {ENTRIES} \
+         pictures: median {median:.3} ms per fresh app (median of 21)"
     );
 }
