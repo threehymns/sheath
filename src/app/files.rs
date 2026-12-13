@@ -6,6 +6,38 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// What a stamped source path carried when its request was accepted: the outer
+/// `None` is unstamped (or a platform with no file identity to stamp), `Some(None)`
+/// is a path where nothing stood then, and `Some(Some(identity))` is the entry that
+/// stood there. Keeping "missing then" apart from "no identity support" matters: a
+/// missing source stays ineligible even if a file appears at its path while the
+/// request queues, while a present source on an identity-less platform proceeds.
+pub(super) type SourceStamp = Option<Option<(u64, u64)>>;
+
+/// The stamp for `path` right now (see [`SourceStamp`]).
+pub(super) fn stamp_source(path: &Path) -> SourceStamp {
+    #[cfg(any(unix, windows))]
+    {
+        Some(super::drop::file_identity(path))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether `path` still matches its stamp: an unstamped source has nothing to check,
+/// a source that was missing at acceptance never matches, and a stamped source
+/// matches only while the same entry stands at the path.
+pub(super) fn stamp_matches(stamp: SourceStamp, path: &Path) -> bool {
+    match stamp {
+        None => true,
+        Some(None) => false,
+        Some(Some(id)) => super::drop::file_identity(path) == Some(id),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Clipboard {
     pub paths: Vec<PathBuf>,
@@ -14,11 +46,11 @@ pub struct Clipboard {
     // Private, so the set and the Vec cannot drift apart: every hold is built through `new`.
     lookup: HashSet<PathBuf>,
     pub cut: bool,
-    // Each path's file identity when a paste request stamped it (see
-    // [`Clipboard::stamp_sources`]), aligned with `paths`: `None` until stamped, and on
-    // platforms without a file identity. The worker validates its stamp before it touches
-    // a source, so a queued paste cannot act on a replacement that took the path meanwhile.
-    pub(super) sources: Vec<Option<(u64, u64)>>,
+    // Each path's [`SourceStamp`] when a paste request stamped it (see
+    // [`Clipboard::stamp_sources`]), aligned with `paths`. The worker validates its
+    // stamp before it touches a source, so a queued paste cannot act on a replacement
+    // that took the path meanwhile.
+    pub(super) sources: Vec<SourceStamp>,
 }
 
 impl Clipboard {
@@ -33,16 +65,18 @@ impl Clipboard {
         }
     }
 
-    /// Stamps each path with the identity of the entry there now, so a worker starting
-    /// the transfer later can refuse a replacement that took a path in the meantime. A
-    /// path with no entry (or no identity to take) stamps `None` and is validated by the
-    /// plan's own missing-source handling instead.
+    /// Stamps each path with what stands there now (see [`stamp_source`]), so a worker
+    /// starting the transfer later can refuse a replacement that took a path in the
+    /// meantime — and a source that was missing at acceptance stays refused even if a
+    /// file appears there before the worker runs.
     pub(super) fn stamp_sources(&mut self) {
-        self.sources = self
-            .paths
-            .iter()
-            .map(|path| super::drop::file_identity(path))
-            .collect();
+        self.sources = self.paths.iter().map(|path| stamp_source(path)).collect();
+    }
+
+    /// Whether these sources were ever stamped (see [`Clipboard::stamp_sources`]): a
+    /// hold built by [`Clipboard::new`] alone carries no stamps to compare against.
+    pub(super) fn sources_stamped(&self) -> bool {
+        self.sources.iter().any(|stamp| stamp.is_some())
     }
 }
 
@@ -323,7 +357,7 @@ fn into_itself_canon_dest(
 
 /// The MIME type GNOME file managers read to tell a cut from a copy, and KDE's equivalent.
 pub(super) const GNOME_COPY_MIME: &str = "x-special/gnome-copied-files";
-const KDE_CUT_MIME: &str = "application/x-kde-cutselection";
+pub(super) const KDE_CUT_MIME: &str = "application/x-kde-cutselection";
 
 /// Whether a GNOME copied-files payload marks a cut: its first line is `cut` or `copy`.
 pub(super) fn gnome_cut(data: Option<&[u8]>) -> Option<bool> {
@@ -800,15 +834,17 @@ pub(super) fn stale_source() -> io::Error {
     )
 }
 
-/// [`rename_or_copy`] for a transfer that queued behind other work: `expect` is the
-/// identity the source carried when the press accepted it, rechecked before the move
-/// and again before a cross-volume copy's removal of the original, so a replacement
-/// that took the source path meanwhile is neither moved nor removed. `no_replace`
-/// refuses a destination that appeared after planning instead of replacing it.
+/// [`rename_or_copy`] for a transfer that queued behind other work: `expect` is
+/// the [`SourceStamp`] the source carried when the press accepted it, rechecked
+/// before the move and again before a cross-volume copy's removal of the original,
+/// so a replacement that took the source path meanwhile is neither moved nor
+/// removed. `no_replace` refuses a destination that appeared after planning instead
+/// of replacing it, and removes a cross-volume folder's original entry by entry
+/// (see [`snapshot_tree`]) rather than wholesale.
 pub(super) fn rename_or_copy_checked(
     from: &Path,
     to: &Path,
-    expect: Option<(u64, u64)>,
+    expect: SourceStamp,
     no_replace: bool,
 ) -> io::Result<()> {
     move_entry(from, to, expect, no_replace)
@@ -817,10 +853,10 @@ pub(super) fn rename_or_copy_checked(
 fn move_entry(
     from: &Path,
     to: &Path,
-    expect: Option<(u64, u64)>,
+    expect: SourceStamp,
     no_replace: bool,
 ) -> io::Result<()> {
-    if expect.is_some_and(|id| super::drop::file_identity(from) != Some(id)) {
+    if !stamp_matches(expect, from) {
         return Err(stale_source());
     }
     let renamed = if no_replace {
@@ -831,12 +867,21 @@ fn move_entry(
     match renamed {
         Ok(()) => Ok(()),
         Err(err) if cross_device(&err) => {
+            // Snapshot before the copy: a folder's entry identity alone cannot prove
+            // its contents are still the copied ones (a file created inside it while
+            // the copy runs leaves the folder's own stamp untouched), so the removal
+            // below takes only the entries this snapshot saw.
+            let snapshot = if no_replace {
+                snapshot_tree(from)?
+            } else {
+                None
+            };
             copy_entry(from, to)?;
             // The copy read whatever the path named when it opened it, and the removal
             // below deletes by path: recheck, so a replacement that took the path while
             // the copy ran is left standing beside the copy (the caller hears the move
             // could not finish, as with a removal failure).
-            if expect.is_some_and(|id| super::drop::file_identity(from) != Some(id)) {
+            if !stamp_matches(expect, from) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
@@ -846,10 +891,14 @@ fn move_entry(
                     ),
                 ));
             }
+            let removed = match &snapshot {
+                Some(entries) => remove_snapshot(entries),
+                None => remove_entry_checked(from),
+            };
             // A removal failure is the caller's to hear about: the copy at `to` stands
             // either way (a recursive removal may already have taken some of the source,
             // so rolling the destination back could lose the only whole copy).
-            remove_entry_checked(from).map_err(|err| {
+            removed.map_err(|err| {
                 io::Error::new(
                     err.kind(),
                     format!(
@@ -862,6 +911,47 @@ fn move_entry(
         }
         Err(err) => Err(err),
     }
+}
+
+/// The entries of the real folder at `root` (itself last), each with its stamp, for
+/// [`remove_snapshot`]: `None` when `root` is not a real folder, whose removal the
+/// stamp check above already covers. Links are leaves here, as everywhere.
+fn snapshot_tree(root: &Path) -> io::Result<Option<Vec<(PathBuf, SourceStamp)>>> {
+    fn walk(path: &Path, out: &mut Vec<(PathBuf, SourceStamp)>) -> io::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            for entry in fs::read_dir(path)? {
+                walk(&entry?.path(), out)?;
+            }
+        }
+        out.push((path.to_path_buf(), stamp_source(path)));
+        Ok(())
+    }
+    let meta = fs::symlink_metadata(root)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let mut entries = Vec::new();
+    walk(root, &mut entries)?;
+    Ok(Some(entries))
+}
+
+/// Removes a snapshot's entries deepest first, each only while it still matches its
+/// stamp: an entry created after the snapshot was taken is never in the list, so it
+/// survives — its parent folder's own removal then refuses (not empty) and the caller
+/// reports the incomplete move with the destination copy standing.
+fn remove_snapshot(entries: &[(PathBuf, SourceStamp)]) -> io::Result<()> {
+    for (path, stamp) in entries {
+        if !stamp_matches(*stamp, path) {
+            return Err(stale_source());
+        }
+        if fs::is_symlink(path) || !fs::is_dir(path) {
+            fs::remove_file(path)?;
+        } else {
+            fs::remove_dir(path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Renames `from` to `to` refusing to replace whatever stands at `to`: the check and
@@ -934,7 +1024,24 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(not(any(unix, target_os = "linux")))]
+/// Windows' move without REPLACE_EXISTING: the existence check and the rename are
+/// the one `MoveFileExW` call, so a destination created in between refuses with
+/// `ERROR_ALREADY_EXISTS` instead of being replaced (as `fs::rename` would).
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let mut from_wide: Vec<u16> = from.as_os_str().encode_wide().collect();
+    from_wide.push(0);
+    let mut to_wide: Vec<u16> = to.as_os_str().encode_wide().collect();
+    to_wide.push(0);
+    if unsafe { MoveFileExW(from_wide.as_ptr(), to_wide.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     if fs::lexists(to) {
         return Err(io::Error::new(
@@ -1258,7 +1365,15 @@ impl App {
         // GNOME/KDE cut markers so it knows a cut from a copy, and the paths as text for a
         // terminal. The app's own clipboard keeps the cut-dimming and the fallback paste.
         tx.copy_formats(clipboard_offer(&paths, cut));
-        self.clipboard = Some(Clipboard::new(paths, cut));
+        let mut clipboard = Clipboard::new(paths, cut);
+        if cut {
+            // A cut's stamp identifies this offer at landing (see `land_paste`): a
+            // same-paths cut made again while the first is moving stamps the new
+            // entry, which is how the landing tells the two offers apart. A copy is
+            // never spent, so it pays no stamp.
+            clipboard.stamp_sources();
+        }
+        self.clipboard = Some(clipboard);
         self.clear_error();
     }
 
@@ -1375,8 +1490,21 @@ impl App {
         destination: PathBuf,
         origin_cwd: PathBuf,
     ) {
-        self.paster
-            .request_paste(origin_cwd, destination, Clipboard::new(paths.to_vec(), cut));
+        let search = self.search_binding();
+        self.paster.request_paste_search(
+            origin_cwd,
+            destination,
+            Clipboard::new(paths.to_vec(), cut),
+            search,
+        );
+    }
+
+    /// The search on screen right now, for a transfer's landing to bind its selection
+    /// to: `Some(query)` while a search shows, `None` outside one.
+    fn search_binding(&self) -> Option<String> {
+        self.listing
+            .is_searching()
+            .then(|| self.search_applied.clone())
     }
 
     /// The listing id a made item answers to after the reload: its plain name in the folder
@@ -1421,7 +1549,7 @@ impl App {
             }
             made.push((dir, new_name));
         }
-        self.finish_paste(made, error, &self.cwd.clone());
+        self.finish_paste(made, error, &self.cwd.clone(), None);
     }
 
     pub fn duplicate_selection(&mut self) {
@@ -1444,7 +1572,7 @@ impl App {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.cwd.clone());
-            let identity = super::drop::file_identity(&path);
+            let identity = stamp_source(&path);
             items.push(super::paste::DuplicateItem {
                 path,
                 dir,
@@ -1453,7 +1581,9 @@ impl App {
                 identity,
             });
         }
-        self.paster.request_duplicate(origin_cwd, items);
+        let search = self.search_binding();
+        self.paster
+            .request_duplicate_search(origin_cwd, items, search);
     }
 
     pub(super) fn finish_paste(
@@ -1461,6 +1591,7 @@ impl App {
         made: Vec<(PathBuf, String)>,
         error: Option<String>,
         origin_cwd: &Path,
+        search: Option<&str>,
     ) {
         match &error {
             Some(message) => {
@@ -1474,13 +1605,22 @@ impl App {
         self.error = error;
         // The selection ids are relative to the folder the paste started in: install them
         // only while that folder is still on screen, or a same-named row elsewhere wins.
+        // A search id additionally needs its search still on screen: the query may have
+        // been cleared (and a folder row chosen in its place) while the transfer ran,
+        // and an ID no listing can find would clear that newer selection at the scan.
         if !made.is_empty() && self.cwd.as_path() == origin_cwd {
-            self.pending_select = Some((
-                made.iter()
-                    .map(|(dir, name)| self.id_for_made_in(origin_cwd, dir, name))
-                    .collect(),
-                false,
-            ));
+            let ids: Vec<String> = made
+                .iter()
+                .map(|(dir, name)| self.id_for_made_in(origin_cwd, dir, name))
+                .filter(|id| {
+                    !super::entry::is_search_id(id)
+                        || (self.listing.is_searching()
+                            && search.is_none_or(|query| self.search_applied == query))
+                })
+                .collect();
+            if !ids.is_empty() {
+                self.pending_select = Some((ids, false));
+            }
         }
         self.reload();
     }
