@@ -36,6 +36,11 @@ pub(super) struct Finished {
     clipboard: Option<Clipboard>,
     made: Vec<(PathBuf, String)>,
     error: Option<String>,
+    /// The search query on screen when the press accepted the transfer, if any: the
+    /// landing installs a made item's search selection only while that same search
+    /// still shows, so a query cleared (and a folder row chosen instead) while the
+    /// transfer ran is not overridden by an ID nothing can find any more.
+    search: Option<String>,
 }
 
 /// One duplicate candidate for the worker to copy. Its copy name is chosen when the
@@ -47,7 +52,7 @@ pub(super) struct DuplicateItem {
     pub(super) dir: PathBuf,
     pub(super) name: String,
     pub(super) is_dir: bool,
-    pub(super) identity: Option<(u64, u64)>,
+    pub(super) identity: files::SourceStamp,
 }
 
 enum Job {
@@ -56,11 +61,13 @@ enum Job {
         origin_cwd: PathBuf,
         destination: PathBuf,
         clipboard: Clipboard,
+        search: Option<String>,
     },
     Duplicate {
         generation: u64,
         origin_cwd: PathBuf,
         items: Vec<DuplicateItem>,
+        search: Option<String>,
     },
 }
 
@@ -80,6 +87,7 @@ fn run(job: Job) -> Finished {
             origin_cwd,
             destination,
             clipboard,
+            search,
         } => {
             let (made, affected, error) = execute::execute_paste(&clipboard, &destination);
             Finished {
@@ -89,22 +97,21 @@ fn run(job: Job) -> Finished {
                 clipboard: Some(clipboard),
                 made,
                 error,
+                search,
             }
         }
         Job::Duplicate {
             generation,
             origin_cwd,
             items,
+            search,
         } => {
             let mut made = Vec::new();
             let mut error = None;
             for item in &items {
                 // The entry this press chose, or a replacement that took its path
                 // while the job queued: only the chosen entry duplicates.
-                if item
-                    .identity
-                    .is_some_and(|id| super::drop::file_identity(&item.path) != Some(id))
-                {
+                if !files::stamp_matches(item.identity, &item.path) {
                     error = Some(format!(
                         "Couldn’t duplicate “{}”: {}",
                         item.name,
@@ -115,15 +122,28 @@ fn run(job: Job) -> Finished {
                 // Naming at the copy's start, against the disk as it stands: an
                 // earlier duplicate that has landed since the press holds the first
                 // copy name, so this one numbers past it. Exclusive creation stays
-                // the last word for a name taken after the check.
+                // the last word for a name taken after the check, and a retry happens
+                // only when the top-level name itself is the collision (the failed
+                // copy cleans up its own partial destination, so the name standing
+                // afterwards is someone else's): a collision inside the copied tree
+                // stops this item instead of retrying the same name forever.
+                let mut attempts = 0;
                 loop {
                     let new_name = files::free_name(&item.dir, &item.name, item.is_dir);
-                    match files::copy_entry(&item.path, &item.dir.join(&new_name)) {
+                    let dest = item.dir.join(&new_name);
+                    match files::copy_entry(&item.path, &dest) {
                         Ok(()) => {
                             made.push((item.dir.clone(), new_name));
                             break;
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::AlreadyExists
+                                && attempts < 8
+                                && crate::vfs::lexists(&dest) =>
+                        {
+                            attempts += 1;
+                            continue;
+                        }
                         Err(err) => {
                             error = Some(format!("Couldn’t duplicate “{}”: {err}", item.name));
                             break;
@@ -147,6 +167,7 @@ fn run(job: Job) -> Finished {
                 clipboard: None,
                 made,
                 error,
+                search,
             }
         }
     }
@@ -176,7 +197,19 @@ impl Paster {
         &mut self,
         origin_cwd: PathBuf,
         destination: PathBuf,
+        clipboard: Clipboard,
+    ) {
+        self.request_paste_search(origin_cwd, destination, clipboard, None);
+    }
+
+    /// [`Self::request_paste`] carrying the search on screen at acceptance, for the
+    /// landing's selection binding (see [`Finished::search`]).
+    pub(super) fn request_paste_search(
+        &mut self,
+        origin_cwd: PathBuf,
+        destination: PathBuf,
         mut clipboard: Clipboard,
+        search: Option<String>,
     ) {
         // Stamped here, at acceptance: the worker validates these before planning, so
         // a paste queued behind another transfer cannot act on a replacement a later
@@ -188,14 +221,25 @@ impl Paster {
             origin_cwd,
             destination,
             clipboard,
+            search,
         };
         self.enqueue(job);
     }
 
-    pub(super) fn request_duplicate(&mut self, origin_cwd: PathBuf, mut items: Vec<DuplicateItem>) {
+    pub(super) fn request_duplicate(&mut self, origin_cwd: PathBuf, items: Vec<DuplicateItem>) {
+        self.request_duplicate_search(origin_cwd, items, None);
+    }
+
+    /// [`Self::request_duplicate`] carrying the search on screen at acceptance.
+    pub(super) fn request_duplicate_search(
+        &mut self,
+        origin_cwd: PathBuf,
+        mut items: Vec<DuplicateItem>,
+        search: Option<String>,
+    ) {
         for item in &mut items {
             if item.identity.is_none() {
-                item.identity = super::drop::file_identity(&item.path);
+                item.identity = files::stamp_source(&item.path);
             }
         }
         self.generation = self.generation.wrapping_add(1);
@@ -203,6 +247,7 @@ impl Paster {
             generation: self.generation,
             origin_cwd,
             items,
+            search,
         };
         self.enqueue(job);
     }

@@ -25,13 +25,10 @@ pub(super) fn execute_paste(
     let mut missing: Vec<String> = Vec::new();
     let mut stale: Vec<String> = Vec::new();
     let mut already_here: Vec<String> = Vec::new();
-    // The identity a source carried when the press accepted the request, for the
-    // planning and execution checks below (`None` on a platform without identities).
+    // The stamp a source carried when the press accepted the request, for the
+    // planning and execution checks below.
     let stamp = |index: usize| clipboard.sources.get(index).copied().flatten();
-    let fresh = |path: &Path, index: usize| match stamp(index) {
-        Some(id) => super::super::drop::file_identity(path) == Some(id),
-        None => true,
-    };
+    let fresh = |path: &Path, index: usize| files::stamp_matches(stamp(index), path);
     let label = |path: &Path| {
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -72,16 +69,21 @@ pub(super) fn execute_paste(
         .enumerate()
         .map(|(index, path)| (path, index))
         .collect();
+    // A parent anchors (and so suppresses) its selected descendants only while it
+    // is still the entry the press chose: a stale parent is refused at planning
+    // below, and must not take an explicitly selected, still-fresh child down with
+    // it — the child lands on its own, under the current folder at its path.
     let kept = files::without_descendants(
         &indexed,
         |(path, _)| path.as_path(),
-        |(_, index)| {
+        |(path, index)| {
             metas[*index]
                 .as_ref()
                 .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+                && fresh(path, *index)
         },
     );
-    let mut plan: Vec<(PathBuf, String, Option<(u64, u64)>)> = Vec::new();
+    let mut plan: Vec<(PathBuf, String, files::SourceStamp)> = Vec::new();
     if clipboard.cut {
         let mut claimed: HashSet<String> = HashSet::new();
         let mut existing: Vec<String> = Vec::new();
@@ -192,7 +194,7 @@ pub(super) fn execute_paste(
             // Rechecked per item, not only at planning: an earlier item's move took
             // time in which this source's path could have been given to a replacement
             // (the guarded move rechecks again before its cross-volume removal).
-            if expect.is_some_and(|id| super::super::drop::file_identity(path) != Some(id)) {
+            if !files::stamp_matches(*expect, path) {
                 error = Some(format!(
                     "Couldn’t {} “{}”: {}",
                     if clipboard.cut { "move" } else { "copy" },
@@ -221,6 +223,15 @@ pub(super) fn execute_paste(
                     }
                 }
                 Err(err) => {
+                    // A cross-volume move whose copy landed but whose source removal
+                    // failed leaves a whole copy at the target: that folder changed
+                    // even though the item did not move successfully, so the landing
+                    // refreshes it (the error stands, above the refresh).
+                    if fs::lexists(&target)
+                        && !affected.iter().any(|dir| dir.as_path() == destination)
+                    {
+                        affected.push(destination.to_path_buf());
+                    }
                     error = Some(format!(
                         "Couldn’t {} “{}”: {err}",
                         if clipboard.cut { "move" } else { "copy" },
@@ -231,12 +242,13 @@ pub(super) fn execute_paste(
             }
         }
     }
-    if error.is_none()
-        && made.is_empty()
-        && (!missing.is_empty() || !stale.is_empty() || !already_here.is_empty())
-    {
+    // A stale source is reported even when other items landed: the batch is then
+    // incomplete, and the landing must not spend it as a clean cut (the moves that
+    // did land stay in `made` either way). Missing and already-here sources keep
+    // the older rule — stepped over silently unless nothing landed at all.
+    if error.is_none() {
         let mut parts = Vec::new();
-        if !missing.is_empty() {
+        if made.is_empty() && !missing.is_empty() {
             parts.push(format!(
                 "{} no longer {}.",
                 quoted(&missing),
@@ -253,14 +265,16 @@ pub(super) fn execute_paste(
                 quoted(&stale)
             ));
         }
-        if !already_here.is_empty() {
+        if made.is_empty() && !already_here.is_empty() {
             parts.push(format!(
                 "{} {} already in this folder.",
                 quoted(&already_here),
                 if already_here.len() == 1 { "is" } else { "are" }
             ));
         }
-        error = Some(parts.join(" "));
+        if !parts.is_empty() {
+            error = Some(parts.join(" "));
+        }
     }
     (made, affected, error)
 }
