@@ -28,31 +28,57 @@ impl super::super::App {
             // is spent here. The system offer is spent separately, and only if it is
             // still this cut's offer: a Copy the user made while the cut moved wrote
             // both holds since, and rewriting then would replace that newer copy with
-            // this cut's moved-away paths, which the next paste prefers. The read
-            // answers on a later turn; the rewrite rides it, so no later copy can slip
-            // between the check and the write.
-            if self
+            // this cut's moved-away paths, which the next paste prefers. The reads
+            // answer on later turns; the rewrite rides them, so no later copy can slip
+            // between the check and the write. A same-paths cut made again while this
+            // one moved supersedes it (see `cut_superseded`): neither hold is spent.
+            let superseded = self
                 .clipboard
                 .as_ref()
-                .is_some_and(|held| held.cut && held.paths == clipboard.paths)
-            {
-                self.clipboard = None;
+                .is_some_and(|held| cut_superseded(held, clipboard));
+            if !superseded {
+                if self.clipboard.as_ref().is_some_and(|held| {
+                    held.cut
+                        && held.paths == clipboard.paths
+                        && (!held.sources_stamped() || held.sources == clipboard.sources)
+                }) {
+                    self.clipboard = None;
+                }
+                let spent = clipboard.paths.clone();
+                tx.read_clipboard_format(
+                    files::GNOME_COPY_MIME,
+                    move |_s: &mut super::super::App, data, tx| {
+                        if still_ours(data.as_deref(), &spent) {
+                            tx.copy_formats(files::clipboard_offer(&spent, false));
+                            return;
+                        }
+                        // A KDE-only offer carries no GNOME payload: its marker says
+                        // cut or not, and its file list is read beside it, so the two
+                        // cannot come from different offers.
+                        tx.read_clipboard_format(
+                            files::KDE_CUT_MIME,
+                            move |_s: &mut super::super::App, marker, tx| {
+                                tx.read_clipboard(move |_s: &mut super::super::App, content, tx| {
+                                    if kde_still_ours(marker.as_deref(), content.files(), &spent) {
+                                        tx.copy_formats(files::clipboard_offer(&spent, false));
+                                    }
+                                });
+                            },
+                        );
+                    },
+                );
             }
-            let spent = clipboard.paths.clone();
-            tx.read_clipboard_format(
-                files::GNOME_COPY_MIME,
-                move |_s: &mut super::super::App, data, tx| {
-                    if still_ours(data.as_deref(), &spent) {
-                        tx.copy_formats(files::clipboard_offer(&spent, false));
-                    }
-                },
-            );
         }
         // The origin view is the folder itself on screen, not an archive opened inside
         // it (whose `cwd` is still that folder): a landing owed by the folder must not
         // install its selection or error over the archive's rows.
         if self.location() == super::super::Location::Folder(origin_cwd.clone()) {
-            self.finish_paste(finished.made, finished.error, &origin_cwd);
+            self.finish_paste(
+                finished.made,
+                finished.error,
+                &origin_cwd,
+                finished.search.as_deref(),
+            );
         } else {
             match &finished.error {
                 Some(message) => {
@@ -132,9 +158,34 @@ fn still_ours(payload: Option<&[u8]>, spent: &[PathBuf]) -> bool {
     })
 }
 
+/// Whether a KDE offer is still the cut a landing is spending: its marker still
+/// says cut, and the files it offers are still that cut's paths (see
+/// [`still_ours`] for the GNOME twin).
+fn kde_still_ours(marker: Option<&[u8]>, offered: &[PathBuf], spent: &[PathBuf]) -> bool {
+    marker == Some(b"1".as_slice()) && offered == spent
+}
+
+/// Whether the held cut superseded the finished one: same paths, but a different
+/// stamp, and the entry now at those paths is the held cut's own — the file was
+/// recreated and cut again while the first cut moved. (A file merely replaced
+/// before the paste was accepted stamps the finished cut instead, and the entries
+/// now at the paths are nobody's cut: the spend proceeds as it did at base.)
+fn cut_superseded(held: &files::Clipboard, finished: &files::Clipboard) -> bool {
+    held.cut
+        && held.paths == finished.paths
+        && held.sources_stamped()
+        && held.sources != finished.sources
+        && held
+            .paths
+            .iter()
+            .map(|path| files::stamp_source(path))
+            .collect::<Vec<_>>()
+            == held.sources
+}
+
 #[cfg(test)]
 mod tests {
-    use super::still_ours;
+    use super::{kde_still_ours, still_ours};
     use std::path::PathBuf;
 
     fn payload(marker: &str, paths: &[&str]) -> Vec<u8> {
@@ -158,5 +209,21 @@ mod tests {
             "a newer copy's offer must survive the landing"
         );
         assert!(!still_ours(None, &spent), "no offer, nothing to spend");
+    }
+
+    #[test]
+    fn only_the_spent_cuts_own_kde_offer_is_still_ours() {
+        let spent = [PathBuf::from("/a/report.txt")];
+        let offered = [PathBuf::from("/a/report.txt")];
+        assert!(kde_still_ours(Some(b"1"), &offered, &spent));
+        assert!(
+            !kde_still_ours(Some(b"0"), &offered, &spent),
+            "a copy's KDE marker spends nothing"
+        );
+        assert!(
+            !kde_still_ours(Some(b"1"), &[PathBuf::from("/b/other.txt")], &spent),
+            "a newer offer's files are not this cut's"
+        );
+        assert!(!kde_still_ours(None, &offered, &spent));
     }
 }
