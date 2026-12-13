@@ -236,7 +236,12 @@ impl Store {
         change(&mut doc);
         self.doc = Some(doc);
         match self.write() {
-            Ok(()) => self.error = None,
+            Ok(()) => {
+                self.error = None;
+                // The file on disk is the document just written, repaired by the edit
+                // that asked for the write: automatic writes may touch it again.
+                self.read_failed = false;
+            }
             Err(error) => self.error = Some(error),
         }
     }
@@ -592,6 +597,31 @@ mod tests {
             "the unparseable file is not overwritten"
         );
         assert!(store.error.is_some(), "and its diagnostic stays");
+
+        // An explicit edit in the window is the repair: it writes, clears the
+        // diagnostic and the failed-read flag, and automatic writes touch the
+        // repaired file again from then on.
+        store.set_setting(Setting::TopBar, true);
+        assert!(
+            !store.read_failed && store.error.is_none(),
+            "the repair clears both"
+        );
+        let later = Appearance {
+            dark: Some(false),
+            reduced_motion: true,
+        };
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), later));
+        adopt_appearance(&mut store, &mut current);
+        assert_eq!(current, Some(later));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("top-bar"),
+            "the explicit repair is on disk: {text}"
+        );
+        assert!(
+            text.contains("appearance dark=#false reduced-motion=#true"),
+            "and the later appearance lands beside it: {text}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
