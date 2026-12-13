@@ -315,27 +315,22 @@ pub(super) fn is_apk(path: &Path) -> bool {
 }
 
 pub(super) fn is_image(path: &Path) -> bool {
-    let extension = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(
-        extension.as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "bmp"
-            | "tif"
-            | "tiff"
-            | "svg"
-            | "svgz"
-            | "avif"
-            | "heic"
-            | "heif"
-            | "ico"
-    )
+    path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("png")
+            || extension.eq_ignore_ascii_case("jpg")
+            || extension.eq_ignore_ascii_case("jpeg")
+            || extension.eq_ignore_ascii_case("gif")
+            || extension.eq_ignore_ascii_case("webp")
+            || extension.eq_ignore_ascii_case("bmp")
+            || extension.eq_ignore_ascii_case("tif")
+            || extension.eq_ignore_ascii_case("tiff")
+            || extension.eq_ignore_ascii_case("svg")
+            || extension.eq_ignore_ascii_case("svgz")
+            || extension.eq_ignore_ascii_case("avif")
+            || extension.eq_ignore_ascii_case("heic")
+            || extension.eq_ignore_ascii_case("heif")
+            || extension.eq_ignore_ascii_case("ico")
+    })
 }
 
 pub(super) fn compare_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Ordering {
