@@ -286,10 +286,7 @@ impl App {
         let mut cache = self.cwd_canon_cache.borrow_mut();
         let stale = cache.as_ref().is_none_or(|(cwd, _)| cwd != &self.cwd);
         if stale {
-            *cache = Some((
-                self.cwd.clone(),
-                crate::vfs::canonicalize(&self.cwd).ok(),
-            ));
+            *cache = Some((self.cwd.clone(), crate::vfs::canonicalize(&self.cwd).ok()));
         }
         let canon_cwd = cache.as_ref().and_then(|(_, canon)| canon.as_deref());
         super::files::same_folder_canon(path, &self.cwd, canon_cwd)
