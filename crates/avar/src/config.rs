@@ -202,7 +202,7 @@ impl Store {
         });
     }
 
-<    /// The appearance the file names, or `None` when it leaves none: the last run's
+    /// The appearance the file names, or `None` when it leaves none: the last run's
     /// light/dark and reduced motion, kept for the next launch's seed.
     pub fn appearance(&self) -> Option<Appearance> {
         self.doc.as_ref().and_then(appearance_in_doc)
@@ -355,7 +355,6 @@ pub fn adopt_appearance(store: &mut Store, current: &mut Option<Appearance>) {
         store.edit(|doc| write_appearance(doc, appearance));
     }
 }
-
 
 /// Rewrites one child of the `settings` block, leaving the rest of the document as it was.
 fn write_setting(doc: &mut KdlDocument, name: &str, value: &str) {
