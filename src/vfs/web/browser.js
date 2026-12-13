@@ -15,16 +15,16 @@ export async function loadFiles(names) {
     } catch {
         return names.map(() => null);
     }
-    const out = [];
-    for (const name of names) {
-        try {
-            const file = await (await root.getFileHandle(name)).getFile();
-            out.push(await file.text());
-        } catch {
-            out.push(null);
-        }
-    }
-    return out;
+    return Promise.all(
+        names.map(async (name) => {
+            try {
+                const file = await (await root.getFileHandle(name)).getFile();
+                return await file.text();
+            } catch {
+                return null;
+            }
+        }),
+    );
 }
 
 export function saveFile(name, text, cb) {
