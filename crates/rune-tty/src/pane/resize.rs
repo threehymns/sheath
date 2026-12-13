@@ -32,7 +32,8 @@ pub(super) fn resize_due(last: Option<Instant>, now: Instant) -> bool {
 /// wake brings the poll back for the final size after a resize stream settles.
 pub(super) fn resize_wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
     let at = last?;
-    RESIZE_COALESCE.checked_sub(now.saturating_duration_since(at))
+    let elapsed = now.saturating_duration_since(at);
+    (elapsed < RESIZE_COALESCE).then(|| RESIZE_COALESCE - elapsed)
 }
 
 impl Terminal {
