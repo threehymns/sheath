@@ -100,11 +100,13 @@ pub(crate) fn sort_rows(
     // indices start ascending and `sort_by` is stable, so equal rows keep their
     // relative order exactly as sorting the entries themselves would leave them.
     let row = |entry: &Entry| -> SortRow<'_> {
-        name: &entry.name,
-        kind: entry.kind(),
-        is_dir: entry.is_dir,
-        size: entry.size,
-        modified: entry.modified,
+        SortRow {
+            name: &entry.name,
+            kind: entry.kind(),
+            is_dir: entry.is_dir,
+            size: entry.size,
+            modified: entry.modified,
+        }
     };
     let mut indices: Vec<usize> = (0..entries.len()).collect();
     indices.sort_by(|&a, &b| {

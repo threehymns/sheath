@@ -3,9 +3,9 @@
 //! otherwise makes that first frame wait out its first answer (up to 100 ms) on D-Bus
 //! reads; seeded, the first frame draws at once and a differing answer redraws it once.
 
-use super::Session;
 #[cfg(target_os = "linux")]
 use super::FILE;
+use super::Session;
 use kdl::{KdlDocument, KdlEntry, KdlNode};
 use rune::Appearance;
 #[cfg(any(target_os = "linux", test))]
@@ -20,7 +20,10 @@ pub(super) fn node(appearance: Appearance) -> KdlNode {
     if let Some(dark) = appearance.dark {
         node.push(KdlEntry::new_prop("dark", dark));
     }
-    node.push(KdlEntry::new_prop("reduced-motion", appearance.reduced_motion));
+    node.push(KdlEntry::new_prop(
+        "reduced-motion",
+        appearance.reduced_motion,
+    ));
     node
 }
 
@@ -127,7 +130,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Session, FILE};
+    use super::super::{FILE, Session};
     use super::{appearance_in, appearance_seed_at};
     use rune::Appearance;
 
@@ -162,7 +165,11 @@ mod tests {
     fn the_seed_reads_only_the_appearance_a_file_names() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
-        assert_eq!(appearance_seed_at(&path), None, "a missing file seeds nothing");
+        assert_eq!(
+            appearance_seed_at(&path),
+            None,
+            "a missing file seeds nothing"
+        );
 
         let seed_from = |text: &str| {
             std::fs::write(&path, text).unwrap();
@@ -196,7 +203,11 @@ mod tests {
             "a wrongly typed duplicate is passed over for the valid one"
         );
         assert_eq!(seed_from("folder \"/tmp\"\n"), None, "no node, no seed");
-        assert_eq!(appearance_in("appearance {"), None, "a damaged file seeds nothing");
+        assert_eq!(
+            appearance_in("appearance {"),
+            None,
+            "a damaged file seeds nothing"
+        );
     }
 
     #[test]
