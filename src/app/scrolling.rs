@@ -254,8 +254,8 @@ impl App {
         redraw |= self.land_thumbs();
         // Watch before thumbnails: a landed watcher's reconciliation read must
         // reach the shared pool ahead of the thumbnail flood below, not behind
-        // it. Drives/config still poll after this: their navigations supersede
-        // a scan submitted here (latest-wins; stale paths never land).
+        // it. Config still polls after this: its navigations supersede a scan
+        // submitted here (latest-wins; stale paths never land).
         let watch = self.watch.poll();
         // A folder the platform would not watch is reported once and left unwatched: entering
         // a folder again asks afresh through the same retarget a navigation already makes.
@@ -266,7 +266,17 @@ impl App {
         } else if watch.installed {
             self.report_watch(None);
         }
-        if watch.gone {
+        // Drives ahead of the watcher's `gone` fallback: a probe that found this folder's
+        // drive remounted elsewhere moves the window mount-relative, suffix kept, only
+        // while `cwd` still names the old mount — the fallback below would replace it
+        // with the nearest surviving ancestor first and lose the suffix (or miss the
+        // mount entirely). The rest of the drive poll lands below, after thumbnails.
+        let drive_poll = self.drives.poll();
+        let drive_followed = self.follow_gone_mounts(&drive_poll.gone_mounts);
+        if drive_followed {
+            redraw = true;
+        }
+        if watch.gone && !drive_followed {
             // The folder itself went, or its watcher ended: leave it if it is really no
             // longer there, and watch and read it again if it still is. A reload owed by
             // the folder being left must not fire in the one landed on.
@@ -274,7 +284,7 @@ impl App {
             self.watch_reload_first = None;
             tx.cancel_wake(WATCH_WAKE);
             redraw |= self.leave_gone_folder();
-        } else {
+        } else if !watch.gone {
             // A watcher that opens asks for one read: the folder was listed before it existed,
             // so a change in between was never seen. An archive's listing is re-read on this
             // thread and a search's rows are parked, so the request waits for the first frame
@@ -335,10 +345,14 @@ impl App {
                 Some(at) => tx.wake_after_key(WATCH_WAKE, at.saturating_duration_since(now)),
                 None => tx.cancel_wake(WATCH_WAKE),
             }
+        } else {
+            // Gone, but the drive follow above already navigated away from the folder it
+            // named: that watch result is discarded, and the navigation cleared the
+            // reload dues owed there.
+            tx.cancel_wake(WATCH_WAKE);
         }
         self.request_thumbs();
         redraw |= self.land_folder_size();
-        let drive_poll = self.drives.poll();
         redraw |= drive_poll.changed;
         if drive_poll.cleared {
             // A working probe after a failed one takes the notice away; the list itself need not
@@ -348,13 +362,6 @@ impl App {
         }
         if let Some(error) = drive_poll.error {
             self.report_drives(Some(error));
-            redraw = true;
-        }
-        // A probe that found a mounted drive gone or remounted elsewhere moves a window
-        // inside it (or leaves it) before any finished command lands: the watcher's `gone`
-        // alone misses a drive pulled out from under its mountpoint, whose empty folder
-        // husk still looks present on Linux.
-        if self.follow_gone_mounts(&drive_poll.gone_mounts) {
             redraw = true;
         }
         for finished in drive_poll.finished {
