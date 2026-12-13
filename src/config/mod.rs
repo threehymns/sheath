@@ -849,7 +849,7 @@ mod tests {
         }
         assert!(changed, "the change made while opening is noticed");
         assert!(
-            Settings::from_doc(store.doc(CONFIG)).show_hidden,
+            Settings::from_doc(store.doc(CONFIG)).0.show_hidden,
             "the changed setting is read"
         );
     }

@@ -142,7 +142,7 @@ fn perf_places_load() {
 fn perf_keybinds_read() {
     const CALLS: usize = 1_000;
     let empty_doc = KdlDocument::new();
-    let read = actions_kdl::keybinds::read::<Action>(Some(&empty_doc));
+    let (read, _problems) = actions_kdl::keybinds::read::<Action>(Some(&empty_doc));
     let defaults = actions::Keybinds::<Action>::defaults();
     assert_eq!(
         read.chord(Action::Rename),
