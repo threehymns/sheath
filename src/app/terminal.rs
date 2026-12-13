@@ -1,5 +1,9 @@
 use crate::app::App;
-use rune::Tx;
+use rune::{Tx, WakeKey};
+
+/// The blink timer's replaceable wake token (see `scrolling.rs` for the poll's other
+/// keys): re-asking each poll replaces the one pending entry.
+const BLINK_WAKE: WakeKey = WakeKey::new(4);
 
 impl App {
     /// Shows the pane, or collapses it. Opening starts a shell in the folder on screen the first
@@ -94,10 +98,12 @@ impl App {
             }
             // A blinking cursor asks for the frame that shows its next half, and a resize
             // the poll deferred asks for the frame that applies it once its interval
-            // passes: either deadline wakes the loop, and a solid cursor with nothing
-            // deferred leaves it idle.
+            // passes: the soonest of either wakes the loop under the blink key, and a
+            // solid cursor with nothing deferred leaves it idle (cancelling any pending).
             if let Some(wait) = wait {
-                tx.wake_after(wait);
+                tx.wake_after_key(BLINK_WAKE, wait);
+            } else {
+                tx.cancel_wake(BLINK_WAKE);
             }
             redraw
         }

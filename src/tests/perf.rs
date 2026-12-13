@@ -1553,10 +1553,11 @@ fn perf_watcher_storm() {
 }
 
 // The batch-planning cost of a multi-item paste: `without_descendants` decides which
-// clipboard paths sit under another path in the batch, and the paste caller asks it with
-// `is_dir && !is_symlink`, a pair of stats per check. The fixture is built once, outside
-// the timed region: `count` flat files (the worst case — no ancestor short-circuits the
-// scan) plus ten folders with a file inside each, held together with their folder.
+// clipboard paths sit under another path in the batch, and the paste caller asks it
+// from the one `symlink_metadata` per source it already took. The fixture is built
+// once, outside the timed region: `count` flat files (no ancestor in the batch
+// short-circuits anything) plus ten folders with a file inside each, held together
+// with their folder.
 //
 // Run with:
 //
@@ -1573,7 +1574,7 @@ fn perf_paste_plan_without_descendants() {
             samples[(samples.len() as f64 * 0.95) as usize],
         )
     }
-    for count in [200usize, 1_000] {
+    for count in [200usize, 1_000, 10_000] {
         let dir = tempfile::tempdir().unwrap();
         let mut items: Vec<PathBuf> = (0..count)
             .map(|i| {
@@ -1595,7 +1596,10 @@ fn perf_paste_plan_without_descendants() {
             black_box(crate::app::without_descendants(
                 &items,
                 |path| path.as_path(),
-                |path| crate::vfs::is_dir(path) && !crate::vfs::is_symlink(path),
+                |path| {
+                    crate::vfs::symlink_metadata(path)
+                        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+                },
             ))
         };
         assert_eq!(
@@ -1603,11 +1607,14 @@ fn perf_paste_plan_without_descendants() {
             kept,
             "a folder and its inner file land once, under the folder"
         );
-        for _ in 0..2 {
+        // Fewer repetitions at 10k, where the pairwise rule this replaced took
+        // seconds per run; three samples still pin a median.
+        let (warmups, sample_count) = if count >= 10_000 { (1, 3) } else { (2, 5) };
+        for _ in 0..warmups {
             black_box(run());
         }
         let mut samples = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..sample_count {
             let at = Instant::now();
             black_box(run());
             samples.push(at.elapsed().as_secs_f64() * 1e3);
@@ -1618,6 +1625,111 @@ fn perf_paste_plan_without_descendants() {
              median {median:.3} ms, p95 {p95:.3} ms (kept {kept})"
         );
     }
+}
+
+// The cut-paste planning cost over a 10k-file same-volume batch: this mirrors the
+// pre-move half of the `cut` branch in `paste_paths` (src/app/files.rs) — descendant
+// drop, per-source existence, same-folder and into-itself checks, the destination
+// name probe and the folded-name claim — over flat files in one source folder headed
+// to an empty sibling destination, built once outside the timed region. The moves
+// themselves are not timed. The checks priced are the production helpers that branch
+// calls, re-exported for tests, so the samples carry the stats and canonicalizes a
+// select-all cut actually pays before anything moves.
+//
+// Run with:
+//
+// ```sh
+// cargo test --release perf_paste_plan_cut -- --ignored --nocapture --test-threads=1
+// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_paste_plan_cut() {
+    let count = 10_000usize;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let destination = dir.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    let items: Vec<PathBuf> = (0..count)
+        .map(|i| {
+            let path = source.join(format!("file{i:05}.txt"));
+            std::fs::write(&path, "x").unwrap();
+            path
+        })
+        .collect();
+    let plan_once = || {
+        let canon_destination = crate::vfs::canonicalize(&destination).ok();
+        let metas: Vec<Option<crate::vfs::Metadata>> = items
+            .iter()
+            .map(|path| crate::vfs::symlink_metadata(path).ok())
+            .collect();
+        let indexed: Vec<(PathBuf, usize)> = items
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, path)| (path, index))
+            .collect();
+        let kept = crate::app::without_descendants(
+            &indexed,
+            |(path, _)| path.as_path(),
+            |(_, index)| {
+                metas[*index]
+                    .as_ref()
+                    .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            },
+        );
+        let mut claimed: HashSet<String> = HashSet::new();
+        let mut blocked = 0usize;
+        let mut plan: Vec<(PathBuf, String)> = Vec::with_capacity(kept.len());
+        for (path, index) in &kept {
+            let Some(meta) = metas[*index].as_ref() else {
+                blocked += 1;
+                continue;
+            };
+            if path.parent().is_some_and(|parent| {
+                crate::app::same_folder_canon(parent, &destination, canon_destination.as_deref())
+            }) {
+                blocked += 1;
+                continue;
+            }
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                blocked += 1;
+                continue;
+            };
+            if crate::app::into_itself_canon(path, &destination, canon_destination.as_deref(), meta)
+            {
+                blocked += 1;
+                continue;
+            }
+            if crate::vfs::lexists(&destination.join(&name))
+                || claimed.contains(&crate::app::folded_name(&name))
+            {
+                blocked += 1;
+            }
+            claimed.insert(crate::app::folded_name(&name));
+            plan.push((path.clone(), name));
+        }
+        (plan, blocked)
+    };
+    assert_eq!(
+        plan_once().0.len(),
+        count,
+        "every flat file plans to the empty destination"
+    );
+    black_box(plan_once());
+    let mut samples = Vec::new();
+    for _ in 0..3 {
+        let at = Instant::now();
+        black_box(plan_once());
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+    eprintln!(
+        "paste-plan cut {count} files same-volume: median {median:.3} ms, p95 {p95:.3} ms \
+         (planned {count})"
+    );
 }
 
 // Native proxy for the redundant scan an OPFS save completion used to trigger on the web
@@ -1878,6 +1990,176 @@ fn perf_copy_selection_large() {
     samples.sort_by(f64::total_cmp);
     println!(
         "perf_copy_selection_large drag_out_item 20000 selected: {:.3} ms (median of 9)",
+        samples[samples.len() / 2]
+    );
+}
+
+// `is_cut` answers per row whether the held cut contains the row's path, and the table and
+// grid ask it twice per row per frame (the memo version and the body): a 20k cut makes
+// every visible row scan the clipboard Vec, in full when the window has browsed away from
+// the folder the cut came from. The frame reports rebuild the real view 120 times; the
+// direct passes time one full listing's worth of the same two asks per row.
+//
+// Run with:
+// cargo test --release perf_is_cut_large -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_is_cut_large() {
+    fn time_passes(app: &App, paths: &[PathBuf]) -> f64 {
+        let mut samples = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let at = Instant::now();
+            for path in paths {
+                black_box(app.is_cut(path));
+                black_box(app.is_cut(path));
+            }
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        median(&mut samples)
+    }
+
+    let (dir, mut rt) = list_runtime(20_000);
+    rt.state.listing.select_all();
+    let mut tx = rune::Tx::default();
+    rt.state.copy_selection(true, &mut tx);
+    assert_eq!(
+        rt.state.clipboard.as_ref().map(|c| (c.cut, c.paths.len())),
+        Some((true, 20_000)),
+        "select-all + cut holds every row"
+    );
+    let hit_paths: Vec<PathBuf> = (0..rt.state.listing.len())
+        .filter_map(|i| rt.state.listing.row(i).map(|entry| entry.path.clone()))
+        .collect();
+    assert_eq!(hit_paths.len(), 20_000);
+    assert!(rt.state.is_cut(&hit_paths[0]) && rt.state.is_cut(&hit_paths[19_999]));
+
+    // Real frames in the folder the cut came from: visible rows hit the held cut.
+    let mut reports = vec![measure(
+        "cut held, source folder (hit)",
+        &mut rt,
+        120,
+        Runtime::invalidate,
+    )];
+    let hit_ms = time_passes(&rt.state, &hit_paths);
+    println!("perf_is_cut_large hit all rows x2 asks: {hit_ms:.3} ms per pass (median of 9)");
+
+    // Navigated away: a same-sized folder whose rows all miss the held cut, so every ask
+    // scans the whole clipboard on the unfixed code.
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    for i in 0..20_000 {
+        std::fs::write(elsewhere.join(format!("file{i:02}.txt")), "x").unwrap();
+    }
+    rt.state.navigate(elsewhere);
+    rt.state.settle_scan();
+    rt.frame(0.0);
+    assert_eq!(rt.state.listing.len(), 20_000);
+    assert!(
+        rt.state.clipboard.as_ref().is_some_and(|c| c.cut),
+        "the cut is still held from the other folder"
+    );
+    let miss_paths: Vec<PathBuf> = (0..rt.state.listing.len())
+        .filter_map(|i| rt.state.listing.row(i).map(|entry| entry.path.clone()))
+        .collect();
+    assert_eq!(miss_paths.len(), 20_000);
+    assert!(!rt.state.is_cut(&miss_paths[0]));
+    reports.push(measure(
+        "cut held, browsed away (miss)",
+        &mut rt,
+        120,
+        Runtime::invalidate,
+    ));
+    print(&reports);
+    let miss_ms = time_passes(&rt.state, &miss_paths);
+    println!("perf_is_cut_large miss all rows x2 asks: {miss_ms:.3} ms per pass (median of 9)");
+}
+
+// Copy Names and Copy Path with every row selected: cloning every selected id
+// and resolving each one with a linear find over the listing made both
+// quadratic in the row count.
+//
+// Run with:
+// cargo test --release perf_copy_names -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_copy_names() {
+    let (_dir, mut rt) = list_runtime(20_000);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.state.listing.select_all();
+    assert_eq!(rt.state.listing.len(), 20_000);
+    assert_eq!(rt.state.listing.selection_len(), 20_000);
+    // The old semantics, spelled out: selected ids in view order, each resolved
+    // back to its row, names and paths joined with "\n".
+    let expected_names = rt
+        .state
+        .selected_ids()
+        .iter()
+        .filter_map(|id| rt.state.entry_name(id).map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let expected_paths = rt
+        .state
+        .selected_ids()
+        .iter()
+        .filter_map(|id| rt.state.listing.find(id))
+        .map(|entry| {
+            let path = rt.state.copied_path(&entry.path);
+            #[cfg(not(target_os = "windows"))]
+            let text = App::short_path(&path);
+            #[cfg(target_os = "windows")]
+            let text = path.display().to_string();
+            text
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(expected_names.lines().count(), 20_000);
+    assert_eq!(expected_paths.lines().count(), 20_000);
+    rt.update(|app, tx| app.copy_names(tx));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    assert_eq!(
+        clipboard.text().map(|t| t.to_string()),
+        Some(expected_names),
+        "copy-names carries every selected name in view order"
+    );
+    rt.update(|app, tx| app.copy_paths(tx));
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    assert_eq!(
+        clipboard.text().map(|t| t.to_string()),
+        Some(expected_paths),
+        "copy-paths carries every selected path in view order"
+    );
+    let mut tx = rune::Tx::default();
+    for _ in 0..2 {
+        rt.state.copy_names(&mut tx);
+        rt.state.copy_paths(&mut tx);
+    }
+    let mut samples = Vec::with_capacity(9);
+    for _ in 0..9 {
+        let at = Instant::now();
+        rt.state.copy_names(&mut tx);
+        black_box(&tx);
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "perf_copy_names copy_names 20000 selected: {:.3} ms (median of 9)",
+        samples[samples.len() / 2]
+    );
+    let mut samples = Vec::with_capacity(9);
+    for _ in 0..9 {
+        let at = Instant::now();
+        rt.state.copy_paths(&mut tx);
+        black_box(&tx);
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "perf_copy_names copy_paths 20000 selected: {:.3} ms (median of 9)",
         samples[samples.len() / 2]
     );
 }
