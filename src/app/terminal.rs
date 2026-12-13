@@ -72,6 +72,14 @@ impl App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // A pane that is closed with no shell behind it has nothing to measure, theme or
+            // drain: measuring the mono font and taking the theme every frame for a pane
+            // nobody opened is pure poll cost. A collapsed pane with a running shell keeps
+            // polling — its drain is how its exit, copies and notifications still land.
+            if !self.term.is_open() && !self.term.has_session() {
+                tx.cancel_wake(BLINK_WAKE);
+                return false;
+            }
             let dark = self.dark.get();
             let theme = rune_tty::theme(dark);
             // The grid is sized in the font's own cell, so the shell is told the columns and rows
