@@ -147,7 +147,13 @@ impl App {
     /// on some later refresh after the user has moved on and succeeded at something else.
     pub(super) fn clear_error(&mut self) {
         self.error = None;
-        self.deferred_errors.remove(&self.cwd);
+        // Only the folder view's own success expires its deferred entry: an archive
+        // opened inside this folder shares the `cwd`, and an action there (Copy Name
+        // clears the banner the same way) must not discard an error the folder itself
+        // has not shown yet.
+        if !self.in_archive() {
+            self.deferred_errors.remove(&self.cwd);
+        }
     }
 
     pub(super) fn land_scan(&mut self) -> bool {

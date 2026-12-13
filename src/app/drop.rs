@@ -1237,8 +1237,14 @@ impl App {
         }
         if !failures.is_empty() {
             let message = format!("{}.", failures.join("; "));
-            self.deferred_errors
-                .insert(self.cwd.clone(), message.clone());
+            // Deferred only against the reload below, which could overwrite the
+            // banner just shown: with nothing removed there is no read coming, the
+            // banner itself is the report, and a deferred copy would replay it on
+            // the folder's next visit.
+            if removed {
+                self.deferred_errors
+                    .insert(self.cwd.clone(), message.clone());
+            }
             self.error = Some(message);
         }
         if removed {
@@ -1285,8 +1291,9 @@ impl App {
         // moved cleanup, so a refused or no-op own drop can never delete its originals.
         let refuse = |this: &mut Self, message: String| -> bool {
             this.record_drop_left(sources);
-            this.deferred_errors
-                .insert(this.cwd.clone(), message.clone());
+            // The banner below is the whole report: no reload follows a refusal, so
+            // nothing defers it — a deferred copy would replay this refusal on the
+            // folder's next visit, long after it was shown and left.
             this.error = Some(message);
             false
         };
@@ -1420,10 +1427,14 @@ impl App {
             }
         }
         match &error {
-            Some(message) => {
+            // Deferred only when the reload below starts (it could overwrite the
+            // banner just shown): with nothing landed there is no read coming, and
+            // the banner itself is the report.
+            Some(message) if !made.is_empty() => {
                 self.deferred_errors
                     .insert(self.cwd.clone(), message.clone());
             }
+            Some(_) => {}
             None => {
                 self.deferred_errors.remove(&self.cwd);
             }
