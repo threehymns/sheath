@@ -17,16 +17,13 @@
 //! cargo test --release perf_entry_read -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_sort_rows_index -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_grid_thumb_startup -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_startup_watch_order -- --ignored --nocapture --test-threads=1
 //! ```
 
 use super::helpers::*;
 use crate::app::Entry;
 use crate::app::Layout;
 use crate::keybinds::Action;
-//! cargo test --release perf_startup_watch_order -- --ignored --nocapture --test-threads=1
-//! ```
-
-use super::helpers::*;
 use crate::places::{Places, Section};
 use crate::session::Session;
 use kdl::KdlDocument;
