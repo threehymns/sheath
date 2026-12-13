@@ -1,0 +1,8 @@
+[
+  { "t": 0.0, "type": "mark", "name": "start" },
+  { "t": 0.0, "type": "tap", "key": "grid-1", "wait_s": 10 },
+  { "t": 0.0, "type": "mark", "name": "interactive" },
+  { "t": 0.1, "type": "type", "text": "echo PERFSTARTUPOK" },
+  { "t": 0.8, "type": "key", "name": "Enter" },
+  { "t": 1.0, "type": "mark", "name": "end" }
+]
