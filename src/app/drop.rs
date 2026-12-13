@@ -831,7 +831,8 @@ impl App {
                     // The error is deferred only when a reload starts (so it survives
                     // that read landing); with nothing left behind, it simply shows.
                     if !stuck.is_empty() {
-                        self.deferred_errors.insert(self.cwd.clone(), (message, true));
+                        self.deferred_errors
+                            .insert(self.cwd.clone(), (message, true));
                         self.reload();
                     }
                     return false;

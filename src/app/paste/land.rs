@@ -43,8 +43,7 @@ impl super::super::App {
                     && clipboard.token != 0
                     && held.token != clipboard.token
             });
-            let superseded =
-                held.is_some_and(|held| cut_superseded(held, clipboard));
+            let superseded = held.is_some_and(|held| cut_superseded(held, clipboard));
             if !newer_cut && !superseded {
                 if held.is_some_and(|held| {
                     held.cut

@@ -203,8 +203,7 @@ pub(super) fn execute_paste(
         for (path, name, expect) in &plan {
             if !files::stamp_matches(dest_stamp, destination) {
                 error = Some(
-                    "The destination folder changed since the paste was requested."
-                        .to_owned(),
+                    "The destination folder changed since the paste was requested.".to_owned(),
                 );
                 break;
             }
@@ -259,9 +258,9 @@ pub(super) fn execute_paste(
                         {
                             affected.push(parent.to_path_buf());
                         }
-                        if fs::symlink_metadata(path).is_ok_and(|meta| {
-                            meta.is_dir() && !meta.file_type().is_symlink()
-                        }) && !affected.iter().any(|dir| dir.as_path() == path)
+                        if fs::symlink_metadata(path)
+                            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+                            && !affected.iter().any(|dir| dir.as_path() == path)
                         {
                             affected.push(path.clone());
                         }

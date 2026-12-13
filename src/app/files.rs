@@ -958,20 +958,19 @@ fn copied_version(meta: &fs::Metadata) -> CopiedVersion {
 /// copied version, for [`remove_snapshot`]: `None` when `root` is not a real folder,
 /// whose removal the stamp check above already covers. Links are leaves here, as
 /// everywhere.
-fn snapshot_tree(
-    root: &Path,
-) -> io::Result<Option<Vec<(PathBuf, SourceStamp, CopiedVersion)>>> {
-    fn walk(
-        path: &Path,
-        out: &mut Vec<(PathBuf, SourceStamp, CopiedVersion)>,
-    ) -> io::Result<()> {
+fn snapshot_tree(root: &Path) -> io::Result<Option<Vec<(PathBuf, SourceStamp, CopiedVersion)>>> {
+    fn walk(path: &Path, out: &mut Vec<(PathBuf, SourceStamp, CopiedVersion)>) -> io::Result<()> {
         let meta = fs::symlink_metadata(path)?;
         if meta.is_dir() && !meta.file_type().is_symlink() {
             for entry in fs::read_dir(path)? {
                 walk(&entry?.path(), out)?;
             }
         }
-        out.push((path.to_path_buf(), stamp_source(path), copied_version(&meta)));
+        out.push((
+            path.to_path_buf(),
+            stamp_source(path),
+            copied_version(&meta),
+        ));
         Ok(())
     }
     let meta = fs::symlink_metadata(root)?;
@@ -1538,12 +1537,7 @@ impl App {
     /// (`paste::Paster`): planning and copying/moving run there, so this press returns in
     /// milliseconds however large the tree is, and the landing poll spends a landed cut
     /// and runs `finish_paste` when the worker reports back.
-    fn paste_paths(
-        &mut self,
-        clipboard: Clipboard,
-        destination: PathBuf,
-        origin_cwd: PathBuf,
-    ) {
+    fn paste_paths(&mut self, clipboard: Clipboard, destination: PathBuf, origin_cwd: PathBuf) {
         // The clipboard travels as accepted: an internal hold keeps its offer token
         // (see `Clipboard::token`), a system offer keeps its tokenless marking.
         let search = self.search_binding();
