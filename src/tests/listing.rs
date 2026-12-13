@@ -218,17 +218,20 @@ fn extending_selects_the_range_from_the_anchor() {
 
 #[test]
 fn extending_back_over_a_duplicate_id_keeps_the_anchor_selected() {
-    // Non-UTF8 names lossily read to one id (`Entry::read`); both rows stay on screen.
+    // Non-UTF8 names lossily read to one id; both rows stay.
     let mut listing = listing(&["a\u{fffd}", "a\u{fffd}", "z"]);
     listing.click(0, SelectMode::Extend);
     listing.click(2, SelectMode::Extend);
 
     listing.click(0, SelectMode::Extend);
 
-    assert!(listing.is_selected("f:a\u{fffd}"), "the anchor stays selected");
+    assert!(
+        listing.is_selected("f:a\u{fffd}"),
+        "anchor stays selected"
+    );
     assert_eq!(listing.selected_ids(), ["f:a\u{fffd}", "f:a\u{fffd}"]);
 
-    // After a size resort to [A, z, A, c, b], extending to `b` rebuilds from the first A.
+    // After the size resort, extending to `b` rebuilds from the first A.
     let mut sized = rows(&["b", "c", "a\u{fffd}", "z", "a\u{fffd}"]);
     for (i, row) in sized.iter_mut().enumerate() {
         row.size = (i + 1) as u64;
@@ -241,7 +244,10 @@ fn extending_back_over_a_duplicate_id_keeps_the_anchor_selected() {
     filter(&mut listing, "", false);
     listing.click(4, SelectMode::Extend);
 
-    assert!(listing.is_selected("f:z"), "the range starts at the first duplicate");
+    assert!(
+        listing.is_selected("f:z"),
+        "range starts at the first duplicate"
+    );
     assert_eq!(
         listing.selected_ids(),
         ["f:a\u{fffd}", "f:z", "f:a\u{fffd}", "f:c", "f:b"]
