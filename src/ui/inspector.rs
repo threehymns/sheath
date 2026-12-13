@@ -237,7 +237,11 @@ fn info_section(s: &App, k: &Kit, entry: &crate::app::Entry, parent: &str) -> El
         .child(info_row(k, "Size", size_label(s, entry)))
         .child(info_row(k, "Created", format::full_time(entry.created)))
         .child(info_row(k, "Modified", format::full_time(entry.modified)))
-        .child(info_row(k, "Permissions", entry.permissions.clone()))
+        .child(info_row(
+            k,
+            "Permissions",
+            format::permissions_from(entry.mode, entry.is_dir, entry.meta_symlink, entry.readonly),
+        ))
         .child(info_row_with_help(
             k,
             "Where",

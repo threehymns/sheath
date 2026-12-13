@@ -86,7 +86,11 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     pub created: Option<SystemTime>,
     pub readonly: bool,
-    pub permissions: String,
+    pub mode: Option<u32>,
+    // Whether the metadata behind this row is a link's own (a dangling link whose target
+    // could not be statted), so the inspector's permission string keeps its `l` first
+    // character only there, as it did when the string was built from that metadata.
+    pub meta_symlink: bool,
 }
 
 impl Entry {
@@ -190,6 +194,18 @@ impl Entry {
         } else {
             (modified, created)
         };
+        // The raw mode rides along for the inspector to format on demand; only a Unix
+        // metadata carries one, and only there does the permission string read from it.
+        #[cfg(unix)]
+        let (mode, meta_symlink) = {
+            use std::os::unix::fs::PermissionsExt;
+            (
+                Some(meta.permissions().mode()),
+                meta.file_type().is_symlink(),
+            )
+        };
+        #[cfg(not(unix))]
+        let (mode, meta_symlink) = (None, false);
         Some(Entry {
             id,
             name,
@@ -204,7 +220,8 @@ impl Entry {
             modified,
             created,
             readonly: meta.permissions().readonly(),
-            permissions: crate::format::permissions(&meta),
+            mode,
+            meta_symlink,
         })
     }
 
@@ -239,7 +256,8 @@ impl Entry {
             modified,
             created: None,
             readonly: true,
-            permissions: "Read-only".into(),
+            mode: None,
+            meta_symlink: false,
         }
     }
 
@@ -289,7 +307,8 @@ impl Entry {
             modified: None,
             created: None,
             readonly: false,
-            permissions: String::new(),
+            mode: None,
+            meta_symlink: false,
         }
     }
 }
