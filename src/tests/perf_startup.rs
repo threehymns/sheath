@@ -1,11 +1,13 @@
 //! Startup stat benchmarks, ignored by default. They time the once-per-launch checks that run
-//! before the first frame: whether the saved folder is gone, and loading the sidebar places
-//! from a missing file (so every home-anchored builtin resolves its folder).
+//! before the first frame: whether the saved folder is gone, settling a picker request's start
+//! folder, and loading the sidebar places from a missing file (so every home-anchored builtin
+//! resolves its folder).
 //!
 //! Run with:
 //!
 //! ```sh
 //! cargo test --release perf_session_stats -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_pick_settle -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_places_load -- --ignored --nocapture --test-threads=1
 //! ```
 
@@ -17,6 +19,18 @@ use std::time::Instant;
 fn median_ms(samples: &mut [f64]) -> f64 {
     samples.sort_by(f64::total_cmp);
     samples[samples.len() / 2]
+}
+
+fn median_timed(calls: usize, mut run: impl FnMut()) -> f64 {
+    let mut samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = Instant::now();
+        for _ in 0..calls {
+            run();
+        }
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    median_ms(&mut samples)
 }
 
 // The saved-folder check at startup: the folder is gone, and startup already knows it
@@ -119,5 +133,62 @@ fn perf_places_load() {
         "perf_places_load Places::at(missing): median {median:.3} ms per {CALLS} loads \
          ({:.0} ns/load)",
         median * 1e6 / CALLS as f64
+    );
+}
+
+// Settling a picker request stats the start folder's ancestors until one survives. The timed
+// loop is `parse` plus `settle_start` -- the work `pick::request()` did on every call before
+// it settled once per process -- against one `is_dir` per call, so the gap is the ancestor
+// walk a gone folder pays (and the stat a folder that is there used to pay twice).
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_pick_settle() {
+    const CALLS: usize = 1_000;
+    let dir = tempfile::tempdir().unwrap();
+    let deep = dir.path().join("a").join("b").join("c").join("d").join("e");
+    std::fs::create_dir_all(&deep).unwrap();
+    let gone = deep.join("gone").join("deeper");
+
+    let settle = |start: &std::path::Path| {
+        let args = vec![
+            "--pick".to_owned(),
+            "--in".to_owned(),
+            start.display().to_string(),
+        ];
+        crate::app::pick::settle_start(crate::app::pick::parse(&args).unwrap().unwrap())
+    };
+    assert_eq!(
+        settle(&deep).start.as_deref(),
+        Some(deep.as_path()),
+        "a deep folder that is there settles on itself"
+    );
+    assert_eq!(
+        settle(&gone).start.as_deref(),
+        Some(deep.as_path()),
+        "a deep folder that has gone settles on its nearest surviving parent"
+    );
+    assert!(crate::vfs::is_dir(&deep) && !crate::vfs::is_dir(&gone));
+
+    for _ in 0..100 {
+        black_box(settle(&deep));
+        black_box(settle(&gone));
+    }
+    let existing_ms = median_timed(CALLS, || black_box(settle(&deep)));
+    let existing_base_ms = median_timed(CALLS, || black_box(crate::vfs::is_dir(&deep)));
+    let gone_ms = median_timed(CALLS, || black_box(settle(&gone)));
+    let gone_base_ms = median_timed(CALLS, || black_box(crate::vfs::is_dir(&gone)));
+    eprintln!(
+        "perf_pick_settle existing deep: median {existing_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call); is_dir baseline: median {existing_base_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call)",
+        existing_ms * 1e6 / CALLS as f64,
+        existing_base_ms * 1e6 / CALLS as f64
+    );
+    eprintln!(
+        "perf_pick_settle gone deep: median {gone_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call); is_dir baseline: median {gone_base_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call)",
+        gone_ms * 1e6 / CALLS as f64,
+        gone_base_ms * 1e6 / CALLS as f64
     );
 }
