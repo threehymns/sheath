@@ -23,6 +23,10 @@ use super::helpers::*;
 use crate::app::Entry;
 use crate::app::Layout;
 use crate::keybinds::Action;
+//! cargo test --release perf_startup_watch_order -- --ignored --nocapture --test-threads=1
+//! ```
+
+use super::helpers::*;
 use crate::places::{Places, Section};
 use crate::session::Session;
 use kdl::KdlDocument;
@@ -834,5 +838,86 @@ fn perf_grid_thumb_startup() {
     eprintln!(
         "perf_grid_thumb_startup request_thumbs in the grid before layout, {ENTRIES} \
          pictures: median {median:.3} ms per fresh app (median of 21)"
+// Opening a folder of pictures asks for the window's thumbnails in the same poll whose
+// watcher lands its one reconciliation read. Both queue on the shared pool, so which
+// submits first decides whether the reconciliation scan waits behind every decode. This
+// times that scan from the poll that submits it to the poll that lands it, over fresh
+// folders of 200 small JPEGs with the whole window asked for, so each arrival installs
+// a watcher, owes its read, and starts with nothing decoded yet. Report only: no timing
+// threshold is asserted, so the same bench runs before and after the ordering fix.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_startup_watch_order() {
+    fn write_jpegs(dir: &std::path::Path) {
+        use image::codecs::jpeg::JpegEncoder;
+        use image::{ExtendedColorType, RgbImage};
+        let image = RgbImage::from_pixel(64, 48, image::Rgb([200, 60, 30]));
+        for i in 0..200 {
+            let mut file = std::fs::File::create(dir.join(format!("img{i:03}.jpg"))).unwrap();
+            JpegEncoder::new(&mut file)
+                .encode(image.as_raw(), 64, 48, ExtendedColorType::Rgb8)
+                .unwrap();
+        }
+    }
+
+    let mut folders = Vec::new();
+    for _ in 0..6 {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_jpegs(dir.path());
+        folders.push(dir);
+    }
+    let mut app = app(&folders[0]);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.rows_view = [0.0, 0.0, 800.0, 100_000.0];
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    app.settle_scan();
+    assert_eq!(app.watchers(), 1, "the folder starts watched");
+    assert_eq!(app.listing.len(), 200, "the folder's pictures are listed");
+
+    let mut clock = 0.0f64;
+    let mut samples = Vec::with_capacity(folders.len());
+    for (round, folder) in folders.iter().enumerate() {
+        if round > 0 {
+            // Drain the folder left behind, then arrive: its decodes must not queue
+            // ahead of this arrival's scan, and this arrival's watcher must be open
+            // with its first listing landed before the timed poll.
+            app.settle_thumbs();
+            app.navigate(folder.path().to_path_buf());
+            app.settle_scan();
+            assert_eq!(app.watchers(), 1, "each arrival's watcher is open");
+            assert_eq!(app.listing.len(), 200, "each arrival's pictures are listed");
+        }
+        // The timed poll: it lands the watcher (asking for the reconciliation read)
+        // and asks for the window's thumbnails, in whichever order the poll runs them.
+        clock += 1.0 / 60.0;
+        let mut tx = rune::Tx::default();
+        black_box(crate::app::poll(&mut app, clock, &mut tx));
+        assert!(
+            app.is_scanning(),
+            "the landed watcher owes its reconciliation read in this poll"
+        );
+        let enqueued = Instant::now();
+        let mut landed = None;
+        for _ in 0..200 {
+            clock += 1.0 / 60.0;
+            let mut tx = rune::Tx::default();
+            black_box(crate::app::poll(&mut app, clock, &mut tx));
+            if !app.is_scanning() {
+                landed = Some(enqueued.elapsed());
+                break;
+            }
+        }
+        samples.push(
+            landed
+                .expect("the reconciliation scan lands within a few polls")
+                .as_secs_f64()
+                * 1e3,
+        );
+    }
+    let median = median_ms(&mut samples);
+    eprintln!(
+        "perf_startup_watch_order reconciliation scan enqueue-to-land: median {median:.3} ms \
+         ({samples:?})"
     );
 }
