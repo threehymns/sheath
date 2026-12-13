@@ -74,6 +74,12 @@ impl scroll::Host for App {
                 self.reveal_focused();
             }
         }
+        if sized {
+            // The new extent changes the thumbnail window (past the first page asked for
+            // before any layout sized the viewport), and a layout requests no poll, so
+            // ask here or the rows past it wait for the next unrelated wake.
+            self.request_thumbs();
+        }
         self.areas.set_region(key, rect);
         sized
     }
