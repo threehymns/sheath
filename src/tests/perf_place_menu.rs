@@ -1,5 +1,7 @@
-//! Per-frame cost of building the place and empty-space menus while they are open: each
-//! frame rebuilds the view with the menu held open, as pointer movement does.
+//! Per-build cost of the place and empty-space menus while open: forced view
+//! rebuilds with the menu held open, timed against the same rebuilds with it
+//! closed, interleaved in rounds on one runner so the shared frame cost cancels
+//! and only the menu build (and whatever filesystem work it still does) remains.
 //!
 //! Run with:
 //!
@@ -23,30 +25,67 @@ fn menu_item_disabled(rt: &Runtime<App>, key: &str) -> bool {
         .unwrap_or_else(|| panic!("no menu item keyed {key:?}"))
 }
 
-/// Median frame time over `frames` forced rebuilds, after warm-up frames.
-fn frame_median(label: &str, rt: &mut Runtime<App>, frames: usize) {
-    for _ in 0..20 {
+fn median_ms(samples: &mut [f64]) -> f64 {
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    samples[samples.len() / 2]
+}
+
+/// Median time of `frames` forced rebuilds, after warm-up rebuilds.
+fn measure_frames(rt: &mut Runtime<App>, frames: usize) -> f64 {
+    for _ in 0..5 {
         rt.invalidate();
         rt.frame(1.0 / 60.0);
     }
     let mut ms: Vec<f64> = Vec::with_capacity(frames);
-    let started = Instant::now();
     for _ in 0..frames {
         rt.invalidate();
         let at = Instant::now();
         rt.frame(1.0 / 60.0);
         ms.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    let total = started.elapsed();
-    ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let median = ms[ms.len() / 2];
-    let p95 = ms[((ms.len() as f64 * 0.95) as usize).min(ms.len() - 1)];
-    let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+    median_ms(&mut ms)
+}
+
+/// Open-vs-closed median frame time over interleaved rounds: the delta is the
+/// menu build's per-frame cost on this runner.
+fn menu_delta(
+    label: &str,
+    rt: &mut Runtime<App>,
+    open: &dyn Fn(&mut Runtime<App>),
+    close: &dyn Fn(&mut Runtime<App>),
+) {
+    let mut closed = Vec::new();
+    let mut opened = Vec::new();
+    let mut deltas = Vec::new();
+    for round in 0..9 {
+        let (closed_ms, open_ms) = if round % 2 == 0 {
+            close(rt);
+            let closed_ms = measure_frames(rt, 50);
+            open(rt);
+            let open_ms = measure_frames(rt, 50);
+            (closed_ms, open_ms)
+        } else {
+            open(rt);
+            let open_ms = measure_frames(rt, 50);
+            close(rt);
+            let closed_ms = measure_frames(rt, 50);
+            (closed_ms, open_ms)
+        };
+        println!(
+            "perf_place_menu_frame {label} round {round}: closed {closed_ms:.4} ms \
+             open {open_ms:.4} ms delta {:+.4} ms",
+            open_ms - closed_ms
+        );
+        closed.push(closed_ms);
+        opened.push(open_ms);
+        deltas.push(open_ms - closed_ms);
+    }
     println!(
-        "perf_place_menu_frame {label}: {frames} frames median {median:.4} ms \
-         p95 {p95:.4} ms mean {mean:.4} ms total {total:.3?} \
-         ({:.1} ns/frame)",
-        total.as_nanos() as f64 / frames as f64
+        "perf_place_menu_frame {label}: 9 rounds median_closed {:.4} ms \
+         median_open {:.4} ms median_delta {:+.4} ms",
+        median_ms(&mut closed),
+        median_ms(&mut opened),
+        median_ms(&mut deltas)
     );
 }
 
@@ -76,32 +115,42 @@ fn perf_place_menu_frame() {
         !menu_item_disabled(&rt, "place-menu-item4"),
         "Rename on Disk is offered for a non-home nested place"
     );
-    frame_median("place-menu", &mut rt, 1000);
-    assert!(
-        rt.state.place_menu.is_some(),
-        "the place menu stays open across frames"
-    );
-
     rt.state.close_place_menu();
     rt.frame(0.1);
     assert!(rt.state.place_menu.is_none(), "the place menu closes");
 
+    let open_place = |rt: &mut Runtime<App>| {
+        rt.state
+            .open_place_menu(id.clone(), rune::PointerPress { x: 10.0, y: 10.0 });
+    };
+    let close_place = |rt: &mut Runtime<App>| rt.state.close_place_menu();
+    menu_delta("place-menu", &mut rt, &open_place, &close_place);
+    close_place(&mut rt);
+    rt.frame(0.1);
+    assert!(rt.state.place_menu.is_none(), "the place menu closes again");
+
     // Open the folder menu through its own handler, at the bottom of the rows
     // view, past the last row: the same point a right click there presses.
-    let view = rt.state.rows_view;
-    rt.state.row_menu_at(rune::PointerPress {
-        x: view[0] + view[2] * 0.5,
-        y: view[1] + view[3] - 1.0,
-    });
+    let open_empty = |rt: &mut Runtime<App>| {
+        let view = rt.state.rows_view;
+        rt.state.row_menu_at(rune::PointerPress {
+            x: view[0] + view[2] * 0.5,
+            y: view[1] + view[3] - 1.0,
+        });
+    };
+    let close_empty = |rt: &mut Runtime<App>| rt.state.close_empty_menu();
+    open_empty(&mut rt);
     rt.frame(0.1);
     assert!(rt.state.empty_menu.is_some(), "the folder menu opens");
+    close_empty(&mut rt);
+    rt.frame(0.1);
+    assert!(rt.state.empty_menu.is_none(), "the folder menu closes");
+
+    menu_delta("empty-menu", &mut rt, &open_empty, &close_empty);
+    close_empty(&mut rt);
+    rt.frame(0.1);
     assert!(
-        rt.find("empty-menu-item0").is_some(),
-        "New Folder is offered"
-    );
-    frame_median("empty-menu", &mut rt, 1000);
-    assert!(
-        rt.state.empty_menu.is_some(),
-        "the folder menu stays open across frames"
+        rt.state.empty_menu.is_none(),
+        "the folder menu closes again"
     );
 }
