@@ -16,6 +16,7 @@
 //! cargo test --release perf_closed_pane_poll -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_rules_parse_home -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_session_remember -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_config_watch_open -- --ignored --nocapture --test-threads=1
 //! ```
 
 use crate::keybinds::Action;
@@ -440,5 +441,102 @@ fn perf_session_remember() {
          ({:.0} ns/call)",
         alternating_ms * 1e6 / CALLS as f64,
         same_ms * 1e6 / CALLS as f64
+    );
+}
+
+// Settling a picker request stats the start folder's ancestors until one survives. The timed
+// loop is `parse` plus `settle_start` -- the work `pick::request()` did on every call before
+// it settled once per process -- against one `is_dir` per call, so the gap is the ancestor
+// walk a gone folder pays (and the stat a folder that is there used to pay twice).
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_pick_settle() {
+    const CALLS: usize = 1_000;
+    let dir = tempfile::tempdir().unwrap();
+    let deep = dir.path().join("a").join("b").join("c").join("d").join("e");
+    std::fs::create_dir_all(&deep).unwrap();
+    let gone = deep.join("gone").join("deeper");
+
+    let settle = |start: &std::path::Path| {
+        let args = vec![
+            "--pick".to_owned(),
+            "--in".to_owned(),
+            start.display().to_string(),
+        ];
+        crate::app::pick::settle_start(crate::app::pick::parse(&args).unwrap().unwrap())
+    };
+    assert_eq!(
+        settle(&deep).start.as_deref(),
+        Some(deep.as_path()),
+        "a deep folder that is there settles on itself"
+    );
+    assert_eq!(
+        settle(&gone).start.as_deref(),
+        Some(deep.as_path()),
+        "a deep folder that has gone settles on its nearest surviving parent"
+    );
+    assert!(crate::vfs::is_dir(&deep) && !crate::vfs::is_dir(&gone));
+
+    for _ in 0..100 {
+        black_box(settle(&deep));
+        black_box(settle(&gone));
+    }
+    let existing_ms = median_timed(CALLS, || black_box(settle(&deep)));
+    let existing_base_ms = median_timed(CALLS, || black_box(crate::vfs::is_dir(&deep)));
+    let gone_ms = median_timed(CALLS, || black_box(settle(&gone)));
+    let gone_base_ms = median_timed(CALLS, || black_box(crate::vfs::is_dir(&gone)));
+    eprintln!(
+        "perf_pick_settle existing deep: median {existing_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call); is_dir baseline: median {existing_base_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call)",
+        existing_ms * 1e6 / CALLS as f64,
+        existing_base_ms * 1e6 / CALLS as f64
+    );
+    eprintln!(
+        "perf_pick_settle gone deep: median {gone_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call); is_dir baseline: median {gone_base_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call)",
+        gone_ms * 1e6 / CALLS as f64,
+        gone_base_ms * 1e6 / CALLS as f64
+    );
+}
+// Opening the config watcher at startup: `setup` asks the store to watch its folder before
+// the first frame, and opening a watcher (making the folder, building the platform watcher
+// and watching the folder) is work the calling thread pays. Each timed call opens a watch on
+// a fresh store in a temp config folder and drops the store again, so the median is the
+// open-plus-teardown cost charged to the caller; an open handed to a worker instead reports
+// that handoff here and lands in a later `poll`.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_config_watch_open() {
+    const CALLS: usize = 20;
+    let dir = tempfile::tempdir().unwrap();
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    // Untimed warm-up, so the first platform watcher does not charge its one-off init here.
+    for _ in 0..5 {
+        let mut store = crate::config::Store::at(dir.path().to_path_buf());
+        store.watch(wake.clone());
+        black_box(store.write_error.as_deref());
+    }
+    // Stores are made before the clock starts, so the timed span is the watch open and the
+    // drop that tears it down, not the startup read each store already did.
+    let mut samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let mut stores: Vec<_> = (0..CALLS)
+            .map(|_| crate::config::Store::at(dir.path().to_path_buf()))
+            .collect();
+        let at = Instant::now();
+        for store in &mut stores {
+            store.watch(wake.clone());
+            black_box(store.write_error.as_deref());
+        }
+        drop(stores);
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let median = median_ms(&mut samples);
+    eprintln!(
+        "perf_config_watch_open Store::watch+drop: median {median:.3} ms per {CALLS} calls \
+         ({:.0} ns/call)",
+        median * 1e6 / CALLS as f64
     );
 }
