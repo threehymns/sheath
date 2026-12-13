@@ -494,6 +494,14 @@ fn main() {
         eprintln!("usage: avar [FOLDER|FILE]");
         std::process::exit(2);
     }
+    // Start Rune's system-font warm-up on its background thread before the window builds: on
+    // Linux it builds the fontconfig registry and preloads the common symbol, emoji and CJK
+    // fallbacks there, so a headless `--script` run's first uncovered glyph meets a build
+    // already in flight instead of building the registry synchronously on its first frame.
+    // Cheap and once-only, and a no-op where system fonts are off and on the platforms whose
+    // registry needs no eager build. Below the `--version` block above, so standalone
+    // `--version` (and its usage error) never pay the spawn.
+    rune::text::prewarm_system_fonts();
     rune::set_app_id("dev.sheath.Avar");
     let (fonts, families) = rune_tty::fonts::spec();
     rune::run(rune::AppSpec {

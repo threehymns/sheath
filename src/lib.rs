@@ -30,6 +30,14 @@ use rune::AppSpec;
 /// Opens Sheath's window. Shared by the desktop binary and the browser entry point, so both
 /// builds start the same app from the same spec.
 pub fn launch() {
+    // Start Rune's system-font warm-up on its background thread before the window builds: on
+    // Linux it builds the fontconfig registry and preloads the common symbol, emoji and CJK
+    // fallbacks there, so a headless `--script` run's first uncovered glyph meets a build
+    // already in flight instead of building the registry synchronously on its first frame.
+    // Cheap and once-only, and a no-op where system fonts are off and on the platforms whose
+    // registry needs no eager build. In `launch`, not `main`: `--version` and the portal
+    // trailers are answered in `cli::run` before `launch` is reached, so they never pay it.
+    rune::text::prewarm_system_fonts();
     rune::set_app_id("dev.sheath.Sheath");
     let (fonts, families) = rune_tty::fonts::spec();
     let app = rune::App::new(AppSpec {
