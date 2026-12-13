@@ -235,7 +235,7 @@ fn open_reader(file: &Path, gz: bool) -> Result<Box<dyn Read>, String> {
 /// one byte past the limit so an entry that lies about its size still cannot fill memory. For
 /// a tar this still scans from the archive's start to reach the entry — on the preview worker
 /// that is time off the frame thread, which is where previews fetch.
-pub(super) fn read_entry_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_entry_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, String> {
     match kind(file) {
         Some(Format::Zip) => read_zip_bounded(file, name, limit),
         Some(Format::Tar(gz)) => read_tar_bounded(file, gz, name, limit),
@@ -246,7 +246,7 @@ pub(super) fn read_entry_bounded(file: &Path, name: &str, limit: u64) -> Result<
 /// The text preview of one archived entry, read on a worker. Its listed size refuses an
 /// oversized entry as a file on disk is refused from its metadata, and the bounded read
 /// stops at the same limit, so an entry that grew past it previews nothing.
-pub(super) fn archived_preview_bytes(file: &Path, source: &str, size: u64) -> Option<Preview> {
+pub(crate) fn archived_preview_bytes(file: &Path, source: &str, size: u64) -> Option<Preview> {
     if size > PREVIEW_LIMIT {
         return Some(Preview::TooLarge);
     }

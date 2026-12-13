@@ -1,5 +1,5 @@
 use super::read::{stream_tar_entry, stream_tar_matches, stream_zip_entry, stream_zip_matches};
-use super::{Archive, Format};
+use super::{Archive, Format, Item, kind};
 use crate::vfs as fs;
 use std::collections::BTreeMap;
 use std::fs::File;

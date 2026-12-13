@@ -124,9 +124,8 @@ fn perf_archive_children_20k() {
     // 200 folders of 100 files: the folder asked about holds 100 of the 20k entries.
     let path = bench_zip(
         "bench-children.zip",
-        (0..200).flat_map(|folder| {
-            (0..100).map(move |file| format!("d{folder:03}/f{file:03}.txt"))
-        }),
+        (0..200)
+            .flat_map(|folder| (0..100).map(move |file| format!("d{folder:03}/f{file:03}.txt"))),
     );
     let archive = Archive::open(path.clone(), String::new()).unwrap();
     assert_eq!(archive.children("d000"), 100);

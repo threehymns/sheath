@@ -4,6 +4,7 @@ use crate::app::{App, Location, Preview};
 use crate::vfs as fs;
 use rune::Image;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 impl App {
     /// The row's path inside the open archive, or None when the row is a folder on disk.

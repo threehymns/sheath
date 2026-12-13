@@ -42,7 +42,7 @@ impl App {
         self.listing.is_searching() && self.finder.is_building()
     }
 
-    fn apply_scan(&mut self, scan: Scan) -> bool {
+    pub(super) fn apply_scan(&mut self, scan: Scan) -> bool {
         // A read still in flight for the folder around an archive must not land over the
         // archive's own listing, and the other way round.
         if scan.path != self.cwd || scan.archived != self.in_archive() {
