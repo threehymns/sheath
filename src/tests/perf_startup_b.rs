@@ -10,6 +10,8 @@
 //! cargo test --release perf_apk_icon_seek -- --ignored --nocapture --test-threads=1
 //! ```
 
+use super::helpers::*;
+use crate::app::Layout;
 use crate::session::Session;
 use std::hint::black_box;
 use std::time::Instant;

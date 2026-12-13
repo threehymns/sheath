@@ -168,6 +168,7 @@ pub fn kind_cow(name: &str, is_dir: bool, is_symlink: bool) -> Cow<'static, str>
     }
 }
 
+#[cfg(test)]
 pub fn kind(name: &str, is_dir: bool, is_symlink: bool) -> String {
     kind_cow(name, is_dir, is_symlink).into_owned()
 }

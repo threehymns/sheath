@@ -7,6 +7,7 @@
 //! cargo test --release perf_sort_rows_index -- --ignored --nocapture --test-threads=1
 //! ```
 
+use crate::app::Entry;
 use std::hint::black_box;
 use std::time::Instant;
 
