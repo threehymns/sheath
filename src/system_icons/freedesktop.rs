@@ -357,4 +357,74 @@ mod tests {
             "a vector draws at any size, so it beats the raster"
         );
     }
+
+    // The first lookup in a fresh theme, against a theme carrying ~6,000 pictures over its
+    // size/context folders: what the first folder row pays before any picture is cached.
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_first_find_in_large_theme() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let theme_dir = dir.path().join("Theme");
+        let sizes = [
+            "16x16", "24x24", "32x32", "48x48", "64x64", "128x128", "256x256", "512x512",
+            "scalable",
+        ];
+        let contexts = [
+            "actions", "apps", "categories", "devices", "emblems", "mimetypes", "places",
+            "status",
+        ];
+        let mut directories = Vec::new();
+        for size in sizes {
+            for context in contexts {
+                let sub = format!("{size}/{context}");
+                std::fs::create_dir_all(theme_dir.join(&sub)).unwrap();
+                directories.push(sub);
+            }
+        }
+        for sub in &directories {
+            for i in 0..84 {
+                let ext = if i % 2 == 0 { "png" } else { "svg" };
+                std::fs::write(
+                    theme_dir.join(sub).join(format!("icon-{i:04}.{ext}")),
+                    b"",
+                )
+                .unwrap();
+            }
+        }
+        let vector = theme_dir.join("scalable/apps/folder.svg");
+        std::fs::write(&vector, b"").unwrap();
+        std::fs::write(theme_dir.join("128x128/apps/folder.png"), b"").unwrap();
+        std::fs::write(
+            theme_dir.join("index.theme"),
+            format!(
+                "[Icon Theme]\nName=Theme\nDirectories={}\n",
+                directories.join(",")
+            ),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                black_box(Theme::at(theme_dir.clone()).find("folder")),
+                Some(vector.clone()),
+                "the scalable vector is the folder picture the timing relies on"
+            );
+        }
+        let mut samples = Vec::with_capacity(21);
+        for _ in 0..21 {
+            let at = Instant::now();
+            let found = Theme::at(theme_dir.clone()).find("folder");
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(black_box(found), Some(vector.clone()));
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        eprintln!(
+            "perf_first_find_in_large_theme first find(\"folder\") over {} pictures: \
+             median {median:.3} ms",
+            directories.len() * 84 + 2
+        );
+    }
 }
