@@ -373,6 +373,9 @@ fn perf_startup_watch_order() {
         }
         // The timed poll: it lands the watcher (asking for the reconciliation read)
         // and asks for the window's thumbnails, in whichever order the poll runs them.
+        // Timing starts before it, so the sample is the documented enqueue-to-land
+        // even when the scan finishes inside the submitting poll.
+        let enqueued = Instant::now();
         clock += 1.0 / 60.0;
         let mut tx = rune::Tx::default();
         black_box(crate::app::poll(&mut app, clock, &mut tx));
@@ -380,7 +383,6 @@ fn perf_startup_watch_order() {
             app.is_scanning() || app.scan_ready(),
             "the landed watcher owes its reconciliation read in this poll"
         );
-        let enqueued = Instant::now();
         let mut landed = None;
         for _ in 0..200 {
             clock += 1.0 / 60.0;
