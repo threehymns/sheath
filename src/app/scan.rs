@@ -99,7 +99,7 @@ pub(crate) fn sort_rows(
     // so a whole-entry sort's swaps memcpy fields the comparator never reads. The
     // indices start ascending and `sort_by` is stable, so equal rows keep their
     // relative order exactly as sorting the entries themselves would leave them.
-    let row = |entry: &Entry| SortRow {
+    let row = |entry: &Entry| -> SortRow<'_> {
         name: &entry.name,
         kind: entry.kind(),
         is_dir: entry.is_dir,

@@ -103,7 +103,7 @@ impl Session {
     /// it, its write riding the same settle as every other remembered value: a poll that
     /// adopts it schedules the settled write, a close flushes it at once. An appearance
     /// kept for another file is left for its own session.
-    fn adopt_pending(&mut self) {
+    pub(crate) fn adopt_pending(&mut self) {
         let Some(path) = self.state.path() else {
             return;
         };
