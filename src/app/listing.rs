@@ -133,7 +133,9 @@ impl Listing {
 
     pub(crate) fn anchor_index(&mut self) -> Option<usize> {
         let anchor = self.anchor.as_deref()?;
-        if let Some(at) = self.anchor_at
+        // With repeated shown ids the cache may name a later duplicate, not the first.
+        if self.shown_ids_unique
+            && let Some(at) = self.anchor_at
             && self.row_id(at) == Some(anchor)
         {
             return Some(at);
