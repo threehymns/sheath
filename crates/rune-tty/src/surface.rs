@@ -269,6 +269,13 @@ pub fn wire<S: 'static>(
         .on_layout_tx(move |s: &mut S, rect, tx: &mut Tx| {
             if let Some(term) = at(s) {
                 layout_screen(term, rect);
+                // A shell opened before its first layout is waiting for exactly this
+                // rect (see the gate in `poll`): ask for the poll that starts it at
+                // the real size, or a live-only layout leaves it unspawned until
+                // some unrelated wake.
+                if term.awaiting_spawn() && term.rect[2] > 0.0 && term.rect[3] > 0.0 {
+                    tx.request_poll();
+                }
             }
             tx.live_only();
         })

@@ -106,6 +106,24 @@ impl Terminal {
         }
     }
 
+    /// Whether a shell is waiting to start at its first laid-out size: the pane is open,
+    /// no shell is running, and the poll has not spawned one because no layout rect has
+    /// arrived yet (see the gate in `poll`). The screen's layout handler asks for a poll
+    /// when a real rect lands while this holds, since a live-only layout alone would
+    /// leave the shell waiting for a wake nothing sends. There is deliberately no
+    /// spawn-at-any-size path: a headless caller that polls without a view lays its pane
+    /// out first (`layout_screen`), as the resize test does.
+    pub fn awaiting_spawn(&self) -> bool {
+        #[cfg(has_engine)]
+        {
+            self.pending.is_some() && self.engine.is_none()
+        }
+        #[cfg(not(has_engine))]
+        {
+            false
+        }
+    }
+
     /// Takes a running shell to `dir` when it safely can go: it is at an empty prompt — the
     /// OSC 133 mark seen, nothing typed since, no command running, no mouse-tracking program
     /// in front of it — and its quoting is known. Says whether the shell is in `dir` (already

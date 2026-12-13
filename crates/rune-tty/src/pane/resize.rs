@@ -99,4 +99,44 @@ mod tests {
         );
         term.close();
     }
+
+    /// A shell opened before any layout waits instead of spawning at the clamped
+    /// 2x1 grid the `[0; 4]` default rect would give it: the poll before layout
+    /// starts nothing, and the polls after it start the shell at the real size.
+    #[cfg(has_engine)]
+    #[test]
+    fn a_shell_waits_for_layout_instead_of_spawning_at_the_clamped_size() {
+        use std::sync::Arc;
+
+        use rune::Waker;
+
+        use crate::Terminal;
+
+        let dir = std::env::temp_dir();
+        let wake: Waker = Arc::new(|| {});
+        let theme = crate::theme(true);
+        let mut term = Terminal::new();
+        term.cell = 8.0;
+        term.line = 16.0;
+        term.open(dir.clone());
+        term.drain(Some(&wake), theme);
+        assert!(!term.has_session(), "no layout yet, so no shell");
+        assert!(term.awaiting_spawn(), "and the spawn is still waiting");
+
+        crate::layout_screen(&mut term, [0.0, 0.0, 400.0, 200.0]);
+        for _ in 0..200 {
+            let drew = term.drain(Some(&wake), theme).redraw;
+            if !drew && !term.frame.lines.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            (term.frame.cols, term.frame.rows),
+            (48, 12),
+            "the shell started at the laid-out grid, with no resize on the way"
+        );
+        assert!(!term.awaiting_spawn(), "and nothing is waiting any more");
+        term.close();
+    }
 }

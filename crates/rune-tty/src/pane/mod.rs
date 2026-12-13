@@ -235,11 +235,19 @@ impl Terminal {
                 }
                 return false;
             }
-            if let Some(dir) = self.pending.take() {
-                // The first shell is the first moment a Nerd Font or emoji face can be
-                // drawn, so the font walk starts here rather than at window launch: a
-                // pane that is never opened never pays for it. Once per process, and a
-                // no-op on the builds that resolve their face earlier or have no engine.
+            // A shell waits for a laid-out rect: spawning at the `[0; 4]` default
+            // would start it at the clamped 2x1 grid, and the first real layout
+            // would then resize it — SIGWINCH and a forced full readback — on the
+            // next poll. The layout handler asks for that poll (`awaiting_spawn`).
+            // The first shell is also the first moment a Nerd Font or emoji face
+            // can be drawn, so the font walk starts here rather than at window
+            // launch: a pane that is never opened never pays for it. Once per
+            // process, and a no-op on the builds that resolve earlier or have
+            // no engine.
+            if self.rect[2] > 0.0
+                && self.rect[3] > 0.0
+                && let Some(dir) = self.pending.take()
+            {
                 crate::fonts::start();
                 self.start(dir, wake, theme);
             }
