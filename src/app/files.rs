@@ -9,7 +9,18 @@ use std::time::SystemTime;
 #[derive(Clone, Debug)]
 pub struct Clipboard {
     pub paths: Vec<PathBuf>,
+    // The same paths in a set, built once by [`Clipboard::new`] beside the Vec (which keeps
+    // paste order), so `is_cut` answers in O(1) instead of scanning the Vec per row asked.
+    // Private, so the set and the Vec cannot drift apart: every hold is built through `new`.
+    lookup: HashSet<PathBuf>,
     pub cut: bool,
+}
+
+impl Clipboard {
+    pub fn new(paths: Vec<PathBuf>, cut: bool) -> Self {
+        let lookup = paths.iter().cloned().collect();
+        Clipboard { paths, lookup, cut }
+    }
 }
 
 fn free_name_with(dir: &Path, name: &str, suffix: &str, is_dir: bool) -> String {
@@ -1089,14 +1100,14 @@ impl App {
         // GNOME/KDE cut markers so it knows a cut from a copy, and the paths as text for a
         // terminal. The app's own clipboard keeps the cut-dimming and the fallback paste.
         tx.copy_formats(clipboard_offer(&paths, cut));
-        self.clipboard = Some(Clipboard { paths, cut });
+        self.clipboard = Some(Clipboard::new(paths, cut));
         self.clear_error();
     }
 
     pub fn is_cut(&self, path: &Path) -> bool {
         self.clipboard
             .as_ref()
-            .is_some_and(|clipboard| clipboard.cut && clipboard.paths.iter().any(|p| p == path))
+            .is_some_and(|clipboard| clipboard.cut && clipboard.lookup.contains(path))
     }
 
     // A single chosen folder takes the paste; anything else lands in the folder on screen.
@@ -1208,10 +1219,7 @@ impl App {
         self.paster.request_paste(
             origin_cwd,
             destination,
-            Clipboard {
-                paths: paths.to_vec(),
-                cut,
-            },
+            Clipboard::new(paths.to_vec(), cut),
         );
     }
 
