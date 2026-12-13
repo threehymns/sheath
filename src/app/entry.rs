@@ -182,13 +182,13 @@ impl Entry {
         let is_apk = !is_dir && is_apk(&path);
         #[cfg(target_arch = "wasm32")]
         let is_apk = false;
-        // A target that reports no date falls back to the link's own, fetched only then:
-        // the common case stays at the one stat the caller already made. One lazy fetch
-        // serves both dates, so a filesystem with no birth time costs a working link one
-        // extra stat, not two.
+        // A target that reports no modified date falls back to the link's own, fetched
+        // only then: the common case stays at the one stat the caller already made, and
+        // one lazy fetch serves both dates when it runs. A missing created date alone
+        // costs no stat here; the inspector asks for the link's own when it shows one.
         let modified = meta.modified().ok();
         let created = meta.created().ok();
-        let (modified, created) = if !meta_is_link && (modified.is_none() || created.is_none()) {
+        let (modified, created) = if !meta_is_link && modified.is_none() {
             let (link_modified, link_created) = links::link_dates(&path);
             (modified.or(link_modified), created.or(link_created))
         } else {
@@ -281,6 +281,19 @@ impl Entry {
     /// every known kind and copies only an unknown extension's uppercased label.
     pub(crate) fn kind_cow(&self) -> Cow<'static, str> {
         self.kind.clone()
+    }
+
+    /// The created date to show: the stored one, or — for a link whose target reported
+    /// none and whose row therefore stored `None` — the link's own, fetched now. Only the
+    /// inspector asks, so a folder of links pays no stat for a date nobody displayed.
+    pub(crate) fn display_created(&self) -> Option<SystemTime> {
+        self.created.or_else(|| {
+            if self.is_symlink {
+                links::link_dates(&self.path).1
+            } else {
+                None
+            }
+        })
     }
 }
 
