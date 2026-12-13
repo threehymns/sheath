@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_SIDE: u32 = 8_192;
-const MAX_ALLOC: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_ALLOC: u64 = 256 * 1024 * 1024;
 
 pub(super) fn decode(key: &Key) -> Decoded {
     let extension = key
@@ -63,12 +63,13 @@ fn decode_file(key: &Key, extension: &str) -> Decoded {
     if meta.len() > MAX_ALLOC {
         return Decoded::Failed("That picture is too large to preview.".into());
     }
-    // APK (ZIP launcher icon) and AVIF/HEIC (codecs the image crate lacks) keep their
+    // An APK seeks: the archive reads its directory and icon entries only, each capped in
+    // `apk`, never the package whole. AVIF/HEIC (codecs the image crate lacks) keep their
     // byte-based decoders, fed by the bounded read.
     match extension {
-        "apk" => match read_bounded(&key.path) {
-            Ok(bytes) => apk::icon(&bytes, key.pixels),
-            Err(err) => Decoded::Failed(err),
+        "apk" => match std::fs::File::open(&key.path) {
+            Ok(file) => apk::icon(file, key.pixels),
+            Err(err) => Decoded::Failed(err.to_string()),
         },
         "avif" => match read_bounded(&key.path) {
             Ok(bytes) => avif(&bytes, key),
@@ -197,7 +198,7 @@ fn embedded(bytes: &[u8], extension: &str, key: &Key) -> Decoded {
         return Decoded::Svg(bytes.to_vec());
     }
     if extension == "apk" {
-        return apk::icon(bytes, key.pixels);
+        return apk::icon(Cursor::new(bytes), key.pixels);
     }
     match extension {
         "avif" => return avif(bytes, key),

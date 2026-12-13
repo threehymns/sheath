@@ -12,8 +12,8 @@ mod table;
 mod vector;
 
 use super::Decoded;
-use super::decode::shrink;
-use std::io::{Cursor, Read};
+use super::decode::{MAX_ALLOC, shrink};
+use std::io::{Read, Seek};
 use table::Value as Resource;
 
 enum Icon {
@@ -25,8 +25,11 @@ enum Icon {
     Svg(Vec<u8>),
 }
 
-pub(super) fn icon(bytes: &[u8], max: u32) -> Decoded {
-    match extract(bytes, max) {
+pub(super) fn icon<R>(source: R, max: u32) -> Decoded
+where
+    R: Read + Seek,
+{
+    match extract(source, max) {
         Ok(Icon::Rgba {
             width,
             height,
@@ -41,8 +44,11 @@ pub(super) fn icon(bytes: &[u8], max: u32) -> Decoded {
     }
 }
 
-fn extract(bytes: &[u8], max: u32) -> Result<Icon, String> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|err| err.to_string())?;
+fn extract<R>(source: R, max: u32) -> Result<Icon, String>
+where
+    R: Read + Seek,
+{
+    let mut archive = zip::ZipArchive::new(source).map_err(|err| err.to_string())?;
     match named(&mut archive, max) {
         Ok(icon) => Ok(icon),
         Err(error) => listed(&mut archive, max).map_err(|_| error),
@@ -51,7 +57,10 @@ fn extract(bytes: &[u8], max: u32) -> Result<Icon, String> {
 
 /// The icon the manifest names, through the resource table. This is the path that survives
 /// resource shrinking and adaptive icons.
-fn named(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, max: u32) -> Result<Icon, String> {
+fn named<R>(archive: &mut zip::ZipArchive<R>, max: u32) -> Result<Icon, String>
+where
+    R: Read + Seek,
+{
     let manifest = read(archive, "AndroidManifest.xml").ok_or("the APK has no manifest")?;
     let manifest = axml::parse(&manifest).ok_or("the APK's manifest will not parse")?;
     let application = manifest
@@ -77,11 +86,14 @@ fn named(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, max: u32) -> Result<Icon,
 
 /// An adaptive icon is a background and a foreground layer, each a drawable reference. Draw the
 /// layers that are vectors on one canvas in order; a bitmap layer is left out.
-fn drawing(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+fn drawing<R>(
+    archive: &mut zip::ZipArchive<R>,
     table: &table::Table,
     bytes: &[u8],
-) -> Result<Icon, String> {
+) -> Result<Icon, String>
+where
+    R: Read + Seek,
+{
     let document = axml::parse(bytes).ok_or("the APK's icon will not parse")?;
     match document.root.name.as_str() {
         "vector" => Ok(Icon::Svg(
@@ -122,7 +134,10 @@ fn drawing(
 
 /// The old shape: a package with no readable table, or a table id that names nothing, is
 /// searched by entry name. This is what ordinary, unshrunk Android packages carry.
-fn listed(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, max: u32) -> Result<Icon, String> {
+fn listed<R>(archive: &mut zip::ZipArchive<R>, max: u32) -> Result<Icon, String>
+where
+    R: Read + Seek,
+{
     let mut best: Option<(Rank, usize)> = None;
     for index in 0..archive.len() {
         let Ok(entry) = archive.by_index(index) else {
@@ -140,10 +155,8 @@ fn listed(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, max: u32) -> Result<Icon
     }
     let (_, index) = best.ok_or("the APK carries no launcher icon")?;
     let mut entry = archive.by_index(index).map_err(|err| err.to_string())?;
-    let mut picture = Vec::new();
-    entry
-        .read_to_end(&mut picture)
-        .map_err(|err| err.to_string())?;
+    let declared = entry.size();
+    let picture = read_capped(&mut entry, declared)?;
     raster(&picture, max)
 }
 
@@ -160,11 +173,36 @@ fn raster(bytes: &[u8], max: u32) -> Result<Icon, String> {
     })
 }
 
-fn read(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<Vec<u8>> {
+fn read<R>(archive: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>>
+where
+    R: Read + Seek,
+{
     let mut entry = archive.by_name(name).ok()?;
-    let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    let declared = entry.size();
+    read_capped(&mut entry, declared).ok()
+}
+
+/// Read one entry whole, up to the decoders' allocation cap: the size the central
+/// directory declares refuses an entry past the cap before its data is touched, and the
+/// read stops one byte past the cap so an entry that lies about its size still cannot
+/// fill memory. The declared size is untrusted, so the preallocation is capped -- a
+/// crafted header can claim exabytes -- and the buffer grows only as bytes arrive.
+fn read_capped<R>(entry: R, declared: u64) -> Result<Vec<u8>, String>
+where
+    R: Read,
+{
+    if declared > MAX_ALLOC {
+        return Err("the APK's entry is too large".into());
+    }
+    let mut bytes = Vec::with_capacity(declared.min(8 * 1024 * 1024) as usize);
+    entry
+        .take(MAX_ALLOC.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() as u64 > MAX_ALLOC {
+        return Err("the APK's entry is too large".into());
+    }
+    Ok(bytes)
 }
 
 /// How good a named package entry is as the app's icon: a name that says it is the launcher
