@@ -30,7 +30,8 @@ pub use state::{
 };
 pub use store::hydrate;
 pub use write::{
-    canonicalize, copy, create_dir, create_dir_all, remove_dir_all, remove_file, rename, write,
+    canonicalize, copy, create_dir, create_dir_all, remove_dir, remove_dir_all, remove_file,
+    rename, write,
 };
 
 use std::cell::RefCell;
