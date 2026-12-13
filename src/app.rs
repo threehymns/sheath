@@ -411,16 +411,22 @@ impl App {
         };
         app.views = Views::load();
         app.places = Places::load();
-        // A picker never mounts or unmounts a drive and lives only until the user answers, so
-        // it never probes for them: a probe runs `lsblk`/`diskutil`/PowerShell on the shared
-        // worker pool from the first poll, competing with the gating first folder scan.
-        // Inactive — the blank app's shape — `poll` and `next_refresh` stay no-ops, the
-        // sidebar shows no Drives section, and its volume places fall back to their stored
-        // paths (`Place::is_available_on`/`live_path`), as they do whenever a probe finds
-        // nothing. A picker cannot mount an unmounted volume in any case, so the fallback
-        // loses it nothing it could act on.
+        // A picker never mounts or unmounts a drive and lives only until the user answers.
+        // Probing from the first poll would run `lsblk`/`diskutil`/PowerShell in competition
+        // with the gating first folder scan, so a picker with no saved volume place probes
+        // never and stays inactive-shaped — the blank app's shape, whose `poll` and
+        // `next_refresh` are no-ops and whose sidebar shows no Drives section. One with a
+        // saved volume favourite holds its probe until the first listing lands (`poll`
+        // releases it): resolving that favourite's drive id to its current mountpoint
+        // needs the probe's answer, but only deferred, and the picker's mount guards
+        // still keep it from mounting anything. Until the probe lands a volume place
+        // opens at its stored path, as it does whenever no probe found the drive.
         app.drives = if app.pick.is_some() {
-            Drives::default()
+            if app.places.has_volume_place() {
+                Drives::load_held()
+            } else {
+                Drives::default()
+            }
         } else {
             Drives::load()
         };

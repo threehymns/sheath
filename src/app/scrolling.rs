@@ -233,6 +233,11 @@ impl App {
             .map(|entry| entry.id)
             .collect();
         let mut redraw = self.land_scan();
+        if redraw {
+            // The picker's held drive probe (see `open_in`) starts only once a listing
+            // has landed, so it never competed with the scan that gated it.
+            self.drives.release_held();
+        }
         redraw |= self.land_sort();
         redraw |= self.land_pick(tx);
         redraw |= self.sync_pick_name();

@@ -202,6 +202,10 @@ pub struct Drives {
     probe_failures: u32,
     // A blank app (tests, the settings preview) has no machine to probe until it loads.
     active: bool,
+    /// The first probe is held until [`Drives::release_held`]: a picker that lists saved
+    /// volume places probes only once its first folder has landed, so the probe never
+    /// competes with the gating first scan; no probe is due while held.
+    held: bool,
     // Mount and unmount commands in flight, by drive id. One at a time per drive.
     jobs: HashMap<String, Job>,
     // At most one probe runs at a time. It does run while a command is in flight — a drive
@@ -229,6 +233,22 @@ impl Drives {
             active: !cfg!(target_arch = "wasm32"),
             ..Drives::default()
         }
+    }
+
+    /// A list that probes only once released with [`Drives::release_held`]: the picker's,
+    /// when a saved volume place needs its mountpoint resolved. Until released it stays
+    /// inactive-shaped — no probe starts and none is scheduled.
+    pub fn load_held() -> Drives {
+        Drives {
+            active: !cfg!(target_arch = "wasm32"),
+            held: true,
+            ..Drives::default()
+        }
+    }
+
+    /// Lets a held list probe on its cadence from the next poll.
+    pub fn release_held(&mut self) {
+        self.held = false;
     }
 
     /// A list that never probes or runs a command; the sidebar tests set this.
@@ -418,7 +438,7 @@ impl Drives {
             .is_none_or(|checked| checked.elapsed() >= self.refresh_interval());
         // A probe is due on its own cadence, jobs or no: landing one exempts the busy ids
         // (above), so a long mount no longer stalls discovery of every other drive.
-        if due && !self.probe.is_pending() {
+        if due && !self.held && !self.probe.is_pending() {
             self.start_probe();
         }
         poll
@@ -436,7 +456,7 @@ impl Drives {
         if self.fixed {
             return None;
         }
-        if !self.active || self.probe.is_pending() {
+        if !self.active || self.held || self.probe.is_pending() {
             return None;
         }
         Some(self.checked.map_or(Duration::ZERO, |checked| {
