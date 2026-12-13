@@ -35,3 +35,8 @@ kdl.workspace = true
 scroll.workspace = true
 # The config folder `keybinds.kdl` lives in.
 dirs = "6"
+
+# The portal worker behind the appearance seed in main: standalone avar otherwise
+# builds Rune without it, which leaves `rune::last_appearance` a no-op stub.
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { workspace = true, features = ["dbus"] }

@@ -30,6 +30,13 @@ use rune::AppSpec;
 /// Opens Sheath's window. Shared by the desktop binary and the browser entry point, so both
 /// builds start the same app from the same spec.
 pub fn launch() {
+    // Seed Rune with the last run's desktop appearance where asking the portal is a wait
+    // (Linux over D-Bus): the first frame draws with the seed at once instead of blocking
+    // on the portal worker's first answer, and a seed the desktop has since changed past
+    // costs one redraw when the answer lands. The keeper fires only on a changed answer;
+    // it records the newest one for the session write to adopt (see session::appearance).
+    #[cfg(target_os = "linux")]
+    rune::last_appearance(session::appearance_seed(), session::keep_appearance);
     rune::set_app_id("dev.sheath.Sheath");
     let (fonts, families) = rune_tty::fonts::spec();
     let app = rune::App::new(AppSpec {

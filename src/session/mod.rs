@@ -5,6 +5,8 @@ mod appearance;
 
 #[cfg(test)]
 pub(crate) use appearance::appearance_seed_at;
+#[cfg(target_os = "linux")]
+pub(crate) use appearance::{appearance_seed, keep_appearance};
 
 use crate::config;
 use kdl::{KdlDocument, KdlEntry, KdlNode};
@@ -176,6 +178,7 @@ impl Session {
     /// whether it wrote: a navigation that changes nothing writes nothing, as it did
     /// before the writes were debounced.
     pub fn flush(&mut self) -> bool {
+        self.adopt_pending();
         if self.changed_at.is_none() {
             return false;
         }
@@ -187,6 +190,7 @@ impl Session {
     /// Writes the owed value once the changes have been quiet for [`SETTLE`], and says
     /// whether it wrote.
     pub fn flush_settled(&mut self) -> bool {
+        self.adopt_pending();
         if self.changed_at.is_some_and(|at| at.elapsed() >= SETTLE) {
             self.flush()
         } else {

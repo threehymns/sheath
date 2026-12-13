@@ -3,9 +3,15 @@
 //! otherwise makes that first frame wait out its first answer (up to 100 ms) on D-Bus
 //! reads; seeded, the first frame draws at once and a differing answer redraws it once.
 
+use super::Session;
+#[cfg(target_os = "linux")]
+use super::FILE;
 use kdl::{KdlDocument, KdlEntry, KdlNode};
 use rune::Appearance;
+#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// The node a saved appearance renders as: `dark` only when the desktop said either way,
 /// `reduced-motion` always, so an absent property reads back as no preference.
@@ -14,10 +20,7 @@ pub(super) fn node(appearance: Appearance) -> KdlNode {
     if let Some(dark) = appearance.dark {
         node.push(KdlEntry::new_prop("dark", dark));
     }
-    node.push(KdlEntry::new_prop(
-        "reduced-motion",
-        appearance.reduced_motion,
-    ));
+    node.push(KdlEntry::new_prop("reduced-motion", appearance.reduced_motion));
     node
 }
 
@@ -53,7 +56,7 @@ pub(super) fn appearance_in_doc(doc: &KdlDocument) -> Option<Appearance> {
 /// The appearance a session file's text names, or `None` when it names none or does not
 /// parse: the seed a damaged file cannot give is no worse than the wait it replaces, and
 /// loading the session proper still reports the damage.
-#[cfg(test)]
+#[cfg(any(target_os = "linux", test))]
 fn appearance_in(text: &str) -> Option<Appearance> {
     let doc: KdlDocument = text.parse().ok()?;
     appearance_in_doc(&doc)
@@ -62,9 +65,64 @@ fn appearance_in(text: &str) -> Option<Appearance> {
 /// Reads one session file for the appearance it names alone, so a launch can seed Rune
 /// before the window exists without loading the whole session: one small file read and one
 /// node's properties, against the portal answer the seed stands in for.
-#[cfg(test)]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn appearance_seed_at(path: &Path) -> Option<Appearance> {
     appearance_in(&crate::vfs::read_to_string(path).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn session_path() -> Option<PathBuf> {
+    crate::config::state_dir().map(|dir| dir.join(FILE))
+}
+
+/// The last run's appearance from the session file, to seed Rune with at launch.
+#[cfg(target_os = "linux")]
+pub(crate) fn appearance_seed() -> Option<Appearance> {
+    appearance_seed_at(&session_path()?)
+}
+
+/// An appearance Rune's portal worker kept because it differs from the seed it was given
+/// (Rune only calls this on a change): record it for the session file it belongs to and
+/// let the next session write adopt it, so the file is only ever written from the thread
+/// that owns the session. A picker keeps no session state, so an appearance kept while
+/// one is up lapses instead — the next browser launch re-derives it from the portal.
+#[cfg(target_os = "linux")]
+pub(crate) fn keep_appearance(appearance: Appearance) {
+    let Some(path) = session_path() else {
+        return;
+    };
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    *pending = Some((path, appearance));
+}
+
+/// The appearance the keeper last recorded for a session file, awaiting adoption.
+static PENDING: Mutex<Option<(PathBuf, Appearance)>> = Mutex::new(None);
+
+impl Session {
+    /// Takes an appearance the keeper recorded for this session's own file and remembers
+    /// it, its write riding the same settle as every other remembered value: a poll that
+    /// adopts it schedules the settled write, a close flushes it at once. An appearance
+    /// kept for another file is left for its own session.
+    fn adopt_pending(&mut self) {
+        let Some(path) = self.state.path() else {
+            return;
+        };
+        let kept = {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            match pending.as_ref() {
+                Some((kept_path, _)) if kept_path.as_path() == path => {
+                    pending.take().map(|(_, appearance)| appearance)
+                }
+                _ => None,
+            }
+        };
+        if let Some(appearance) = kept
+            && self.appearance != Some(appearance)
+        {
+            self.appearance = Some(appearance);
+            self.mark_changed();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -139,5 +197,42 @@ mod tests {
         );
         assert_eq!(seed_from("folder \"/tmp\"\n"), None, "no node, no seed");
         assert_eq!(appearance_in("appearance {"), None, "a damaged file seeds nothing");
+    }
+
+    #[test]
+    fn a_kept_appearance_lands_in_its_own_session_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut session = Session::at(path.clone());
+        let pending = || super::PENDING.lock().unwrap_or_else(|e| e.into_inner());
+
+        *pending() = Some((
+            dir.path().join("other.kdl"),
+            Appearance {
+                dark: Some(true),
+                reduced_motion: false,
+            },
+        ));
+        assert!(
+            !session.flush(),
+            "another file's appearance is not this session's to write"
+        );
+        assert_eq!(session.appearance, None);
+
+        *pending() = Some((
+            path.clone(),
+            Appearance {
+                dark: Some(false),
+                reduced_motion: true,
+            },
+        ));
+        assert!(session.flush(), "its own kept appearance is owed a write");
+        assert_eq!(
+            Session::at(path).appearance,
+            Some(Appearance {
+                dark: Some(false),
+                reduced_motion: true,
+            })
+        );
     }
 }
