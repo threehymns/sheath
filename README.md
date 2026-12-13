@@ -202,11 +202,38 @@ is a JSON array of timestamped events (`scripts/perf-coast.json` is a small exam
 
 ```sh
 cargo build --release --features frame-profile
-./target/release/sheath ~/some/fixtures --script scripts/perf-coast.json \
+RUNE_FRAME_LOG=target/frame.log ./target/release/sheath ~/some/fixtures \
+  --script scripts/perf-coast.json --first-pixels \
   --frames 60 --fps 120 --size 1180x760 --scale 2
 ```
 
-The run prints a frame-cpu mean/p50/p95 summary and a `rune-frame-profile` line on stderr.
+The run prints a frame-cpu mean/p50/p95 summary and a `rune-frame-profile` line on stderr;
+`RUNE_FRAME_LOG` also writes one JSON line per frame (and a closing footprint line) to that
+file, so a run can be read as a distribution rather than only the summary's means.
+
+`--first-pixels` prints one `rune-first-pixels` line on stdout once the first frame's pixels
+are readable. Its `headless_ms` is the launch-to-first-frame time, split into `state_ms`
+(building the app's initial state), `runtime_ms` (building its window) and `gpu_init_ms`, with
+`frame_cpu_ms` the first frame's CPU cost. That line is the startup number; the frame-cpu
+summary above is throughput over the run's frames and says nothing about how long launch
+took. Its clock starts when the headless run starts, after the process has launched, its
+arguments have been parsed and the app's pre-launch work is done, so a wrapper timing the
+whole process will read higher — say which clock a number came from.
+
+Two scripts measure startup itself. `scripts/perf-startup.json` marks `start`, taps the one
+row of a fixture folder holding a single `hello.txt` file (`f:hello.txt`, waiting up to 10 s
+for the row to mount) and marks `interactive`, then `end` at 0.25 s. `scripts/perf-avar.json`
+does the same for the standalone terminal window: it taps the first pane's grid (`grid-1`),
+types `echo PERFSTARTUPOK` and presses Enter, so a harness can time the shell answering.
+Build `avar` with its own flags, `cargo build --release -p avar --features frame-profile`;
+those are off by default there too, so the shipped `avar` is unchanged. With `--realtime`
+each mark also prints a `rune-mark` line on stdout as it is reached, which is how a harness
+wrapping the process times `start` to `interactive`.
+
+Give `--frames` and `--fps` enough span to cover the script's last timestamp, or its later
+events never run. Discard the first run and report the median of seven like-for-like runs:
+the first carries cold caches the rest do not, and one run's first-pixels time is not yet a
+measurement.
 
 ## Terminal
 
