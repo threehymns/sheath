@@ -5,6 +5,8 @@
 //! D-Bus half of the crate lives in `service`, so these translations can be tested without a
 //! bus and without a window.
 
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 mod args;
@@ -336,18 +338,29 @@ pub fn save_files(folder: &Path, names: &[PathBuf]) -> Result<Vec<PathBuf>, Stri
     if !folder.is_dir() {
         return Err(format!("{} is not a folder", folder.display()));
     }
+    // One listing of the folder answers every collision question: the names it holds, plus
+    // each name handed out below, are the taken set. Asking the filesystem per name (and
+    // scanning the names already handed out) made a request of N names cost N stats and
+    // N²/2 comparisons, on the caller's executor, before the reply could go out.
+    let mut taken: HashSet<OsString> = HashSet::new();
+    let entries = std::fs::read_dir(folder)
+        .map_err(|error| format!("couldn’t read {}: {error}", folder.display()))?;
+    for entry in entries.flatten() {
+        taken.insert(entry.file_name());
+    }
     let mut saved = Vec::with_capacity(names.len());
     for name in names {
-        let mut path = folder.join(name);
+        let mut candidate = name.as_os_str().to_os_string();
         let mut suffix = 0;
-        while std::fs::symlink_metadata(&path).is_ok() || saved.contains(&path) {
+        while taken.contains(&candidate) {
             suffix += 1;
             if suffix > 9999 {
                 return Err(format!("couldn’t find a free name for {}", name.display()));
             }
-            path = folder.join(unique_name(name, suffix));
+            candidate = unique_name(name, suffix).into_os_string();
         }
-        saved.push(path);
+        taken.insert(candidate.clone());
+        saved.push(folder.join(&candidate));
     }
     Ok(saved)
 }

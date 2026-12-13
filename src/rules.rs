@@ -6,7 +6,8 @@ use std::path::Path;
 mod pattern;
 mod prop;
 
-pub use pattern::{PreparedPath, glob, path_match, quote};
+pub(crate) use pattern::{CompiledGlob, CompiledPathGlob};
+pub use pattern::{glob, path_match, quote};
 pub use prop::{Prop, PropId, Props};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,18 +83,33 @@ impl SortKey {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Matcher {
     pub path: Option<String>,
-    // `path` expanded (`~` resolved) at parse time, beside the string `to_kdl` writes back:
-    // matching a row then expands and stats nothing. Derived from `path`, so equality below
-    // ignores it and a hand-built matcher (`..Matcher::default()`) matches via `path` instead.
-    pub(crate) prepared_path: Option<PreparedPath>,
     pub name: Option<String>,
     pub kind: Option<EntryKind>,
     pub extension: Option<String>,
     pub min_items: Option<usize>,
     pub max_items: Option<usize>,
+    // The patterns above, compiled once at parse. A cache, not part of a matcher's identity:
+    // equality and the debug form see only the pattern text, and a matcher built or edited
+    // without compiling re-derives its form from the text it currently carries.
+    pub(crate) path_glob: Option<CompiledPathGlob>,
+    pub(crate) name_glob: Option<CompiledGlob>,
+    pub(crate) extension_glob: Option<CompiledGlob>,
+}
+
+impl std::fmt::Debug for Matcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Matcher")
+            .field("path", &self.path)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("extension", &self.extension)
+            .field("min_items", &self.min_items)
+            .field("max_items", &self.max_items)
+            .finish()
+    }
 }
 
 impl PartialEq for Matcher {
@@ -125,26 +141,15 @@ impl EntryRef<'_> {
 }
 
 impl Matcher {
-    /// Refresh the prepared pattern from `path`: after a parse, and after an editor draft
-    /// rewrites its path, so neither matching nor the written form reads a stale expansion.
-    pub(crate) fn prepare(&mut self) {
-        self.prepared_path = self.path.as_deref().map(pattern::prepare_path);
-    }
-
-    fn path_matches(&self, path: &str) -> bool {
-        match (&self.path, &self.prepared_path) {
-            (None, _) => true,
-            (Some(_), Some(prepared)) => prepared.matches(path),
-            (Some(pattern), None) => path_match(pattern, path),
-        }
-    }
-
     fn matches_folder(&self, path: &str, count: usize) -> bool {
         // The counts are the cheap checks and the path glob the dearest, so they go first;
         // every key in one matcher ANDs, so the order changes only the short-circuit.
         self.min_items.is_none_or(|min| count >= min)
             && self.max_items.is_none_or(|max| count <= max)
-            && self.path_matches(path)
+            && self
+                .path
+                .as_ref()
+                .is_none_or(|pattern| self.path_matches(pattern, path))
     }
 
     fn matches_entry(&self, entry: &EntryRef<'_>) -> bool {
@@ -155,12 +160,53 @@ impl Matcher {
             && self
                 .extension
                 .as_ref()
-                .is_none_or(|pattern| glob(pattern, entry.extension()))
+                .is_none_or(|pattern| self.extension_matches(pattern, entry.extension()))
             && self
                 .name
                 .as_ref()
-                .is_none_or(|pattern| glob(pattern, entry.name))
-            && self.path_matches(entry.path)
+                .is_none_or(|pattern| self.name_matches(pattern, entry.name))
+            && self
+                .path
+                .as_ref()
+                .is_none_or(|pattern| self.path_matches(pattern, entry.path))
+    }
+
+    // The compiled form of the pattern as parsed, unless the text has since been edited (or
+    // the matcher was built without compiling), in which case compile the current text.
+    fn path_matches(&self, pattern: &str, path: &str) -> bool {
+        match &self.path_glob {
+            Some(compiled) if compiled.source() == pattern => compiled.matches(path),
+            _ => path_match(pattern, path),
+        }
+    }
+
+    fn name_matches(&self, pattern: &str, name: &str) -> bool {
+        Self::glob_matches(&self.name_glob, pattern, name)
+    }
+
+    fn extension_matches(&self, pattern: &str, extension: &str) -> bool {
+        Self::glob_matches(&self.extension_glob, pattern, extension)
+    }
+
+    fn glob_matches(compiled: &Option<CompiledGlob>, pattern: &str, text: &str) -> bool {
+        match compiled {
+            Some(compiled) if compiled.source() == pattern => compiled.matches(text.as_bytes()),
+            _ => glob(pattern, text),
+        }
+    }
+
+    /// Refresh the prepared path glob from `path`: after a parse (via `compile`), and after
+    /// an editor draft rewrites its path, so neither matching nor the written form reads a
+    /// stale home expansion. Compiling it expands `~` against the cached home instead of
+    /// stat-ing it per row.
+    pub(crate) fn prepare(&mut self) {
+        self.path_glob = self.path.as_deref().map(CompiledPathGlob::compile);
+    }
+
+    fn compile(&mut self) {
+        self.prepare();
+        self.name_glob = self.name.as_deref().map(CompiledGlob::compile);
+        self.extension_glob = self.extension.as_deref().map(CompiledGlob::compile);
     }
 
     pub fn summary(&self) -> String {
@@ -540,7 +586,7 @@ fn parse_matcher(node: &KdlNode, kind: Kind) -> Result<Matcher, String> {
                 .to_owned(),
         );
     }
-    matcher.prepare();
+    matcher.compile();
     Ok(matcher)
 }
 

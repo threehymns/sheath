@@ -194,6 +194,20 @@ This is a state-preserving loop, not a subsecond one: a save rebuilds the patche
 it to the running window, so the wait is seconds rather than milliseconds. Physical iOS devices
 are unsupported by this backend.
 
+## Headless perf runs
+
+A release build rejects Rune's headless flags unless built with tooling, so measure with
+`--features frame-profile` (which implies `tooling`); the default build is unchanged. A script
+is a JSON array of timestamped events (`scripts/perf-coast.json` is a small example):
+
+```sh
+cargo build --release --features frame-profile
+./target/release/sheath ~/some/fixtures --script scripts/perf-coast.json \
+  --frames 60 --fps 120 --size 1180x760 --scale 2
+```
+
+The run prints a frame-cpu mean/p50/p95 summary and a `rune-frame-profile` line on stderr.
+
 ## Terminal
 
 The terminal is opt-in: build with `--features terminal` (which needs Zig; see "Run" above).

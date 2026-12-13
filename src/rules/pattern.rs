@@ -1,5 +1,16 @@
 //! The patterns a rule's matchers name: glob text, whole paths with `~`, and how the config
 //! writes a string back out.
+//!
+//! A matcher pattern is compiled once, at parse, into tokens ([`CompiledGlob`]), so matching
+//! a row never re-reads the pattern. Matching itself is a dynamic-programming pass over the
+//! token and text positions — `O(tokens × text)` worst case, with no backtracking — where the
+//! old matcher recursed on every way a `*` could split the text and re-scanned the text for a
+//! separator at every split point, so a multi-star pattern against a long non-matching name
+//! (or path) cost combinatorial time on the thread applying the rules.
+//!
+//! A path pattern is prepared as well as compiled: `~` is expanded once, at parse time,
+//! against the cached home, so matching a row stats nothing and (for a path with no `\`)
+//! allocates no folded copy of the row's path either.
 
 use std::borrow::Cow;
 
@@ -8,108 +19,207 @@ pub fn quote(text: &str) -> String {
 }
 
 pub fn glob(pattern: &str, text: &str) -> bool {
-    glob_bytes(pattern.as_bytes(), text.as_bytes(), true)
+    CompiledGlob::compile(pattern).matches(text.as_bytes())
 }
 
 fn is_separator(byte: u8) -> bool {
     byte == b'/' || byte == b'\\'
 }
 
-// A `**` standing as a whole component crosses any number of segments. Any other run of `*` is
-// a plain `*`, as gitignore reads it.
-fn glob_bytes(pattern: &[u8], text: &[u8], at_boundary: bool) -> bool {
-    let Some(&first) = pattern.first() else {
-        return text.is_empty();
-    };
-    match first {
-        b'*' => {
-            let run = pattern.iter().take_while(|&&byte| byte == b'*').count();
-            let rest = &pattern[run..];
-            let whole = at_boundary && run == 2 && rest.first().is_none_or(|&b| is_separator(b));
-            if whole {
-                if rest.first().is_some_and(|&b| is_separator(b))
-                    && glob_bytes(&rest[1..], text, true)
-                {
-                    return true;
-                }
-                if rest.is_empty() {
-                    return true;
-                }
-                return (0..=text.len()).any(|at| glob_bytes(rest, &text[at..], false));
-            }
-            if rest.is_empty() {
-                return !text.iter().any(|&byte| is_separator(byte));
-            }
-            for at in 0..=text.len() {
-                if text[..at].iter().any(|&byte| is_separator(byte)) {
-                    break;
-                }
-                if glob_bytes(rest, &text[at..], false) {
-                    return true;
-                }
-            }
-            false
-        }
-        b'?' => {
-            !text.is_empty()
-                && !is_separator(text[0])
-                && glob_bytes(&pattern[1..], &text[1..], false)
-        }
-        separator if is_separator(separator) => {
-            // Either separator in the text answers either in the pattern, as both separate
-            // segments everywhere else in the glob: no `\` to `/` rewrite is needed first.
-            text.first().is_some_and(|b| is_separator(*b))
-                && glob_bytes(&pattern[1..], &text[1..], true)
-        }
-        literal => {
-            !text.is_empty() && text[0] == literal && glob_bytes(&pattern[1..], &text[1..], false)
-        }
-    }
-}
-
-/// A path pattern expanded once, when its rule was parsed, so matching a row allocates
-/// nothing and stats nothing. The matcher's own `path` string stays beside it for `to_kdl`.
+/// One piece of a compiled pattern. A `**` standing as a whole component is a `GlobStar`;
+/// any other run of `*` is a plain `Star`, as gitignore reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedPath {
-    pattern: String,
+enum Token {
+    Literal(u8),
+    Separator(u8),
+    Any,
+    Star,
+    GlobStar,
 }
 
-impl PreparedPath {
-    pub fn matches(&self, path: &str) -> bool {
-        match_expanded(&self.pattern, path)
+fn tokens(pattern: &[u8]) -> Vec<Token> {
+    let mut tokens = Vec::with_capacity(pattern.len());
+    let mut at = 0;
+    while at < pattern.len() {
+        match pattern[at] {
+            b'*' => {
+                let run = pattern[at..]
+                    .iter()
+                    .take_while(|&&byte| byte == b'*')
+                    .count();
+                // A whole component starts at the pattern's start or right after a separator
+                // byte. That is exactly where the matching below is ever at a boundary: the
+                // start, and just after a separator token has matched. A run of stars is one
+                // run, so the byte before a run is never itself a `*`.
+                let whole = run == 2
+                    && (at == 0 || is_separator(pattern[at - 1]))
+                    && (at + run == pattern.len() || is_separator(pattern[at + run]));
+                tokens.push(if whole { Token::GlobStar } else { Token::Star });
+                at += run;
+            }
+            b'?' => {
+                tokens.push(Token::Any);
+                at += 1;
+            }
+            separator if is_separator(separator) => {
+                tokens.push(Token::Separator(separator));
+                at += 1;
+            }
+            literal => {
+                tokens.push(Token::Literal(literal));
+                at += 1;
+            }
+        }
+    }
+    tokens
+}
+
+/// A glob compiled once: the pattern it came from, and its tokens. The source is kept so a
+/// matcher whose pattern text was edited after compiling can tell its compiled form is stale
+/// and recompile instead of matching the old pattern.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompiledGlob {
+    source: String,
+    tokens: Vec<Token>,
+}
+
+impl CompiledGlob {
+    pub(crate) fn compile(pattern: &str) -> Self {
+        Self {
+            source: pattern.to_owned(),
+            tokens: tokens(pattern.as_bytes()),
+        }
+    }
+
+    pub(crate) fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub(crate) fn matches(&self, text: &[u8]) -> bool {
+        let len = text.len();
+        // Three rows of the suffix table, token by token from the last: `next` is the row for
+        // the tokens after the current one, `after` the row after those (only a `GlobStar`
+        // reads it, for the tokens past its separator), and `current` is filled in for the
+        // token being computed. A cell is true when the remaining tokens match the remaining
+        // text from that position.
+        let mut next = vec![false; len + 1];
+        next[len] = true;
+        let mut after = vec![false; len + 1];
+        let mut current = vec![false; len + 1];
+        for (index, token) in self.tokens.iter().enumerate().rev() {
+            match token {
+                Token::Literal(byte) | Token::Separator(byte) => {
+                    for at in 0..len {
+                        current[at] = text[at] == *byte && next[at + 1];
+                    }
+                    current[len] = false;
+                }
+                Token::Any => {
+                    for at in 0..len {
+                        current[at] = !is_separator(text[at]) && next[at + 1];
+                    }
+                    current[len] = false;
+                }
+                Token::Star => {
+                    for at in (0..=len).rev() {
+                        current[at] =
+                            next[at] || (at < len && !is_separator(text[at]) && current[at + 1]);
+                    }
+                }
+                Token::GlobStar => match self.tokens.get(index + 1) {
+                    // A trailing `**` consumes the rest of the text, separators included.
+                    None => current.fill(true),
+                    // `**` before a separator: the rest may start at any later separator (the
+                    // `**` crossing segments to reach it), and a `/` may instead be skipped
+                    // together with the `**`, matching the rest right here with no segment
+                    // crossed at all. A `\` gets no such skip: only `/` is skipped.
+                    Some(Token::Separator(separator)) => {
+                        let separator = *separator;
+                        let mut crossed = false;
+                        for at in (0..=len).rev() {
+                            crossed |= at < len && text[at] == separator && after[at + 1];
+                            current[at] = crossed || (separator == b'/' && after[at]);
+                        }
+                    }
+                    // Unreachable by construction — a whole-component `**` is only compiled
+                    // before a separator or the pattern's end — but a crossing star is the
+                    // sound reading if it ever happens.
+                    Some(_) => {
+                        for at in (0..=len).rev() {
+                            current[at] = next[at] || (at < len && current[at + 1]);
+                        }
+                    }
+                },
+            }
+            std::mem::swap(&mut next, &mut after);
+            std::mem::swap(&mut next, &mut current);
+        }
+        next[0]
     }
 }
 
-pub fn prepare_path(pattern: &str) -> PreparedPath {
-    PreparedPath {
-        pattern: expand_home(pattern).into_owned(),
-    }
+/// A path pattern compiled once: `~` expanded and `\` folded to `/` at compile time, plus the
+/// pattern without a trailing `/**` when it has one, because a trailing `/**` also covers the
+/// folder it hangs from (`/w/**` covers `/w` itself, where the glob alone asks for a `/`).
+/// A trailing `/**` over a literal base needs no second glob at all: it is one
+/// separator-aware prefix test, held here as the base text instead of a compiled glob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompiledPathGlob {
+    source: String,
+    glob: CompiledGlob,
+    base: Option<CompiledGlob>,
+    literal_base: Option<String>,
 }
 
-pub fn path_match(pattern: &str, path: &str) -> bool {
-    match expand_home(pattern) {
-        Cow::Borrowed(expanded) => match_expanded(expanded, path),
-        Cow::Owned(expanded) => match_expanded(&expanded, path),
+impl CompiledPathGlob {
+    pub(crate) fn compile(pattern: &str) -> Self {
+        // `~` expands against the cached home, so the home stat happens here, at parse
+        // time, never per row. The `\` fold copies only when a `\` is actually present.
+        let expanded = expand_home(pattern);
+        let folded: Cow<'_, str> = if expanded.contains('\\') {
+            Cow::Owned(expanded.replace('\\', "/"))
+        } else {
+            expanded
+        };
+        let (base, literal_base) = match folded.strip_suffix("/**") {
+            Some(base) if literal_base(base) => (None, Some(base.to_owned())),
+            Some(base) => (Some(CompiledGlob::compile(base)), None),
+            None => (None, None),
+        };
+        Self {
+            source: pattern.to_owned(),
+            glob: CompiledGlob::compile(&folded),
+            base,
+            literal_base,
+        }
     }
-}
 
-fn match_expanded(pattern: &str, path: &str) -> bool {
-    let trimmed = path.trim_end_matches(['/', '\\']);
-    let target = if trimmed.is_empty() { "/" } else { trimmed };
-    let Some(base) = tree_base(pattern) else {
-        return glob(pattern, target);
-    };
-    if literal_base(base) {
-        return literal_tree_matches(base, target);
+    pub(crate) fn source(&self) -> &str {
+        &self.source
     }
-    glob(pattern, target) || glob(base, target)
-}
 
-/// The base of a trailing `/**` (written with either separator), if the pattern ends in one.
-fn tree_base(pattern: &str) -> Option<&str> {
-    pattern
-        .strip_suffix("/**")
-        .or_else(|| pattern.strip_suffix("\\**"))
+    pub(crate) fn matches(&self, path: &str) -> bool {
+        if let Some(base) = &self.literal_base {
+            let trimmed = path.trim_end_matches(['/', '\\']);
+            let target = if trimmed.is_empty() { "/" } else { trimmed };
+            return literal_tree_matches(base, target);
+        }
+        // Folding the row's path copies only when it contains a `\`; the common path is
+        // matched as written, trailing separators aside.
+        let folded: Cow<'_, str> = if path.contains('\\') {
+            Cow::Owned(path.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(path)
+        };
+        let trimmed = folded.trim_end_matches('/');
+        let target = if trimmed.is_empty() { "/" } else { trimmed };
+        let hits = self.glob.matches(target.as_bytes());
+        let base_hits = self
+            .base
+            .as_ref()
+            .is_some_and(|base| base.matches(target.as_bytes()));
+        hits || base_hits
+    }
 }
 
 /// A tree base with no glob in it reads as one prefix test: the base itself, or anything
@@ -127,6 +237,10 @@ fn literal_tree_matches(base: &str, target: &str) -> bool {
             .zip(target)
             .all(|(&b, &t)| b == t || (is_separator(b) && is_separator(t)))
         && (target.len() == base.len() || is_separator(target[base.len()]))
+}
+
+pub fn path_match(pattern: &str, path: &str) -> bool {
+    CompiledPathGlob::compile(pattern).matches(path)
 }
 
 /// `~` expands against the cached home (recomputed only when `HOME` changes), so a pattern
