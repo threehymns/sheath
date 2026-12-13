@@ -210,7 +210,7 @@ pub(super) fn execute_paste(
             match moved {
                 Ok(()) => {
                     made.push((destination.to_path_buf(), name.clone()));
-                    if !affected.contains(destination) {
+                    if !affected.iter().any(|dir| dir.as_path() == destination) {
                         affected.push(destination.to_path_buf());
                     }
                     if clipboard.cut
