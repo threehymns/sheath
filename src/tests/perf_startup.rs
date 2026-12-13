@@ -1,20 +1,11 @@
 //! Startup benchmarks, ignored by default. They time the once-per-launch checks that run
 //! before the first frame: whether the saved folder is gone, loading the sidebar places
 //! from a missing file (so every home-anchored builtin resolves its folder), reading the
-//! keybinds from an empty document over the defaults, and a frame poll whose terminal pane
-//! is closed with no shell behind it. The font walk `spec()` used to start at launch is
-//! timed in rune-tty's own `perf_fonts_startup` test binary instead, so its process-wide
-//! generation cannot be landed by another test first.
-//! Startup stat benchmarks, ignored by default. They time the once-per-launch checks that run
-//! before the first frame: whether the saved folder is gone, and loading the sidebar places
-//! from a missing file (so every home-anchored builtin resolves its folder). The rules-parse
-//! bench times parsing a document of `~/` path rules against its absolute-path equivalent, so
-//! the repeated home resolution inside one parse is the gap between the two medians.
-//! before the first frame: whether the saved folder is gone, settling a picker request's start
-//! folder, and loading the sidebar places from a missing file (so every home-anchored builtin
-//! resolves its folder).
-//! from a missing file (so every home-anchored builtin resolves its folder), and the first
-//! thumbnail pass in the grid before the viewport has been sized.
+//! keybinds from an empty document over the defaults, and the stall log append a slow
+//! frame used to pay inline. The later startup benches live in `perf_startup_b.rs`, and
+//! the font walk `spec()` used to start at launch is timed in rune-tty's own
+//! `perf_fonts_startup` test binary instead, so its process-wide generation cannot be
+//! landed by another test first.
 //!
 //! Run with:
 //!
@@ -26,10 +17,6 @@
 //! ```
 
 use crate::keybinds::Action;
-//! ```
-
-use super::helpers::*;
-use crate::app::Layout;
 use crate::places::{Places, Section};
 use crate::session::Session;
 use kdl::KdlDocument;
