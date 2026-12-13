@@ -466,3 +466,47 @@ fn duplicating_a_tree_with_a_nested_collision_stops_instead_of_retrying_forever(
     );
     assert!(!top.exists(), "no partial duplicate is left standing");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_archive_action_does_not_expire_the_folders_deferred_error() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    tree(&root, "tree", 200);
+    std::fs::write(root.join("notes.md"), "notes").unwrap();
+    let archive = root.join("pack.zip");
+    {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        writer
+            .start_file("inner.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"inside").unwrap();
+        writer.finish().unwrap();
+    }
+    let mut app = super::super::App::open_with(root.clone(), Settings::default());
+    app.settle_scan();
+
+    app.select_id("f:tree");
+    app.duplicate_selection();
+    app.select_id("f:notes.md");
+    app.duplicate_selection();
+    std::fs::remove_file(root.join("notes.md")).unwrap();
+    app.navigate_archive(archive, String::new());
+    app.settle_paste();
+    assert_eq!(app.error, None, "the failure is deferred, not shown here");
+
+    // An action inside the archive clears its own (empty) banner; the folder's
+    // deferred error, sharing this cwd, must survive it.
+    app.clear_error();
+    app.navigate(root.clone());
+    app.settle_scan();
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("notes.md")),
+        "the deferred error still shows in its folder: {:?}",
+        app.error
+    );
+}
