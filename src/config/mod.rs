@@ -9,15 +9,14 @@ use rune::{Latest, Waker};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The config folder's watcher. A browser tab has no folder to watch, so the store reads its
-/// defaults once and never wakes for a change.
-#[cfg(not(target_arch = "wasm32"))]
-type WatchHandle = notify::RecommendedWatcher;
-#[cfg(target_arch = "wasm32")]
-type WatchHandle = ();
+/// What a worker answers once it has the config folder watched: the channel its events
+/// arrive on, or why opening failed. The watcher itself never leaves the worker thread. A
+/// browser tab has no folder to watch, so the store reads its defaults once and never wakes
+/// for a change there.
+type Opened = Result<Receiver<()>, String>;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 pub const CONFIG: &str = "config.kdl";
 
@@ -313,7 +312,13 @@ pub struct Store {
     dir: Option<PathBuf>,
     files: BTreeMap<&'static str, Loaded>,
     changes: Option<Receiver<()>>,
-    _watcher: Option<WatchHandle>,
+    /// The worker's answer once its watcher is open (see `Opened`); until it lands, changes
+    /// reach this store on no channel at all, which the landing read covers.
+    opened: Option<Receiver<Opened>>,
+    /// Dropping this tells the worker to drop its watcher and stop.
+    stopped: Option<Sender<()>>,
+    /// Why no worker could be started at all, held for the next poll to report once.
+    pending_error: Option<String>,
     /// Reads run on a worker, so `poll` never touches the disk; the newest request wins.
     reads: Latest<Vec<Readback>>,
     /// Counts writes, so a read that started before one can't put the text it replaced back.
@@ -348,7 +353,9 @@ impl Store {
             dir: None,
             files,
             changes: None,
-            _watcher: None,
+            opened: None,
+            stopped: None,
+            pending_error: None,
             reads: Latest::default(),
             writes: 0,
             read_writes: 0,
@@ -497,6 +504,8 @@ impl Store {
     }
 
     /// Re-reads a file when it changes; the watcher reports which file changed, not what changed.
+    /// Opening the watcher happens on a worker, so the frame that asks to watch — setup,
+    /// before the first frame — never waits on the platform watcher or the folder being made.
     pub fn watch(&mut self, wake: Waker) {
         #[cfg(target_arch = "wasm32")]
         let _ = wake;
@@ -505,35 +514,101 @@ impl Store {
             let Some(dir) = self.dir.clone() else {
                 return;
             };
-            let _ = fs::create_dir_all(&dir);
             self.reads.set_waker(wake.clone());
-            let (tx, rx) = mpsc::channel();
-            let watcher =
-                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                    let Ok(event) = event else {
-                        return;
+            // A watch asked for again replaces the last: dropping the old stop channel
+            // ends its worker, and dropping its answer channel leaves it nothing to land on.
+            self.changes = None;
+            self.opened = None;
+            self.stopped = None;
+            self.pending_error = None;
+            let (opened_tx, opened) = mpsc::channel();
+            let (stopped_tx, stopped) = mpsc::channel();
+            // The callback owns one wake clone; the worker keeps one to signal the open.
+            let notify_wake = wake.clone();
+            let watched = dir;
+            let spawned = std::thread::Builder::new()
+                .name("sheath-config-watch".to_owned())
+                .spawn(move || {
+                    let _ = fs::create_dir_all(&watched);
+                    let (tx, rx) = mpsc::channel();
+                    let built =
+                        notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                            let Ok(event) = event else {
+                                return;
+                            };
+                            let ours = event.paths.iter().any(|path| {
+                                path.file_name()
+                                    .is_some_and(|name| name == CONFIG || name == KEYBINDS)
+                            });
+                            if ours && tx.send(()).is_ok() {
+                                notify_wake();
+                            }
+                        });
+                    let mut watcher = match built {
+                        Ok(watcher) => watcher,
+                        Err(err) => {
+                            let _ = opened_tx.send(Err(err.to_string()));
+                            return;
+                        }
                     };
-                    let ours = event.paths.iter().any(|path| {
-                        path.file_name()
-                            .is_some_and(|name| name == CONFIG || name == KEYBINDS)
-                    });
-                    if ours && tx.send(()).is_ok() {
-                        wake();
+                    // Opening is slow and the store may have moved on: do not watch a
+                    // folder already left.
+                    if matches!(stopped.try_recv(), Err(TryRecvError::Disconnected)) {
+                        return;
                     }
+                    let mode = notify::RecursiveMode::NonRecursive;
+                    if let Err(err) = watcher.watch(&watched, mode) {
+                        let _ = opened_tx.send(Err(err.to_string()));
+                        return;
+                    }
+                    // Hand changes over, then hold the watcher here until told to stop.
+                    if opened_tx.send(Ok(rx)).is_err() {
+                        return;
+                    }
+                    // Wake a frame so the landing installs and its read happens now, not
+                    // on the next event or click.
+                    wake();
+                    let _ = stopped.recv();
                 });
-            let mut watcher = match watcher {
-                Ok(watcher) => watcher,
-                Err(err) => {
-                    self.watch_failed(&err.to_string());
-                    return;
-                }
-            };
-            if let Err(err) = watcher.watch(&dir, notify::RecursiveMode::NonRecursive) {
-                self.watch_failed(&err.to_string());
+            if let Err(err) = spawned {
+                self.pending_error = Some(err.to_string());
                 return;
             }
-            self.changes = Some(rx);
-            self._watcher = Some(watcher);
+            self.opened = Some(opened);
+            self.stopped = Some(stopped_tx);
+        }
+    }
+
+    /// Lands a worker-opened watcher and reports why opening failed, once. A landed watcher
+    /// asks for one read: the files were read before the watcher existed, so a change made
+    /// while it opened was never reported and this read is what notices it. Until a landing
+    /// or failure is reported here, `pending_error` from a worker that never started waits
+    /// for the same report.
+    fn install_watcher(&mut self) {
+        if let Some(problem) = self.pending_error.take() {
+            self.watch_failed(&problem);
+        }
+        let Some(opened) = self.opened.take() else {
+            return;
+        };
+        match opened.try_recv() {
+            Ok(Ok(changes)) => {
+                self.changes = Some(changes);
+                self.ask();
+            }
+            Ok(Err(problem)) => {
+                self.stopped = None;
+                self.watch_failed(&problem);
+            }
+            Err(TryRecvError::Empty) => {
+                self.opened = Some(opened);
+            }
+            // Worker ended without answering (open failures report above): still wanted,
+            // that is a failure to report, not to give up on in silence.
+            Err(TryRecvError::Disconnected) => {
+                self.stopped = None;
+                self.watch_failed("the watcher stopped");
+            }
         }
     }
 
@@ -626,6 +701,7 @@ impl Store {
     }
 
     pub fn poll(&mut self) -> bool {
+        self.install_watcher();
         let mut changed = false;
         if let Some(reads) = self.reads.take() {
             // A write since the request already put the newer text in place.
@@ -649,6 +725,8 @@ impl Store {
         }
         if lost {
             self.changes = None;
+            self.opened = None;
+            self.stopped = None;
             // The sender hung up: no watcher will ever report a change again, which is a
             // failure to surface once, not a quiet end to watching.
             self.watch_failed("the watcher stopped");
@@ -702,6 +780,52 @@ mod tests {
         assert_eq!(
             store.write_error.as_deref(),
             Some("Couldn’t write somewhere: no")
+        );
+    }
+
+    /// The watcher opens on a worker and lands in a poll; a change written at once —
+    /// quite possibly before the worker has the folder watched, so no event reported it —
+    /// is still noticed, by the landing read the install asks for.
+    #[test]
+    fn a_change_made_while_the_watcher_opens_is_noticed_on_poll() {
+        use crate::settings::Settings;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG);
+        std::fs::write(&path, "settings {\n    show-hidden #false\n}\n").unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+        let wake: Waker = std::sync::Arc::new(|| {});
+        store.watch(wake);
+        std::fs::write(&path, "settings {\n    show-hidden #true\n}\n").unwrap();
+
+        let mut landed = false;
+        for _ in 0..100 {
+            store.poll();
+            if store.changes.is_some() {
+                landed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(landed, "the worker-opened watcher lands in a poll");
+        assert!(
+            store.write_error.is_none(),
+            "the landed watcher reports no failure: {:?}",
+            store.write_error
+        );
+
+        let mut changed = false;
+        for _ in 0..100 {
+            if store.poll() {
+                changed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(changed, "the change made while opening is noticed");
+        assert!(
+            Settings::from_doc(store.doc(CONFIG)).show_hidden,
+            "the changed setting is read"
         );
     }
 
