@@ -129,10 +129,10 @@ impl Listing {
 
     pub(crate) fn anchor_index(&mut self) -> Option<usize> {
         let anchor = self.anchor.as_deref()?;
-        if let Some(at) = self.anchor_at {
-            if self.row_id(at) == Some(anchor) {
-                return Some(at);
-            }
+        if let Some(at) = self.anchor_at
+            && self.row_id(at) == Some(anchor)
+        {
+            return Some(at);
         }
         let at = self.position(anchor);
         self.anchor_at = at;
