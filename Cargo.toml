@@ -152,7 +152,9 @@ avif-decode = { version = "3", default-features = false }
 # The xdg-desktop-portal FileChooser backend behind `sheath --portal`. Linux only, and only the
 # desktop build has a session bus to serve it on.
 portal-backend = { package = "portal", path = "crates/portal", version = "0.1.0" }
-fff-search = "0.11.1-nightly.f64bab2"
+# Pinned exactly, not caret-floating: the fff trio (search/grep/query-parser) publishes in lockstep
+# from one nightly, so all three move together only by a deliberate bump.
+fff-search = { version = "=0.11.1-nightly.f64bab2", default-features = false, features = ["ripgrep"] }
 notify = "8"
 trash = "5.2.9"
 heif-oxide = "0.1"
