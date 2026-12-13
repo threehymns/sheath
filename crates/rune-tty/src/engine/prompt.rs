@@ -327,9 +327,8 @@ mod tests {
     fn sync_prompt_skips_the_scan_once_input_is_typed() {
         let dir = std::env::temp_dir();
         let wake: Waker = Arc::new(|| {});
-        let mut engine =
-            Engine::spawn(&dir, 40, 10, (8.0, 16.0), 2.0, crate::theme(true), wake)
-                .expect("a shell on a pty");
+        let mut engine = Engine::spawn(&dir, 40, 10, (8.0, 16.0), 2.0, crate::theme(true), wake)
+            .expect("a shell on a pty");
         engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
         assert!(engine.at_prompt(), "an empty marked prompt is followable");
 
