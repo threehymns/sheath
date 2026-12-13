@@ -119,28 +119,30 @@ impl Window {
     }
 
     pub fn start() -> Window {
-        let store = config::Store::open(config::KEYBINDS);
+        let config_dir = dirs::config_dir();
+        let store = config::Store::open_in(config_dir.as_deref(), config::KEYBINDS);
         let keybinds = actions_kdl::keybinds::read::<Action>(store.doc());
-        let prefs = config::Store::open(config::SETTINGS);
-        let horizontal = prefs
-            .setting(config::Setting::HorizontalTabs)
+        let prefs = config::Store::open_in(config_dir.as_deref(), config::SETTINGS);
+        let snapshot = prefs.snapshot();
+        let horizontal = snapshot
+            .horizontal_tabs
             .unwrap_or_else(|| config::Setting::HorizontalTabs.default_on());
-        let headers = prefs
-            .setting(config::Setting::PaneHeaders)
+        let headers = snapshot
+            .pane_headers
             .unwrap_or_else(|| config::Setting::PaneHeaders.default_on());
-        let top_bar = prefs
-            .setting(config::Setting::TopBar)
+        let top_bar = snapshot
+            .top_bar
             .unwrap_or_else(|| config::Setting::TopBar.default_on());
-        let tab_transition = prefs
-            .choice(config::TAB_TRANSITION)
+        let tab_transition = snapshot
+            .tab_transition
             .and_then(|name| TabTransition::from_name(&name))
             .unwrap_or_default();
-        let tab_timing = prefs
-            .choice(config::TAB_TIMING)
+        let tab_timing = snapshot
+            .tab_timing
             .and_then(|name| TabTiming::from_name(&name))
             .unwrap_or_default();
-        let tab_direction = prefs
-            .choice(config::TAB_DIRECTION)
+        let tab_direction = snapshot
+            .tab_direction
             .and_then(|name| TabDirection::from_name(&name))
             .unwrap_or_default();
         Window {
