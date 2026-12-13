@@ -457,6 +457,11 @@ fn remove_setting(doc: &mut KdlDocument, name: &str) {
 mod tests {
     use super::*;
 
+    /// Serializes the tests that share the one `PENDING` slot, across each whole
+    /// setup/adopt/assert sequence: running in parallel they would otherwise
+    /// overwrite each other's pending appearance between assignment and adoption.
+    static PENDING_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     /// The snapshot of a store holding `doc`.
     fn snapshot_of(doc: &KdlDocument) -> Snapshot {
         Store {
@@ -522,6 +527,7 @@ mod tests {
 
     #[test]
     fn a_kept_appearance_is_adopted_into_its_own_settings_file() {
+        let _pending = PENDING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "avar-config-test-{}-appearance",
             std::process::id()
@@ -568,6 +574,7 @@ mod tests {
     /// only the window takes the appearance.
     #[test]
     fn an_appearance_adopted_over_an_unparseable_file_leaves_it_alone() {
+        let _pending = PENDING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "avar-config-test-{}-appearance-broken",
             std::process::id()
@@ -630,6 +637,7 @@ mod tests {
     /// saved in between survive its write.
     #[test]
     fn an_appearance_adopted_after_another_instance_saved_keeps_its_settings() {
+        let _pending = PENDING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "avar-config-test-{}-appearance-other",
             std::process::id()
