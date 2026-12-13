@@ -831,7 +831,7 @@ impl App {
                     // The error is deferred only when a reload starts (so it survives
                     // that read landing); with nothing left behind, it simply shows.
                     if !stuck.is_empty() {
-                        self.deferred_errors.insert(self.cwd.clone(), message);
+                        self.deferred_errors.insert(self.cwd.clone(), (message, true));
                         self.reload();
                     }
                     return false;
@@ -1237,13 +1237,13 @@ impl App {
         }
         if !failures.is_empty() {
             let message = format!("{}.", failures.join("; "));
-            // Deferred only against the reload below, which could overwrite the
-            // banner just shown: with nothing removed there is no read coming, the
-            // banner itself is the report, and a deferred copy would replay it on
-            // the folder's next visit.
-            if removed {
+            // Deferred (as already-shown) only against a read that could overwrite
+            // the banner just shown: the reload below when something was removed,
+            // or a scan already outstanding. Otherwise the banner itself is the
+            // report, and a deferred copy would replay it on the next visit.
+            if removed || self.scan_outstanding() {
                 self.deferred_errors
-                    .insert(self.cwd.clone(), message.clone());
+                    .insert(self.cwd.clone(), (message.clone(), true));
             }
             self.error = Some(message);
         }
@@ -1291,9 +1291,14 @@ impl App {
         // moved cleanup, so a refused or no-op own drop can never delete its originals.
         let refuse = |this: &mut Self, message: String| -> bool {
             this.record_drop_left(sources);
-            // The banner below is the whole report: no reload follows a refusal, so
-            // nothing defers it — a deferred copy would replay this refusal on the
-            // folder's next visit, long after it was shown and left.
+            // Deferred (as already-shown) only against a scan already outstanding,
+            // whose landing would overwrite this banner with its own empty error:
+            // with none outstanding the banner itself is the whole report, and a
+            // deferred copy would replay this refusal on the folder's next visit.
+            if this.scan_outstanding() {
+                this.deferred_errors
+                    .insert(this.cwd.clone(), (message.clone(), true));
+            }
             this.error = Some(message);
             false
         };
@@ -1427,12 +1432,12 @@ impl App {
             }
         }
         match &error {
-            // Deferred only when the reload below starts (it could overwrite the
-            // banner just shown): with nothing landed there is no read coming, and
-            // the banner itself is the report.
-            Some(message) if !made.is_empty() => {
+            // Deferred (as already-shown) only against a read that could overwrite
+            // the banner just shown: the reload below when something landed, or a
+            // scan already outstanding. Otherwise the banner itself is the report.
+            Some(message) if !made.is_empty() || self.scan_outstanding() => {
                 self.deferred_errors
-                    .insert(self.cwd.clone(), message.clone());
+                    .insert(self.cwd.clone(), (message.clone(), true));
             }
             Some(_) => {}
             None => {

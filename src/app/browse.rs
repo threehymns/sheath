@@ -142,6 +142,13 @@ impl App {
         self.scan.is_pending()
     }
 
+    /// Whether a folder read is outstanding for the folder on screen — still running,
+    /// or landed but not yet taken by a poll: either landing would overwrite a banner
+    /// set right now, which is what a displayed deferred error protects against.
+    pub(super) fn scan_outstanding(&self) -> bool {
+        self.scan.is_pending() || self.scan.has_ready()
+    }
+
     /// Clears the error a successful action leaves behind, including a deferred one for
     /// this folder: a refusal deferred against an outstanding refresh must not resurrect
     /// on some later refresh after the user has moved on and succeeded at something else.
@@ -214,7 +221,7 @@ impl App {
         // the folder's error waits for the folder itself rather than landing over the
         // archive's rows. Another folder's deferred error is untouched either way.
         if !self.in_archive()
-            && let Some(error) = self.deferred_errors.remove(&self.cwd)
+            && let Some((error, _)) = self.deferred_errors.remove(&self.cwd)
         {
             self.error = Some(error);
         }

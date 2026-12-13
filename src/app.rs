@@ -148,7 +148,12 @@ pub struct App {
     // would otherwise clear them with its folder reading fine, and the refusal flash
     // unseen. Keyed by the folder each belongs to, so one folder's error neither replaces
     // nor discards another's, and only a scan landing in its own folder view spends it.
-    deferred_errors: BTreeMap<PathBuf, String>,
+    // The flag says whether the error already showed as a banner in its folder: those
+    // entries only protect the banner from a scan already outstanding, and navigation
+    // away drops them instead of replaying the refusal on the next visit, while an
+    // error never yet shown in its folder (a landing while the window was elsewhere)
+    // waits there for the folder's return.
+    deferred_errors: BTreeMap<PathBuf, (String, bool)>,
     pub sheet: Option<Sheet>,
     pub menu: Option<PointerPress>,
     pub menu_rules: bool,

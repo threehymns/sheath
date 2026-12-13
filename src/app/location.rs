@@ -193,9 +193,18 @@ impl App {
         self.reconcile_owed = false;
         self.watch_reload_due = None;
         self.watch_reload_first = None;
-        // Deferred transfer errors stay with the folders they belong to: navigation is
-        // not their spending, and the scan this showing starts spends this folder's own
-        // (see `apply_scan`) whenever the window comes back to it.
+        // Deferred errors that already showed in the folder being left die with the
+        // leaving: they only ever protected that banner from an outstanding scan, and
+        // keeping them would replay a seen refusal on the next visit. Errors never
+        // yet shown in their folder stay keyed by it, for the scan `apply_scan`
+        // spends when the window comes back to that folder.
+        if self
+            .deferred_errors
+            .get(&self.cwd)
+            .is_some_and(|(_, shown)| *shown)
+        {
+            self.deferred_errors.remove(&self.cwd);
+        }
         // A drag-out session from the folder being left can have no end left to arrive.
         self.own_drag_out = false;
         self.own_drag_pressed = None;
