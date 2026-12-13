@@ -34,6 +34,10 @@ pub(crate) struct Listing {
     truncated: bool,
     // Bumped whenever the shown rows or their order change.
     version: u64,
+    // Whether the shown ids are all distinct, recomputed on the adopt/apply walks that rebuild
+    // the shown rows and cleared by a sort/reorder until the next apply. The delta extend
+    // removes ids row by row, so a repeated id would take its duplicate with it: see `extend_to`.
+    shown_ids_unique: bool,
     // The folder's own rows while a recursive search below it replaces the shown set.
     parked: Option<Vec<Entry>>,
     // The ids the window has chosen, the row the inspector shows, and the range's start.
@@ -155,6 +159,8 @@ impl Listing {
         self.order = (0..self.rows.len()).collect();
         self.total = self.rows.len();
         self.truncated = false;
+        let mut seen = HashSet::new();
+        self.shown_ids_unique = self.rows.iter().all(|entry| seen.insert(entry.id.as_str()));
         self.prune();
         self.version = self.version.wrapping_add(1);
     }
@@ -166,6 +172,7 @@ impl Listing {
         self.parked = None;
         self.total = 0;
         self.truncated = false;
+        self.shown_ids_unique = true;
         self.selection.clear();
         self.focused = None;
         self.anchor = None;
@@ -203,16 +210,22 @@ impl Listing {
         // would re-run every row's rule checks for a number already known here. While
         // searching the count is the parked folder's, which this pass never sees.
         let mut unhidden = 0;
+        let mut seen = HashSet::new();
+        let mut shown_ids_unique = true;
         for (index, entry) in self.rows.iter().enumerate() {
             if Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path) {
                 continue;
             }
             unhidden += 1;
             if query.is_empty() || searching || contains_folded(&entry.name, query) {
+                if shown_ids_unique && !seen.insert(entry.id.as_str()) {
+                    shown_ids_unique = false;
+                }
                 order.push(index);
             }
         }
         self.order = order;
+        self.shown_ids_unique = shown_ids_unique;
         self.total = if searching {
             Self::count_unhidden_rows(
                 self.parked.as_deref().unwrap_or(&[]),
@@ -237,6 +250,8 @@ impl Listing {
             sort_rows(parked, &sort.0, sort.1, folders_first);
         } else {
             sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
+            // The caller's next `apply` rebuilds the shown rows and the flag with them.
+            self.shown_ids_unique = false;
         }
         self.version = self.version.wrapping_add(1);
     }
@@ -268,6 +283,7 @@ impl Listing {
         let moved = permute(&mut self.rows, permutation);
         if moved {
             self.extend = None;
+            self.shown_ids_unique = false;
         }
         moved
     }
@@ -435,13 +451,15 @@ impl Listing {
     // One Extend/ExtendToggle step to `index`. A chained step (same anchor and listing version,
     // focus still at the last step's row, and the selection exactly that range for Extend)
     // inserts or removes only the rows whose range membership flips between the old and new
-    // focus; any break rebuilds the range once and chains from there.
+    // focus; any break rebuilds the range once and chains from there. Repeated shown ids also
+    // break the chain, so duplicates keep the rebuild above instead of the delta.
     fn extend_to(&mut self, index: usize, toggle: bool) {
         let anchor = self.anchor_index().unwrap_or(index);
         let chained = self.extend.filter(|&(at, prev, version, exact)| {
             version == self.version
                 && at == anchor
                 && (exact || toggle)
+                && self.shown_ids_unique
                 && self.row_id(prev) == self.focused.as_deref()
         });
         match chained {
