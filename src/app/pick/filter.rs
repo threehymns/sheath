@@ -34,7 +34,10 @@ impl Filter {
             return true;
         }
         if self.compiled.len() != self.globs.len() {
-            return self.globs.iter().any(|glob| super::glob_matches(glob, name));
+            return self
+                .globs
+                .iter()
+                .any(|glob| super::glob_matches(glob, name));
         }
         if name.is_ascii() {
             // An ASCII-compiled glob matches byte-wise with no allocation. A non-ASCII glob
