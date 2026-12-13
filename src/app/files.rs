@@ -60,7 +60,7 @@ fn free_name(dir: &Path, name: &str, is_dir: bool) -> String {
 /// stripped, so normalization twins (`café` composed and decomposed) plan as one name on a
 /// volume that would treat them as the same file. An approximation of filesystem folding,
 /// not Unicode's full case folding.
-pub(super) fn folded_name(name: &str) -> String {
+pub(crate) fn folded_name(name: &str) -> String {
     let mut folded = String::with_capacity(name.len());
     for ch in name.chars() {
         match ch {
@@ -186,32 +186,45 @@ pub(crate) fn without_descendants<T>(
 where
     T: Clone,
 {
-    // `is_dir` answered once per item, not once per pair: the scan below asks it of
-    // every other item for every item, and the paste caller answers with two stats
-    // (`is_dir` and `is_symlink`), so a batch of N paid up to 2N² stats before a single
-    // file moved. Caching the flags keeps the pairwise rule itself untouched.
-    let folders: Vec<bool> = items.iter().map(|item| is_dir(item)).collect();
+    // The folder paths in a set, and each item checked against its own strict
+    // ancestors only: the pairwise scan asked after every other item for every
+    // item, so a batch of N paid N² path comparisons (10^8 at 10k, a select-all
+    // paste) before a single file moved. `is_dir` is still asked once per item.
+    // Folder paths are stored component-normalized (collected from their
+    // components), and each ancestor is normalized the same way before lookup,
+    // so a differently spelled descendant — `x//foo/baz` under `x/foo` — still
+    // hits the set that its raw spelling would miss.
+    fn normalized(path: &Path) -> PathBuf {
+        path.components().collect()
+    }
+    let folders: HashSet<PathBuf> = items
+        .iter()
+        .filter(|item| is_dir(item))
+        .map(|item| path(item))
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(normalized)
+        .collect();
     items
         .iter()
-        .enumerate()
-        .filter(|(index, item)| {
+        .filter(|item| {
             let own = path(item);
-            !items.iter().enumerate().any(|(other_index, other)| {
-                other_index != *index
-                    && folders[other_index]
-                    && !path(other).as_os_str().is_empty()
-                    && path(other) != own
-                    && own.starts_with(path(other))
-            })
+            // Strict ancestors only, so the item itself never counts: twins of
+            // one folder keep each other, as the pairwise rule's unequal-path
+            // check kept them. An empty folder anchors nothing — empty paths
+            // never enter the set above, so the empty ancestor ending a
+            // relative chain never hits it either.
+            !own.ancestors()
+                .skip(1)
+                .any(|ancestor| folders.contains(&normalized(ancestor)))
         })
-        .map(|(_, item)| item.clone())
+        .cloned()
         .collect()
 }
 
 /// Whether two paths name the same folder, spelled however they came: canonical when the disk
 /// answers, lexical otherwise. Identical spellings are the same folder however the disk would
 /// answer, so they never pay for either canonicalize.
-pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -224,7 +237,7 @@ pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
 /// [`same_folder`] with `b`'s canonical form already computed (`None` when the disk did not
 /// answer for it): per-move feedback asks after every carried source against one destination,
 /// and re-canonicalizing that destination per source was the whole cost.
-pub(super) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> bool {
+pub(crate) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> bool {
     if a == b {
         return true;
     }
@@ -237,7 +250,7 @@ pub(super) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> b
 /// Whether copying or moving the real folder at `source` into `destination` would put it inside
 /// itself. A link is a leaf whoever copies it, so only a folder that is not a link can swallow
 /// its own destination.
-pub(super) fn into_itself(source: &Path, destination: &Path) -> bool {
+pub(crate) fn into_itself(source: &Path, destination: &Path) -> bool {
     if fs::is_symlink(source) || !fs::is_dir(source) {
         return false;
     }
@@ -251,7 +264,7 @@ pub(super) fn into_itself(source: &Path, destination: &Path) -> bool {
 /// [`into_itself`] reusing the caller's already-computed canonical destination and the source's
 /// link metadata (`is_symlink`/`is_dir` read off it, which for a non-link is the same answer
 /// `metadata` gave): feedback runs this per carried source per pointer move.
-pub(super) fn into_itself_canon(
+pub(crate) fn into_itself_canon(
     source: &Path,
     destination: &Path,
     canon_destination: Option<&Path>,
@@ -1218,25 +1231,51 @@ impl App {
         // itself refused, a cut's collisions named — so a batch that cannot land whole
         // lands nothing, rather than stopping halfway with the earlier items already moved.
         // A folder and something inside it held together land once, under the folder.
-        let sources = without_descendants(
-            &clipboard.paths,
-            |path| path.as_path(),
-            |path| fs::is_dir(path) && !fs::is_symlink(path),
+        // One `symlink_metadata` per source answers every planning question
+        // below: existence (`lexists` is that call succeeding), whether the
+        // source can anchor a descendant drop (a real folder — its own
+        // metadata is a folder and it is not a link, the same answer the pair
+        // `is_dir && !is_symlink` gave), and the into-itself check. The
+        // destination is canonicalized once here and threaded through both
+        // checks, instead of once per source per check.
+        let canon_destination = fs::canonicalize(&destination).ok();
+        let metas: Vec<Option<fs::Metadata>> = clipboard
+            .paths
+            .iter()
+            .map(|path| fs::symlink_metadata(path).ok())
+            .collect();
+        // Paired with its row in `metas` so the descendant drop below can ask
+        // after each path's own stat without borrowing the path list through
+        // an index the helper's path closure would have to close over.
+        let indexed: Vec<(PathBuf, usize)> = clipboard
+            .paths
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, path)| (path, index))
+            .collect();
+        let kept = without_descendants(
+            &indexed,
+            |(path, _)| path.as_path(),
+            |(_, index)| {
+                metas[*index]
+                    .as_ref()
+                    .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            },
         );
         let mut plan: Vec<(PathBuf, String)> = Vec::new();
         if clipboard.cut {
             let mut claimed: HashSet<String> = HashSet::new();
             let mut existing: Vec<String> = Vec::new();
             let mut duplicates: Vec<String> = Vec::new();
-            for path in &sources {
-                if !fs::lexists(path) {
+            for (path, index) in &kept {
+                let Some(meta) = metas[*index].as_ref() else {
                     missing.push(label(path));
                     continue;
-                }
-                if path
-                    .parent()
-                    .is_some_and(|dir| same_folder(dir, &destination))
-                {
+                };
+                if path.parent().is_some_and(|dir| {
+                    same_folder_canon(dir, &destination, canon_destination.as_deref())
+                }) {
                     already_here.push(label(path));
                     continue;
                 }
@@ -1244,7 +1283,7 @@ impl App {
                     missing.push(label(path));
                     continue;
                 };
-                if into_itself(path, &destination) {
+                if into_itself_canon(path, &destination, canon_destination.as_deref(), meta) {
                     error =
                         Some("A folder can’t move into itself or one of its folders.".to_owned());
                     continue;
@@ -1292,16 +1331,16 @@ impl App {
         } else {
             let mut claimed: HashSet<String> = HashSet::new();
             let existing = exact_listing(&destination);
-            for path in &sources {
-                if !fs::lexists(path) {
+            for (path, index) in &kept {
+                let Some(meta) = metas[*index].as_ref() else {
                     missing.push(label(path));
                     continue;
-                }
+                };
                 let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                     missing.push(label(path));
                     continue;
                 };
-                if into_itself(path, &destination) {
+                if into_itself_canon(path, &destination, canon_destination.as_deref(), meta) {
                     error =
                         Some("A folder can’t copy into itself or one of its folders.".to_owned());
                     break;
@@ -1310,13 +1349,16 @@ impl App {
                 // disk: planned arrivals are not there yet to be found. The claims are folded
                 // names, so `Notes.txt` and `notes.txt` in one batch number apart instead of
                 // the second overwriting the first on a volume that folds case.
-                let new_name = paste_name_claimed_snapshot(
-                    &destination,
-                    &name,
-                    fs::is_dir(path),
-                    &claimed,
-                    &existing,
-                );
+                // Naming asks after the folder a link points at, which the
+                // link's own metadata cannot say: only a link pays that extra
+                // follow, every other source answers from the one stat above.
+                let is_dir = if meta.file_type().is_symlink() {
+                    fs::is_dir(path)
+                } else {
+                    meta.is_dir()
+                };
+                let new_name =
+                    paste_name_claimed_snapshot(&destination, &name, is_dir, &claimed, &existing);
                 claimed.insert(folded_name(&new_name));
                 plan.push((path.clone(), new_name));
             }
