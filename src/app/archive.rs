@@ -1565,6 +1565,79 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// Manual benchmark: repeated same-file inner navigation on an unchanged
+    /// archive — retargeting the inner folder, the re-read `read_archive` runs
+    /// for the showing, and the immediate-children listing — over ZIP and
+    /// tar.gz fixtures of 20,000 entries. Fixtures are built and warmed up
+    /// outside the timed region; nothing asserts on timing here, compare the
+    /// printed medians between the base and fixed trees.
+    ///
+    /// ```sh
+    /// cargo test --release perf_archive_reparse_20k -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_archive_reparse_20k() {
+        fn reparse(path: &Path) {
+            let mut archive = Archive::open(path.to_path_buf(), String::new()).unwrap();
+            let mut beta = false;
+            // Warm-up outside the timed region; the first read also spends the
+            // fresh read `open` just made.
+            for _ in 0..3 {
+                beta = !beta;
+                archive.inner = if beta { "beta".into() } else { "alpha".into() };
+                archive.refresh_unless_fresh().unwrap();
+                assert_eq!(archive.listing().len(), 10_000);
+            }
+            let label = if path.extension().is_some_and(|extension| extension == "gz") {
+                "reparse tar.gz 20k"
+            } else {
+                "reparse zip 20k"
+            };
+            bench_median(label, 1, 5, || {
+                beta = !beta;
+                archive.inner = if beta { "beta".into() } else { "alpha".into() };
+                archive.refresh_unless_fresh().unwrap();
+                archive.listing().len()
+            });
+        }
+
+        let zip_path = bench_zip(
+            "bench-reparse.zip",
+            ["alpha", "beta"].into_iter().flat_map(|folder| {
+                (0..10_000).map(move |index| format!("{folder}/file{index:05}.txt"))
+            }),
+        );
+        reparse(&zip_path);
+
+        let tar_path = temp("bench-reparse.tar.gz");
+        {
+            let file = File::create(&tar_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            for folder in ["alpha", "beta"] {
+                for index in 0..10_000 {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(1);
+                    header.set_mode(0o644);
+                    header.set_cksum();
+                    builder
+                        .append_data(
+                            &mut header,
+                            format!("{folder}/file{index:05}.txt"),
+                            &b"x"[..],
+                        )
+                        .unwrap();
+                }
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        reparse(&tar_path);
+
+        std::fs::remove_file(&zip_path).ok();
+        std::fs::remove_file(&tar_path).ok();
+    }
+
     /// Times `write_entry` for one folder of 20,000 tiny entries in the archive
     /// at `archive_path`, built by the caller outside the timed region. Each
     /// sample extracts into a fresh folder and removes it again untimed, so
