@@ -1,7 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use notify::Watcher;
-use rune::time::Instant;
 use rune::Waker;
+use rune::time::Instant;
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
