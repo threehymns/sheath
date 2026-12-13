@@ -51,6 +51,7 @@ pub fn launch() {
         ..AppSpec::new("Sheath", (1180.0, 760.0), app::App::new, ui::view)
     })
     .on_visibility(app::on_visibility)
+    .on_quit(app::on_quit)
     .on_close(app::on_close);
     // Rune reads its developer flags from the process command line. The picker's own arguments
     // are kept apart from them and read here, so a dialog titled `--help` is a title rather than

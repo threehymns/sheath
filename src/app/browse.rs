@@ -147,13 +147,7 @@ impl App {
     /// on some later refresh after the user has moved on and succeeded at something else.
     pub(super) fn clear_error(&mut self) {
         self.error = None;
-        if self
-            .deferred_error
-            .as_ref()
-            .is_some_and(|(folder, _)| folder == &self.cwd)
-        {
-            self.deferred_error = None;
-        }
+        self.deferred_errors.remove(&self.cwd);
     }
 
     pub(super) fn land_scan(&mut self) -> bool {
@@ -209,12 +203,11 @@ impl App {
         // now rather than as it was when the search began.
         self.listing.adopt(scan.entries);
         self.error = scan.error;
-        if self
-            .deferred_error
-            .as_ref()
-            .is_some_and(|(folder, _)| folder == &self.cwd)
-            && let Some((_, error)) = self.deferred_error.take()
-        {
+        // An error deferred for this folder spends here, where its folder is the view on
+        // screen: an archive opened inside the folder reads through the same `cwd`, and
+        // the folder's error waits for the folder itself rather than landing over the
+        // archive's rows. Another folder's deferred error is untouched either way.
+        if !self.in_archive() && let Some(error) = self.deferred_errors.remove(&self.cwd) {
             self.error = Some(error);
         }
         self.apply_rules();

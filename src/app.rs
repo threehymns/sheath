@@ -144,11 +144,11 @@ pub struct App {
     pub history: Vec<Location>,
     pub at: usize,
     pub error: Option<String>,
-    // An error a paste or drop reported, held across the reload it starts: the scan landing
-    // would otherwise clear it with the folder reading fine, and the refusal flash unseen.
-    // Tagged with the folder it belongs to, so a stale scan for another folder landing first
-    // neither applies nor discards it.
-    deferred_error: Option<(PathBuf, String)>,
+    // Errors a paste or drop reported, held across the reload each starts: a scan landing
+    // would otherwise clear them with its folder reading fine, and the refusal flash
+    // unseen. Keyed by the folder each belongs to, so one folder's error neither replaces
+    // nor discards another's, and only a scan landing in its own folder view spends it.
+    deferred_errors: BTreeMap<PathBuf, String>,
     pub sheet: Option<Sheet>,
     pub menu: Option<PointerPress>,
     pub menu_rules: bool,
@@ -269,9 +269,18 @@ pub fn on_visibility(s: &mut App, visible: bool, _: &mut Tx) {
 }
 
 /// Rune hears the window close, including the window manager's close button: a picker that had
-/// not decided is cancelled.
-pub fn on_close(s: &mut App, _: &mut Tx) {
+/// not decided is cancelled. A transfer the worker accepted runs to its end first: Rune's
+/// fast exit would otherwise end the process inside a copy, leaving its partial destination
+/// standing (an unstarted queued job simply never starts).
+pub fn on_close(s: &mut App, tx: &mut Tx) {
+    s.drain_paste(tx);
     s.pick_closed();
+}
+
+/// Rune hears the app quit from any window, before its windows close for the quit: the same
+/// drain as a close, for the quits that never pass through one.
+pub fn on_quit(s: &mut App, tx: &mut Tx) {
+    s.drain_paste(tx);
 }
 
 impl App {
@@ -442,7 +451,7 @@ impl App {
             history: Vec::new(),
             at: 0,
             error: None,
-            deferred_error: None,
+            deferred_errors: BTreeMap::new(),
             sheet: None,
             menu: None,
             menu_rules: false,

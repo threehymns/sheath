@@ -14,12 +14,30 @@ pub struct Clipboard {
     // Private, so the set and the Vec cannot drift apart: every hold is built through `new`.
     lookup: HashSet<PathBuf>,
     pub cut: bool,
+    // Each path's file identity when a paste request stamped it (see
+    // [`Clipboard::stamp_sources`]), aligned with `paths`: `None` until stamped, and on
+    // platforms without a file identity. The worker validates its stamp before it touches
+    // a source, so a queued paste cannot act on a replacement that took the path meanwhile.
+    pub(super) sources: Vec<Option<(u64, u64)>>,
 }
 
 impl Clipboard {
     pub fn new(paths: Vec<PathBuf>, cut: bool) -> Self {
         let lookup = paths.iter().cloned().collect();
-        Clipboard { paths, lookup, cut }
+        let sources = vec![None; paths.len()];
+        Clipboard { paths, lookup, cut, sources }
+    }
+
+    /// Stamps each path with the identity of the entry there now, so a worker starting
+    /// the transfer later can refuse a replacement that took a path in the meantime. A
+    /// path with no entry (or no identity to take) stamps `None` and is validated by the
+    /// plan's own missing-source handling instead.
+    pub(super) fn stamp_sources(&mut self) {
+        self.sources = self
+            .paths
+            .iter()
+            .map(|path| super::drop::file_identity(path))
+            .collect();
     }
 }
 
@@ -63,7 +81,7 @@ fn free_name_claimed_with(
     candidate
 }
 
-fn free_name(dir: &Path, name: &str, is_dir: bool) -> String {
+pub(super) fn free_name(dir: &Path, name: &str, is_dir: bool) -> String {
     free_name_with(dir, name, "copy", is_dir)
 }
 
@@ -299,11 +317,11 @@ fn into_itself_canon_dest(
 }
 
 /// The MIME type GNOME file managers read to tell a cut from a copy, and KDE's equivalent.
-const GNOME_COPY_MIME: &str = "x-special/gnome-copied-files";
+pub(super) const GNOME_COPY_MIME: &str = "x-special/gnome-copied-files";
 const KDE_CUT_MIME: &str = "application/x-kde-cutselection";
 
 /// Whether a GNOME copied-files payload marks a cut: its first line is `cut` or `copy`.
-fn gnome_cut(data: Option<&[u8]>) -> Option<bool> {
+pub(super) fn gnome_cut(data: Option<&[u8]>) -> Option<bool> {
     let data = data?;
     let first = data.split(|b| *b == b'\n').next()?;
     let first = first.strip_suffix(b"\r").unwrap_or(first);
@@ -317,7 +335,7 @@ fn gnome_cut(data: Option<&[u8]>) -> Option<bool> {
 /// The files a GNOME clipboard payload names: its URI lines are this offer's own file
 /// list, read beside the cut marker in the same payload so the two can never come from
 /// different clipboard offers.
-fn gnome_files(data: &[u8]) -> Vec<PathBuf> {
+pub(super) fn gnome_files(data: &[u8]) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for (index, line) in data.split(|&b| b == b'\n').enumerate() {
         if index == 0 {
@@ -765,10 +783,64 @@ fn cross_device(err: &io::Error) -> bool {
 /// they do not: a move between volumes is a copy whose original then goes away, and a failed
 /// copy leaves both sides as they were.
 pub(super) fn rename_or_copy(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
+    move_entry(from, to, None, false)
+}
+
+/// The error a worker reports for a source whose path no longer names the entry its
+/// request captured: another entry replaced it while the transfer waited its turn.
+pub(super) fn stale_source() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "the item changed since the paste was requested",
+    )
+}
+
+/// [`rename_or_copy`] for a transfer that queued behind other work: `expect` is the
+/// identity the source carried when the press accepted it, rechecked before the move
+/// and again before a cross-volume copy's removal of the original, so a replacement
+/// that took the source path meanwhile is neither moved nor removed. `no_replace`
+/// refuses a destination that appeared after planning instead of replacing it.
+pub(super) fn rename_or_copy_checked(
+    from: &Path,
+    to: &Path,
+    expect: Option<(u64, u64)>,
+    no_replace: bool,
+) -> io::Result<()> {
+    move_entry(from, to, expect, no_replace)
+}
+
+fn move_entry(
+    from: &Path,
+    to: &Path,
+    expect: Option<(u64, u64)>,
+    no_replace: bool,
+) -> io::Result<()> {
+    if expect.is_some_and(|id| super::drop::file_identity(from) != Some(id)) {
+        return Err(stale_source());
+    }
+    let renamed = if no_replace {
+        rename_no_replace(from, to)
+    } else {
+        fs::rename(from, to)
+    };
+    match renamed {
         Ok(()) => Ok(()),
         Err(err) if cross_device(&err) => {
             copy_entry(from, to)?;
+            // The copy read whatever the path named when it opened it, and the removal
+            // below deletes by path: recheck, so a replacement that took the path while
+            // the copy ran is left standing beside the copy (the caller hears the move
+            // could not finish, as with a removal failure).
+            if expect.is_some_and(|id| super::drop::file_identity(from) != Some(id)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "copied to “{}” but the original “{}” changed before it could be removed",
+                        to.display(),
+                        from.display()
+                    ),
+                ));
+            }
             // A removal failure is the caller's to hear about: the copy at `to` stands
             // either way (a recursive removal may already have taken some of the source,
             // so rolling the destination back could lose the only whole copy).
@@ -785,6 +857,87 @@ pub(super) fn rename_or_copy(from: &Path, to: &Path) -> io::Result<()> {
         }
         Err(err) => Err(err),
     }
+}
+
+/// Renames `from` to `to` refusing to replace whatever stands at `to`: the check and
+/// the rename are one operation where the platform offers one, so a destination that
+/// appears after a cut's planning keeps its occupant. The cross-volume copy a move
+/// falls back on claims its destination exclusively either way.
+#[cfg(target_os = "linux")]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    // Linux's renameat2 with RENAME_NOREPLACE, through the libc the binary already
+    // links: no new dependency for one syscall. AT_FDCWD is -100.
+    unsafe extern "C" {
+        fn renameat2(
+            olddirfd: std::os::raw::c_int,
+            oldpath: *const std::os::raw::c_char,
+            newdirfd: std::os::raw::c_int,
+            newpath: *const std::os::raw::c_char,
+            flags: std::os::raw::c_uint,
+        ) -> std::os::raw::c_int;
+    }
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "a path contains a NUL byte");
+    let c_from = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let c_to = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let rc = unsafe { renameat2(-100, c_from.as_ptr(), -100, c_to.as_ptr(), 1) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    // ENOSYS: a kernel without renameat2. The refused check then stands alone before an
+    // ordinary rename, which is the best such a system can promise.
+    if err.raw_os_error() == Some(38) {
+        if fs::lexists(to) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the destination already exists",
+            ));
+        }
+        return fs::rename(from, to);
+    }
+    Err(err)
+}
+
+/// Claims `to` exclusively with a placeholder of `from`'s shape, renames onto it (a
+/// rename replaces an empty folder or a file, but nothing else of ours), and takes the
+/// placeholder back if the rename failed: a destination anyone else put there refuses
+/// the claim and is never replaced. The placeholder is removed only while it is still
+/// the placeholder this call made.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
+    if is_dir {
+        fs::create_dir(to)?;
+    } else {
+        create_restricted(to)?;
+    }
+    let placeholder = super::drop::file_identity(to);
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if placeholder.is_some() && super::drop::file_identity(to) == placeholder {
+                if is_dir {
+                    let _ = fs::remove_dir(to);
+                } else {
+                    let _ = fs::remove_file(to);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+#[cfg(not(any(unix, target_os = "linux")))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::lexists(to) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the destination already exists",
+        ));
+    }
+    fs::rename(from, to)
 }
 
 fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
@@ -1165,7 +1318,7 @@ impl App {
                             // shows, and a later successful action's clear expires it.
                             let message = "Those files are on another machine.".to_owned();
                             if s.is_scanning() {
-                                s.deferred_error = Some((origin_cwd.clone(), message.clone()));
+                                s.deferred_errors.insert(origin_cwd.clone(), message.clone());
                             }
                             s.error = Some(message);
                         } else if let Some(held) = internal {
@@ -1269,11 +1422,12 @@ impl App {
         if self.archive_read_only() {
             return;
         }
-        // Naming is a stat per chosen row; the copies themselves are the transfer
-        // worker's (`paste::Paster`), and its landing runs `finish_paste` as this
-        // press used to. Names are settled now, against the disk as it stands:
-        // chosen rows never share a name in one folder, so no duplicate's name
-        // depends on an earlier duplicate's arrival.
+        // The copies are the transfer worker's (`paste::Paster`), and its landing runs
+        // `finish_paste` as this press used to. What the press settles now is each
+        // chosen entry's identity: the worker refuses to copy a replacement that took
+        // a chosen path while the job waited, and chooses each copy's name when it
+        // starts that copy, so a second Duplicate pressed before the first copy lands
+        // numbers against it instead of failing on its name.
         let origin_cwd = self.cwd.clone();
         let mut items = Vec::new();
         for id in self.selected_ids() {
@@ -1284,12 +1438,13 @@ impl App {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.cwd.clone());
-            let new_name = free_name(&dir, &name, is_dir);
+            let identity = super::drop::file_identity(&path);
             items.push(super::paste::DuplicateItem {
                 path,
                 dir,
-                new_name,
                 name,
+                is_dir,
+                identity,
             });
         }
         self.paster.request_duplicate(origin_cwd, items);
@@ -1303,16 +1458,10 @@ impl App {
     ) {
         match &error {
             Some(message) => {
-                self.deferred_error = Some((origin_cwd.to_path_buf(), message.clone()));
+                self.deferred_errors.insert(origin_cwd.to_path_buf(), message.clone());
             }
             None => {
-                if self
-                    .deferred_error
-                    .as_ref()
-                    .is_some_and(|(folder, _)| folder == origin_cwd)
-                {
-                    self.deferred_error = None;
-                }
+                self.deferred_errors.remove(origin_cwd);
             }
         }
         self.error = error;

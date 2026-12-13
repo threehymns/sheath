@@ -13,31 +13,41 @@
 //! origin-guarded: effects and cut-spending stand, while the selection, banner and reload
 //! the old folder was owed are not installed over the folder on screen.
 
-use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::path::PathBuf;
 
-use rune::{Latest, Tx, Waker};
+use rune::{Latest, Waker};
 
 use super::files::{self, Clipboard};
+
+mod execute;
+mod land;
 
 /// A finished transfer, with everything the landing spends or guards on.
 pub(super) struct Finished {
     generation: u64,
     origin_cwd: PathBuf,
-    destination: PathBuf,
+    /// The folders the transfer changed: where made items landed, and for a cut also
+    /// each folder an item moved out of. Kept apart from the origin view, so a landing
+    /// that finds the window in one of these folders reloads it even when the transfer
+    /// started in another (a duplicated search hit lands in the hit's own folder).
+    affected: Vec<PathBuf>,
     /// The paste's own hold, for the landing that spends a cut. A duplicate holds none.
     clipboard: Option<Clipboard>,
     made: Vec<(PathBuf, String)>,
     error: Option<String>,
 }
 
-/// One duplicate candidate, named on the frame that took the press (naming is a stat per
-/// chosen row, not per file in the tree) for the worker to copy.
+/// One duplicate candidate for the worker to copy. Its copy name is chosen when the
+/// worker starts it (a Duplicate pressed twice before the first copy lands must number
+/// the second arrival, not fail on the first's name), and `identity` is the chosen
+/// entry's stamp, rechecked then so a queued duplicate cannot copy a replacement.
 pub(super) struct DuplicateItem {
     pub(super) path: PathBuf,
     pub(super) dir: PathBuf,
-    pub(super) new_name: String,
     pub(super) name: String,
+    pub(super) is_dir: bool,
+    pub(super) identity: Option<(u64, u64)>,
 }
 
 enum Job {
@@ -71,11 +81,11 @@ fn run(job: Job) -> Finished {
             destination,
             clipboard,
         } => {
-            let (made, error) = execute_paste(&clipboard, &destination);
+            let (made, affected, error) = execute::execute_paste(&clipboard, &destination);
             Finished {
                 generation,
                 origin_cwd,
-                destination,
+                affected,
                 clipboard: Some(clipboard),
                 made,
                 error,
@@ -89,17 +99,50 @@ fn run(job: Job) -> Finished {
             let mut made = Vec::new();
             let mut error = None;
             for item in &items {
-                match files::copy_entry(&item.path, &item.dir.join(&item.new_name)) {
-                    Ok(()) => made.push((item.dir.clone(), item.new_name.clone())),
-                    Err(err) => {
-                        error = Some(format!("Couldn’t duplicate “{}”: {err}", item.name));
-                        break;
+                // The entry this press chose, or a replacement that took its path
+                // while the job queued: only the chosen entry duplicates.
+                if item
+                    .identity
+                    .is_some_and(|id| super::drop::file_identity(&item.path) != Some(id))
+                {
+                    error = Some(format!(
+                        "Couldn’t duplicate “{}”: {}",
+                        item.name,
+                        files::stale_source()
+                    ));
+                    break;
+                }
+                // Naming at the copy's start, against the disk as it stands: an
+                // earlier duplicate that has landed since the press holds the first
+                // copy name, so this one numbers past it. Exclusive creation stays
+                // the last word for a name taken after the check.
+                loop {
+                    let new_name = files::free_name(&item.dir, &item.name, item.is_dir);
+                    match files::copy_entry(&item.path, &item.dir.join(&new_name)) {
+                        Ok(()) => {
+                            made.push((item.dir.clone(), new_name));
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => {
+                            error = Some(format!("Couldn’t duplicate “{}”: {err}", item.name));
+                            break;
+                        }
                     }
+                }
+                if error.is_some() {
+                    break;
+                }
+            }
+            let mut affected: Vec<PathBuf> = Vec::new();
+            for (dir, _) in &made {
+                if !affected.contains(dir) {
+                    affected.push(dir.clone());
                 }
             }
             Finished {
                 generation,
-                destination: origin_cwd.clone(),
+                affected,
                 origin_cwd,
                 clipboard: None,
                 made,
@@ -107,215 +150,6 @@ fn run(job: Job) -> Finished {
             }
         }
     }
-}
-
-/// Plans and executes one paste batch: the synchronous paste's own planning and execution,
-/// unchanged, run where the frame does not wait for it. The cut-spending clipboard rewrite
-/// and `finish_paste` stay on the landing frame (`land_paste`), which needs the frame's
-/// `Tx` and `App`.
-fn execute_paste(
-    clipboard: &Clipboard,
-    destination: &Path,
-) -> (Vec<(PathBuf, String)>, Option<String>) {
-    use crate::vfs as fs;
-
-    let mut made: Vec<(PathBuf, String)> = Vec::new();
-    let mut error = None;
-    // Sources stepped over without landing: gone, or (for a cut) already here. When
-    // every source is one of these the paste landed nothing, which is an error.
-    let mut missing: Vec<String> = Vec::new();
-    let mut already_here: Vec<String> = Vec::new();
-    let label = |path: &Path| {
-        path.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string())
-    };
-    let quoted = |names: &[String]| {
-        names
-            .iter()
-            .map(|name| format!("“{name}”"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    // The whole batch is planned before anything moves: every (source, target name) pair
-    // is settled — gone and already-here sources stepped over, a folder headed into
-    // itself refused, a cut's collisions named — so a batch that cannot land whole
-    // lands nothing, rather than stopping halfway with the earlier items already moved.
-    // A folder and something inside it held together land once, under the folder.
-    // One `symlink_metadata` per source answers every planning question
-    // below: existence (`lexists` is that call succeeding), whether the
-    // source can anchor a descendant drop (a real folder — its own
-    // metadata is a folder and it is not a link, the same answer the pair
-    // `is_dir && !is_symlink` gave), and the into-itself check. The
-    // destination is canonicalized once here and threaded through both
-    // checks, instead of once per source per check.
-    let canon_destination = fs::canonicalize(destination).ok();
-    let metas: Vec<Option<fs::Metadata>> = clipboard
-        .paths
-        .iter()
-        .map(|path| fs::symlink_metadata(path).ok())
-        .collect();
-    // Paired with its row in `metas` so the descendant drop below can ask
-    // after each path's own stat without borrowing the path list through
-    // an index the helper's path closure would have to close over.
-    let indexed: Vec<(PathBuf, usize)> = clipboard
-        .paths
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(index, path)| (path, index))
-        .collect();
-    let kept = files::without_descendants(
-        &indexed,
-        |(path, _)| path.as_path(),
-        |(_, index)| {
-            metas[*index]
-                .as_ref()
-                .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
-        },
-    );
-    let mut plan: Vec<(PathBuf, String)> = Vec::new();
-    if clipboard.cut {
-        let mut claimed: HashSet<String> = HashSet::new();
-        let mut existing: Vec<String> = Vec::new();
-        let mut duplicates: Vec<String> = Vec::new();
-        for (path, index) in &kept {
-            let Some(meta) = metas[*index].as_ref() else {
-                missing.push(label(path));
-                continue;
-            };
-            if path.parent().is_some_and(|dir| {
-                files::same_folder_canon(dir, destination, canon_destination.as_deref())
-            }) {
-                already_here.push(label(path));
-                continue;
-            }
-            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                missing.push(label(path));
-                continue;
-            };
-            if files::into_itself_canon(path, destination, canon_destination.as_deref(), meta) {
-                error = Some("A folder can’t move into itself or one of its folders.".to_owned());
-                continue;
-            }
-            if fs::lexists(&destination.join(&name)) {
-                if !existing.contains(&name) {
-                    existing.push(name.clone());
-                }
-            } else if claimed.contains(&files::folded_name(&name)) && !duplicates.contains(&name) {
-                duplicates.push(name.clone());
-            }
-            claimed.insert(files::folded_name(&name));
-            plan.push((path.clone(), name));
-        }
-        if error.is_none() && (!existing.is_empty() || !duplicates.is_empty()) {
-            let mut parts = Vec::new();
-            if existing.len() == 1 {
-                parts.push(format!(
-                    "An item named {} already exists in “{}”.",
-                    quoted(&existing),
-                    destination.display()
-                ));
-            } else if !existing.is_empty() {
-                parts.push(format!(
-                    "Items named {} already exist in “{}”.",
-                    quoted(&existing),
-                    destination.display()
-                ));
-            }
-            if duplicates.len() == 1 {
-                parts.push(format!(
-                    "Two items named {} can’t both land in “{}”.",
-                    quoted(&duplicates),
-                    destination.display()
-                ));
-            } else if !duplicates.is_empty() {
-                parts.push(format!(
-                    "Items named {} can’t all land in “{}”.",
-                    quoted(&duplicates),
-                    destination.display()
-                ));
-            }
-            error = Some(parts.join(" "));
-        }
-    } else {
-        let mut claimed: HashSet<String> = HashSet::new();
-        let existing = files::exact_listing(destination);
-        for (path, index) in &kept {
-            let Some(meta) = metas[*index].as_ref() else {
-                missing.push(label(path));
-                continue;
-            };
-            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                missing.push(label(path));
-                continue;
-            };
-            if files::into_itself_canon(path, destination, canon_destination.as_deref(), meta) {
-                error = Some("A folder can’t copy into itself or one of its folders.".to_owned());
-                break;
-            }
-            // Numbered against the names this batch has already claimed, not only the
-            // disk: planned arrivals are not there yet to be found. The claims are folded
-            // names, so `Notes.txt` and `notes.txt` in one batch number apart instead of
-            // the second overwriting the first on a volume that folds case.
-            // Naming asks after the folder a link points at, which the
-            // link's own metadata cannot say: only a link pays that extra
-            // follow, every other source answers from the one stat above.
-            let is_dir = if meta.file_type().is_symlink() {
-                fs::is_dir(path)
-            } else {
-                meta.is_dir()
-            };
-            let new_name =
-                files::paste_name_claimed_snapshot(destination, &name, is_dir, &claimed, &existing);
-            claimed.insert(files::folded_name(&new_name));
-            plan.push((path.clone(), new_name));
-        }
-    }
-    if error.is_none() {
-        for (path, name) in &plan {
-            let target = destination.join(name);
-            let moved = if clipboard.cut {
-                files::rename_or_copy(path, &target)
-            } else {
-                files::copy_entry(path, &target)
-            };
-            match moved {
-                Ok(()) => made.push((destination.to_path_buf(), name.clone())),
-                Err(err) => {
-                    error = Some(format!(
-                        "Couldn’t {} “{}”: {err}",
-                        if clipboard.cut { "move" } else { "copy" },
-                        label(path)
-                    ));
-                    break;
-                }
-            }
-        }
-    }
-    if error.is_none() && made.is_empty() && (!missing.is_empty() || !already_here.is_empty()) {
-        let mut parts = Vec::new();
-        if !missing.is_empty() {
-            parts.push(format!(
-                "{} no longer {}.",
-                quoted(&missing),
-                if missing.len() == 1 {
-                    "exists"
-                } else {
-                    "exist"
-                }
-            ));
-        }
-        if !already_here.is_empty() {
-            parts.push(format!(
-                "{} {} already in this folder.",
-                quoted(&already_here),
-                if already_here.len() == 1 { "is" } else { "are" }
-            ));
-        }
-        error = Some(parts.join(" "));
-    }
-    (made, error)
 }
 
 /// Transfers in flight and queued behind them, one at a time on a `Latest` (see the
@@ -342,8 +176,12 @@ impl Paster {
         &mut self,
         origin_cwd: PathBuf,
         destination: PathBuf,
-        clipboard: Clipboard,
+        mut clipboard: Clipboard,
     ) {
+        // Stamped here, at acceptance: the worker validates these before planning, so
+        // a paste queued behind another transfer cannot act on a replacement a later
+        // rename put at a source path (the synchronous paste left no such window).
+        clipboard.stamp_sources();
         self.generation = self.generation.wrapping_add(1);
         let job = Job::Paste {
             generation: self.generation,
@@ -354,7 +192,16 @@ impl Paster {
         self.enqueue(job);
     }
 
-    pub(super) fn request_duplicate(&mut self, origin_cwd: PathBuf, items: Vec<DuplicateItem>) {
+    pub(super) fn request_duplicate(
+        &mut self,
+        origin_cwd: PathBuf,
+        mut items: Vec<DuplicateItem>,
+    ) {
+        for item in &mut items {
+            if item.identity.is_none() {
+                item.identity = super::drop::file_identity(&item.path);
+            }
+        }
         self.generation = self.generation.wrapping_add(1);
         let job = Job::Duplicate {
             generation: self.generation,
@@ -397,7 +244,12 @@ impl Paster {
     }
 
     fn reap_empty(&mut self) -> bool {
-        if self.active.is_some() && !self.jobs.is_pending() {
+        // `is_busy`, not `is_pending`: the latter clears the moment a worker lands its
+        // answer in the slot, before `take` consumes it, and reaping then would start
+        // the next queued job over the unread answer and drop the landing with it.
+        // Busy holds until the answer is taken, and clears only for a settled slot
+        // with no answer (a panicked worker), which is this reap's whole job.
+        if self.active.is_some() && !self.jobs.is_busy() {
             self.active = None;
             self.start_next();
             true
@@ -415,90 +267,6 @@ impl Paster {
     #[cfg(test)]
     pub(super) fn is_pending(&self) -> bool {
         self.active.is_some() || !self.queued.is_empty()
-    }
-}
-
-impl super::App {
-    /// Lands a finished transfer: spends a landed cut, rewriting the system offer as a
-    /// copy of the same paths (the move already happened, wherever the window now sits),
-    /// then finishes the paste in its origin folder. A window that moved on keeps the
-    /// effects and the cut-spending, but takes neither that folder's selection nor its
-    /// error banner (the error rides the deferred tag for it); the folder on screen
-    /// reloads only when it is where the transfer landed. The next queued transfer
-    /// starts either way.
-    pub(super) fn land_paste(&mut self, tx: &mut Tx) -> bool {
-        let Some(finished) = self.paster.take() else {
-            return self.paster.reap_empty();
-        };
-        let origin_cwd = finished.origin_cwd.clone();
-        if let Some(clipboard) = &finished.clipboard
-            && clipboard.cut
-            && finished.error.is_none()
-            && !finished.made.is_empty()
-        {
-            // A cut is pasted once: the app's own hold of it, when this paste was its,
-            // and the system offer with it — rewritten as a copy of the same paths.
-            if self
-                .clipboard
-                .as_ref()
-                .is_some_and(|held| held.cut && held.paths == clipboard.paths)
-            {
-                self.clipboard = None;
-            }
-            tx.copy_formats(files::clipboard_offer(&clipboard.paths, false));
-        }
-        if self.cwd == origin_cwd {
-            self.finish_paste(finished.made, finished.error, &origin_cwd);
-        } else {
-            match &finished.error {
-                Some(message) => {
-                    self.deferred_error = Some((origin_cwd.clone(), message.clone()));
-                }
-                None => {
-                    if self
-                        .deferred_error
-                        .as_ref()
-                        .is_some_and(|(folder, _)| folder == &origin_cwd)
-                    {
-                        self.deferred_error = None;
-                    }
-                }
-            }
-            if self.cwd == finished.destination {
-                self.reload();
-            }
-        }
-        self.paster.start_next();
-        true
-    }
-
-    /// Whether a transfer is in flight or queued, for tests that wait it out.
-    #[cfg(test)]
-    pub(crate) fn is_paste_pending(&self) -> bool {
-        self.paster.is_pending()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn settle_paste(&mut self) {
-        let mut tx = Tx::default();
-        self.settle_paste_with(&mut tx);
-    }
-
-    /// Waits out every queued transfer, landing each with `tx` as the poll would: a landed
-    /// cut's offer rewrite goes to the caller's clipboard, not a throwaway's.
-    #[cfg(test)]
-    pub(crate) fn settle_paste_with(&mut self, tx: &mut Tx) {
-        loop {
-            if self.paster.worker_running() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-            if self.land_paste(tx) {
-                continue;
-            }
-            break;
-        }
-        self.settle_scan();
     }
 }
 

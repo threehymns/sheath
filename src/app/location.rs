@@ -193,8 +193,9 @@ impl App {
         self.reconcile_owed = false;
         self.watch_reload_due = None;
         self.watch_reload_first = None;
-        // A paste error owed by the folder being left must not land in this one.
-        self.deferred_error = None;
+        // Deferred transfer errors stay with the folders they belong to: navigation is
+        // not their spending, and the scan this showing starts spends this folder's own
+        // (see `apply_scan`) whenever the window comes back to it.
         // A drag-out session from the folder being left can have no end left to arrive.
         self.own_drag_out = false;
         self.own_drag_pressed = None;
