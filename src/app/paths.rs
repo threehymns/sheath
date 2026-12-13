@@ -133,9 +133,20 @@ fn cached_home() -> Option<HomeCache> {
     Some(entry)
 }
 
-/// The home folder `cached_home` resolved, without re-statting it per call.
+/// The home folder `cached_home` resolved, for rule preparation. A cached miss — `HOME`
+/// named a folder that did not exist when first resolved — is dropped and re-resolved
+/// here, so a config reload recovers a home that has since appeared; preparation is
+/// parse-time, so the re-stat never reaches per-row matching.
 pub fn cached_home_path() -> Option<PathBuf> {
-    cached_home().and_then(|cached| cached.home)
+    match cached_home() {
+        Some(cached) if cached.home.is_some() => cached.home,
+        _ => {
+            if let Ok(mut cache) = HOME_CACHE.lock() {
+                *cache = None;
+            }
+            cached_home().and_then(|cached| cached.home)
+        }
+    }
 }
 
 /// Whether `path` is home, spelled however it came: an equivalent spelling counts, but a

@@ -204,6 +204,38 @@ fn reveal_still_succeeds_when_no_file_manager_selects_the_item() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn a_home_missing_at_first_resolution_expands_once_it_appears() {
+    let parent = tempfile::tempdir().unwrap();
+    let home = parent.path().join("home");
+    let row = home.join("file1");
+    // SAFETY: the test process owns its environment; HOME is restored below before any
+    // assertion can panic.
+    let previous = std::env::var_os("HOME");
+    unsafe { std::env::set_var("HOME", &home) };
+    let missing = super::cached_home_path();
+    let literal = crate::rules::path_match("~/file1", &row.to_string_lossy());
+    fs::create_dir(&home).unwrap();
+    let appeared = super::cached_home_path();
+    let expanded = crate::rules::path_match("~/file1", &row.to_string_lossy());
+    unsafe {
+        match &previous {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    assert_eq!(missing, None, "a home that does not exist yet resolves to nothing");
+    assert!(!literal, "and a ~/ pattern prepared then cannot match under the home");
+    assert_eq!(
+        appeared.as_deref(),
+        Some(home.as_path()),
+        "preparing again revalidates the cached miss once the folder exists"
+    );
+    assert!(expanded, "and a ~/ pattern prepared then matches under the home");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 #[ignore]
 fn perf_is_home_path() {
     let home = tempfile::tempdir().unwrap();
