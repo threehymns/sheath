@@ -95,6 +95,17 @@ export CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin}
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}
 export CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-debuginfo}
 
+# The web build embeds only Inter (see `rune_tty::FONTS`); its mono face is fetched by URL from
+# beside the page, so copy the theme's file into the bundle first. The builder stages its own
+# files through `$out/.next` and moves them in, leaving this one where it is.
+mono_font="$rune_root/themes/opencode/assets/fonts/IBMPlexMono-Regular.ttf"
+if [[ ! -f $mono_font ]]; then
+  echo "web: $mono_font is missing; check the Rune revision in Cargo.toml (MONO_URL in crates/rune-tty)" >&2
+  exit 1
+fi
+mkdir -p "$out"
+cp "$mono_font" "$out/IBMPlexMono-Regular.ttf"
+
 bash "$builder" sheath --out "$out" ${pass[@]+"${pass[@]}"}
 
 # The shipped folder carries no comments and only the whitespace the page reads. --dev and

@@ -67,6 +67,11 @@ pub fn launch() {
     })
     .on_visibility(app::on_visibility)
     .on_close(app::on_close);
+    // The web bundle embeds only Inter (see `rune_tty::FONTS`); its mono face is fetched from
+    // beside the page, and the first frame waits for it. Chained here, ahead of the picker
+    // branches below, so no launch path drops it.
+    #[cfg(target_arch = "wasm32")]
+    let app = app.font_url(rune_tty::MONO_URL);
     // Rune reads its developer flags from the process command line. The picker's own arguments
     // are kept apart from them and read here, so a dialog titled `--help` is a title rather than
     // the tooling parser's help, and a title is never mistaken for one of Rune's flags.
