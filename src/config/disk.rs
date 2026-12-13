@@ -45,11 +45,42 @@ pub(super) struct Readback {
     pub text: std::io::Result<String>,
 }
 
+/// The stamp and text of one file through a single open: the metadata comes from the open
+/// handle before anything is read from it, so the stamp describes the file that was opened
+/// even if a write lands mid-read. A file that cannot be opened keeps the error that refused
+/// it — a missing file stamps as `None`, and any other failure (permission denied, say)
+/// falls back to a metadata-only stamp, which a path stat can still take.
+fn stamp_and_text(path: &Path) -> (Option<Stamp>, std::io::Result<String>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        (stamp_of(path), fs::read_to_string(path))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::Read as _;
+        match std::fs::File::open(path) {
+            Ok(mut file) => {
+                let stamp = file.metadata().ok().map(|meta| Stamp {
+                    modified: meta.modified().ok(),
+                    len: meta.len(),
+                    hash: None,
+                });
+                let mut text = String::new();
+                match file.read_to_string(&mut text) {
+                    Ok(_) => (stamp, Ok(text)),
+                    Err(err) => (stamp, Err(err)),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, Err(err)),
+            Err(err) => (stamp_of(path), Err(err)),
+        }
+    }
+}
+
 pub(super) fn read(name: &'static str, path: PathBuf) -> Readback {
     // The stamp comes first, so a write that lands mid-read is caught by the next read rather
     // than being recorded under an older stamp.
-    let mut stamp = stamp_of(&path);
-    let text = fs::read_to_string(&path);
+    let (mut stamp, text) = stamp_and_text(&path);
     // The hash is of the text just read, on this worker: a rewrite that keeps the size and
     // the mtime still stamps differently from the text it replaced.
     if let (Some(stamp), Ok(text)) = (&mut stamp, &text) {
