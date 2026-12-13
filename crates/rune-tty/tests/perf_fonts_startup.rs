@@ -46,3 +46,43 @@ fn perf_fonts_spec_startup() {
         rune_tty::fonts::emoji_face().is_some()
     );
 }
+
+/// `spec()` alone starts no walk: the generation stays at zero and neither fallback face
+/// is ready until a caller starts the walk, which then lands it. This is the only
+/// non-ignored test in this binary, so an ordinary test run has the process-wide
+/// generation to itself; the ignored bench above is run alone by exact name.
+#[cfg(all(
+    feature = "ghostty",
+    not(feature = "text-renderer"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn spec_without_start_leaves_the_font_generation_at_zero() {
+    use std::time::{Duration, Instant};
+
+    let _ = rune_tty::fonts::spec();
+    assert_eq!(
+        rune_tty::fonts::generation(),
+        0,
+        "spec() must not start the font walk"
+    );
+    assert!(
+        rune_tty::fonts::emoji_face().is_none(),
+        "no emoji face is ready before the walk is started"
+    );
+    assert!(
+        rune_tty::fonts::fallback_face().is_none(),
+        "no fallback face is ready before the walk is started"
+    );
+
+    rune_tty::fonts::start();
+    let at = Instant::now();
+    while rune_tty::fonts::generation() == 0 && at.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(
+        rune_tty::fonts::generation(),
+        0,
+        "an explicit start lands the walk"
+    );
+}

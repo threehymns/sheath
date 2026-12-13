@@ -236,6 +236,11 @@ impl Terminal {
                 return false;
             }
             if let Some(dir) = self.pending.take() {
+                // The first shell is the first moment a Nerd Font or emoji face can be
+                // drawn, so the font walk starts here rather than at window launch: a
+                // pane that is never opened never pays for it. Once per process, and a
+                // no-op on the builds that resolve their face earlier or have no engine.
+                crate::fonts::start();
                 self.start(dir, wake, theme);
             }
             // The cursor's half flips before the engine is borrowed: the view draws the cursor,
