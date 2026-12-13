@@ -83,6 +83,50 @@ fn selected_rows_follow_the_view_order() {
 }
 
 #[test]
+fn selection_stats_follow_selection_and_row_changes() {
+    let mut listing = Listing::default();
+    listing.adopt(vec![
+        Entry::fixture("alpha", true),
+        Entry::fixture("bravo.txt", false),
+        Entry::fixture("charlie.txt", false),
+    ]);
+    assert_eq!(listing.selection_stats(), (0, 0));
+
+    listing.select_only("f:alpha");
+    assert_eq!(listing.selection_stats(), (1, 0));
+    listing.toggle("f:bravo.txt");
+    assert_eq!(listing.selection_stats(), (1, 1));
+    listing.toggle("f:alpha");
+    assert_eq!(listing.selection_stats(), (0, 1));
+    listing.click(2, SelectMode::Toggle);
+    assert_eq!(
+        listing.selection_stats(),
+        (0, 2),
+        "a click's range path reaches the same cache"
+    );
+    assert_eq!(listing.selection_stats(), (0, 2), "a cached read stays put");
+
+    listing.adopt(vec![Entry::fixture("charlie.txt", false)]);
+    assert_eq!(
+        listing.selection_stats(),
+        (0, 1),
+        "adopt prunes the vanished row before the next sum"
+    );
+    listing.select_all();
+    assert_eq!(listing.selection_stats(), (0, 1));
+    listing.clear_selection();
+    assert_eq!(listing.selection_stats(), (0, 0));
+
+    listing.select_only("f:charlie.txt");
+    filter(&mut listing, "nomatch-zzz", false);
+    assert_eq!(
+        listing.selection_stats(),
+        (0, 0),
+        "a filter that hides the row prunes it from the sum"
+    );
+}
+
+#[test]
 fn pruning_drops_a_selection_a_filter_hides() {
     let mut listing = listing(&["alpha", "notes.md"]);
     listing.select_only("f:notes.md");
