@@ -1,12 +1,16 @@
-//! Startup stat benchmarks, ignored by default. They time the once-per-launch checks that run
-//! before the first frame: whether the saved folder is gone, and loading the sidebar places
-//! from a missing file (so every home-anchored builtin resolves its folder).
+//! Startup benchmarks, ignored by default. They time the once-per-launch checks that run
+//! before the first frame: whether the saved folder is gone, loading the sidebar places
+//! from a missing file (so every home-anchored builtin resolves its folder), and a frame
+//! poll whose terminal pane is closed with no shell behind it. The font walk `spec()` used
+//! to start at launch is timed in rune-tty's own `perf_fonts_startup` test binary instead,
+//! so its process-wide generation cannot be landed by another test first.
 //!
 //! Run with:
 //!
 //! ```sh
 //! cargo test --release perf_session_stats -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_places_load -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_closed_pane_poll -- --ignored --nocapture --test-threads=1
 //! ```
 
 use crate::places::{Places, Section};
@@ -118,6 +122,53 @@ fn perf_places_load() {
     eprintln!(
         "perf_places_load Places::at(missing): median {median:.3} ms per {CALLS} loads \
          ({:.0} ns/load)",
+        median * 1e6 / CALLS as f64
+    );
+}
+
+// A frame poll with the terminal pane closed and no shell behind it. The timed loop is the
+// whole `App::poll`, which ends in `poll_terminal`: before the closed-pane gate that step
+// measures the mono font, takes the theme and drains the (absent) shell on every poll, so
+// the median is what the gate removes from an idle window's poll. A collapsed pane with a
+// running shell is a different state — its drain still runs — and is not this bench's
+// closed-and-no-session setup.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_closed_pane_poll() {
+    use rune::Tx;
+
+    const CALLS: usize = 500;
+    let dir = super::helpers::fixture();
+    let mut app = super::helpers::app(&dir);
+    assert!(
+        !app.term.is_open() && !app.term.has_session(),
+        "the bench needs a closed pane with no shell behind it"
+    );
+    let mut clock = 0.0;
+    let mut poll_once = |app: &mut crate::app::App| {
+        let mut tx = Tx::default();
+        black_box(crate::app::poll(app, clock, &mut tx));
+        clock += 1.0 / 60.0;
+    };
+    for _ in 0..200 {
+        poll_once(&mut app);
+    }
+    let mut samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            poll_once(&mut app);
+        }
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    assert!(
+        !app.term.is_open() && !app.term.has_session(),
+        "polling a closed pane must not open one or start a shell"
+    );
+    let median = median_ms(&mut samples);
+    eprintln!(
+        "perf_closed_pane_poll App::poll closed pane: median {median:.3} ms per {CALLS} polls \
+         ({:.0} ns/poll)",
         median * 1e6 / CALLS as f64
     );
 }
