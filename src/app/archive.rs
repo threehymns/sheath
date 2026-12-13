@@ -1266,9 +1266,9 @@ fn read_zip_at(
         Ok(()) if bytes.len() as u64 != seek.size => {
             Some(Err(format!("“{name}” is truncated in the archive.")))
         }
-        Ok(()) if crc32_ieee(&bytes) != seek.crc32 => {
-            Some(Err(format!("“{name}” failed its CRC check in the archive.")))
-        }
+        Ok(()) if crc32_ieee(&bytes) != seek.crc32 => Some(Err(format!(
+            "“{name}” failed its CRC check in the archive."
+        ))),
         Ok(()) => Some(Ok(bytes)),
     }
 }
@@ -1316,16 +1316,13 @@ fn tar_entry_matches(raw: &str, source: &str, target: &str) -> bool {
 /// unchanged. Mirrors [`normalize`]'s rules without building the string.
 fn is_clean_path(raw: &str) -> bool {
     !raw.contains('\\')
-        && raw
-            .split('/')
-            .enumerate()
-            .all(|(index, part)| {
-                !(part.is_empty() || part == "." || part == "..")
-                    && !(index == 0
-                        && part.len() >= 2
-                        && part.as_bytes()[0].is_ascii_alphabetic()
-                        && part.as_bytes()[1] == b':')
-            })
+        && raw.split('/').enumerate().all(|(index, part)| {
+            !(part.is_empty() || part == "." || part == "..")
+                && !(index == 0
+                    && part.len() >= 2
+                    && part.as_bytes()[0].is_ascii_alphabetic()
+                    && part.as_bytes()[1] == b':')
+        })
 }
 
 fn read_tar_bounded(file: &Path, gz: bool, name: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -1611,7 +1608,9 @@ mod tests {
             .expect_err("a 100-byte entry does not fit a 10-byte limit");
         assert!(refused.contains("larger"), "{refused}");
         assert_eq!(
-            read_entry_bounded(&zip_path, "big.bin", None, 100).unwrap().len(),
+            read_entry_bounded(&zip_path, "big.bin", None, 100)
+                .unwrap()
+                .len(),
             100,
             "at the limit it reads whole"
         );
@@ -1703,13 +1702,9 @@ mod tests {
         }
         // Another entry's span names a different entry at its local header, so the
         // seeked read gives up to the by-name read rather than returning its bytes.
-        let crossed = read_entry_bounded(
-            &zip_path,
-            "deflated.bin",
-            Some(seek_of("stored.bin")),
-            1024,
-        )
-        .unwrap();
+        let crossed =
+            read_entry_bounded(&zip_path, "deflated.bin", Some(seek_of("stored.bin")), 1024)
+                .unwrap();
         assert_eq!(crossed, b"deflated bytes, deflated bytes".to_vec());
         std::fs::remove_file(&zip_path).ok();
     }
