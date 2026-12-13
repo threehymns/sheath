@@ -52,9 +52,9 @@ pub(super) fn app_in_config_dir(dir: &TempDir) -> (App, std::path::PathBuf) {
     let path = dir.path().join("keybinds.kdl");
     let mut app = app(dir);
     app.store = crate::config::Store::at(dir.path().to_path_buf());
-    app.keybinds = actions_kdl::keybinds::read(app.store.doc(crate::config::KEYBINDS));
+    app.keybinds = actions_kdl::keybinds::read(app.store.doc(crate::config::KEYBINDS)).0;
     app.recorders = Keybinds::recorders();
-    app.config = Settings::from_doc(app.store.doc(crate::config::CONFIG));
+    app.config = Settings::from_doc(app.store.doc(crate::config::CONFIG)).0;
     app.inspector.set_open(app.config.inspector);
     app.views = crate::views::Views::at(dir.path().join("views.kdl"));
     app.reload_rules();
@@ -65,12 +65,12 @@ pub(super) fn app_in_config_dir(dir: &TempDir) -> (App, std::path::PathBuf) {
 
 pub(super) fn saved_settings(dir: &TempDir) -> Settings {
     let store = crate::config::Store::at(dir.path().to_path_buf());
-    Settings::from_doc(store.doc(crate::config::CONFIG))
+    Settings::from_doc(store.doc(crate::config::CONFIG)).0
 }
 
 pub(super) fn saved_keybinds(dir: &TempDir) -> Keybinds {
     let store = crate::config::Store::at(dir.path().to_path_buf());
-    actions_kdl::keybinds::read(store.doc(crate::config::KEYBINDS))
+    actions_kdl::keybinds::read(store.doc(crate::config::KEYBINDS)).0
 }
 
 pub(super) fn names(app: &App) -> Vec<&str> {

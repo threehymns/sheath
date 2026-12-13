@@ -421,7 +421,7 @@ fn the_store_notices_a_file_changed_by_someone_else() {
     }
     assert!(changed, "the watcher reported the change");
     assert!(
-        Settings::from_doc(store.doc(config::CONFIG)).show_hidden,
+        Settings::from_doc(store.doc(config::CONFIG)).0.show_hidden,
         "the changed setting is read"
     );
 }

@@ -402,7 +402,7 @@ fn a_broken_config_file_keeps_the_defaults_and_says_so() {
         "and the report names the file: {}",
         problem.report
     );
-    let saved = Settings::from_doc(store.doc(crate::config::CONFIG));
+    let saved = Settings::from_doc(store.doc(crate::config::CONFIG)).0;
     assert!(!saved.show_hidden);
     assert!(saved.inspector);
     assert!(saved.scroll_inertia);

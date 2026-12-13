@@ -599,6 +599,7 @@ mod tests {
         }
         fn old_switch(doc: Option<&KdlDocument>, setting: Setting) -> Option<bool> {
             actions_kdl::settings::read::<Setting>(doc)
+                .0
                 .into_iter()
                 .find(|(saved, _)| *saved == setting)
                 .map(|(_, on)| on)

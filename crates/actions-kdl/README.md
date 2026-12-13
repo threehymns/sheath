@@ -25,7 +25,7 @@ source names another workspace crate, `std::fs` or `notify`, or when the README 
 ## Using it
 
 ```rust
-let keybinds = actions_kdl::keybinds::read::<Command>(store.doc("keybinds.kdl"));
+let (keybinds, _problems) = actions_kdl::keybinds::read::<Command>(store.doc("keybinds.kdl"));
 let text = {
     let mut doc = store.doc("keybinds.kdl").cloned().unwrap_or_default();
     actions_kdl::keybinds::set(&mut doc, &keybinds, Command::Rename);

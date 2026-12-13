@@ -3,27 +3,36 @@ use kdl::KdlDocument;
 
 use crate::children::{remove_child, write_child};
 
-/// The settings a document sets, with their values.
-pub fn read<S: Setting>(doc: Option<&KdlDocument>) -> Vec<(S, bool)> {
-    doc.map(parse).unwrap_or_default()
+/// The settings a document sets, with their values, and one problem per entry skipped:
+/// an unknown name, or a known name whose value is not `#true`/`#false`. The values are
+/// what the caller applies over its defaults; the problems name what it left alone.
+pub fn read<S: Setting>(doc: Option<&KdlDocument>) -> (Vec<(S, bool)>, Vec<String>) {
+    match doc {
+        Some(doc) => parse(doc),
+        None => (Vec::new(), Vec::new()),
+    }
 }
 
-pub fn parse<S: Setting>(doc: &KdlDocument) -> Vec<(S, bool)> {
+pub fn parse<S: Setting>(doc: &KdlDocument) -> (Vec<(S, bool)>, Vec<String>) {
     let mut out = Vec::new();
+    let mut problems = Vec::new();
     for node in doc.nodes() {
         if node.name().value() != "settings" {
             continue;
         }
         for child in node.children().into_iter().flat_map(|kids| kids.nodes()) {
-            let Some(setting) = S::from_name(child.name().value()) else {
+            let name = child.name().value();
+            let Some(setting) = S::from_name(name) else {
+                problems.push(format!("unknown setting `{name}`"));
                 continue;
             };
-            if let Some(on) = child.get(0).and_then(|entry| entry.as_bool()) {
-                out.push((setting, on));
+            match child.get(0).and_then(|entry| entry.as_bool()) {
+                Some(on) => out.push((setting, on)),
+                None => problems.push(format!("`{name}` needs #true or #false")),
             }
         }
     }
-    out
+    (out, problems)
 }
 
 pub fn write<S: Setting>(doc: &mut KdlDocument, setting: S, on: bool) {

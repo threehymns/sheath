@@ -122,7 +122,7 @@ impl Window {
     pub fn start() -> Window {
         let config_dir = dirs::config_dir();
         let store = config::Store::open_in(config_dir.as_deref(), config::KEYBINDS);
-        let keybinds = actions_kdl::keybinds::read::<Action>(store.doc());
+        let (keybinds, _problems) = actions_kdl::keybinds::read::<Action>(store.doc());
         let prefs = config::Store::open_in(config_dir.as_deref(), config::SETTINGS);
         let snapshot = prefs.snapshot();
         let horizontal = snapshot

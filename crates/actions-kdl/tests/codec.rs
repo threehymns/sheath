@@ -69,15 +69,17 @@ other {
 #[test]
 fn a_document_reads_over_the_defaults() {
     let doc = document();
-    let binds = actions_kdl::keybinds::read::<Test>(Some(&doc));
+    let (binds, problems) = actions_kdl::keybinds::read::<Test>(Some(&doc));
     assert_eq!(binds.accelerator(Test::Rename), "f3");
     assert_eq!(binds.chord(Test::Copy), None, "an empty chord clears it");
+    assert_eq!(problems, Vec::<String>::new(), "every entry read cleanly");
 }
 
 #[test]
 fn a_missing_document_is_the_defaults() {
-    let binds = actions_kdl::keybinds::read::<Test>(None);
+    let (binds, problems) = actions_kdl::keybinds::read::<Test>(None);
     assert_eq!(binds.accelerator(Test::Rename), "f2");
+    assert_eq!(problems, Vec::<String>::new());
 }
 
 #[test]
@@ -85,8 +87,41 @@ fn unknown_actions_and_broken_chords_leave_the_default_alone() {
     let doc: KdlDocument = "keybinds {\n    missing \"f4\"\n    rename \"f3x\"\n}"
         .parse()
         .expect("the fixture parses");
-    let binds = actions_kdl::keybinds::read::<Test>(Some(&doc));
+    let (binds, problems) = actions_kdl::keybinds::read::<Test>(Some(&doc));
     assert_eq!(binds.accelerator(Test::Rename), "f2");
+    assert_eq!(
+        problems,
+        vec![
+            "unknown command `missing`".to_owned(),
+            "`rename` chord `f3x` does not parse".to_owned(),
+        ],
+        "each skipped entry is named, in file order"
+    );
+}
+
+#[test]
+fn a_command_with_no_quoted_chord_is_skipped_not_cleared() {
+    // No value at all, and a number where the chord belongs: neither is the explicit
+    // empty chord that clears, so both report a problem and leave the default standing.
+    // The second command's explicit "" in the same file still clears its binding.
+    let doc: KdlDocument = "keybinds {\n    rename\n    copy \"\"\n}"
+        .parse()
+        .expect("the fixture parses");
+    let (binds, problems) = actions_kdl::keybinds::read::<Test>(Some(&doc));
+    assert_eq!(binds.accelerator(Test::Rename), "f2", "the default stands");
+    assert_eq!(
+        binds.chord(Test::Copy),
+        None,
+        "an explicit empty chord clears"
+    );
+    assert_eq!(problems, vec!["`rename` needs a quoted chord".to_owned()]);
+
+    let doc: KdlDocument = "keybinds {\n    rename 3\n}"
+        .parse()
+        .expect("the fixture parses");
+    let (binds, problems) = actions_kdl::keybinds::read::<Test>(Some(&doc));
+    assert_eq!(binds.accelerator(Test::Rename), "f2", "the default stands");
+    assert_eq!(problems, vec!["`rename` needs a quoted chord".to_owned()]);
 }
 
 #[test]
@@ -132,10 +167,9 @@ fn a_setting_parses_writes_and_removes_in_place() {
     let doc: KdlDocument = "settings {\n    grid #true\n}"
         .parse()
         .expect("the fixture parses");
-    assert_eq!(
-        actions_kdl::settings::parse::<Flag>(&doc),
-        vec![(Flag::Grid, true)]
-    );
+    let (values, problems) = actions_kdl::settings::parse::<Flag>(&doc);
+    assert_eq!(values, vec![(Flag::Grid, true)]);
+    assert_eq!(problems, Vec::<String>::new(), "the one entry read cleanly");
 
     let mut doc: KdlDocument = "// keep\nsettings {\n    grid #true\n}\n"
         .parse()
@@ -147,4 +181,25 @@ fn a_setting_parses_writes_and_removes_in_place() {
     actions_kdl::settings::remove(&mut doc, Flag::Grid);
     assert!(!doc.to_string().contains("grid"));
     assert!(doc.to_string().contains("// keep"));
+}
+
+#[test]
+fn unknown_names_and_non_boolean_values_are_skipped_and_named() {
+    let doc: KdlDocument = "settings {\n    bogus #true\n    grid \"yes\"\n}"
+        .parse()
+        .expect("the fixture parses");
+    let (values, problems) = actions_kdl::settings::read::<Flag>(Some(&doc));
+    assert_eq!(
+        values,
+        Vec::<(Flag, bool)>::new(),
+        "neither entry sets anything: the caller's default stands"
+    );
+    assert_eq!(
+        problems,
+        vec![
+            "unknown setting `bogus`".to_owned(),
+            "`grid` needs #true or #false".to_owned(),
+        ],
+        "each skipped entry is named, in file order"
+    );
 }

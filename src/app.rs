@@ -59,8 +59,7 @@ use rune::time::Instant;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use kdl::KdlDocument;
-use rune::{Latest, PointerPress, Shortcut, TextEdit, Tx, Waker};
+use rune::{Latest, PointerPress, TextEdit, Tx, Waker};
 use rune_kit::shell::Reorder;
 use rune_kit::{PaneState, SortDir, ToastEvent, ToastPage, ToastStackState};
 
@@ -190,6 +189,15 @@ pub struct App {
     /// The monotonic clock the toast stack times by, started with the app.
     started: Instant,
     pub keybinds: Keybinds,
+    /// The entries the settings codec skipped in the config file as last read, joined as
+    /// one message, and the store generation they were read from: `reload_rules`
+    /// re-reads them only when the store has moved on, so a startup or an
+    /// `apply_config` that just read the files does not walk them twice.
+    config_problem: Option<String>,
+    config_problem_generation: u64,
+    /// The keybinds codec's skipped entries, captured the same way as the config's.
+    keybinds_problem: Option<String>,
+    keybinds_problem_generation: u64,
     /// The bottom terminal pane and the shell behind it.
     pub term: rune_tty::Terminal,
     /// The appearance the last frame drew in, so a shell started from a poll gets the same
@@ -349,9 +357,14 @@ impl App {
         saved_is_dir: Option<bool>,
     ) -> App {
         let store = Store::open();
-        let config = Settings::from_doc(store.doc(config::CONFIG));
-        let keybinds = actions_kdl::keybinds::read(store.doc(config::KEYBINDS));
+        let (config, config_problems) = Settings::from_doc(store.doc(config::CONFIG));
+        let (keybinds, keybinds_problems) =
+            actions_kdl::keybinds::read(store.doc(config::KEYBINDS));
         let mut app = App::blank(config, store, keybinds);
+        // Captured from the reads above, at this store's generations, so the
+        // `reload_rules` below raises them without walking the files again.
+        app.capture_config_problems(config_problems);
+        app.capture_keybinds_problems(keybinds_problems);
         app.session = session;
         // Before the first folder is entered, so opening it writes no session or view state.
         app.pick = pick;
@@ -510,6 +523,10 @@ impl App {
             notice_at: [0.0; 4],
             started: Instant::now(),
             keybinds,
+            config_problem: None,
+            config_problem_generation: 0,
+            keybinds_problem: None,
+            keybinds_problem_generation: 0,
             term: rune_tty::Terminal::new(),
             dark: std::cell::Cell::new(true),
             scale: std::cell::Cell::new(1.0),
@@ -572,7 +589,42 @@ impl App {
             }
             None => {}
         }
+        self.refresh_codec_problems();
         self.raise_config_notices();
+    }
+
+    /// The skipped-entry message the codecs returned for `problems`, exactly as the old
+    /// separate validation walk joined them: one string, `; ` between entries.
+    fn joined_problems(problems: Vec<String>) -> Option<String> {
+        (!problems.is_empty()).then(|| problems.join("; "))
+    }
+
+    fn capture_config_problems(&mut self, problems: Vec<String>) {
+        self.config_problem_generation = self.store.generation(config::CONFIG);
+        self.config_problem = Self::joined_problems(problems);
+    }
+
+    fn capture_keybinds_problems(&mut self, problems: Vec<String>) {
+        self.keybinds_problem_generation = self.store.generation(config::KEYBINDS);
+        self.keybinds_problem = Self::joined_problems(problems);
+    }
+
+    /// Re-reads the skipped entries only when the store's documents have moved on since
+    /// they were captured: a `reload_rules` after the store was replaced, or after a UI
+    /// write through `store.edit` (a rule save, a setting toggle) changed a document
+    /// without going through `apply_config`. The values are discarded either way —
+    /// `reload_rules` never re-read settings or chords, only rules — so what is
+    /// refreshed here is only what the toasts report. A capture from the reads in
+    /// `open_in` or `apply_config` stands, and startup walks each file once.
+    fn refresh_codec_problems(&mut self) {
+        if self.config_problem_generation != self.store.generation(config::CONFIG) {
+            let (_, problems) = Settings::from_doc(self.store.doc(config::CONFIG));
+            self.capture_config_problems(problems);
+        }
+        if self.keybinds_problem_generation != self.store.generation(config::KEYBINDS) {
+            let (_, problems) = actions_kdl::keybinds::read(self.store.doc(config::KEYBINDS));
+            self.capture_keybinds_problems(problems);
+        }
     }
 
     pub fn raise_config_notices(&mut self) {
@@ -588,12 +640,13 @@ impl App {
             }
         }
         // Entries a codec skips are reported too, one message per file naming each bad entry,
-        // while the codec's defaults still stand in for them. A file that does not parse
-        // reports that instead (its loaded document is the last one that did), and a refused
-        // rule folds any settings problems into its own message below, so a file raises one
-        // toast however many of its entries are wrong.
+        // while the codec's defaults still stand in for them: the message is the one the
+        // codec returned when it read the file, captured with the values it set. A file
+        // that does not parse reports that instead (its loaded document is the last one
+        // that did), and a refused rule folds any settings problems into its own message
+        // below, so a file raises one toast however many of its entries are wrong.
         let config_semantic = if self.store.problem(config::CONFIG).is_none() {
-            Self::semantic_problem(config::CONFIG, self.store.doc(config::CONFIG))
+            self.config_problem.clone()
         } else {
             None
         };
@@ -613,8 +666,7 @@ impl App {
             ));
         }
         if self.store.problem(config::KEYBINDS).is_none()
-            && let Some(detail) =
-                Self::semantic_problem(config::KEYBINDS, self.store.doc(config::KEYBINDS))
+            && let Some(detail) = self.keybinds_problem.clone()
         {
             let report = config::schema_problem(
                 config::KEYBINDS,
@@ -670,52 +722,6 @@ impl App {
                 self.show_notice(notice);
             }
         }
-    }
-
-    /// What a codec would skip in `doc`, as one message naming each bad entry: an unknown
-    /// setting, a setting whose value is not `#true`/`#false`, an unknown command, or a chord
-    /// that does not parse. Validation only; the codecs still apply their defaults.
-    fn semantic_problem(name: &str, doc: Option<&KdlDocument>) -> Option<String> {
-        let doc = doc?;
-        let head = if name == config::CONFIG {
-            "settings"
-        } else if name == config::KEYBINDS {
-            "keybinds"
-        } else {
-            return None;
-        };
-        let mut problems = Vec::new();
-        for node in doc.nodes() {
-            if node.name().value() != head {
-                continue;
-            }
-            for child in node.children().into_iter().flat_map(|kids| kids.nodes()) {
-                let entry = child.name().value();
-                if name == config::CONFIG {
-                    if !crate::settings::Setting::ALL
-                        .iter()
-                        .any(|setting| setting.name() == entry)
-                    {
-                        problems.push(format!("unknown setting `{entry}`"));
-                    } else if child.get(0).and_then(|value| value.as_bool()).is_none() {
-                        problems.push(format!("`{entry}` needs #true or #false"));
-                    }
-                } else if Action::from_id(entry).is_none() {
-                    problems.push(format!("unknown command `{entry}`"));
-                } else {
-                    match child.get(0).and_then(|value| value.as_string()) {
-                        None => problems.push(format!("`{entry}` needs a quoted chord")),
-                        Some(raw) => {
-                            let raw = raw.trim();
-                            if !raw.is_empty() && raw.parse::<Shortcut>().is_err() {
-                                problems.push(format!("`{entry}` chord `{raw}` does not parse"));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        (!problems.is_empty()).then(|| problems.join("; "))
     }
 
     /// Puts a notice on the stack. Showing a key that is already there updates that toast in
@@ -978,8 +984,13 @@ impl App {
             );
         }
         self.rule_delete_ask = None;
-        self.config = Settings::from_doc(self.store.doc(config::CONFIG));
-        self.keybinds = actions_kdl::keybinds::read(self.store.doc(config::KEYBINDS));
+        let (config, config_problems) = Settings::from_doc(self.store.doc(config::CONFIG));
+        self.config = config;
+        self.capture_config_problems(config_problems);
+        let (keybinds, keybinds_problems) =
+            actions_kdl::keybinds::read(self.store.doc(config::KEYBINDS));
+        self.keybinds = keybinds;
+        self.capture_keybinds_problems(keybinds_problems);
         self.recorders = Keybinds::recorders();
         self.inspector.set_open(self.config.inspector);
         self.reload_rules();
