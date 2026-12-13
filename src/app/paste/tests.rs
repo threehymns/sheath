@@ -105,9 +105,7 @@ fn duplicating_twice_before_the_first_copy_lands_numbers_the_second() {
 
     for name in ["tree copy", "tree copy 2"] {
         assert_eq!(
-            std::fs::read_dir(dir.path().join(name))
-                .unwrap()
-                .count(),
+            std::fs::read_dir(dir.path().join(name)).unwrap().count(),
             200,
             "{name} landed whole"
         );
@@ -261,7 +259,10 @@ fn a_landed_answer_is_not_reaped_before_it_is_taken() {
     // second transfer queued behind it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !app.paster.jobs.has_ready() {
-        assert!(std::time::Instant::now() < deadline, "the worker never landed");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker never landed"
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(
@@ -518,8 +519,10 @@ fn a_cut_landing_keeps_a_copy_made_while_it_moved_on_the_system_clipboard() {
     );
     assert!(!root.join("tree").exists(), "the cut moved the tree");
     assert!(
-        rt.state.clipboard.as_ref().is_some_and(|held| !held.cut
-            && held.paths == [alpha.join("b.txt")]),
+        rt.state
+            .clipboard
+            .as_ref()
+            .is_some_and(|held| !held.cut && held.paths == [alpha.join("b.txt")]),
         "the newer copy is the app's hold: {:?}",
         rt.state.clipboard
     );
