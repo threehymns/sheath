@@ -22,6 +22,9 @@
 //! landed by another test first.
 //! from a missing file (so every home-anchored builtin resolves its folder), and reading a
 //! folder's rows on the scan worker.
+//! before the first frame: whether the saved folder is gone, loading the sidebar places
+//! from a missing file (so every home-anchored builtin resolves its folder), and sorting a
+//! freshly read folder's rows at landing.
 //!
 //! Run with:
 //!
@@ -36,6 +39,7 @@
 //! cargo test --release perf_config_watch_open -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_pick_saved_folder -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_apk_icon_seek -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_sort_rows_index -- --ignored --nocapture --test-threads=1
 //! ```
 
 use crate::keybinds::Action;
@@ -522,6 +526,65 @@ fn perf_entry_read() {
          ({:.0} ns/entry)",
         median * 1e6 / expected as f64
     );
+// The landing sort of a fresh scan (`sort_rows` in `Scan::read`): at 20,000 and 100,000 rows
+// the sort itself, not a header click's worker round-trip, is the startup work. The name
+// column pays a collation per comparison and the size column is a scalar compare, so the
+// pair says how much of the time is moving whole entries versus comparing their fields.
+// Each rep rebuilds the shuffled rows outside the timer; the median of 21 is reported.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_sort_rows_index() {
+    use crate::app::Entry;
+    use crate::app::listing::sort_rows;
+    use rune_kit::SortDir;
+
+    fn shuffled(count: usize) -> Vec<String> {
+        let mut names: Vec<String> = (0..count).map(|i| format!("file{i}.txt")).collect();
+        // Deterministic xorshift shuffle, so runs are comparable without a rand dependency.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for i in (1..names.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let j = (state % (i as u64 + 1)) as usize;
+            names.swap(i, j);
+        }
+        names
+    }
+
+    fn rows(names: &[String]) -> Vec<Entry> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut entry = Entry::fixture(name, false);
+                entry.size = (i as u64).wrapping_mul(2_654_435_761) % 1_000_003;
+                entry
+            })
+            .collect()
+    }
+
+    for count in [20_000usize, 100_000] {
+        let names = shuffled(count);
+        for column in ["name", "size"] {
+            let mut warm = rows(&names);
+            sort_rows(&mut warm, column, SortDir::Ascending, false);
+            black_box(&warm[0].name);
+            let mut samples = Vec::with_capacity(21);
+            for _ in 0..21 {
+                let mut entries = rows(&names);
+                let at = Instant::now();
+                sort_rows(&mut entries, column, SortDir::Ascending, false);
+                samples.push(at.elapsed().as_secs_f64() * 1e3);
+                black_box(&entries[0].name);
+                black_box(&entries[entries.len() - 1].name);
+            }
+            eprintln!(
+                "perf_sort_rows_index sort_rows {column} {count}: median {:.2} ms (reps=21)",
+                median_ms(&mut samples)
+            );
+        }
+    }
 }
 
 // A frame poll with the terminal pane closed and no shell behind it. The timed loop is the
