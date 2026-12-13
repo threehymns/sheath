@@ -27,9 +27,11 @@ pub(super) fn resize_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|at| now.saturating_duration_since(at) >= RESIZE_COALESCE)
 }
 
-/// How long a deferred size still waits, or `None` when it may apply now (or nothing has been
-/// applied yet, so the next size needs no wait). The drain carries this to the caller, whose
-/// wake brings the poll back for the final size after a resize stream settles.
+/// How long a size deferred at `now` still waits, or `None` when it may apply at `now`
+/// (or nothing has been applied yet, so the next size needs no wait). The poll captures
+/// this at its throttle check — with the same instant the check used — and carries it
+/// out in `deferred_resize` for the drain to report; recomputing it later would read
+/// `None` for a deferral whose interval ran out in between, losing the wake.
 pub(super) fn resize_wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
     let at = last?;
     let elapsed = now.saturating_duration_since(at);
@@ -37,21 +39,14 @@ pub(super) fn resize_wait(last: Option<Instant>, now: Instant) -> Option<Duratio
 }
 
 impl Terminal {
-    /// The size a poll would apply now: the grid the rect fits, with the cell metrics and scale
-    /// it was measured at.
-    pub(super) fn want(&self) -> (u16, u16, f32, f32, f32) {
-        let (cols, rows) = self.grid_size();
-        (cols, rows, self.cell, self.line, self.scale)
-    }
-
-    /// How long until a size the poll deferred applies, when one is pending: the recomputed
-    /// want still differs from what the engine holds, and the interval has not run out. `None`
-    /// when the engine already holds the want, or the interval has passed and the next poll
-    /// applies it without being woken for it.
+    /// How long until a size the poll deferred applies, when one is pending: the wait
+    /// captured at the poll's throttle check, from that check's own instant. `None`
+    /// when the last poll applied the size, held it already, or never reached the
+    /// throttle. Captured rather than recomputed so a deferral made just inside the
+    /// interval keeps its wake even when the interval runs out before the drain
+    /// reads it — with a solid cursor nothing else would bring the poll back.
     pub(super) fn resize_wait(&self) -> Option<Duration> {
-        (self.applied != Some(self.want()))
-            .then(|| resize_wait(self.last_resize, Instant::now()))
-            .flatten()
+        self.deferred_resize
     }
 }
 
@@ -70,9 +65,42 @@ mod tests {
         assert!(!resize_due(Some(now), soon));
         assert_eq!(resize_wait(Some(now), soon), Some(RESIZE_COALESCE / 2));
         // ...and once it passes the latest size applies, with nothing left to wait for.
+        // A wait recomputed at that point reads `None`, which is why the poll captures
+        // its wait at the deferral instead of recomputing it in the drain (next test).
         let later = now + RESIZE_COALESCE;
         assert!(resize_due(Some(now), later));
         assert_eq!(resize_wait(Some(now), later), None);
+    }
+
+    /// The race the carried wait closes: a poll that defers a size 1 ms inside the
+    /// interval captures the remaining wait at its throttle check, and the drain
+    /// still reports that wait once the interval has run out. Recomputing it there
+    /// reads `None` while the final size is unapplied, and with a solid cursor no
+    /// caller would wake for it.
+    #[test]
+    fn a_deferral_captured_inside_the_interval_keeps_its_wait_past_the_deadline() {
+        let last = std::time::Instant::now();
+        let deferred_at = last + RESIZE_COALESCE - std::time::Duration::from_millis(1);
+        assert!(!resize_due(Some(last), deferred_at));
+        let captured = resize_wait(Some(last), deferred_at);
+        assert_eq!(captured, Some(std::time::Duration::from_millis(1)));
+
+        // The poll carries the capture out; past the deadline a recomputation finds
+        // no wait, but the carried one is still reported to the caller.
+        let mut term = Terminal::new();
+        term.last_resize = Some(last);
+        term.deferred_resize = captured;
+        std::thread::sleep(RESIZE_COALESCE + std::time::Duration::from_millis(50));
+        assert_eq!(
+            resize_wait(Some(last), std::time::Instant::now()),
+            None,
+            "a recomputation past the deadline reads no wait (the old bug)"
+        );
+        assert_eq!(
+            term.resize_wait(),
+            Some(std::time::Duration::from_millis(1)),
+            "the wait captured at the deferral survives the deadline"
+        );
     }
 
     /// The poll path end to end: a drag's first size applies, the next is deferred inside

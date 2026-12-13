@@ -70,6 +70,9 @@ pub struct Terminal {
     /// skip re-asking for.
     last_resize: Option<Instant>,
     applied: Option<(u16, u16, f32, f32, f32)>,
+    /// The last poll's captured deferred-resize wait (see `resize.rs`), cleared each
+    /// poll: only a poll that deferred a size leaves one for the drain.
+    deferred_resize: Option<Duration>,
     /// The screen's rect from its layout, which the grid size comes from.
     pub rect: [f32; 4],
     /// One cell, in points: the mono font's advance and line box, measured from the font.
@@ -134,6 +137,7 @@ impl Default for Terminal {
             opened: false,
             last_resize: None,
             applied: None,
+            deferred_resize: None,
             rect: [0.0; 4],
             cell: 7.6,
             line: LINE_HEIGHT,
@@ -219,6 +223,7 @@ impl Terminal {
         }
         #[cfg(has_engine)]
         {
+            self.deferred_resize = None;
             if !self.open {
                 // A collapsed pane still notices its shell ending, so opening it again starts a
                 // fresh shell instead of showing one that already exited.
@@ -256,12 +261,13 @@ impl Terminal {
                 redraw = true;
             }
             redraw |= blinked;
-            // Any resize stream applies its size at most once per interval (see
-            // `resize.rs`); the want is recomputed from the rect each poll, so a deferred
-            // size needs no storing — the latest one applies when the interval passes, and
-            // the drain's resize wait wakes the caller for it if the stream goes quiet.
+            // Any resize stream applies at most once per interval (see `resize.rs`):
+            // the want is recomputed each poll, and the wait captured at this check's
+            // instant (`now`) is carried out for the drain, so a deferral just inside
+            // the interval keeps its wake even if the interval runs out before then.
             let want = (cols, rows, self.cell, self.line, self.scale);
-            if self.applied != Some(want) && resize::resize_due(self.last_resize, Instant::now()) {
+            let now = Instant::now();
+            if self.applied != Some(want) && resize::resize_due(self.last_resize, now) {
                 let changed = engine.resize(cols, rows, (self.cell, self.line), self.scale);
                 // Unchanged means the engine already is this size (clamped), so
                 // recording the want spares the repeat call either way.
@@ -270,6 +276,8 @@ impl Terminal {
                     self.last_resize = Some(Instant::now());
                 }
                 redraw |= changed;
+            } else if self.applied != Some(want) {
+                self.deferred_resize = resize::resize_wait(self.last_resize, now);
             }
             if engine.take_bell() {
                 redraw = true;
@@ -297,9 +305,8 @@ impl Terminal {
 
     /// Reads the PTY and hands back everything one frame's poll produced: the redraw, the
     /// clipboard and notifications the shell sent, whether its shell ended, the next blink
-    /// and any deferred resize's wait. The app and the standalone window aggregate this
-    /// instead of repeating the sequence of `poll`, `take_copies`, `take_notifications`,
-    /// `shell_exited` and `blink_wait`.
+    /// and any deferred resize's wait — the aggregate callers would otherwise repeat
+    /// piece by piece (`poll`, `take_copies`, `shell_exited`, `blink_wait`).
     pub fn drain(&mut self, wake: Option<&Waker>, theme: Theme) -> Drain {
         let redraw = self.poll(wake, theme);
         Drain {
