@@ -1003,4 +1003,65 @@ mod tests {
             "a no-op edit rewrote the config file (its mtime or content changed)"
         );
     }
+
+    /// Perf bench (print-only): the wall time one startup `Store::at` takes on
+    /// a minimal config directory — `config.kdl` holding just a `settings`
+    /// block and `keybinds.kdl` holding one bind — after 5 warm-up reads, as
+    /// the median of 21 timed reads. `Store::at` is the startup read: it reads
+    /// and parses both files before any window exists, so this is the number
+    /// a slower disk or a larger config will move. Run with:
+    /// `cargo test --release perf_store_read -- --ignored --nocapture --test-threads=1`
+    ///
+    /// Syscall recipe, to see what the read costs the kernel rather than the
+    /// clock: run the same command under strace and count only the lines that
+    /// name a config file:
+    /// `strace -f -e trace=openat,newfstatat -o trace.txt cargo test --release perf_store_read -- --ignored --nocapture --test-threads=1`
+    /// `grep -E 'config\.kdl|keybinds\.kdl' trace.txt`
+    /// Before the single-open read, each file costs an `openat` plus a
+    /// path-argument `newfstatat` for its stamp on top of the read (2 of each
+    /// for the two files, the stamps being the `newfstatat` lines that name
+    /// the file). After it, each file costs one `openat` and its stamp comes
+    /// from an `fstat` on that open handle — a `newfstatat` whose first
+    /// argument is a descriptor, so no line names the file for the stamp:
+    /// the path-argument `newfstatat` count for the config files drops to
+    /// zero while `openat` stays at one per file. (Other handle `newfstatat`
+    /// lines from the standard library's own read sizing are unchanged
+    /// either way and never name a path.)
+    #[test]
+    #[ignore = "perf bench: cargo test --release perf_store_read -- --ignored --nocapture --test-threads=1"]
+    fn perf_store_read() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().expect("a tempdir for the bench config");
+        let config = "settings {\n    show-hidden #false\n}\n";
+        let keybinds = "keybinds {\n    rename \"f2\"\n}\n";
+        std::fs::write(dir.path().join(CONFIG), config).expect("the bench config writes");
+        std::fs::write(dir.path().join(KEYBINDS), keybinds).expect("the bench keybinds write");
+        let probe = Store::at(dir.path().to_path_buf());
+        assert!(probe.doc(CONFIG).is_some(), "the bench config parses");
+        assert!(probe.doc(KEYBINDS).is_some(), "the bench keybinds parse");
+        drop(probe);
+
+        for _ in 0..5 {
+            let store = Store::at(dir.path().to_path_buf());
+            black_box(&store);
+        }
+        let mut samples_ms: Vec<f64> = Vec::with_capacity(21);
+        for _ in 0..21 {
+            let started = Instant::now();
+            let store = Store::at(dir.path().to_path_buf());
+            let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+            black_box(&store);
+            samples_ms.push(elapsed);
+        }
+        samples_ms.sort_by(|a, b| a.partial_cmp(b).expect("bench samples are finite"));
+        eprintln!(
+            "perf_store_read median_ms={:.3} iterations={} config_bytes={} keybinds_bytes={}",
+            samples_ms[samples_ms.len() / 2],
+            samples_ms.len(),
+            config.len(),
+            keybinds.len(),
+        );
+    }
 }
