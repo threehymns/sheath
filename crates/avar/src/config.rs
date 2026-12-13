@@ -318,4 +318,74 @@ mod tests {
         );
         assert!(doc.to_string().contains("keybinds"));
     }
+
+    /// What `Window::start` pays to read the settings file before a snapshot exists: the six
+    /// calls (three switches, three choices) against an empty-loop baseline, on the file as
+    /// written and on the same file stretched with filler the reads must walk past. Manual
+    /// benchmark, median of 21 samples:
+    ///
+    /// ```sh
+    /// cargo test --release -p avar startup_prefs_bench -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn startup_prefs_bench() {
+        fn median_ns_per_iter(iters: u32, mut run: impl FnMut()) -> u128 {
+            run();
+            let mut samples = Vec::with_capacity(21);
+            for _ in 0..21 {
+                let at = std::time::Instant::now();
+                for _ in 0..iters {
+                    run();
+                }
+                samples.push(at.elapsed().as_nanos() / u128::from(iters));
+            }
+            samples.sort_unstable();
+            samples[10]
+        }
+        fn store(text: &str) -> Store {
+            Store {
+                path: PathBuf::from(SETTINGS),
+                doc: Some(text.parse().unwrap()),
+                error: None,
+            }
+        }
+        const SIX: &str = "    horizontal-tabs #true\n    pane-headers #false\n    \
+            top-bar #true\n    tab-transition \"fade\"\n    tab-transition-timing \"glide\"\n    \
+            tab-transition-direction \"fixed\"\n";
+        let realistic = format!("settings {{\n{SIX}}}\n");
+        let mut stretched = String::from("settings {\n");
+        for i in 0..500 {
+            stretched.push_str(&format!("    filler-{i} \"x\"\n"));
+        }
+        stretched.push_str(SIX);
+        stretched.push_str("}\n");
+        for (label, text, iters) in [
+            ("realistic", realistic.as_str(), 10_000),
+            ("stretched", stretched.as_str(), 1_000),
+        ] {
+            let prefs = store(text);
+            assert_eq!(prefs.setting(Setting::HorizontalTabs), Some(true));
+            assert_eq!(prefs.setting(Setting::PaneHeaders), Some(false));
+            assert_eq!(prefs.setting(Setting::TopBar), Some(true));
+            assert_eq!(prefs.choice(TAB_TRANSITION).as_deref(), Some("fade"));
+            assert_eq!(prefs.choice(TAB_TIMING).as_deref(), Some("glide"));
+            assert_eq!(prefs.choice(TAB_DIRECTION).as_deref(), Some("fixed"));
+            let baseline = median_ns_per_iter(iters, || {});
+            let old_six = median_ns_per_iter(iters, || {
+                std::hint::black_box((
+                    prefs.setting(Setting::HorizontalTabs),
+                    prefs.setting(Setting::PaneHeaders),
+                    prefs.setting(Setting::TopBar),
+                    prefs.choice(TAB_TRANSITION),
+                    prefs.choice(TAB_TIMING),
+                    prefs.choice(TAB_DIRECTION),
+                ));
+            });
+            eprintln!(
+                "startup_prefs_bench {label}: old-six {old_six} ns/iter, \
+                 baseline {baseline} ns/iter (median of 21, {iters} iters/sample)"
+            );
+        }
+    }
 }
