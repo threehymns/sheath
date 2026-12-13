@@ -6,6 +6,7 @@ use crate::config;
 use crate::rules::{Resolved, SortKey};
 use kdl::{KdlDocument, KdlEntry, KdlNode};
 use rune_kit::SortDir;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "views.kdl";
@@ -124,14 +125,29 @@ fn render(entries: &[(PathBuf, Resolved)]) -> String {
 
 fn parse(text: &str) -> Result<Vec<(PathBuf, Resolved)>, String> {
     let doc: KdlDocument = text.parse().map_err(|err: kdl::KdlError| err.to_string())?;
+    // Walk backwards so the first sighting of a folder is its last entry in the file: a
+    // folder named twice keeps that entry, as `set` keeps the newest (`get` reads the first
+    // match, so a stale duplicate ahead of the current one would win), and collecting the
+    // newest `LIMIT` distinct folders, then reversing back, is exactly the deduped list the
+    // forward rescan produced trimmed to the cap `set` enforces one push at a time. One
+    // pass with a seen set replaces rescanning and front-shifting per node, and stops
+    // before parsing folders the cap or a later duplicate already superseded.
+    let mut seen = HashSet::new();
     let mut entries = Vec::new();
-    for node in doc.nodes() {
+    for node in doc.nodes().iter().rev() {
+        if entries.len() >= LIMIT {
+            break;
+        }
         if node.name().value() != "folder" {
             continue;
         }
         let Some(path) = node.get(0).and_then(|entry| entry.as_string()) else {
             continue;
         };
+        let path = PathBuf::from(path);
+        if !seen.insert(path.clone()) {
+            continue;
+        }
         let mut state = Resolved::default();
         for child in node.children().into_iter().flat_map(|kids| kids.nodes()) {
             let value = child.get(0).and_then(|entry| entry.as_string());
@@ -146,17 +162,9 @@ fn parse(text: &str) -> Result<Vec<(PathBuf, Resolved)>, String> {
                 _ => {}
             }
         }
-        // A folder named twice keeps its last entry, as `set` keeps the newest: `get`
-        // reads the first match, so a stale duplicate ahead of the current one would win.
-        let path = PathBuf::from(path);
-        entries.retain(|(remembered, _)| remembered != &path);
         entries.push((path, state));
     }
-    // The cap `set` enforces one push at a time, enforced whole here: a file that grew past
-    // it (hand-edited, merged) loads only its newest `LIMIT` folders.
-    while entries.len() > LIMIT {
-        entries.remove(0);
-    }
+    entries.reverse();
     Ok(entries)
 }
 
@@ -176,6 +184,21 @@ mod tests {
             parsed[0].1.layout,
             Some(Layout::List),
             "the last word for the folder wins"
+        );
+
+        let parsed = parse(
+            "folder \"/tmp/alpha\" {\n    layout \"grid\"\n}\n\
+             folder \"/tmp/beta\" {\n    layout \"grid\"\n}\n\
+             folder \"/tmp/alpha\" {\n    layout \"list\"\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|(path, _)| path.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("/tmp/beta"), Path::new("/tmp/alpha")],
+            "the repeated folder keeps its newest position, behind the folder between its entries"
         );
 
         let mut text = String::new();
