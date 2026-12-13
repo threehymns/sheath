@@ -19,7 +19,7 @@ pub(crate) enum Trailer {
 /// silently ignored on the way into the GUI. `Err` is a trailer word with any other
 /// words around it; `None` is no trailer at all.
 pub(crate) fn classify_trailer(argv: &[std::ffi::OsString]) -> Option<Result<Trailer, ()>> {
-    let before_dd = argv.iter().take_while(|arg| arg.as_os_str() != "--");
+    let mut before_dd = argv.iter().take_while(|arg| arg.as_os_str() != "--");
     let asked = before_dd.any(|arg| {
         matches!(
             arg.as_os_str().to_str(),

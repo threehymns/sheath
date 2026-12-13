@@ -149,6 +149,7 @@ mod tests {
             reduced_motion: false,
         });
         session.remember(dir.path());
+        session.flush();
 
         let loaded = Session::at(path);
         assert_eq!(

@@ -256,6 +256,7 @@ fn perf_pick_saved_folder() {
     let gone = dir.path().join("gone");
     let mut session = Session::at(dir.path().join(crate::session::FILE));
     session.remember(&gone);
+    session.flush();
     let loaded = Session::at(dir.path().join(crate::session::FILE));
     assert_eq!(
         loaded.dropped_folder(dir.path(), None),
