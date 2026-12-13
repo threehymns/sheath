@@ -142,25 +142,51 @@ fn execute_paste(
     // itself refused, a cut's collisions named — so a batch that cannot land whole
     // lands nothing, rather than stopping halfway with the earlier items already moved.
     // A folder and something inside it held together land once, under the folder.
-    let sources = files::without_descendants(
-        &clipboard.paths,
-        |path| path.as_path(),
-        |path| fs::is_dir(path) && !fs::is_symlink(path),
+    // One `symlink_metadata` per source answers every planning question
+    // below: existence (`lexists` is that call succeeding), whether the
+    // source can anchor a descendant drop (a real folder — its own
+    // metadata is a folder and it is not a link, the same answer the pair
+    // `is_dir && !is_symlink` gave), and the into-itself check. The
+    // destination is canonicalized once here and threaded through both
+    // checks, instead of once per source per check.
+    let canon_destination = fs::canonicalize(destination).ok();
+    let metas: Vec<Option<fs::Metadata>> = clipboard
+        .paths
+        .iter()
+        .map(|path| fs::symlink_metadata(path).ok())
+        .collect();
+    // Paired with its row in `metas` so the descendant drop below can ask
+    // after each path's own stat without borrowing the path list through
+    // an index the helper's path closure would have to close over.
+    let indexed: Vec<(PathBuf, usize)> = clipboard
+        .paths
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, path)| (path, index))
+        .collect();
+    let kept = files::without_descendants(
+        &indexed,
+        |(path, _)| path.as_path(),
+        |(_, index)| {
+            metas[*index]
+                .as_ref()
+                .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        },
     );
     let mut plan: Vec<(PathBuf, String)> = Vec::new();
     if clipboard.cut {
         let mut claimed: HashSet<String> = HashSet::new();
         let mut existing: Vec<String> = Vec::new();
         let mut duplicates: Vec<String> = Vec::new();
-        for path in &sources {
-            if !fs::lexists(path) {
+        for (path, index) in &kept {
+            let Some(meta) = metas[*index].as_ref() else {
                 missing.push(label(path));
                 continue;
-            }
-            if path
-                .parent()
-                .is_some_and(|dir| files::same_folder(dir, destination))
-            {
+            };
+            if path.parent().is_some_and(|dir| {
+                files::same_folder_canon(dir, destination, canon_destination.as_deref())
+            }) {
                 already_here.push(label(path));
                 continue;
             }
@@ -168,7 +194,7 @@ fn execute_paste(
                 missing.push(label(path));
                 continue;
             };
-            if files::into_itself(path, destination) {
+            if files::into_itself_canon(path, destination, canon_destination.as_deref(), meta) {
                 error = Some("A folder can’t move into itself or one of its folders.".to_owned());
                 continue;
             }
@@ -215,16 +241,16 @@ fn execute_paste(
     } else {
         let mut claimed: HashSet<String> = HashSet::new();
         let existing = files::exact_listing(destination);
-        for path in &sources {
-            if !fs::lexists(path) {
+        for (path, index) in &kept {
+            let Some(meta) = metas[*index].as_ref() else {
                 missing.push(label(path));
                 continue;
-            }
+            };
             let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 missing.push(label(path));
                 continue;
             };
-            if files::into_itself(path, destination) {
+            if files::into_itself_canon(path, destination, canon_destination.as_deref(), meta) {
                 error = Some("A folder can’t copy into itself or one of its folders.".to_owned());
                 break;
             }
@@ -232,10 +258,18 @@ fn execute_paste(
             // disk: planned arrivals are not there yet to be found. The claims are folded
             // names, so `Notes.txt` and `notes.txt` in one batch number apart instead of
             // the second overwriting the first on a volume that folds case.
+            // Naming asks after the folder a link points at, which the
+            // link's own metadata cannot say: only a link pays that extra
+            // follow, every other source answers from the one stat above.
+            let is_dir = if meta.file_type().is_symlink() {
+                fs::is_dir(path)
+            } else {
+                meta.is_dir()
+            };
             let new_name = files::paste_name_claimed_snapshot(
                 destination,
                 &name,
-                fs::is_dir(path),
+                is_dir,
                 &claimed,
                 &existing,
             );
@@ -474,80 +508,4 @@ impl super::App {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::settings::Settings;
-
-    #[test]
-    fn a_duplicate_press_returns_before_the_transfer_lands() {
-        let dir = tempfile::tempdir().unwrap();
-        let tree = dir.path().join("tree");
-        std::fs::create_dir(&tree).unwrap();
-        for i in 0..200 {
-            std::fs::write(tree.join(format!("file{i:03}.txt")), "x").unwrap();
-        }
-        let mut app = super::super::App::open_with(dir.path().to_path_buf(), Settings::default());
-        app.settle_scan();
-        app.select_id("f:tree");
-
-        app.duplicate_selection();
-
-        // The copy is in flight (or landed but not yet taken by a poll): the press
-        // itself has not finished anything the listing can show.
-        assert!(
-            app.is_paste_pending(),
-            "the duplicate is the worker's, not the press's"
-        );
-        assert!(
-            !app.listing
-                .rows()
-                .iter()
-                .any(|entry| entry.name == "tree copy"),
-            "no landed copy in the listing yet"
-        );
-
-        app.settle_paste();
-        assert_eq!(
-            std::fs::read_dir(dir.path().join("tree copy"))
-                .unwrap()
-                .count(),
-            200,
-            "the worker copied the tree"
-        );
-        assert_eq!(
-            app.listing.focused(),
-            Some("f:tree copy"),
-            "the landing selected the copy"
-        );
-    }
-
-    #[test]
-    fn a_transfer_landing_after_navigation_spends_its_effect_but_not_the_old_folders_landing() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_path_buf();
-        let alpha = root.join("alpha");
-        std::fs::create_dir(&alpha).unwrap();
-        std::fs::write(root.join("notes.md"), "notes").unwrap();
-        let mut app = super::super::App::open_with(root.clone(), Settings::default());
-        app.settle_scan();
-        app.select_id("f:notes.md");
-
-        app.duplicate_selection();
-        // Leave the folder the duplicate started in before its worker lands.
-        app.navigate(alpha.clone());
-        app.settle_paste();
-
-        assert_eq!(
-            std::fs::read_to_string(root.join("notes copy.md")).unwrap(),
-            "notes",
-            "the copy landed beside its source anyway"
-        );
-        assert_eq!(app.cwd, alpha, "still in the folder navigated to");
-        assert_eq!(app.error, None, "no banner owed by the folder left behind");
-        assert_eq!(
-            app.listing.focused(),
-            None,
-            "the old folder's selection was not installed here"
-        );
-    }
-}
+mod tests;

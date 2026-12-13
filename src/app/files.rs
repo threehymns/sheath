@@ -60,7 +60,7 @@ fn free_name(dir: &Path, name: &str, is_dir: bool) -> String {
 /// stripped, so normalization twins (`café` composed and decomposed) plan as one name on a
 /// volume that would treat them as the same file. An approximation of filesystem folding,
 /// not Unicode's full case folding.
-pub(super) fn folded_name(name: &str) -> String {
+pub(crate) fn folded_name(name: &str) -> String {
     let mut folded = String::with_capacity(name.len());
     for ch in name.chars() {
         match ch {
@@ -186,32 +186,45 @@ pub(crate) fn without_descendants<T>(
 where
     T: Clone,
 {
-    // `is_dir` answered once per item, not once per pair: the scan below asks it of
-    // every other item for every item, and the paste caller answers with two stats
-    // (`is_dir` and `is_symlink`), so a batch of N paid up to 2N² stats before a single
-    // file moved. Caching the flags keeps the pairwise rule itself untouched.
-    let folders: Vec<bool> = items.iter().map(|item| is_dir(item)).collect();
+    // The folder paths in a set, and each item checked against its own strict
+    // ancestors only: the pairwise scan asked after every other item for every
+    // item, so a batch of N paid N² path comparisons (10^8 at 10k, a select-all
+    // paste) before a single file moved. `is_dir` is still asked once per item.
+    // Folder paths are stored component-normalized (collected from their
+    // components), and each ancestor is normalized the same way before lookup,
+    // so a differently spelled descendant — `x//foo/baz` under `x/foo` — still
+    // hits the set that its raw spelling would miss.
+    fn normalized(path: &Path) -> PathBuf {
+        path.components().collect()
+    }
+    let folders: HashSet<PathBuf> = items
+        .iter()
+        .filter(|item| is_dir(item))
+        .map(|item| path(item))
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(normalized)
+        .collect();
     items
         .iter()
-        .enumerate()
-        .filter(|(index, item)| {
+        .filter(|item| {
             let own = path(item);
-            !items.iter().enumerate().any(|(other_index, other)| {
-                other_index != *index
-                    && folders[other_index]
-                    && !path(other).as_os_str().is_empty()
-                    && path(other) != own
-                    && own.starts_with(path(other))
-            })
+            // Strict ancestors only, so the item itself never counts: twins of
+            // one folder keep each other, as the pairwise rule's unequal-path
+            // check kept them. An empty folder anchors nothing — empty paths
+            // never enter the set above, so the empty ancestor ending a
+            // relative chain never hits it either.
+            !own.ancestors()
+                .skip(1)
+                .any(|ancestor| folders.contains(&normalized(ancestor)))
         })
-        .map(|(_, item)| item.clone())
+        .cloned()
         .collect()
 }
 
 /// Whether two paths name the same folder, spelled however they came: canonical when the disk
 /// answers, lexical otherwise. Identical spellings are the same folder however the disk would
 /// answer, so they never pay for either canonicalize.
-pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -224,7 +237,7 @@ pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
 /// [`same_folder`] with `b`'s canonical form already computed (`None` when the disk did not
 /// answer for it): per-move feedback asks after every carried source against one destination,
 /// and re-canonicalizing that destination per source was the whole cost.
-pub(super) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> bool {
+pub(crate) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> bool {
     if a == b {
         return true;
     }
@@ -237,7 +250,7 @@ pub(super) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> b
 /// Whether copying or moving the real folder at `source` into `destination` would put it inside
 /// itself. A link is a leaf whoever copies it, so only a folder that is not a link can swallow
 /// its own destination.
-pub(super) fn into_itself(source: &Path, destination: &Path) -> bool {
+pub(crate) fn into_itself(source: &Path, destination: &Path) -> bool {
     if fs::is_symlink(source) || !fs::is_dir(source) {
         return false;
     }
@@ -251,7 +264,7 @@ pub(super) fn into_itself(source: &Path, destination: &Path) -> bool {
 /// [`into_itself`] reusing the caller's already-computed canonical destination and the source's
 /// link metadata (`is_symlink`/`is_dir` read off it, which for a non-link is the same answer
 /// `metadata` gave): feedback runs this per carried source per pointer move.
-pub(super) fn into_itself_canon(
+pub(crate) fn into_itself_canon(
     source: &Path,
     destination: &Path,
     canon_destination: Option<&Path>,
@@ -819,8 +832,7 @@ fn copy_entry_inner(from: &Path, to: &Path) -> io::Result<()> {
                 "not a regular file",
             ));
         }
-        copy_file(from, to)?;
-        preserve_entry_metadata(to, &meta)
+        copy_file(from, to, &meta)
     }
 }
 
@@ -859,11 +871,25 @@ fn create_restricted(to: &Path) -> io::Result<fs::File> {
 /// Copies one file to a destination claimed with `create_new`, so a name another process
 /// took first is never overwritten and a half-copy is removed only when this copy made it.
 #[cfg(not(target_arch = "wasm32"))]
-fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_file(from: &Path, to: &Path, meta: &fs::Metadata) -> io::Result<()> {
     let mut source = fs::File::open(from)?;
     let mut dest = create_restricted(to)?;
-    let copied: io::Result<()> = io::copy(&mut source, &mut dest)
-        .and_then(|_| dest.set_permissions(source.metadata()?.permissions()));
+    let copied: io::Result<()> = io::copy(&mut source, &mut dest).and_then(|_| {
+        // The time and mode land on the still-open copy: the same stamp the
+        // by-path preserve pass applied after closing it, with no extra
+        // metadata call on the source and no reopen of the destination.
+        if let Ok(modified) = meta.modified() {
+            dest.set_times(fs::FileTimes::new().set_modified(modified))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            dest.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o777))?;
+        }
+        #[cfg(not(unix))]
+        dest.set_permissions(meta.permissions())?;
+        Ok(())
+    });
     drop(dest);
     match copied {
         Ok(()) => Ok(()),
@@ -874,7 +900,7 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
 /// The web build's tree has no `create_new`: the name is checked, then the copy runs, and
 /// a failure removes what the copy may have made.
 #[cfg(target_arch = "wasm32")]
-fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_file(from: &Path, to: &Path, _meta: &fs::Metadata) -> io::Result<()> {
     if fs::lexists(to) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -910,16 +936,18 @@ fn preserve_entry_metadata(to: &Path, meta: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// Stamps `modified` as a file's or folder's mtime. A write-open is asked for first and a
-/// read-open falls back to it — folders never open for writing, and a read-only copy (the
-/// mode `fs::copy` carries over) opens only for reading, which still stamps a time the
-/// owner sets.
+/// Stamps `modified` as a folder's mtime. A read-open is asked for first — folders never
+/// open for writing, so a write-open would only fail first — and a write-only entry
+/// falls back to a write-open, which still stamps a time the owner sets.
 #[cfg(not(target_arch = "wasm32"))]
 fn set_modified_time(to: &Path, modified: SystemTime) -> io::Result<()> {
     let times = fs::FileTimes::new().set_modified(modified);
-    match fs::OpenOptions::new().write(true).open(to) {
+    match fs::File::open(to) {
         Ok(file) => file.set_times(times),
-        Err(_) => fs::File::open(to)?.set_times(times),
+        Err(_) => fs::OpenOptions::new()
+            .write(true)
+            .open(to)?
+            .set_times(times),
     }
 }
 
@@ -961,15 +989,19 @@ impl App {
     }
 
     pub fn copy_names(&mut self, tx: &mut Tx) {
-        let names: Vec<String> = self
-            .selected_ids()
-            .iter()
-            .filter_map(|id| self.entry_name(id).map(str::to_owned))
-            .collect();
-        if names.is_empty() {
+        let mut text = String::new();
+        let mut first = true;
+        for entry in self.listing.selected_rows() {
+            if !first {
+                text.push('\n');
+            }
+            first = false;
+            text.push_str(&entry.name);
+        }
+        if first {
             return;
         }
-        tx.copy(names.join("\n"));
+        tx.copy(text);
         self.clear_error();
     }
 
@@ -989,16 +1021,20 @@ impl App {
     }
 
     pub fn copy_paths(&mut self, tx: &mut Tx) {
-        let paths: Vec<String> = self
-            .selected_ids()
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .map(|(path, _, _)| copy_path(&self.copied_path(&path)))
-            .collect();
-        if paths.is_empty() {
+        let mut text = String::new();
+        let mut first = true;
+        for entry in self.listing.selected_rows() {
+            if !first {
+                text.push('\n');
+            }
+            first = false;
+            let path = self.copied_path(&entry.path);
+            text.push_str(&copy_path(&path));
+        }
+        if first {
             return;
         }
-        tx.copy(paths.join("\n"));
+        tx.copy(text);
         self.clear_error();
     }
     pub fn new_folder(&mut self, tx: &mut Tx) {
@@ -1065,11 +1101,11 @@ impl App {
 
     // A single chosen folder takes the paste; anything else lands in the folder on screen.
     fn paste_destination(&self) -> PathBuf {
-        let ids = self.selected_ids();
-        if let [id] = ids.as_slice()
-            && let Some((path, _, true)) = self.entry_snapshot(id)
+        if self.selection_len() == 1
+            && let Some(entry) = self.listing.selected_rows().next()
+            && entry.is_dir
         {
-            return path;
+            return entry.path.clone();
         }
         self.cwd.clone()
     }
@@ -1701,11 +1737,13 @@ mod tests {
     /// 2000 empty files, a nested folder of ~1100 folders, and a 60-deep
     /// chain), each into a fresh destination that is removed after its sample
     /// is taken, so per-node path checks in the recursion are what the samples
-    /// measure.
+    /// measure. Unix-only: copying a directory here preserves its timestamps on
+    /// the way, which is unsupported (and panics in the warm-up) on Windows.
     ///
     /// ```sh
     /// cargo test --release --lib perf_copy_tree -- --ignored --nocapture --test-threads=1
     /// ```
+    #[cfg(unix)]
     #[test]
     #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
     fn perf_copy_tree() {

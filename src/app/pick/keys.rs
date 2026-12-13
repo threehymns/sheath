@@ -344,6 +344,9 @@ impl App {
     /// The window closed without a decision: that is a cancellation, and a choice or failure
     /// already recorded stands.
     pub(crate) fn pick_closed(&mut self) {
+        // `on_close` routes every window close here: a browser window closing owes its
+        // debounced session write before Rune's fast exit, and a picker keeps none.
+        self.flush_session();
         if self.pick.is_some() {
             let _ = STATUS.compare_exchange(-1, CANCELLED, Ordering::Relaxed, Ordering::Relaxed);
         }
