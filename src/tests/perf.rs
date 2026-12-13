@@ -2083,3 +2083,83 @@ fn perf_copy_names() {
         samples[samples.len() / 2]
     );
 }
+
+// `is_cut` answers per row whether the held cut contains the row's path, and the table and
+// grid ask it twice per row per frame (the memo version and the body): a 20k cut makes
+// every visible row scan the clipboard Vec, in full when the window has browsed away from
+// the folder the cut came from. The frame reports rebuild the real view 120 times; the
+// direct passes time one full listing's worth of the same two asks per row.
+//
+// Run with:
+// cargo test --release perf_is_cut_large -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_is_cut_large() {
+    fn time_passes(app: &App, paths: &[PathBuf]) -> f64 {
+        let mut samples = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let at = Instant::now();
+            for path in paths {
+                black_box(app.is_cut(path));
+                black_box(app.is_cut(path));
+            }
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        median(&mut samples)
+    }
+
+    let (dir, mut rt) = list_runtime(20_000);
+    rt.state.listing.select_all();
+    let mut tx = rune::Tx::default();
+    rt.state.copy_selection(true, &mut tx);
+    assert_eq!(
+        rt.state.clipboard.as_ref().map(|c| (c.cut, c.paths.len())),
+        Some((true, 20_000)),
+        "select-all + cut holds every row"
+    );
+    let hit_paths: Vec<PathBuf> = (0..rt.state.listing.len())
+        .filter_map(|i| rt.state.listing.row(i).map(|entry| entry.path.clone()))
+        .collect();
+    assert_eq!(hit_paths.len(), 20_000);
+    assert!(rt.state.is_cut(&hit_paths[0]) && rt.state.is_cut(&hit_paths[19_999]));
+
+    // Real frames in the folder the cut came from: visible rows hit the held cut.
+    let mut reports = vec![measure(
+        "cut held, source folder (hit)",
+        &mut rt,
+        120,
+        Runtime::invalidate,
+    )];
+    let hit_ms = time_passes(&rt.state, &hit_paths);
+    println!("perf_is_cut_large hit all rows x2 asks: {hit_ms:.3} ms per pass (median of 9)");
+
+    // Navigated away: a same-sized folder whose rows all miss the held cut, so every ask
+    // scans the whole clipboard on the unfixed code.
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    for i in 0..20_000 {
+        std::fs::write(elsewhere.join(format!("file{i:02}.txt")), "x").unwrap();
+    }
+    rt.state.navigate(elsewhere);
+    rt.state.settle_scan();
+    rt.frame(0.0);
+    assert_eq!(rt.state.listing.len(), 20_000);
+    assert!(
+        rt.state.clipboard.as_ref().is_some_and(|c| c.cut),
+        "the cut is still held from the other folder"
+    );
+    let miss_paths: Vec<PathBuf> = (0..rt.state.listing.len())
+        .filter_map(|i| rt.state.listing.row(i).map(|entry| entry.path.clone()))
+        .collect();
+    assert_eq!(miss_paths.len(), 20_000);
+    assert!(!rt.state.is_cut(&miss_paths[0]));
+    reports.push(measure(
+        "cut held, browsed away (miss)",
+        &mut rt,
+        120,
+        Runtime::invalidate,
+    ));
+    print(&reports);
+    let miss_ms = time_passes(&rt.state, &miss_paths);
+    println!("perf_is_cut_large miss all rows x2 asks: {miss_ms:.3} ms per pass (median of 9)");
+}
