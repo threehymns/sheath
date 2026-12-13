@@ -2,11 +2,11 @@
 //! before the first frame: whether the saved folder is gone, loading the sidebar places
 //! from a missing file (so every home-anchored builtin resolves its folder), reading the
 //! keybinds from an empty document over the defaults, the stall log append a slow frame
-//! used to pay inline, reading a folder's rows on the scan worker, and sorting a freshly
-//! read folder's rows at landing. The later startup benches live in `perf_startup_b.rs`,
-//! and the font walk `spec()` used to start at launch is timed in rune-tty's own
-//! `perf_fonts_startup` test binary instead, so its process-wide generation cannot be
-//! landed by another test first.
+//! used to pay inline, and the seed read `launch()` does before the window opens. The
+//! later startup benches live in `perf_startup_b.rs` / `perf_startup_c.rs`, and the font
+//! walk `spec()` used to start at launch is timed in rune-tty's own `perf_fonts_startup`
+//! test binary instead, so its process-wide generation cannot be landed by another test
+//! first.
 //!
 //! Run with:
 //!
@@ -15,10 +15,7 @@
 //! cargo test --release perf_places_load -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_keybinds_read -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_stall_log_write -- --ignored --nocapture --test-threads=1
-//! cargo test --release perf_pick_saved_folder -- --ignored --nocapture --test-threads=1
-//! cargo test --release perf_apk_icon_seek -- --ignored --nocapture --test-threads=1
-//! cargo test --release perf_entry_read -- --ignored --nocapture --test-threads=1
-//! cargo test --release perf_sort_rows_index -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_appearance_seed -- --ignored --nocapture --test-threads=1
 //! ```
 
 use crate::keybinds::Action;
@@ -45,7 +42,6 @@ fn perf_session_stats() {
     let gone = dir.path().join("gone");
     let mut session = Session::at(dir.path().join(crate::session::FILE));
     session.remember(&gone);
-    session.flush();
     let loaded = Session::at(dir.path().join(crate::session::FILE));
     assert_eq!(
         loaded.dropped_folder(dir.path(), Some(false)),
@@ -236,42 +232,6 @@ fn perf_stall_log_write() {
         "the timed sequences really append to the log"
     );
     let mut created = Vec::with_capacity(21);
-// The appearance seed at startup: one small session file read for its `appearance` node
-// alone, against the same read on a missing file (no seed). This prices the seed's own
-// cost only; it cannot measure the portal wait the seed replaces, which lives in Rune
-// behind a process-wide once (the first answer's 100 ms bound) no in-process test can
-// re-arm. That saving needs the subprocess check in the fix's commit body: time to first
-// frame with and without a seeded appearance while the portal is slow to answer.
-#[test]
-#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
-fn perf_appearance_seed() {
-    const CALLS: usize = 1_000;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(crate::session::FILE);
-    std::fs::write(
-        &path,
-        format!(
-            "folder \"{}\"\ncolumns kind=150.0 size=92.0 date=158.0\n\
-             pane 200.0\nsidebar-width 240.0\ninspector-width 300.0\n\
-             sidebar-open #true\nappearance dark=#true reduced-motion=#false\n",
-            dir.path().display()
-        ),
-    )
-    .unwrap();
-    let missing = dir.path().join("missing.kdl");
-    assert_eq!(
-        crate::session::appearance_seed_at(&path),
-        Some(rune::Appearance {
-            dark: Some(true),
-            reduced_motion: false,
-        }),
-        "the fixture seeds the appearance it names"
-    );
-    for _ in 0..CALLS {
-        black_box(crate::session::appearance_seed_at(&path));
-        black_box(crate::session::appearance_seed_at(&missing));
-    }
-    let mut seeded = Vec::with_capacity(21);
     let mut baseline = Vec::with_capacity(21);
     for _ in 0..21 {
         let at = Instant::now();
@@ -296,49 +256,6 @@ fn perf_appearance_seed() {
     );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn apk_png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
-    use image::codecs::png::PngEncoder;
-    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
-    let image = RgbaImage::from_pixel(width, height, Rgba(color));
-    let mut bytes = Vec::new();
-    PngEncoder::new(&mut bytes)
-        .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
-        .unwrap();
-    bytes
-}
-
-/// A tiny package whose launcher icon the name fallback picks, the shape the thumbnail
-/// tests build, plus -- for the padded one -- a stored entry the icon decode never reads,
-/// so the file on disk grows without the picture changing.
-/// `padding` is a whole number of mebibytes.
-#[cfg(not(target_arch = "wasm32"))]
-fn write_bench_apk(path: &std::path::Path, padding: usize) {
-    use std::io::Write;
-    let small = apk_png_bytes(16, 16, [200, 40, 40, 255]);
-    let large = apk_png_bytes(96, 96, [40, 90, 200, 255]);
-    let mut package = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
-    let options = zip::write::SimpleFileOptions::default();
-    for (name, picture) in [
-        ("res/mipmap-mdpi/ic_launcher.png", &small),
-        ("res/mipmap-xxxhdpi/ic_launcher.png", &large),
-    ] {
-        package.start_file(name, options).unwrap();
-        package.write_all(picture).unwrap();
-    }
-    if padding > 0 {
-        // Stored, so the padding really is on disk: a deflated entry would leave a small
-        // file, and reading it whole would cost no more for the padded package than the tiny.
-        let stored = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        package.start_file("assets/padding.bin", stored).unwrap();
-        let chunk = [0u8; 1024 * 1024];
-        for _ in 0..padding / chunk.len() {
-            package.write_all(&chunk).unwrap();
-        }
-    }
-    package.finish().unwrap();
-}
 // The appearance seed at startup: one small session file read for its `appearance` node
 // alone, against the same read on a missing file (no seed). This prices the seed's own
 // cost only; it cannot measure the portal wait the seed replaces, which lives in Rune

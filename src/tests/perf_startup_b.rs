@@ -350,3 +350,47 @@ fn perf_apk_icon_seek() {
         padded_ms / tiny_ms
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn apk_png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+    use image::codecs::png::PngEncoder;
+    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+    let image = RgbaImage::from_pixel(width, height, Rgba(color));
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
+        .unwrap();
+    bytes
+}
+
+/// A tiny package whose launcher icon the name fallback picks, the shape the thumbnail
+/// tests build, plus -- for the padded one -- a stored entry the icon decode never reads,
+/// so the file on disk grows without the picture changing.
+/// `padding` is a whole number of mebibytes.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_bench_apk(path: &std::path::Path, padding: usize) {
+    use std::io::Write;
+    let small = apk_png_bytes(16, 16, [200, 40, 40, 255]);
+    let large = apk_png_bytes(96, 96, [40, 90, 200, 255]);
+    let mut package = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, picture) in [
+        ("res/mipmap-mdpi/ic_launcher.png", &small),
+        ("res/mipmap-xxxhdpi/ic_launcher.png", &large),
+    ] {
+        package.start_file(name, options).unwrap();
+        package.write_all(picture).unwrap();
+    }
+    if padding > 0 {
+        // Stored, so the padding really is on disk: a deflated entry would leave a small
+        // file, and reading it whole would cost no more for the padded package than the tiny.
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        package.start_file("assets/padding.bin", stored).unwrap();
+        let chunk = [0u8; 1024 * 1024];
+        for _ in 0..padding / chunk.len() {
+            package.write_all(&chunk).unwrap();
+        }
+    }
+    package.finish().unwrap();
+}
