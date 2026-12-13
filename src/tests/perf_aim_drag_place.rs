@@ -74,8 +74,6 @@ fn perf_aim_drag_place() {
         "the aim still lands on the place after the timed wiggles"
     );
     let median = median(&mut samples);
-    println!(
-        "aim_drag place wiggle, 10000 rows: {median:.3} ms per 1000 drag_to (median of 15)"
-    );
+    println!("aim_drag place wiggle, 10000 rows: {median:.3} ms per 1000 drag_to (median of 15)");
     println!("perf_aim_drag_place MEDIAN_MS {median:.3}");
 }
