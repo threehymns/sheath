@@ -622,7 +622,8 @@ impl App {
             self.capture_config_problems(problems);
         }
         if self.keybinds_problem_generation != self.store.generation(config::KEYBINDS) {
-            let (_, problems) = actions_kdl::keybinds::read(self.store.doc(config::KEYBINDS));
+            let (_, problems) =
+                actions_kdl::keybinds::read::<Action>(self.store.doc(config::KEYBINDS));
             self.capture_keybinds_problems(problems);
         }
     }
