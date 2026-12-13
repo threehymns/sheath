@@ -41,7 +41,9 @@ impl Engine {
             }
         }
         self.search_pending = true;
-        self.force_full = true;
+        // No full readback: the grid did not move, and `fill_matches` redraws the highlights
+        // from the search alone on the next fill. A completion that scrolls to its match
+        // forces one through `set_scroll`, the only path here that changes the rows.
         self.search_step(SEARCH_BUDGET);
         true
     }
@@ -53,9 +55,10 @@ impl Engine {
             None => false,
         };
         if moved {
-            // A match already on screen has nowhere to scroll, which is not a failure to move.
+            // A match already on screen has nowhere to scroll, which is not a failure to move:
+            // `scroll_to_match` forces a full readback only when it actually scrolls, and the
+            // highlights are redrawn from the search either way.
             let _ = self.scroll_to_match();
-            self.force_full = true;
         }
         moved
     }
@@ -68,7 +71,6 @@ impl Engine {
         };
         if moved {
             let _ = self.scroll_to_match();
-            self.force_full = true;
         }
         moved
     }
@@ -92,7 +94,8 @@ impl Engine {
     pub fn end_search(&mut self) {
         if self.find.take().is_some() {
             self.search_pending = false;
-            self.force_full = true;
+            // No full readback: the viewport did not move, and `fill_matches` clears the
+            // marks on the next fill now that there is no search to read them from.
         }
     }
 
@@ -126,17 +129,14 @@ impl Engine {
                 }
             }
             // A fresh query starts on the newest match, the way a terminal's search does.
-            if complete
-                && find.selected_index().ok().flatten().is_none()
-                && let Ok(selected) = find.select_next(&self.vt)
-                && selected
-            {
-                self.force_full = true;
+            // Selecting it changes only the highlights, which `fill_matches` redraws; the
+            // scroll below forces a full readback only when the viewport actually moves.
+            if complete && find.selected_index().ok().flatten().is_none() {
+                let _ = find.select_next(&self.vt);
             }
         }
         if complete {
             self.search_pending = false;
-            self.force_full = true;
             self.scroll_to_match();
             self.history = self.vt.scrollback_rows().unwrap_or(self.history);
         } else {
