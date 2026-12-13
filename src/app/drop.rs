@@ -1237,7 +1237,8 @@ impl App {
         }
         if !failures.is_empty() {
             let message = format!("{}.", failures.join("; "));
-            self.deferred_errors.insert(self.cwd.clone(), message.clone());
+            self.deferred_errors
+                .insert(self.cwd.clone(), message.clone());
             self.error = Some(message);
         }
         if removed {
@@ -1284,7 +1285,8 @@ impl App {
         // moved cleanup, so a refused or no-op own drop can never delete its originals.
         let refuse = |this: &mut Self, message: String| -> bool {
             this.record_drop_left(sources);
-            this.deferred_errors.insert(this.cwd.clone(), message.clone());
+            this.deferred_errors
+                .insert(this.cwd.clone(), message.clone());
             this.error = Some(message);
             false
         };
@@ -1419,7 +1421,8 @@ impl App {
         }
         match &error {
             Some(message) => {
-                self.deferred_errors.insert(self.cwd.clone(), message.clone());
+                self.deferred_errors
+                    .insert(self.cwd.clone(), message.clone());
             }
             None => {
                 self.deferred_errors.remove(&self.cwd);

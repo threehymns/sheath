@@ -207,7 +207,9 @@ impl App {
         // screen: an archive opened inside the folder reads through the same `cwd`, and
         // the folder's error waits for the folder itself rather than landing over the
         // archive's rows. Another folder's deferred error is untouched either way.
-        if !self.in_archive() && let Some(error) = self.deferred_errors.remove(&self.cwd) {
+        if !self.in_archive()
+            && let Some(error) = self.deferred_errors.remove(&self.cwd)
+        {
             self.error = Some(error);
         }
         self.apply_rules();

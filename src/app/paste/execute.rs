@@ -264,4 +264,3 @@ pub(super) fn execute_paste(
     }
     (made, affected, error)
 }
-

@@ -192,11 +192,7 @@ impl Paster {
         self.enqueue(job);
     }
 
-    pub(super) fn request_duplicate(
-        &mut self,
-        origin_cwd: PathBuf,
-        mut items: Vec<DuplicateItem>,
-    ) {
+    pub(super) fn request_duplicate(&mut self, origin_cwd: PathBuf, mut items: Vec<DuplicateItem>) {
         for item in &mut items {
             if item.identity.is_none() {
                 item.identity = super::drop::file_identity(&item.path);

@@ -25,7 +25,12 @@ impl Clipboard {
     pub fn new(paths: Vec<PathBuf>, cut: bool) -> Self {
         let lookup = paths.iter().cloned().collect();
         let sources = vec![None; paths.len()];
-        Clipboard { paths, lookup, cut, sources }
+        Clipboard {
+            paths,
+            lookup,
+            cut,
+            sources,
+        }
     }
 
     /// Stamps each path with the identity of the entry there now, so a worker starting
@@ -1318,7 +1323,8 @@ impl App {
                             // shows, and a later successful action's clear expires it.
                             let message = "Those files are on another machine.".to_owned();
                             if s.is_scanning() {
-                                s.deferred_errors.insert(origin_cwd.clone(), message.clone());
+                                s.deferred_errors
+                                    .insert(origin_cwd.clone(), message.clone());
                             }
                             s.error = Some(message);
                         } else if let Some(held) = internal {
@@ -1458,7 +1464,8 @@ impl App {
     ) {
         match &error {
             Some(message) => {
-                self.deferred_errors.insert(origin_cwd.to_path_buf(), message.clone());
+                self.deferred_errors
+                    .insert(origin_cwd.to_path_buf(), message.clone());
             }
             None => {
                 self.deferred_errors.remove(origin_cwd);

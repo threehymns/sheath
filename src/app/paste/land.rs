@@ -58,7 +58,8 @@ impl super::super::App {
         } else {
             match &finished.error {
                 Some(message) => {
-                    self.deferred_errors.insert(origin_cwd.clone(), message.clone());
+                    self.deferred_errors
+                        .insert(origin_cwd.clone(), message.clone());
                 }
                 None => {
                     self.deferred_errors.remove(&origin_cwd);
@@ -122,4 +123,3 @@ impl super::super::App {
         self.settle_scan();
     }
 }
-
