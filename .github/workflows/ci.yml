@@ -243,14 +243,17 @@ jobs:
         name: mbx test crates (cargo test -p actions -p actions-ui -p avar -p rune-tty -p portal -p scroll -p actions-kdl)
         run: mbx test -p actions -p actions-ui -p avar -p rune-tty -p portal -p scroll -p actions-kdl
 
-      # perf_extend_range bench (throwaway): exact-name filter only, never
-      # blanket --ignored. Fresh target dir like the FileManager1 proof:
-      # the mbx-restored shared target is not writeable by plain cargo.
+      # Rules-glob bench (throwaway measurement): the `#[ignore]`d
+      # perf_rules_glob bench times a parsed entry rule's matcher over
+      # 20,000 non-matching rows (*a*a*a*a*b vs 28-a names;
+      # **/a*/b*/c*/d vs deep paths), printing the median pass.
+      # Fresh target dir for the same reason as the FileManager1 proof
+      # below.
       - if: always()
-        name: perf_extend_range bench
+        name: perf_rules_glob bench
         run: |
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/perf-target"
-          cargo test --release perf_extend_range -- --ignored --nocapture --test-threads=1
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/perf-rules-glob-target"
+          cargo test --release perf_rules_glob -- --ignored --nocapture --test-threads=1
 
       # FileManager1 residual proof: the `#[ignore]`d
       # show_items_answers_through_a_real_file_manager test asserts Linux
