@@ -168,6 +168,38 @@ impl App {
         true
     }
 
+    /// Writes a debounced session value once its changes have settled, and asks to be
+    /// woken again when one is still waiting: a held keyboard grip repeats for as long
+    /// as it is held, then nothing wakes an idle window, so the settling write is
+    /// scheduled here rather than left to the next input. Runs right after
+    /// `frame_begins`, which is where `save_settled_panes` records the side panes a
+    /// keyboard step just changed, restarting their quiet spell for this same write.
+    fn flush_settled_session(&mut self, tx: &mut Tx) {
+        if self.pick.is_some() {
+            return;
+        }
+        if self.session.flush_settled() {
+            let error = self.session.error().map(str::to_owned);
+            self.report_state(crate::session::FILE, error);
+        }
+        if let Some(wait) = self.session.settle_wait() {
+            tx.wake_after(wait);
+        }
+    }
+
+    /// Writes a debounced session value at once, for the window closing: Rune's fast
+    /// exit runs no later frame and no destructor, so the settled write a frame would
+    /// have made has to happen here. A picker keeps no session state.
+    pub(crate) fn flush_session(&mut self) {
+        if self.pick.is_some() {
+            return;
+        }
+        if self.session.flush() {
+            let error = self.session.error().map(str::to_owned);
+            self.report_state(crate::session::FILE, error);
+        }
+    }
+
     pub fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
         let owed_reveal = self.pending_reveal.clone();
         #[cfg(test)]
@@ -176,6 +208,7 @@ impl App {
         self.settle_sort();
         // Everything this frame does on the main thread is timed from here to the view's end.
         self.frame_begins();
+        self.flush_settled_session(tx);
         // A toast slides in and out on the kit's transition. A poll's commit is one no input
         // asked for, which Rune lands at once, so ask for the motion when the set changed by
         // the end of the frame, where every path that can raise or retire one has run.
