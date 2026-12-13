@@ -7,6 +7,7 @@
 //! ```sh
 //! cargo test --release perf_session_stats -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_places_load -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_config_watch_open -- --ignored --nocapture --test-threads=1
 //! ```
 
 use crate::places::{Places, Section};
@@ -118,6 +119,47 @@ fn perf_places_load() {
     eprintln!(
         "perf_places_load Places::at(missing): median {median:.3} ms per {CALLS} loads \
          ({:.0} ns/load)",
+        median * 1e6 / CALLS as f64
+    );
+}
+
+// Opening the config watcher at startup: `setup` asks the store to watch its folder before
+// the first frame, and opening a watcher (making the folder, building the platform watcher
+// and watching the folder) is work the calling thread pays. Each timed call opens a watch on
+// a fresh store in a temp config folder and drops the store again, so the median is the
+// open-plus-teardown cost charged to the caller; an open handed to a worker instead reports
+// that handoff here and lands in a later `poll`.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_config_watch_open() {
+    const CALLS: usize = 20;
+    let dir = tempfile::tempdir().unwrap();
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    // Untimed warm-up, so the first platform watcher does not charge its one-off init here.
+    for _ in 0..5 {
+        let mut store = crate::config::Store::at(dir.path().to_path_buf());
+        store.watch(wake.clone());
+        black_box(store.write_error.as_deref());
+    }
+    // Stores are made before the clock starts, so the timed span is the watch open and the
+    // drop that tears it down, not the startup read each store already did.
+    let mut samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let mut stores: Vec<_> = (0..CALLS)
+            .map(|_| crate::config::Store::at(dir.path().to_path_buf()))
+            .collect();
+        let at = Instant::now();
+        for store in &mut stores {
+            store.watch(wake.clone());
+            black_box(store.write_error.as_deref());
+        }
+        drop(stores);
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let median = median_ms(&mut samples);
+    eprintln!(
+        "perf_config_watch_open Store::watch+drop: median {median:.3} ms per {CALLS} calls \
+         ({:.0} ns/call)",
         median * 1e6 / CALLS as f64
     );
 }
