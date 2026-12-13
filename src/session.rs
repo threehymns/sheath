@@ -75,8 +75,8 @@ impl Session {
     }
 
     /// The saved folder when it is not the one being opened and is no longer a folder, so the
-    /// caller can say why the window opened elsewhere before entering the new folder rewrites
-    /// the session file. `saved_is_dir` is the caller's already-known answer when startup
+    /// caller can say why the window opened elsewhere before entering the new folder
+    /// replaces it in memory. `saved_is_dir` is the caller's already-known answer when startup
     /// already statted the folder (`Some`); `None` stats it here when the answer is needed,
     /// which opening the saved folder itself never does.
     pub fn dropped_folder(&self, opened: &Path, saved_is_dir: Option<bool>) -> Option<&Path> {
@@ -116,15 +116,18 @@ impl Session {
         self.mark_changed();
     }
 
-    /// Remembers a folder and writes the session at once: entering a folder is a point
-    /// the next launch must resume from, and the write carries any value a resize left
-    /// owed along with it. Skips the write when nothing is owed.
+    /// Remembers a folder, owed rather than written at once, like the pane and column
+    /// widths above: entering a folder used to rewrite and rename the session file
+    /// before the listing reloaded -- on startup and on every navigation alike -- where
+    /// the settled write a frame makes (or the flush a close makes) now carries the
+    /// folder that finally stands, and any pane or width value a resize left owed
+    /// along with it. Remembering the folder already held marks nothing new, so a
+    /// repeat entry neither rewrites the file nor restarts the quiet spell.
     pub fn remember(&mut self, folder: &Path) {
         if self.folder.as_deref() != Some(folder) {
             self.folder = Some(folder.to_path_buf());
             self.mark_changed();
         }
-        self.flush();
     }
 
     /// Remembers the column widths after a resize, not on every frame of one. Like
@@ -315,6 +318,12 @@ mod tests {
         assert_eq!(session.folder(), None, "a missing file remembers nothing");
 
         session.remember(dir.path());
+        assert_eq!(
+            Session::at(path.clone()).folder(),
+            None,
+            "remembering alone writes nothing yet"
+        );
+        session.flush();
         assert_eq!(Session::at(path).folder(), Some(dir.path()));
     }
 
@@ -326,6 +335,7 @@ mod tests {
 
         session.remember_columns([150.0, 92.0, 158.0]);
         session.remember(dir.path());
+        session.flush();
 
         let loaded = Session::at(path);
         assert_eq!(loaded.columns(), Some([150.0, 92.0, 158.0]));
@@ -339,8 +349,9 @@ mod tests {
         let mut session = Session::at(path.clone());
 
         session.remember_panes(240.0, 300.0, false);
-        // A later save of anything else carries the panes along, not over them.
+        // A later flush of anything else carries the panes along, not over them.
         session.remember(dir.path());
+        session.flush();
 
         let loaded = Session::at(path);
         assert_eq!(loaded.sidebar_width(), Some(240.0));
@@ -451,6 +462,7 @@ mod tests {
         let gone = dir.path().join("gone");
         let mut session = Session::at(path.clone());
         session.remember(&gone);
+        session.flush();
 
         let loaded = Session::at(path);
         assert_eq!(loaded.folder(), Some(gone.as_path()));
@@ -484,8 +496,8 @@ mod tests {
     /// Perf bench (print-only): the wall time 500 distinct-value `remember_columns`
     /// calls take — a held keyboard grip's repeats, each changing the value so the
     /// same-value guard cannot fire. Before the debounce every call rendered and
-    /// rewrote the file; after it, the calls only record, and the one navigation
-    /// `remember` after the loop (untimed) lands the last value on both. Run with:
+    /// rewrote the file; after it, the calls only record, and the flush after the
+    /// loop (untimed) lands the last value on both. Run with:
     /// `cargo test --release perf_session_repeat -- --ignored --nocapture --test-threads=1`
     #[test]
     #[ignore = "perf bench: cargo test --release perf_session_repeat -- --ignored --nocapture --test-threads=1"]
@@ -514,6 +526,7 @@ mod tests {
         samples.sort_by(f64::total_cmp);
         let median = samples[SAMPLES / 2];
         session.remember(dir.path());
+        session.flush();
         assert_eq!(
             Session::at(path).columns(),
             Some(last),

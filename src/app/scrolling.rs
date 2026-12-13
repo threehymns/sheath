@@ -179,8 +179,14 @@ impl App {
             return;
         }
         if self.session.flush_settled() {
+            // The first settled write after startup is the entering folder's owed write
+            // landing: it must not dismiss the startup toast that file's problem raised
+            // (see `open_in`), only a later write fixing a failure of its own may.
+            let held = std::mem::take(&mut self.session_notice_held);
             let error = self.session.error().map(str::to_owned);
-            self.report_state(crate::session::FILE, error);
+            if error.is_some() || !held {
+                self.report_state(crate::session::FILE, error);
+            }
         }
         if let Some(wait) = self.session.settle_wait() {
             tx.wake_after(wait);

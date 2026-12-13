@@ -32,6 +32,7 @@ fn perf_session_stats() {
     let gone = dir.path().join("gone");
     let mut session = Session::at(dir.path().join(crate::session::FILE));
     session.remember(&gone);
+    session.flush();
     let loaded = Session::at(dir.path().join(crate::session::FILE));
     assert_eq!(
         loaded.dropped_folder(dir.path(), Some(false)),
