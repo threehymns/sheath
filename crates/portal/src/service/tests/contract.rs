@@ -464,3 +464,42 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         );
     }
 }
+
+/// A picker that backgrounds a grandchild inheriting stdout, prints its choice and exits at
+/// once can leave the output pipe open after it is gone: the reader cannot reach EOF until
+/// the grandchild finishes, but the answer remains the child's own choice, come back once
+/// the child is reaped and the readers have drained. This pins that behaviour for a wait
+/// keyed on the child's exit (a pidfd) rather than on the pipe reaching EOF.
+#[test]
+fn a_picker_whose_grandchild_holds_stdout_still_answers_with_its_choice() {
+    let Some(bus) = TestBus::start() else {
+        eprintln!("skipping: no dbus-daemon (set SHEATH_DBUS_DAEMON to one)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let picker = script(
+        dir.path(),
+        "grandchild.sh",
+        "#!/bin/sh\n( sleep 0.5 ) &\nprintf '/tmp/chosen.txt\\0'\n",
+    );
+    let connection = connect(&bus);
+    serve(&connection, &picker);
+    let at = std::time::Instant::now();
+    let (response, results) = call(
+        &connection,
+        &handle("grandchild"),
+        "OpenFile",
+        HashMap::new(),
+    );
+    assert_eq!(
+        response,
+        spec::CHOSE,
+        "the child's own choice, not the grandchild's delay"
+    );
+    let uris: Vec<String> = Vec::<String>::try_from(results["uris"].clone()).unwrap();
+    assert_eq!(uris, ["file:///tmp/chosen.txt"]);
+    assert!(
+        at.elapsed() < Duration::from_secs(5),
+        "the reply comes back once the child is reaped and the pipes drain, not a hang"
+    );
+}
