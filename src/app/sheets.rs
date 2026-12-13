@@ -316,7 +316,8 @@ impl App {
         // failure. Only a batch with nothing left to remove answers here, reopening
         // the sheet over that refusal as every other refusal does.
         if matches!(sheet.kind, SheetKind::Trash | SheetKind::Delete) {
-            if let Err((mut sheet, message)) = self.remove_from_sheet(sheet) {
+            if let Err(rejected) = self.remove_from_sheet(sheet) {
+                let (mut sheet, message) = *rejected;
                 let refocus = sheet.kind != SheetKind::Trash;
                 sheet.error = Some(message);
                 sheet.edit.focused = refocus;

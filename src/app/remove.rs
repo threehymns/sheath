@@ -32,7 +32,7 @@ use super::sheets::{Sheet, SheetKind, batch_failure};
 /// Which removal a batch runs: to the system Trash, or gone for good. The web build has
 /// no system Trash, so its Trash removes for good, exactly as the synchronous loop did.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RemoveKind {
+pub(super) enum RemoveKind {
     Trash,
     Delete,
 }
@@ -49,7 +49,7 @@ impl From<SheetKind> for RemoveKind {
 /// One chosen row, snapshotted at submit: everything the worker needs, and nothing it
 /// must look up in a listing that may have moved on by the time it runs.
 #[derive(Clone)]
-struct RemoveItem {
+pub(super) struct RemoveItem {
     path: PathBuf,
     name: String,
     is_dir: bool,
@@ -77,11 +77,7 @@ pub(super) struct Removed {
 /// suppression and stop-at-first-failure included.
 fn run(job: Job) -> Removed {
     // A folder and something inside it chosen together go once, under the folder.
-    let items = without_descendants(
-        &job.items,
-        |item| item.path.as_path(),
-        |item| item.is_dir,
-    );
+    let items = without_descendants(&job.items, |item| item.path.as_path(), |item| item.is_dir);
     let (verb, rest) = match job.kind {
         RemoveKind::Delete => ("Deleted", ""),
         RemoveKind::Trash if cfg!(target_arch = "wasm32") => ("Deleted", ""),
@@ -94,9 +90,8 @@ fn run(job: Job) -> Removed {
             RemoveKind::Trash => {
                 // A browser tab has no system Trash, so the web build removes instead.
                 #[cfg(not(target_arch = "wasm32"))]
-                let removed = trash::delete(&item.path).map_err(|err| {
-                    format!("Couldn’t move “{}” to the Trash: {err}", item.name)
-                });
+                let removed = trash::delete(&item.path)
+                    .map_err(|err| format!("Couldn’t move “{}” to the Trash: {err}", item.name));
                 #[cfg(target_arch = "wasm32")]
                 let removed = fs::remove_all(&item.path)
                     .map_err(|err| format!("Couldn’t delete “{}”: {err}", item.name));
@@ -214,6 +209,7 @@ impl Remover {
     }
 
     /// Whether a removal is running on its worker (landed-but-untaken does not count).
+    #[cfg(test)]
     fn worker_running(&self) -> bool {
         self.active.is_some() && self.jobs.is_pending()
     }
@@ -271,20 +267,22 @@ impl super::App {
             self.error = Some(missing_message(targets));
             return;
         }
-        self.remover.request(self.cwd.clone(), kind.into(), items, None);
+        self.remover
+            .request(self.cwd.clone(), kind.into(), items, None);
     }
 
     /// Enqueues a submitted sheet's removal, keeping the sheet itself for the landing
     /// that may reopen it. Only the nothing-left-to-remove case answers here — with the
     /// sheet handed back for `submit_sheet` to reopen over it, as it always did.
-    pub(super) fn remove_from_sheet(&mut self, sheet: Sheet) -> Result<(), (Sheet, String)> {
+    pub(super) fn remove_from_sheet(&mut self, sheet: Sheet) -> Result<(), Box<(Sheet, String)>> {
         let items = self.removal_snapshot(&sheet.targets);
         if items.is_empty() {
             let message = missing_message(&sheet.targets);
-            return Err((sheet, message));
+            return Err(Box::new((sheet, message)));
         }
         let kind = sheet.kind.into();
-        self.remover.request(self.cwd.clone(), kind, items, Some(sheet));
+        self.remover
+            .request(self.cwd.clone(), kind, items, Some(sheet));
         Ok(())
     }
 
