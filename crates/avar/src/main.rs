@@ -23,6 +23,7 @@ mod panes;
 mod perf;
 mod settings;
 mod tabs;
+mod trailer;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -478,21 +479,24 @@ impl scroll::Host for Window {
 }
 
 fn main() {
-    // `--version`, as every launcher answers it: standalone it prints and leaves, no
-    // window; anywhere else before `--` (after a folder, say) it is a usage error
-    // rather than a flag silently ignored on the way into the GUI.
+    // `--version` and `--help`, as every launcher answers them: standalone they print
+    // and leave, no window; anywhere else before `--` they are a usage error (see
+    // `trailer::classify_trailer`).
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let before_dd: Vec<&std::ffi::OsString> = argv
-        .iter()
-        .take_while(|arg| arg.as_os_str() != "--")
-        .collect();
-    if before_dd.iter().any(|arg| arg.as_os_str() == "--version") {
-        if argv.len() == 1 {
+    match trailer::classify_trailer(&argv) {
+        Some(Ok(trailer::Trailer::Version)) => {
             println!("avar {}", env!("CARGO_PKG_VERSION"));
             return;
         }
-        eprintln!("usage: avar [FOLDER|FILE]");
-        std::process::exit(2);
+        Some(Ok(trailer::Trailer::Help)) => {
+            println!("{}", trailer::USAGE);
+            return;
+        }
+        Some(Err(())) => {
+            eprintln!("{}", trailer::USAGE);
+            std::process::exit(2);
+        }
+        None => {}
     }
     rune::set_app_id("dev.sheath.Avar");
     let (fonts, families) = rune_tty::fonts::spec();

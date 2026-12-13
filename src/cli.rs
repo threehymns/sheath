@@ -12,7 +12,8 @@ usage: sheath [FOLDER|FILE]
        sheath portal install
        sheath portal uninstall
        sheath --portal
-       sheath --version";
+       sheath --version
+       sheath --help";
 
 /// Handles the command lines this binary answers without a window, and returns the status to
 /// exit with. `None` means the browser should open.
@@ -63,6 +64,7 @@ pub(crate) enum Trailer {
     Uninstall,
     Serve,
     Version,
+    Help,
 }
 
 /// Which trailer command `args` spells, exactly: `portal install|uninstall` is two words and
@@ -82,6 +84,12 @@ pub(crate) fn classify_trailer(args: &[String]) -> Option<Result<Trailer, ()>> {
         // picker's classification, so a picker launched with it still opens its dialog.
         "--version" if args.len() == 1 => Some(Ok(Trailer::Version)),
         "--version" => Some(Err(())),
+        // Standalone only, like `--version`: `--help` after `--pick` stays Rune's
+        // pass-through in the picker's classification, so a picker launched with
+        // it still opens its dialog. Run before `unknown_flag`, which in a
+        // release build (no Rune tooling) lists no flags and would refuse this.
+        "--help" | "-h" if args.len() == 1 => Some(Ok(Trailer::Help)),
+        "--help" | "-h" => Some(Err(())),
         _ => None,
     }
 }
@@ -94,6 +102,10 @@ fn trailer(args: &[String]) -> Option<i32> {
         Ok(Trailer::Serve) => status(portal_backend::serve()),
         Ok(Trailer::Version) => {
             println!("sheath {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Ok(Trailer::Help) => {
+            println!("{USAGE}");
             0
         }
         Err(()) => {
@@ -115,8 +127,37 @@ fn status(outcome: Result<(), String>) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use super::{Trailer, classify_trailer};
+
     #[cfg(unix)]
     use super::argv_lossy;
+
+    #[test]
+    fn standalone_help_is_a_trailer_and_help_after_pick_is_not() {
+        let words = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>()
+        };
+        for word in ["--help", "-h"] {
+            assert_eq!(
+                classify_trailer(&words(&[word])),
+                Some(Ok(Trailer::Help)),
+                "standalone {word} is answered before any window"
+            );
+            assert_eq!(
+                classify_trailer(&words(&[word, "extra"])),
+                Some(Err(())),
+                "{word} with trailing words is a usage error"
+            );
+            assert_eq!(
+                classify_trailer(&words(&["--pick", word])),
+                None,
+                "{word} after --pick is no trailer: it stays Rune's pass-through"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]
