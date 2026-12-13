@@ -389,8 +389,13 @@ impl App {
             let key = self.reveal_key(id);
             tx.scroll_into_view_in(FILES, key);
         }
-        if self.store.poll() {
+        let config_poll = self.store.poll();
+        if config_poll.changed {
             self.apply_config();
+            redraw = true;
+        } else if config_poll.warned {
+            // A watcher warning with no document change: redraw so it shows, without
+            // reloading documents that did not change.
             redraw = true;
         }
         // A folder listing, a file read, or the folder picker finished in the browser.

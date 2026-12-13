@@ -321,6 +321,15 @@ struct Loaded {
     generation: u64,
 }
 
+/// What one [`Store::poll`] landed, kept in two parts so a warning redraws without
+/// reloading documents that did not change.
+pub struct Poll {
+    /// A document changed: apply the config again.
+    pub changed: bool,
+    /// A watcher warning was newly recorded in `write_error`: redraw so it shows.
+    pub warned: bool,
+}
+
 pub struct Store {
     dir: Option<PathBuf>,
     files: BTreeMap<&'static str, Loaded>,
@@ -572,6 +581,7 @@ impl Store {
                         Ok(watcher) => watcher,
                         Err(err) => {
                             let _ = opened_tx.send(Err(err.to_string()));
+                            wake();
                             return;
                         }
                     };
@@ -583,6 +593,7 @@ impl Store {
                     let mode = notify::RecursiveMode::NonRecursive;
                     if let Err(err) = watcher.watch(&watched, mode) {
                         let _ = opened_tx.send(Err(err.to_string()));
+                        wake();
                         return;
                     }
                     // Hand changes over, then hold the watcher here until told to stop.
@@ -607,13 +618,14 @@ impl Store {
     /// asks for one read: the files were read before the watcher existed, so a change made
     /// while it opened was never reported and this read is what notices it. Until a landing
     /// or failure is reported here, `pending_error` from a worker that never started waits
-    /// for the same report.
-    fn install_watcher(&mut self) {
+    /// for the same report. Returns whether a failure was newly recorded.
+    fn install_watcher(&mut self) -> bool {
+        let mut warned = false;
         if let Some(problem) = self.pending_error.take() {
-            self.watch_failed(&problem);
+            warned |= self.watch_failed(&problem);
         }
         let Some(opened) = self.opened.take() else {
-            return;
+            return warned;
         };
         match opened.try_recv() {
             Ok(Ok(changes)) => {
@@ -622,7 +634,7 @@ impl Store {
             }
             Ok(Err(problem)) => {
                 self.stopped = None;
-                self.watch_failed(&problem);
+                warned |= self.watch_failed(&problem);
             }
             Err(TryRecvError::Empty) => {
                 self.opened = Some(opened);
@@ -631,19 +643,24 @@ impl Store {
             // that is a failure to report, not to give up on in silence.
             Err(TryRecvError::Disconnected) => {
                 self.stopped = None;
-                self.watch_failed("the watcher stopped");
+                warned |= self.watch_failed("the watcher stopped");
             }
         }
+        warned
     }
 
     /// Records a watcher failure where the settings and rules surfaces already show write
     /// problems, once per failure: a store whose `write_error` already says something keeps
-    /// that word, and a later successful edit clears this one like any other.
-    fn watch_failed(&mut self, problem: &str) {
+    /// that word, and a later successful edit clears this one like any other. Returns
+    /// whether this failure is the one newly recorded.
+    fn watch_failed(&mut self, problem: &str) -> bool {
         if self.write_error.is_none() {
             self.write_error = Some(format!(
                 "Couldn’t watch config files for changes: {problem}"
             ));
+            true
+        } else {
+            false
         }
     }
 
@@ -725,8 +742,10 @@ impl Store {
         );
     }
 
-    pub fn poll(&mut self) -> bool {
-        self.install_watcher();
+    /// Lands whatever finished since the last poll: a watcher installation or failure, a
+    /// read's documents, and the change signals themselves.
+    pub fn poll(&mut self) -> Poll {
+        let mut warned = self.install_watcher();
         let mut changed = false;
         if let Some(reads) = self.reads.take() {
             // A write since the request already put the newer text in place.
@@ -754,13 +773,13 @@ impl Store {
             self.stopped = None;
             // The sender hung up: no watcher will ever report a change again, which is a
             // failure to surface once, not a quiet end to watching.
-            self.watch_failed("the watcher stopped");
+            warned |= self.watch_failed("the watcher stopped");
         }
         if fired {
             // The read lands in a later poll, woken by its answer; this one reports no change.
             self.ask();
         }
-        changed
+        Poll { changed, warned }
     }
 }
 
@@ -777,7 +796,11 @@ mod tests {
         let mut store = Store::none();
         store.changes = Some(rx);
 
-        assert!(!store.poll());
+        let first = store.poll();
+        assert!(
+            first.warned && !first.changed,
+            "the lost watcher warns once, changing no document"
+        );
         let reported = store
             .write_error
             .clone()
@@ -787,7 +810,11 @@ mod tests {
             "{reported}"
         );
 
-        assert!(!store.poll());
+        let second = store.poll();
+        assert!(
+            !second.warned && !second.changed,
+            "a second poll warns and changes nothing"
+        );
         assert_eq!(
             store.write_error.as_deref(),
             Some(reported.as_str()),
@@ -839,9 +866,12 @@ mod tests {
             store.write_error
         );
 
+        // The installed value, not a poll's changed flag: the poll that lands the watcher
+        // can land this read in the same call, so no poll need ever return the change.
         let mut changed = false;
         for _ in 0..100 {
-            if store.poll() {
+            store.poll();
+            if Settings::from_doc(store.doc(CONFIG)).0.show_hidden {
                 changed = true;
                 break;
             }
