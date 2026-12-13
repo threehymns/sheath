@@ -9,6 +9,7 @@
 //! cargo test --release perf_session_stats -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_places_load -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_keybinds_read -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_stall_log_write -- --ignored --nocapture --test-threads=1
 //! ```
 
 use crate::keybinds::Action;
@@ -174,5 +175,77 @@ fn perf_keybinds_read() {
         read_ms * 1e6 / CALLS as f64,
         baseline_ms * 1e6 / CALLS as f64,
         (read_ms - baseline_ms) * 1e6 / CALLS as f64
+    );
+}
+
+// The stall log's append, as `stall::write` runs it inline on the frame thread: make the
+// config folder, open the log appending, write one line. `write` itself cannot be timed here
+// — under `cfg(test)` it short-circuits to a thread-local vec — so the timed sequences replay
+// its file work against a temp folder: the full sequence against the open-append alone, which
+// is all that remains once the folder's creation is dropped (setup already made it) and the
+// append runs on the watchdog thread. The gap is what a slow first frame paid before its
+// first paint.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_stall_log_write() {
+    use std::io::Write as _;
+    use std::path::Path;
+
+    const CALLS: usize = 1_000;
+    const LINE: &str =
+        "2026-11-20 01:09:03Z no frame finished for 0.3 s while showing /home/reader";
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    // The sequence a slow frame pays today, the folder's creation included.
+    let with_create = |dir: &Path, line: &str| {
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("sheath.log"))
+        {
+            black_box(writeln!(file, "{line}"));
+        }
+    };
+    // The same append without making the folder again.
+    let open_append = |dir: &Path, line: &str| {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("sheath.log"))
+        {
+            black_box(writeln!(file, "{line}"));
+        }
+    };
+    for _ in 0..100 {
+        with_create(&config, LINE);
+        open_append(&config, LINE);
+    }
+    assert!(
+        std::fs::metadata(config.join("sheath.log")).is_ok_and(|meta| meta.len() > 0),
+        "the timed sequences really append to the log"
+    );
+    let mut created = Vec::with_capacity(21);
+    let mut baseline = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            with_create(&config, LINE);
+        }
+        created.push(at.elapsed().as_secs_f64() * 1e3);
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            open_append(&config, LINE);
+        }
+        baseline.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let created_ms = median_ms(&mut created);
+    let baseline_ms = median_ms(&mut baseline);
+    eprintln!(
+        "perf_stall_log_write create+open+append: median {created_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call); open-append baseline: median {baseline_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call)",
+        created_ms * 1e6 / CALLS as f64,
+        baseline_ms * 1e6 / CALLS as f64
     );
 }
