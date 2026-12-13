@@ -53,7 +53,7 @@ fn take_left_global() -> Vec<PathBuf> {
 // window must not end a drag it never started), so only the source window clears it.
 thread_local! {
     static OWN_DRAG: std::cell::RefCell<(usize, HashSet<PathBuf>)> =
-        const { std::cell::RefCell::new((0, HashSet::new())) };
+        std::cell::RefCell::new((0, HashSet::new()));
 }
 
 // Monotonic version of the published record above: bumped whenever it is published or
@@ -114,8 +114,7 @@ fn own_drag_global_matches(paths: &[PathBuf]) -> bool {
             !own.1.is_empty()
                 && paths.iter().all(|path| {
                     own.1.contains(path)
-                        || crate::vfs::canonicalize(path)
-                            .is_ok_and(|canon| own.1.contains(&canon))
+                        || crate::vfs::canonicalize(path).is_ok_and(|canon| own.1.contains(&canon))
                 })
         })
 }
@@ -873,8 +872,7 @@ impl App {
         if let Some(verdict) = hit {
             return verdict;
         }
-        let verdict =
-            self.ext_drop_feedback_fresh(info, destination, destination_name, via_drive);
+        let verdict = self.ext_drop_feedback_fresh(info, destination, destination_name, via_drive);
         *self.ext_drop_memo.borrow_mut() = Some(super::drop_feedback::ExtDropMemo::new(
             info,
             destination,
@@ -955,8 +953,7 @@ impl App {
                 destination,
                 canon_destination.as_deref(),
                 parents_home.as_deref().unwrap_or(&[]),
-            )
-        {
+            ) {
             info.allowed()
                 .contains(DragOperation::Copy)
                 .then_some(DragOperation::Copy)

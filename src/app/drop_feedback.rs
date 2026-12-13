@@ -61,11 +61,7 @@ pub(super) fn parents_home(
                 if let Some(home) = memo.get(dir) {
                     *home
                 } else {
-                    let home = super::files::same_folder_canon(
-                        dir,
-                        destination,
-                        canon_destination,
-                    );
+                    let home = super::files::same_folder_canon(dir, destination, canon_destination);
                     memo.insert(dir, home);
                     home
                 }
