@@ -212,10 +212,7 @@ fn extending_back_over_a_duplicate_id_keeps_the_anchor_selected() {
 
     listing.click(0, SelectMode::Extend);
 
-    assert!(
-        listing.is_selected("f:a\u{fffd}"),
-        "anchor stays selected"
-    );
+    assert!(listing.is_selected("f:a\u{fffd}"), "anchor stays selected");
     assert_eq!(listing.selected_ids(), ["f:a\u{fffd}", "f:a\u{fffd}"]);
 
     // After the size resort, extending to `b` rebuilds from the first A.
