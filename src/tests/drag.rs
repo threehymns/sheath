@@ -809,6 +809,10 @@ fn dropping_a_row_on_an_ancestor_crumb_moves_it_up() {
     assert!(rt.state.error.is_none(), "no error: {:?}", rt.state.error);
 }
 
+// The insert offer exists only behind a real engine: the stub pane (built without the
+// `terminal` feature since #46) never accepts input, so a resting drag over it is
+// re-validated as not terminal-targeted and this test can only pass engine-on.
+#[cfg(feature = "terminal")]
 #[test]
 fn dropping_a_row_on_the_terminal_types_its_path_and_moves_nothing() {
     let dir = fixture();
