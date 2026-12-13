@@ -64,8 +64,6 @@ pub(super) fn is_search_id(id: &str) -> bool {
 #[derive(Clone)]
 pub struct Entry {
     pub id: String,
-    // The row's name element key, built once so a scrolling frame need not format it.
-    pub name_key: String,
     pub name: String,
     pub path: PathBuf,
     // Read once, so sorting and the Kind column need no per-frame work.
@@ -149,7 +147,6 @@ impl Entry {
             // every action that resolves a row by id would take the first of them. Slashes
             // become colons, which keeps the id clear of the `/`-separated key paths Rune uses.
             entry.id = row_id(Some(&relative), &entry.name);
-            entry.name_key = format!("name-{}", entry.id);
             entry.relative = Some(relative);
         }
         Some(entry)
@@ -189,7 +186,6 @@ impl Entry {
             (modified, created)
         };
         Some(Entry {
-            name_key: format!("name-{id}"),
             id,
             name,
             path,
@@ -225,7 +221,6 @@ impl Entry {
         // name is only unique within its own folder.
         let id = row_id(relative.as_deref(), &name);
         Entry {
-            name_key: format!("name-{id}"),
             id,
             name,
             path,
@@ -285,7 +280,6 @@ impl Entry {
     pub(crate) fn fixture(name: &str, is_dir: bool) -> Entry {
         let id = row_id(None, name);
         Entry {
-            name_key: format!("name-{id}"),
             id,
             name: name.to_owned(),
             path: PathBuf::from(name),

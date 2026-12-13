@@ -527,7 +527,7 @@ fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle) -> El {
     };
     let id = entry.id.clone();
     let name = text(entry.name.clone())
-        .key(entry.name_key.clone())
+        .key(format!("name-{}", entry.id))
         .font(style.font)
         .color(if entry.is_symlink {
             style.muted
