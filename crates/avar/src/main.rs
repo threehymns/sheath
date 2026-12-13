@@ -520,7 +520,7 @@ fn main() {
     let (fonts, families) = rune_tty::fonts::spec();
     // This window is a terminal, so its font walk starts at launch rather than waiting
     // for a pane's first shell to ask: the walk runs behind the window opening either way.
-    rune_tty::fonts::start();
+    rune_tty::fonts::start(None);
     // The shell's integration scripts and terminfo entry install on the first
     // spawn; on a cold cache that is file writes inside the first poll, so warm
     // them off-thread here. Warm, each is one stat in ghostty-vt's installer.

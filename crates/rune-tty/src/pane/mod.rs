@@ -114,6 +114,10 @@ pub struct Terminal {
     /// streams two images, one per shell, rather than one image they take turns writing.
     #[cfg(all(has_engine, not(feature = "text-renderer")))]
     pub(crate) raster: std::cell::RefCell<Option<crate::raster::Cache>>,
+    /// The font-discovery generation the screen was last composed with: a move redraws the
+    /// prompt once, with the fallback face the walk found after the shell drew.
+    #[cfg(all(has_engine, not(feature = "text-renderer")))]
+    fonts_seen: u64,
     /// The text renderer's built rows and the lines they were built from, so a view build
     /// over an unchanged frame reuses them instead of rebuilding every row element.
     #[cfg(any(feature = "text-renderer", not(has_engine)))]
@@ -157,6 +161,8 @@ impl Default for Terminal {
             hover_cell: None,
             #[cfg(all(has_engine, not(feature = "text-renderer")))]
             raster: std::cell::RefCell::new(None),
+            #[cfg(all(has_engine, not(feature = "text-renderer")))]
+            fonts_seen: 0,
             #[cfg(any(feature = "text-renderer", not(has_engine)))]
             text_rows: std::cell::RefCell::new(crate::rows::RowCache::default()),
             #[cfg(has_engine)]
@@ -248,7 +254,7 @@ impl Terminal {
                 && self.rect[3] > 0.0
                 && let Some(dir) = self.pending.take()
             {
-                crate::fonts::start();
+                crate::fonts::start(wake);
                 self.start(dir, wake, theme);
             }
             // The cursor's half flips before the engine is borrowed: the view draws the cursor,
@@ -262,6 +268,17 @@ impl Terminal {
             // not just on the next shell that starts.
             engine.set_theme(theme);
             let mut redraw = engine.drain();
+            // The deferred font walk landing is this pane's redraw too: the prompt may
+            // have drawn with missing glyphs, and a solid cursor gives no blink wake to
+            // recompose it with the fallback (the completion wake brings this poll).
+            #[cfg(all(has_engine, not(feature = "text-renderer")))]
+            {
+                let generation = crate::fonts::generation();
+                if generation != self.fonts_seen {
+                    self.fonts_seen = generation;
+                    redraw = true;
+                }
+            }
             // A search scrolls the viewport from the engine's side; the pane's fractional
             // scroll follows it so the rows drawn are the rows the match is on. Only a moved
             // viewport asks for a frame here: a search step that ran already set `redraw`

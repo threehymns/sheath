@@ -32,7 +32,7 @@ fn perf_fonts_spec_startup() {
     let spec_ms = at.elapsed().as_secs_f64() * 1e3;
     let generation_after_spec = rune_tty::fonts::generation();
     let at = Instant::now();
-    rune_tty::fonts::start();
+    rune_tty::fonts::start(None);
     while rune_tty::fonts::generation() == 0 && at.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -75,7 +75,7 @@ fn spec_without_start_leaves_the_font_generation_at_zero() {
         "no fallback face is ready before the walk is started"
     );
 
-    rune_tty::fonts::start();
+    rune_tty::fonts::start(None);
     let at = Instant::now();
     while rune_tty::fonts::generation() == 0 && at.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(10));
