@@ -1,6 +1,8 @@
 //! Landing a finished transfer on the frame: spending a landed cut, refreshing the
 //! folders it changed, and draining accepted work before a close or quit.
 
+use std::path::PathBuf;
+
 use rune::Tx;
 
 use super::super::files;
@@ -40,11 +42,7 @@ impl super::super::App {
             tx.read_clipboard_format(
                 files::GNOME_COPY_MIME,
                 move |_s: &mut super::super::App, data, tx| {
-                    let ours = data.as_deref().is_some_and(|payload| {
-                        files::gnome_cut(Some(payload)) == Some(true)
-                            && files::gnome_files(payload) == spent
-                    });
-                    if ours {
+                    if still_ours(data.as_deref(), &spent) {
                         tx.copy_formats(files::clipboard_offer(&spent, false));
                     }
                 },
@@ -121,5 +119,44 @@ impl super::super::App {
             break;
         }
         self.settle_scan();
+    }
+}
+
+/// Whether a system clipboard payload is still the offer of the cut a landing is
+/// spending: the GNOME marker still says cut, and the files it names are still that
+/// cut's paths. Anything else — a copy made while the cut moved, another app's offer,
+/// no offer at all — is someone newer than this landing and must not be rewritten over.
+fn still_ours(payload: Option<&[u8]>, spent: &[PathBuf]) -> bool {
+    payload.is_some_and(|payload| {
+        files::gnome_cut(Some(payload)) == Some(true) && files::gnome_files(payload) == spent
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::still_ours;
+    use std::path::PathBuf;
+
+    fn payload(marker: &str, paths: &[&str]) -> Vec<u8> {
+        let mut out = format!("{marker}\r\n").into_bytes();
+        for path in paths {
+            out.extend_from_slice(format!("file://{path}\r\n").as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn only_the_spent_cuts_own_offer_is_still_ours() {
+        let spent = [PathBuf::from("/a/report.txt")];
+        assert!(still_ours(Some(&payload("cut", &["/a/report.txt"])), &spent));
+        assert!(
+            !still_ours(Some(&payload("copy", &["/a/report.txt"])), &spent),
+            "a copy of the same paths is not the cut's offer"
+        );
+        assert!(
+            !still_ours(Some(&payload("cut", &["/b/other.txt"])), &spent),
+            "a newer copy's offer must survive the landing"
+        );
+        assert!(!still_ours(None, &spent), "no offer, nothing to spend");
     }
 }
