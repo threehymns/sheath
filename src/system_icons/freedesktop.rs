@@ -290,19 +290,19 @@ fn ini_value(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|line| pair(line, key))
 }
 
-/// The subfolders a theme's `index.theme` lists in `Directories=`, as paths under the theme
-/// in list order. Entries that are empty, absolute, or escape the theme are skipped, as are
-/// those deeper than the walk ever went and symlinked folders, which the walk does not
-/// recurse into either.
+/// The subfolders a theme's `index.theme` lists in `Directories=` and
+/// `ScaledDirectories=` (the scaled sizes the spec lists beside them), as paths under the
+/// theme in list order. Entries that are empty, absolute, or escape the theme are skipped,
+/// as are those deeper than the walk ever went and folders under a symlinked component,
+/// which the walk does not recurse into either.
 fn listed_directories(dir: &Path) -> Vec<PathBuf> {
     let Ok(text) = std::fs::read_to_string(dir.join("index.theme")) else {
         return Vec::new();
     };
-    let Some(value) = ini_value(&text, "Directories") else {
-        return Vec::new();
-    };
-    value
-        .split(',')
+    ["Directories", "ScaledDirectories"]
+        .into_iter()
+        .flat_map(|key| ini_value(&text, key).into_iter())
+        .flat_map(|value| value.split(',').map(str::to_owned).collect::<Vec<_>>())
         .filter_map(|entry| {
             let entry = entry.trim();
             if entry.is_empty() {
@@ -320,14 +320,21 @@ fn listed_directories(dir: &Path) -> Vec<PathBuf> {
             if depth > MAX_DEPTH {
                 return None;
             }
-            let listed = dir.join(relative);
-            let symlinked = listed
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.file_type().is_symlink());
-            if depth > 0 && symlinked {
-                return None;
+            // Every component, not only the last: `lstat` on the whole path never sees
+            // a symlinked parent, and probing through one reaches outside the theme.
+            let mut walked = dir.to_path_buf();
+            for part in relative.components() {
+                if let Component::Normal(part) = part {
+                    walked.push(part);
+                    if walked
+                        .symlink_metadata()
+                        .is_ok_and(|meta| meta.file_type().is_symlink())
+                    {
+                        return None;
+                    }
+                }
             }
-            Some(listed)
+            Some(dir.join(relative))
         })
         .collect()
 }
