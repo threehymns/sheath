@@ -14,6 +14,8 @@
 //! cargo test --release perf_keybinds_read -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_stall_log_write -- --ignored --nocapture --test-threads=1
 //! cargo test --release perf_closed_pane_poll -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_rules_parse_home -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_session_remember -- --ignored --nocapture --test-threads=1
 //! ```
 
 use crate::keybinds::Action;
@@ -298,5 +300,145 @@ fn perf_closed_pane_poll() {
         "perf_closed_pane_poll App::poll closed pane: median {median:.3} ms per {CALLS} polls \
          ({:.0} ns/poll)",
         median * 1e6 / CALLS as f64
+    );
+}
+
+// Parsing the rules at startup compiles every matcher's path pattern, and a `~/` pattern
+// resolves the home folder (`HOME` env plus an `is_dir` stat) as it compiles. The timed
+// loop parses a document of `RULES` `~/` rules against the same document spelled with the
+// absolute home path, so the gap between the medians is the per-matcher home resolution
+// inside one parse (the document is KDL-parsed once, outside the timing, as the store's
+// cached document is by the time `reload_rules` parses it).
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_rules_parse_home() {
+    const RULES: usize = 1_000;
+
+    fn doc(prefix: &str, rules: usize) -> kdl::KdlDocument {
+        let mut text = String::new();
+        for i in 0..rules {
+            text.push_str(&format!(
+                "entry-rule \"bench-{i}\" {{\n    match path=\"{prefix}/proj-{i}/**\"\n    \
+                 hidden #true\n}}\n"
+            ));
+        }
+        text.parse().expect("the bench rules parse as KDL")
+    }
+
+    fn parsed(doc: &kdl::KdlDocument) -> Rules {
+        Rules::parse(doc).expect("the bench rules parse")
+    }
+
+    let home = crate::app::home_dir();
+    let absolute = home
+        .as_ref()
+        .map(|home| home.display().to_string())
+        .unwrap_or_else(|| "/home/you".to_owned());
+    let home_doc = doc("~", RULES);
+    let absolute_doc = doc(&absolute, RULES);
+    assert_eq!(parsed(&home_doc).rules.len(), RULES, "every staged ~/ rule parses");
+    assert_eq!(parsed(&absolute_doc).rules.len(), RULES, "every staged absolute rule parses");
+    if let Some(home) = &home {
+        let probe_path = home.join("proj-0").join("file");
+        let probe = probe_path.display().to_string();
+        let entry = crate::rules::EntryRef {
+            path: &probe,
+            name: "file",
+            is_dir: false,
+        };
+        assert_eq!(
+            parsed(&home_doc).hidden(&entry),
+            Some(true),
+            "~/proj-0/** covers a file under the home folder"
+        );
+    }
+    for _ in 0..3 {
+        black_box(parsed(&home_doc).rules.len());
+        black_box(parsed(&absolute_doc).rules.len());
+    }
+    let mut home_samples = Vec::with_capacity(21);
+    let mut absolute_samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let at = Instant::now();
+        black_box(parsed(&home_doc).rules.len());
+        home_samples.push(at.elapsed().as_secs_f64() * 1e3);
+        let at = Instant::now();
+        black_box(parsed(&absolute_doc).rules.len());
+        absolute_samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let home_ms = median_ms(&mut home_samples);
+    let absolute_ms = median_ms(&mut absolute_samples);
+    eprintln!(
+        "perf_rules_parse_home {RULES} rules: ~ median {home_ms:.3} ms per parse \
+         ({:.0} ns/parse, {:.0} ns/rule); absolute median {absolute_ms:.3} ms per parse \
+         ({:.0} ns/parse, {:.0} ns/rule)",
+        home_ms * 1e6,
+        home_ms * 1e6 / RULES as f64,
+        absolute_ms * 1e6,
+        absolute_ms * 1e6 / RULES as f64
+    );
+}
+
+// Remembering the folder being entered (`Session::remember`, the write entering a folder
+// used to make before the listing reloads): alternating between two folders makes every
+// call change the value, so no call can take the same-folder path -- before the write was
+// deferred each one rewrote the session file, and after it each one only records the
+// change the settled write lands. The same-folder loop is the guard's price alone: it
+// keeps the folder already remembered, so it marks nothing owed. One explicit flush at
+// the end (untimed) lands the last alternating value on both, which is the sanity check
+// that the loops remembered what they meant to.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_session_remember() {
+    const CALLS: usize = 200;
+    const SAMPLES: usize = 21;
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let beta = dir.path().join("beta");
+    let path = dir.path().join(crate::session::FILE);
+    let mut session = Session::at(path.clone());
+    session.remember(&alpha);
+    session.flush();
+    // Warm up the file write and the same-folder guard alike, untimed.
+    for _ in 0..20 {
+        session.remember(&beta);
+        session.remember(&alpha);
+    }
+    session.flush();
+    assert_eq!(
+        Session::at(path.clone()).folder(),
+        Some(alpha.as_path()),
+        "the warm-up leaves alpha as the remembered folder"
+    );
+    let mut alternating = Vec::with_capacity(SAMPLES);
+    let mut same = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let at = Instant::now();
+        for i in 0..CALLS {
+            let folder = if i % 2 == 0 { &alpha } else { &beta };
+            session.remember(black_box(folder));
+        }
+        alternating.push(at.elapsed().as_secs_f64() * 1e3);
+        // CALLS is even, so the alternating loop left beta standing.
+        let at = Instant::now();
+        for _ in 0..CALLS {
+            session.remember(black_box(beta.as_path()));
+        }
+        same.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    session.flush();
+    assert_eq!(
+        Session::at(path).folder(),
+        Some(beta.as_path()),
+        "the last alternating value is the one the flush lands"
+    );
+    let alternating_ms = median_ms(&mut alternating);
+    let same_ms = median_ms(&mut same);
+    eprintln!(
+        "perf_session_remember alternating: median {alternating_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call); same-folder: median {same_ms:.3} ms per {CALLS} calls \
+         ({:.0} ns/call)",
+        alternating_ms * 1e6 / CALLS as f64,
+        same_ms * 1e6 / CALLS as f64
     );
 }
