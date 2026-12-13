@@ -51,6 +51,12 @@ pub struct Clipboard {
     // stamp before it touches a source, so a queued paste cannot act on a replacement
     // that took the path meanwhile.
     pub(super) sources: Vec<SourceStamp>,
+    // This hold's offer token, minted by [`Clipboard::new`]: the landing spends the
+    // held cut only when the finished paste carries this same token, so a same-paths
+    // cut made again while the first moved (a new hold, a new token) is never spent
+    // by the first cut's landing. `0` marks a system-sourced paste, whose offer this
+    // app never minted and therefore cannot token-match (see `land_paste`).
+    pub(super) token: u64,
 }
 
 impl Clipboard {
@@ -62,6 +68,21 @@ impl Clipboard {
             lookup,
             cut,
             sources,
+            token: next_offer_token(),
+        }
+    }
+
+    /// A paste accepted from the system clipboard: no token this app minted, so the
+    /// landing identifies it by paths and stamps instead of by token.
+    pub(super) fn system(paths: Vec<PathBuf>, cut: bool) -> Self {
+        let lookup = paths.iter().cloned().collect();
+        let sources = vec![None; paths.len()];
+        Clipboard {
+            paths,
+            lookup,
+            cut,
+            sources,
+            token: 0,
         }
     }
 
@@ -156,6 +177,13 @@ pub(crate) fn folded_name(name: &str) -> String {
         }
     }
     folded
+}
+
+/// The next clipboard offer token (see [`Clipboard::token`]): process-wide, monotonic,
+/// never zero.
+fn next_offer_token() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The name a paste takes in `dir`: the source's own when that name is free there, a numbered
@@ -865,8 +893,11 @@ fn move_entry(from: &Path, to: &Path, expect: SourceStamp, no_replace: bool) -> 
             // Snapshot before the copy: a folder's entry identity alone cannot prove
             // its contents are still the copied ones (a file created inside it while
             // the copy runs leaves the folder's own stamp untouched), so the removal
-            // below takes only the entries this snapshot saw.
-            let snapshot = if no_replace {
+            // below takes only the entries this snapshot saw. Not on the web: its
+            // removals queue in the browser one by one and settle nothing, so the
+            // per-entry removal could report success while a queued parent removal
+            // is refused — there the single recursive removal below is the move.
+            let snapshot = if no_replace && !cfg!(target_arch = "wasm32") {
                 snapshot_tree(from)?
             } else {
                 None
@@ -908,18 +939,39 @@ fn move_entry(from: &Path, to: &Path, expect: SourceStamp, no_replace: bool) -> 
     }
 }
 
-/// The entries of the real folder at `root` (itself last), each with its stamp, for
-/// [`remove_snapshot`]: `None` when `root` is not a real folder, whose removal the
-/// stamp check above already covers. Links are leaves here, as everywhere.
-fn snapshot_tree(root: &Path) -> io::Result<Option<Vec<(PathBuf, SourceStamp)>>> {
-    fn walk(path: &Path, out: &mut Vec<(PathBuf, SourceStamp)>) -> io::Result<()> {
+/// The version of a non-folder entry as the copy read it: its length and modified
+/// time. Identity alone cannot prove the bytes copied are the bytes now at the
+/// path — an editor rewriting the file in place keeps its inode — so removal
+/// rechecks the version too. Folders carry none: their contents are the version,
+/// checked entry by entry (and a new entry refuses the folder's own removal).
+type CopiedVersion = Option<(u64, SystemTime)>;
+
+fn copied_version(meta: &fs::Metadata) -> CopiedVersion {
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        None
+    } else {
+        Some((meta.len(), meta.modified().ok()?))
+    }
+}
+
+/// The entries of the real folder at `root` (itself last), each with its stamp and
+/// copied version, for [`remove_snapshot`]: `None` when `root` is not a real folder,
+/// whose removal the stamp check above already covers. Links are leaves here, as
+/// everywhere.
+fn snapshot_tree(
+    root: &Path,
+) -> io::Result<Option<Vec<(PathBuf, SourceStamp, CopiedVersion)>>> {
+    fn walk(
+        path: &Path,
+        out: &mut Vec<(PathBuf, SourceStamp, CopiedVersion)>,
+    ) -> io::Result<()> {
         let meta = fs::symlink_metadata(path)?;
         if meta.is_dir() && !meta.file_type().is_symlink() {
             for entry in fs::read_dir(path)? {
                 walk(&entry?.path(), out)?;
             }
         }
-        out.push((path.to_path_buf(), stamp_source(path)));
+        out.push((path.to_path_buf(), stamp_source(path), copied_version(&meta)));
         Ok(())
     }
     let meta = fs::symlink_metadata(root)?;
@@ -932,13 +984,21 @@ fn snapshot_tree(root: &Path) -> io::Result<Option<Vec<(PathBuf, SourceStamp)>>>
 }
 
 /// Removes a snapshot's entries deepest first, each only while it still matches its
-/// stamp: an entry created after the snapshot was taken is never in the list, so it
-/// survives — its parent folder's own removal then refuses (not empty) and the caller
-/// reports the incomplete move with the destination copy standing.
-fn remove_snapshot(entries: &[(PathBuf, SourceStamp)]) -> io::Result<()> {
-    for (path, stamp) in entries {
+/// stamp and copied version: an entry created after the snapshot was taken is never
+/// in the list, so it survives — its parent folder's own removal then refuses (not
+/// empty) and the caller reports the incomplete move with the destination copy
+/// standing. A file rewritten after the copy keeps its stamp but not its version,
+/// so it too survives and the move reports incomplete.
+fn remove_snapshot(entries: &[(PathBuf, SourceStamp, CopiedVersion)]) -> io::Result<()> {
+    for (path, stamp, version) in entries {
         if !stamp_matches(*stamp, path) {
             return Err(stale_source());
+        }
+        if let Some((len, modified)) = version {
+            let meta = fs::symlink_metadata(path)?;
+            if meta.len() != *len || meta.modified().ok().as_ref() != Some(modified) {
+                return Err(stale_source());
+            }
         }
         if fs::is_symlink(path) || !fs::is_dir(path) {
             fs::remove_file(path)?;
@@ -1432,16 +1492,16 @@ impl App {
                             // when it lands; with none in flight the refusal simply
                             // shows, and a later successful action's clear expires it.
                             let message = "Those files are on another machine.".to_owned();
-                            if s.is_scanning() {
+                            if s.scan_outstanding() {
                                 s.deferred_errors
-                                    .insert(origin_cwd.clone(), message.clone());
+                                    .insert(origin_cwd.clone(), (message.clone(), true));
                             }
                             s.error = Some(message);
                         } else if let Some(held) = internal {
-                            s.paste_paths(&held.paths, held.cut, destination, origin_cwd);
+                            s.paste_paths(held, destination, origin_cwd);
                         }
                     } else {
-                        s.paste_paths(&files, cut, destination, origin_cwd);
+                        s.paste_paths(Clipboard::system(files, cut), destination, origin_cwd);
                     }
                 }
                 // A KDE-only offer's marker carries no paths, so its files still come
@@ -1466,10 +1526,10 @@ impl App {
             let files: Vec<PathBuf> = content.files().to_vec();
             if files.is_empty() {
                 if let Some(held) = internal {
-                    s.paste_paths(&held.paths, held.cut, destination, origin_cwd);
+                    s.paste_paths(held, destination, origin_cwd);
                 }
             } else {
-                s.paste_paths(&files, cut, destination, origin_cwd);
+                s.paste_paths(Clipboard::system(files, cut), destination, origin_cwd);
             }
         });
     }
@@ -1480,18 +1540,15 @@ impl App {
     /// and runs `finish_paste` when the worker reports back.
     fn paste_paths(
         &mut self,
-        paths: &[PathBuf],
-        cut: bool,
+        clipboard: Clipboard,
         destination: PathBuf,
         origin_cwd: PathBuf,
     ) {
+        // The clipboard travels as accepted: an internal hold keeps its offer token
+        // (see `Clipboard::token`), a system offer keeps its tokenless marking.
         let search = self.search_binding();
-        self.paster.request_paste_search(
-            origin_cwd,
-            destination,
-            Clipboard::new(paths.to_vec(), cut),
-            search,
-        );
+        self.paster
+            .request_paste_search(origin_cwd, destination, clipboard, search);
     }
 
     /// The search on screen right now, for a transfer's landing to bind its selection
@@ -1568,9 +1625,11 @@ impl App {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.cwd.clone());
             let identity = stamp_source(&path);
+            let dir_stamp = stamp_source(&dir);
             items.push(super::paste::DuplicateItem {
                 path,
                 dir,
+                dir_stamp,
                 name,
                 is_dir,
                 identity,
@@ -1590,8 +1649,10 @@ impl App {
     ) {
         match &error {
             Some(message) => {
+                // Displayed below as the banner, and protected by this entry only
+                // from the reload at the end of this call.
                 self.deferred_errors
-                    .insert(origin_cwd.to_path_buf(), message.clone());
+                    .insert(origin_cwd.to_path_buf(), (message.clone(), true));
             }
             None => {
                 self.deferred_errors.remove(origin_cwd);
