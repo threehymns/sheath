@@ -177,6 +177,35 @@ pub(super) fn path_is_dir(path: &Path) -> bool {
     crate::vfs::metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
+/// Test-only stand-in for another process changing the disk while an answer is
+/// being computed: `pick_answer` runs this between computing an answer from
+/// its disk readings and storing those readings with it — the window a later
+/// disk change must never be recorded into. It runs once, only in tests.
+#[cfg(test)]
+static AFTER_COMPUTE: std::sync::OnceLock<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(super) fn run_after_compute_hook() {
+    let hook = AFTER_COMPUTE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap()
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Arms the compute-window hook above; see `run_after_compute_hook`.
+#[cfg(test)]
+pub(crate) fn set_after_compute_hook(hook: impl FnOnce() + Send + 'static) {
+    *AFTER_COMPUTE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap() = Some(Box::new(hook));
+}
+
 impl App {
     /// The memo entry for the picker's state now, replacing any entry computed for
     /// another state. `None` when there is no picker.

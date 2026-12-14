@@ -2,7 +2,7 @@
 //! outlive the disk state it was taken from.
 
 use super::support::request;
-use crate::app::pick::{Mode, Pick};
+use crate::app::pick::{Mode, Pick, set_after_compute_hook};
 use crate::tests::helpers::*;
 
 // No listing reload happens between the two answers: the memo key is unchanged, so
@@ -108,5 +108,71 @@ fn a_save_answer_picks_up_a_parent_folder_created_after_caching() {
         app.pick_answer(),
         [dir.path().join("newdir").join("report")],
         "the name answers once its folder is there"
+    );
+}
+
+// Normalizing `link/../target` resolves through the link, so the path it
+// names depends on where the link points, not only on the path the reading
+// consulted. Retargeting the link must move the answer even though the
+// resolved path it first named is still a folder.
+#[cfg(unix)]
+#[test]
+fn a_typed_answer_follows_a_link_retargeted_after_it_was_cached() {
+    let dir = fixture();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    for base in [&a, &b] {
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::create_dir(base.join("target")).unwrap();
+    }
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(a.join("sub"), &link).unwrap();
+
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+    app.pick_name().text = "link/../target".to_owned();
+    app.pick_name().mark_edited();
+    assert_eq!(
+        app.pick_answer(),
+        [std::fs::canonicalize(&a).unwrap().join("target")],
+        "`link/../target` walks out of the folder the link points at"
+    );
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(b.join("sub"), &link).unwrap();
+    assert_eq!(
+        app.pick_answer(),
+        [std::fs::canonicalize(&b).unwrap().join("target")],
+        "the link points into b now, so the answer follows it there"
+    );
+}
+
+// The deterministic stand-in for the compute-window race: the hook runs
+// inside `pick_answer` after the answer was computed from a folder that was
+// not there and before the reading is stored, which is exactly the window
+// a create landing in it must not be recorded into. No timing is involved.
+#[test]
+fn a_folder_created_while_the_answer_is_computed_is_the_next_answer() {
+    let dir = fixture();
+    std::fs::create_dir(dir.path().join("b")).unwrap();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+    app.pick_name().text = "b/new".to_owned();
+    app.pick_name().mark_edited();
+
+    let new = dir.path().join("b").join("new");
+    set_after_compute_hook({
+        let new = new.clone();
+        move || std::fs::create_dir(new).unwrap()
+    });
+    assert_eq!(
+        app.pick_answer(),
+        [dir.path().to_path_buf()],
+        "computed before the folder existed, so the folder on screen answered"
+    );
+    assert_eq!(
+        app.pick_answer(),
+        [new],
+        "created while the answer was computed, so that reading is stale and the folder is the answer"
     );
 }

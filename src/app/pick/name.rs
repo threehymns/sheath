@@ -187,6 +187,8 @@ impl App {
             return answer.clone();
         }
         let answer = self.pick_answer_fresh();
+        #[cfg(test)]
+        super::memo::run_after_compute_hook();
         if let Some(mut memo) = self.pick_memo()
             && let Some(entry) = memo.as_mut()
         {
