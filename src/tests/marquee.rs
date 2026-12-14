@@ -63,6 +63,49 @@ fn a_ctrl_shift_drag_keeps_the_selection_and_adds_the_box() {
 }
 
 #[test]
+fn select_all_mid_box_is_overwritten_by_the_next_sweep_in_the_same_cell() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    // A plain box over the last three rows, held down.
+    let (x, y) = rt.find("files-table").expect("the list is on screen");
+    let (_, y1) = rt.find("f:file2.txt").expect("the row is on screen");
+    rt.pointer_down(x, y);
+    rt.frame(0.05);
+    rt.pointer_move(x, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.selected_ids(),
+        ["f:file2.txt", "f:file10.txt", "f:notes.md"],
+        "the box swept its rows"
+    );
+
+    // Ctrl/Cmd+A without releasing the pointer: `select_all` is what that
+    // chord performs, and it changes the selection behind the held box.
+    rt.state.select_all();
+    assert_eq!(
+        rt.state.selection_len(),
+        4,
+        "the external select-all took effect"
+    );
+
+    // A move that stays over the rows already swept re-derives the box
+    // selection, as it did before the sweep cache: the cache must not
+    // mistake the select-all for the sweep's own result.
+    rt.pointer_move(x + 2.0, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.selected_ids(),
+        ["f:file2.txt", "f:file10.txt", "f:notes.md"],
+        "the next sweep restores the box selection even inside the same cell"
+    );
+
+    rt.pointer_up(x + 2.0, y1);
+    rt.frame(0.1);
+}
+
+#[test]
 fn a_press_without_moving_is_still_a_click() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));
