@@ -150,10 +150,17 @@ impl App {
         let (is_home, is_dir_icon) = match self.places.get(&id) {
             Some(place) => {
                 let live = self.place_live_path(place);
-                (
-                    crate::app::is_home_path(&place.path),
-                    crate::vfs::is_dir(&live),
-                )
+                // Only the rename-on-disk item reads `is_home`, and a picker does not
+                // offer it while a volume, the temp folder and a root are refused it
+                // without asking. Keep that short-circuit: asking anyway would
+                // canonicalize a possibly sleeping volume for a menu that cannot use
+                // the answer. The folder icon is captured either way.
+                let is_home = self.pick.is_none()
+                    && !place.is_volume()
+                    && place.id != "temp"
+                    && place.path.file_name().is_some()
+                    && crate::app::is_home_path(&place.path);
+                (is_home, crate::vfs::is_dir(&live))
             }
             None => (false, false),
         };

@@ -604,7 +604,12 @@ impl App {
                 self.menu_rules = false;
                 self.empty_menu = Some(EmptyMenu {
                     press: at,
-                    cwd_is_dir: crate::vfs::is_dir(&self.cwd),
+                    // Only the terminal item reads this, and a picker has none while
+                    // an archive's is disabled. Statting the folder for those menus
+                    // would wait on a sleeping volume for an answer nothing uses.
+                    cwd_is_dir: self.pick.is_none()
+                        && !self.in_archive()
+                        && crate::vfs::is_dir(&self.cwd),
                 });
             }
             None => {
