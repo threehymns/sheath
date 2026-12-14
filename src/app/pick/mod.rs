@@ -57,11 +57,15 @@ pub use glob::glob_matches;
 /// open — and working it out each time re-parsed the line and recompiled every glob.
 static REQUEST: OnceLock<Option<Request>> = OnceLock::new();
 
-/// The picker request the command line asks for, when it asks for one.
+/// The picker request the command line asks for, when it asks for one: the parse
+/// is cached, but its start is settled on each read, so a folder deleted between
+/// the launch's read and the app's read opens its surviving parent, not a scan
+/// error on a place that is gone.
 pub fn request() -> Option<Request> {
     REQUEST
-        .get_or_init(|| parse(command_line()).ok().flatten().map(settle_start))
+        .get_or_init(|| parse(command_line()).ok().flatten())
         .clone()
+        .map(settle_start)
 }
 
 /// A request's start must be a folder that exists now: a frontend can remember one that has
