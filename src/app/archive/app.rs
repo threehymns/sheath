@@ -60,17 +60,27 @@ impl App {
             return;
         }
         if let Location::Archive { file, inner } = &location {
-            // The archive already in memory, when it is this file, is retargeted at
-            // the new folder: a step between two folders of one archive parses
-            // nothing, and the read `show` runs next re-parses only if the file's
-            // stamp moved under the window. A different (or no) archive is opened
-            // and parked in `self.archive` for `show` to take: parsed once for this
+            // The archive already in memory, when it is this file, serves the new
+            // folder — but only once it is known to still read: a file corrupted
+            // or replaced under the window must fail here, before `inner` or the
+            // history (and its Forward steps) move, exactly as a fresh open's
+            // failure leaves both where they were. Fresh items cost one stamp
+            // check and no parse; a moved stamp re-reads once, here, instead of
+            // in the showing below. A different (or no) archive is opened and
+            // parked in `self.archive` for `show` to take: parsed once for this
             // navigation, not once to prove it opens and again to show it.
-            let reused = self
+            let parked_here = self
                 .archive
-                .as_mut()
-                .is_some_and(|parked| parked.retarget(file, inner));
-            if !reused {
+                .as_ref()
+                .is_some_and(|parked| parked.file == *file);
+            if parked_here {
+                let parked = self.archive.as_mut().expect("checked parked above");
+                if let Err(error) = parked.ensure_fresh() {
+                    self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                    return;
+                }
+                parked.retarget(file, inner);
+            } else {
                 match Archive::open(file.clone(), inner.clone()) {
                     Ok(opened) => self.archive = Some(opened),
                     Err(error) => {

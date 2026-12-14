@@ -25,6 +25,7 @@ pub(super) use read::{archived_preview_bytes, read_entry_bounded};
 use super::Entry;
 use read::read_items;
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -72,14 +73,31 @@ pub(super) struct Archive {
     // Per-folder counts derived from `items`, rebuilt whenever they are: how many
     // immediate children a folder holds, and the bytes and item count below it.
     stats: HashMap<String, DirStat>,
-    /// Identity of the file `items` were read from — its modified time and size, taken
-    /// just before that read. A re-read while the file's stamp still matches answers
-    /// from `items` instead of parsing the file again ([`refresh_unless_fresh`](Self::refresh_unless_fresh));
-    /// one whose stamp moved (or that can no longer be taken, because the file is gone)
-    /// re-reads, so a watcher change or a Refresh still surfaces a changed archive,
-    /// and a deletion still errors, exactly as before. Only an unchanged file skips
-    /// the parse, whatever asked for the read.
-    stamp: Option<(SystemTime, u64)>,
+    /// Identity of the file `items` were read from, taken from the very handle that
+    /// supplied the entries (see [`Stamp`]). A re-read while it still matches answers
+    /// from `items` instead of parsing again ([`refresh_unless_fresh`](Self::refresh_unless_fresh));
+    /// one whose stamp moved (or cannot be taken: the file is gone) re-reads, so a
+    /// deletion still errors. A watcher change or an explicit Refresh clears the
+    /// stamp ([`invalidate`](Self::invalidate)), so those re-read even when a
+    /// replacement preserved every stamp field.
+    stamp: Option<Stamp>,
+}
+
+/// What could tell a replacement archive apart from the file `items` came from:
+/// size+mtime everywhere, and — where offered — device, inode and change time,
+/// which a rename-replacement or an mtime-preserving rewrite cannot preserve.
+/// Where only size+mtime exist, an equal-stamp replacement can slip past an
+/// ordinary navigation; watcher and Refresh invalidate instead of trusting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
 }
 
 #[derive(Default)]
@@ -175,21 +193,46 @@ struct Item {
     zip_index: Option<usize>,
 }
 
-/// The archive file's identity for [`Archive::stamp`]: its modified time and size, or
-/// None when either cannot be read (the file is gone, or carries no modified time).
-/// Taken with `std::fs` rather than the vfs: this module is desktop-only, and the
-/// stamp only ever compares against another stamp taken the same way.
-fn file_stamp(file: &Path) -> Option<(SystemTime, u64)> {
-    let metadata = std::fs::metadata(file).ok()?;
-    Some((metadata.modified().ok()?, metadata.len()))
+/// The stamp of the file behind `handle`: [`Stamp`] from that handle's own
+/// metadata, never from a separate stat of the path, so a parse and its stamp
+/// cannot describe two different files when the path is replaced between them.
+/// Taken with `std::fs` rather than the vfs: this module is desktop-only, and
+/// the stamp only ever compares against another stamp taken the same way.
+#[cfg(unix)]
+fn stamp_of(handle: &File) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = handle.metadata().ok()?;
+    Some(Stamp {
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+    })
+}
+
+#[cfg(not(unix))]
+fn stamp_of(handle: &File) -> Option<Stamp> {
+    let metadata = handle.metadata().ok()?;
+    Some(Stamp {
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+/// The stamp of the file `file` names now, from a fresh handle: the O(1)
+/// check the fresh fast path rests on.
+fn file_stamp(file: &Path) -> Option<Stamp> {
+    stamp_of(&File::open(file).ok()?)
 }
 
 impl Archive {
     pub(super) fn open(file: PathBuf, inner: String) -> Result<Archive, String> {
-        // Stamped before the read, so a file changed mid-parse stamps older than the
-        // bytes on disk and the next read parses again instead of trusting the tear.
-        let stamp = file_stamp(&file);
-        let items = read_items(&file)?;
+        // One handle supplies both the stamp and the entries, so the two cannot
+        // describe different files when the path is replaced between them.
+        let handle = File::open(&file).map_err(|err| err.to_string())?;
+        let stamp = stamp_of(&handle);
+        let items = read_items(&file, handle)?;
         debug_assert_sorted(&items);
         let stats = dir_stats(&items);
         let inner = normalize(&inner);
@@ -219,8 +262,10 @@ impl Archive {
     /// Reads the archive again, keeping the folder on screen when it is still there. This is what
     /// Refresh does, so an archive that changed under the window shows its new entries.
     pub(super) fn refresh(&mut self) -> Result<(), String> {
-        let stamp = file_stamp(&self.file);
-        let items = read_items(&self.file)?;
+        // One handle supplies both the stamp and the entries, as in `open`.
+        let handle = File::open(&self.file).map_err(|err| err.to_string())?;
+        let stamp = stamp_of(&handle);
+        let items = read_items(&self.file, handle)?;
         debug_assert_sorted(&items);
         self.stats = dir_stats(&items);
         self.items = items;
@@ -237,9 +282,33 @@ impl Archive {
     /// re-read drops it. A changed stamp (or a vanished file) re-reads, so a Refresh
     /// or watcher change to a changed archive surfaces here as it always did.
     pub(super) fn refresh_unless_fresh(&mut self) -> Result<(), String> {
-        let current = file_stamp(&self.file);
-        if self.stamp.is_some() && self.stamp == current {
+        if self.is_fresh() {
             self.drop_missing_inner();
+            return Ok(());
+        }
+        self.refresh()
+    }
+
+    /// Whether `items` still describe the file on disk: a stamp was taken from
+    /// them and has not moved since. A cleared stamp is never fresh.
+    fn is_fresh(&self) -> bool {
+        self.stamp.is_some() && self.stamp == file_stamp(&self.file)
+    }
+
+    /// Drops the stamp's trust in `items`, so the next read re-parses: a
+    /// watcher-observed change and an explicit Refresh invalidate, covering a
+    /// replacement that preserved size+mtime. A failed re-read leaves it
+    /// cleared, so the next read retries the parse rather than trusting again.
+    pub(super) fn invalidate(&mut self) {
+        self.stamp = None;
+    }
+
+    /// Makes the parked archive safe to navigate with: fresh items stand, a
+    /// moved/cleared stamp re-reads first, and a failed re-read errors with
+    /// `items` and the folder on screen untouched, so the caller can refuse
+    /// the step before committing it. One stamp check fresh, one parse not.
+    pub(super) fn ensure_fresh(&mut self) -> Result<(), String> {
+        if self.is_fresh() {
             return Ok(());
         }
         self.refresh()

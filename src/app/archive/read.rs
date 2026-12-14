@@ -8,15 +8,17 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub(super) fn read_items(file: &Path) -> Result<Vec<Item>, String> {
+/// Reads `file`'s entries from `handle`, the handle the caller took the file's
+/// stamp from: the entries and the stamp therefore always describe one and the
+/// same file, even if another process replaces the path while this runs.
+pub(super) fn read_items(file: &Path, handle: File) -> Result<Vec<Item>, String> {
     match kind(file).ok_or_else(|| "that file is not an archive".to_owned())? {
-        Format::Zip => zip_items(file),
-        Format::Tar(gz) => tar_items(file, gz),
+        Format::Zip => zip_items(handle),
+        Format::Tar(gz) => tar_items(handle, gz),
     }
 }
 
-fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
-    let handle = File::open(file).map_err(|err| err.to_string())?;
+fn zip_items(handle: File) -> Result<Vec<Item>, String> {
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
     // The reader folds exact-name repeats into one entry, so the repetition itself is all it
     // can still report; names that only collide once normalized are caught by `add` instead.
@@ -69,8 +71,8 @@ fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
     Ok(items.into_values().collect())
 }
 
-fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
-    let reader = open_reader(file, gz)?;
+fn tar_items(handle: File, gz: bool) -> Result<Vec<Item>, String> {
+    let reader = reader_from(handle, gz);
     let mut archive = tar::Archive::new(reader);
     let mut items = BTreeMap::new();
     let entries = archive.entries().map_err(|err| err.to_string())?;
@@ -223,10 +225,14 @@ fn add(
 
 fn open_reader(file: &Path, gz: bool) -> Result<Box<dyn Read>, String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
+    Ok(reader_from(handle, gz))
+}
+
+fn reader_from(handle: File, gz: bool) -> Box<dyn Read> {
     if gz {
-        Ok(Box::new(flate2::read::GzDecoder::new(handle)))
+        Box::new(flate2::read::GzDecoder::new(handle))
     } else {
-        Ok(Box::new(handle))
+        Box::new(handle)
     }
 }
 

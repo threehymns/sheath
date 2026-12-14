@@ -148,43 +148,63 @@ impl App {
                 // An archive `show_archive_location` just opened (or retargeted to
                 // this folder) for this step is parked in `self.archive`: take it
                 // instead of parsing the file a second time for the same showing.
-                // Retargeting on the way here is also what a Back/Forward step
-                // between two folders of the archive already in memory takes, so
-                // it re-parses nothing unless the file's stamp moved.
-                let parked = self
+                // A Back/Forward step between two folders of the archive already
+                // in memory takes the parked archive too, but only once it is
+                // known to still read: a file corrupted or replaced under the
+                // window re-reads here, and a failed re-read rejects the step
+                // below exactly as a failed fresh open does — before the view
+                // is reset or `inner` moves — instead of landing the old rows
+                // with an error banner in the new folder. Fresh items cost one
+                // stamp check and no parse.
+                let mut failure: Option<String> = None;
+                let parked_here = self
                     .archive
-                    .as_mut()
-                    .is_some_and(|opened| opened.retarget(file, inner));
-                if parked {
-                    self.archive.take()
+                    .as_ref()
+                    .is_some_and(|parked| parked.file == *file);
+                let archive = if parked_here {
+                    let parked = self.archive.as_mut().expect("checked parked above");
+                    match parked.ensure_fresh() {
+                        Ok(()) => {
+                            parked.retarget(file, inner);
+                            self.archive.take()
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            None
+                        }
+                    }
                 } else {
                     match super::archive::Archive::open(file.clone(), inner.clone()) {
                         Ok(archive) => Some(archive),
                         Err(error) => {
-                            self.error =
-                                Some(format!("Couldn’t open “{}”: {error}", file.display()));
-                            // The location failed to open, so it is no step of the window's
-                            // walk: drop it from the history and leave the cursor on the
-                            // location still on screen, wherever that now sits.
-                            if self.history.get(self.at) == Some(&location) {
-                                self.history.remove(self.at);
-                                let nearest = self
-                                    .history
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, step)| **step == shown)
-                                    .min_by_key(|(index, _)| index.abs_diff(self.at))
-                                    .map(|(index, _)| index);
-                                self.at = match nearest {
-                                    Some(index) => index,
-                                    None if self.history.is_empty() => 0,
-                                    None => self.at.min(self.history.len() - 1),
-                                };
-                            }
-                            return;
+                            failure = Some(error);
+                            None
                         }
                     }
+                };
+                if let Some(error) = failure {
+                    self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                    // The location failed to open, so it is no step of the window's
+                    // walk: drop it from the history and leave the cursor on the
+                    // location still on screen, wherever that now sits.
+                    if self.history.get(self.at) == Some(&location) {
+                        self.history.remove(self.at);
+                        let nearest = self
+                            .history
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, step)| **step == shown)
+                            .min_by_key(|(index, _)| index.abs_diff(self.at))
+                            .map(|(index, _)| index);
+                        self.at = match nearest {
+                            Some(index) => index,
+                            None if self.history.is_empty() => 0,
+                            None => self.at.min(self.history.len() - 1),
+                        };
+                    }
+                    return;
                 }
+                archive
             }
         };
         self.stop_scrolling();

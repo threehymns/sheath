@@ -324,10 +324,16 @@ impl App {
             let now = std::time::Instant::now();
             if watch.changed {
                 // A watcher change reached the folder holding the archive (or the
-                // archive file itself). An archive's next read stats its file and
-                // re-parses only when the stamp moved, so no marking is owed here:
-                // a read landing in the wait cannot answer from entries a change
-                // just made stale, because the stamp itself says so.
+                // archive file itself). The change clears the archive's stamp
+                // trust here, at observation time, and stays cleared until the
+                // next archive read re-parses: a rename-replacement that
+                // preserved size+mtime would otherwise sail past the stamp check
+                // when the debounced reload fires, and any read landing in the
+                // wait must not answer from entries this change made stale.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(archive) = self.archive.as_mut() {
+                    archive.invalidate();
+                }
                 let quiet = if self.listing.is_searching() {
                     std::time::Duration::from_millis(200)
                 } else {
