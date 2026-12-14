@@ -1,5 +1,26 @@
 use super::helpers::*;
+use crate::app::pick::{Mode, Pick, Request};
 use rune::{Mods, PhysicalInput};
+
+/// A picker request with only the parts the footer's field reads.
+fn pick_request(mode: Mode, multiple: bool) -> Request {
+    Request {
+        mode,
+        multiple,
+        modal: true,
+        print0: false,
+        name: String::new(),
+        name_bytes: None,
+        filters: Vec::new(),
+        filter_current: None,
+        filter_out: None,
+        accept_label: None,
+        start: None,
+        title: None,
+        parent_window: None,
+        choices: Vec::new(),
+    }
+}
 
 #[test]
 fn dragging_a_box_selects_the_rows_it_covers() {
@@ -99,6 +120,147 @@ fn select_all_mid_box_is_overwritten_by_the_next_sweep_in_the_same_cell() {
         rt.state.selected_ids(),
         ["f:file2.txt", "f:file10.txt", "f:notes.md"],
         "the next sweep restores the box selection even inside the same cell"
+    );
+
+    rt.pointer_up(x + 2.0, y1);
+    rt.frame(0.1);
+}
+
+#[test]
+fn typed_pick_name_is_restored_to_the_swept_rows_by_a_same_cell_sweep() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&pick_request(Mode::Open, true)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // A plain box over the last three rows, held down.
+    let (x, y) = rt.find("files-table").expect("the list is on screen");
+    let (_, y1) = rt.find("f:file2.txt").expect("the row is on screen");
+    rt.pointer_down(x, y);
+    rt.frame(0.05);
+    rt.pointer_move(x, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.selected_ids(),
+        ["f:file2.txt", "f:file10.txt", "f:notes.md"],
+        "the box swept its rows"
+    );
+
+    // An existing filename typed in the field without releasing the pointer: the field
+    // is the user's now, and Accept would answer the typed path, not the swept rows.
+    rt.state.pick_name().text = "notes.md".to_owned();
+    assert_eq!(
+        rt.state.pick_answer(),
+        [dir.path().join("notes.md")],
+        "the typed name is the answer before the next sweep"
+    );
+
+    // A move that stays over the rows already swept must still hand the field back to
+    // them: the sweep cache must not skip `pick_adopt_selection` for a typed field.
+    rt.pointer_move(x + 2.0, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.selected_ids(),
+        ["f:file2.txt", "f:file10.txt", "f:notes.md"],
+        "the box selection stands"
+    );
+    assert_eq!(
+        rt.state.pick_name().text,
+        "file2.txt, file10.txt, notes.md",
+        "the field names the swept rows again, not the typed path"
+    );
+    assert_eq!(
+        rt.state.pick_answer(),
+        [
+            dir.path().join("file2.txt"),
+            dir.path().join("file10.txt"),
+            dir.path().join("notes.md")
+        ],
+        "Accept answers the swept rows, not the typed file"
+    );
+
+    rt.pointer_up(x + 2.0, y1);
+    rt.frame(0.1);
+}
+
+#[test]
+fn typed_save_name_is_cleared_by_a_same_cell_sweep_with_no_mirror_name() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&pick_request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // A plain box over the last three rows, held down. Several swept rows have no
+    // single name a `save` field could mirror, so this is the empty-mirror case.
+    let (x, y) = rt.find("files-table").expect("the list is on screen");
+    let (_, y1) = rt.find("f:file2.txt").expect("the row is on screen");
+    rt.pointer_down(x, y);
+    rt.frame(0.05);
+    rt.pointer_move(x, y1);
+    rt.frame(0.05);
+    assert_eq!(rt.state.selection_len(), 3, "the box swept its rows");
+
+    rt.state.pick_name().text = "report".to_owned();
+    assert_eq!(
+        rt.state.pick_answer(),
+        [dir.path().join("report")],
+        "the typed save name is the answer before the next sweep"
+    );
+
+    rt.pointer_move(x + 2.0, y1);
+    rt.frame(0.05);
+    assert_eq!(rt.state.selection_len(), 3, "the box selection stands");
+    assert!(
+        rt.state.pick_name().text.is_empty(),
+        "the sweep hands the field back even with no mirror name to show"
+    );
+    assert!(
+        rt.state.pick_answer().is_empty(),
+        "Accept answers from the swept rows alone, which name no file to save over"
+    );
+
+    rt.pointer_up(x + 2.0, y1);
+    rt.frame(0.1);
+}
+
+#[test]
+fn typed_folder_name_is_cleared_by_a_same_cell_sweep_with_no_mirror_name() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&pick_request(Mode::Folder, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    // A plain box over the last three rows (files), held down: no folder name for
+    // a `folder` field to mirror, so this is the empty-mirror case.
+    let (x, y) = rt.find("files-table").expect("the list is on screen");
+    let (_, y1) = rt.find("f:file2.txt").expect("the row is on screen");
+    rt.pointer_down(x, y);
+    rt.frame(0.05);
+    rt.pointer_move(x, y1);
+    rt.frame(0.05);
+    assert_eq!(rt.state.selection_len(), 3, "the box swept its rows");
+
+    rt.state.pick_name().text = "alpha".to_owned();
+    assert_eq!(
+        rt.state.pick_answer(),
+        [dir.path().join("alpha")],
+        "the typed folder is the answer before the next sweep"
+    );
+
+    rt.pointer_move(x + 2.0, y1);
+    rt.frame(0.05);
+    assert_eq!(rt.state.selection_len(), 3, "the box selection stands");
+    assert!(
+        rt.state.pick_name().text.is_empty(),
+        "the sweep hands the field back even with no mirror name to show"
+    );
+    assert_eq!(
+        rt.state.pick_answer(),
+        [dir.path()],
+        "Accept answers from the swept rows alone: no folder chosen, the folder on screen"
     );
 
     rt.pointer_up(x + 2.0, y1);

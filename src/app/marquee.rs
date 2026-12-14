@@ -49,17 +49,21 @@ impl App {
         // unchanged triple is the selection already applied. Skipping it keeps a pointer
         // creeping inside one cell -- or a poll resting mid-drag -- from rebuilding the
         // whole selection, every base id cloned, per event. A listing change bumps the
-        // version, leaving the swept rows changes the indices, and a selection change
-        // made outside the sweep (select-all behind the held pointer) bumps the
-        // selection version: each re-derives.
-        if marquee
-            .last_swept
-            .as_ref()
-            .is_some_and(|(seen_version, seen_selection, swept)| {
-                *seen_version == version
-                    && *seen_selection == selection_version
-                    && *swept == indices
-            })
+        // version, leaving the swept rows changes the indices, a selection change made
+        // outside the sweep (select-all behind the held pointer) bumps the selection
+        // version, and text typed in the picker field behind the held pointer leaves the
+        // field naming a typed path instead of the swept rows: each re-derives, and the
+        // re-derivation adopts the swept rows into the field again. An untouched field
+        // fails none of these, so the fast path -- and its skipped rebuild -- stands.
+        if !self.pick_field_is_typed()
+            && marquee
+                .last_swept
+                .as_ref()
+                .is_some_and(|(seen_version, seen_selection, swept)| {
+                    *seen_version == version
+                        && *seen_selection == selection_version
+                        && *swept == indices
+                })
         {
             return;
         }
@@ -78,8 +82,9 @@ impl App {
         marquee.last_swept = Some((version, self.listing.selection_version(), indices));
         self.sync_focus();
         // A sweep chooses the rows it covers, as a click does: the field goes back to naming
-        // them, so a path typed before the sweep is not what Accept answers with.
-        self.pick_adopt_selection();
+        // them, so a path typed before -- or, behind the held pointer, after -- the sweep is
+        // not what Accept answers with.
+        self.pick_adopt_swept_selection();
     }
 
     fn indices_in_box(&self, a: (f32, f32), b: (f32, f32)) -> Vec<usize> {
