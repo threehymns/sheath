@@ -37,7 +37,10 @@ fn a_delete_sheet_whose_target_vanishes_on_reload_reviews_the_rest_before_deleti
     app.reload();
     app.settle_scan();
     assert!(!names(&app).contains(&"file2.txt"), "the row is gone");
-    assert!(names(&app).contains(&"renamed.txt"), "its new name is listed");
+    assert!(
+        names(&app).contains(&"renamed.txt"),
+        "its new name is listed"
+    );
 
     // The sheet keeps the opening snapshot, targets included, until reviewed.
     let sheet = app.sheet.as_ref().expect("the sheet stays open");
@@ -63,7 +66,10 @@ fn a_delete_sheet_whose_target_vanishes_on_reload_reviews_the_rest_before_deleti
         dir.path().join("file10.txt").exists(),
         "nothing was deleted on the stale confirmation"
     );
-    assert!(dir.path().join("renamed.txt").exists(), "the rename is untouched");
+    assert!(
+        dir.path().join("renamed.txt").exists(),
+        "the rename is untouched"
+    );
 
     // The second Confirm, on the reviewed sheet, deletes the remaining item.
     app.submit_sheet(&mut Tx::default());
@@ -118,7 +124,10 @@ fn a_trash_sheet_whose_target_vanishes_on_reload_reviews_the_rest_before_trashin
         !dir.path().join("file2.txt").exists(),
         "the reviewed item was trashed"
     );
-    assert!(dir.path().join("moved.txt").exists(), "the rename is untouched");
+    assert!(
+        dir.path().join("moved.txt").exists(),
+        "the rename is untouched"
+    );
 }
 
 #[test]
