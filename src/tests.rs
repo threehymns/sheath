@@ -1,4 +1,5 @@
 mod a11y;
+mod a11y_dialogs;
 mod archive;
 mod browse;
 mod commands;

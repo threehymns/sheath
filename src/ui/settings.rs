@@ -138,6 +138,8 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let dialog = k.elevate(
         row()
             .key("settings-dialog")
+            .role("dialog")
+            .label("Settings")
             .w(SETTINGS_DIALOG_WIDTH)
             .h_full()
             .max_h(600.0)

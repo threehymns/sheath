@@ -132,6 +132,14 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
     let panel = if k.dark { k.c.bg_base } else { k.c.layer_02 };
     let field = TextInput::new(&palette.query)
         .placeholder("Type a command")
+        // The field keeps the keyboard while the arrows move the highlight, so the
+        // highlighted row is its active descendant: a screen reader follows the arrows
+        // without the focus leaving the field.
+        .active_descendant(
+            program
+                .get(palette.selected)
+                .map(|action| format!("command-{}", action.id())),
+        )
         .leading_icon(k.glyph.search)
         .width(None)
         .plain()
@@ -142,7 +150,13 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
         .build(k)
         .key("command-field");
     // Padding lives on the list, not on each row: margins on a `w_full` row would overflow it.
-    let mut list = col().key("command-list").w_full().px(6.0).py(6.0);
+    let mut list = col()
+        .key("command-list")
+        .role("listbox")
+        .label("Commands")
+        .w_full()
+        .px(6.0)
+        .py(6.0);
     if program.is_empty() {
         list = list.child(
             row().key("command-none").px(12.0).py(14.0).child(
@@ -188,6 +202,8 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
     }
     let panel = col()
         .key("command-bar")
+        .role("dialog")
+        .label("Command palette")
         .w(560.0)
         .max_h(440.0)
         .radius(10.0)
@@ -230,6 +246,12 @@ fn palette_row<A: Action, H: PaletteHost<A> + 'static>(
     let is_selected = index == s.palette().selected;
     let mut line = row()
         .key(format!("command-{}", action.id()))
+        .role("option")
+        .label(action.label())
+        // On an option, checked state reads as selected state: the highlighted row is
+        // the selected one, and a command that cannot run reads as disabled.
+        .checked(is_selected)
+        .disabled(!enabled)
         .w_full()
         .h(ROW_HEIGHT)
         .px(8.0)
