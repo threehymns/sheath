@@ -10,6 +10,7 @@ mod helpers;
 mod listing;
 mod marquee;
 mod menu;
+mod menu_snapshot;
 mod notice;
 mod perf;
 mod perf_find;
