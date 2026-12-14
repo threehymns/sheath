@@ -280,15 +280,23 @@ impl App {
             hash = fnv_mix(hash, entry.path.as_os_str().as_encoded_bytes());
             hash = fnv_mix(hash, &[0xff]);
             hash = fnv_mix(hash, &entry.size.to_le_bytes());
-            match entry
-                .modified
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            {
-                Some(during) => {
-                    hash = fnv_mix(hash, &during.as_secs().to_le_bytes());
-                    hash = fnv_mix(hash, &during.subsec_nanos().to_le_bytes());
-                }
+            match entry.modified {
                 None => hash = fnv_mix(hash, &[0xff]),
+                Some(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(during) => {
+                        hash = fnv_mix(hash, &during.as_secs().to_le_bytes());
+                        hash = fnv_mix(hash, &during.subsec_nanos().to_le_bytes());
+                    }
+                    // Before the epoch the span runs the other way, so tag it apart from
+                    // a missing time and every post-epoch time, keeping both halves: a
+                    // neighbour second either way is a different picture then.
+                    Err(before) => {
+                        let before = before.duration();
+                        hash = fnv_mix(hash, &[0xfe]);
+                        hash = fnv_mix(hash, &before.as_secs().to_le_bytes());
+                        hash = fnv_mix(hash, &before.subsec_nanos().to_le_bytes());
+                    }
+                },
             }
         }
         hash
