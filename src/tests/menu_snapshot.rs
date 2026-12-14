@@ -26,8 +26,15 @@ fn picker() -> crate::app::pick::Pick {
 }
 
 /// Open the folder menu through its own handler, at the bottom of the rows view,
-/// past the last row: the same point a right click there presses.
+/// past the last row: the same point a right click there presses. One frame is
+/// not enough: `rows_view` is only recorded when the layout lands, a frame later
+/// (the empty-folder drag test settles the same way).
 fn open_empty_menu(rt: &mut Runtime<App>) {
+    rt.frame(0.1);
+    assert!(
+        rt.state.rows_view[2] > 0.0,
+        "the rows view has been laid out before its bottom is pressed"
+    );
     let view = rt.state.rows_view;
     rt.state.row_menu_at(PointerPress {
         x: view[0] + view[2] * 0.5,
