@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 /// The answer, mirror and typed-folder reading from one state of the picker, keyed on
 /// everything they are computed from. A frame that changed none of these reuses the
 /// entry; a folder change on disk arrives as a listing reload, which bumps the listing
-/// version in the key. Readings fill lazily, each when first asked for.
+/// version in the key. A reading taken from the disk also stamps the paths it consulted
+/// (see `disk`), so a path created, deleted or replaced since stays out of the entry
+/// even when no key field changed: a path outside the listed folder never reloads it.
+/// Readings fill lazily, each when first asked for.
 pub(super) struct PickMemo {
     text: String,
     mirror: String,
@@ -25,6 +28,11 @@ pub(super) struct PickMemo {
     pub(super) answer: Option<Vec<PathBuf>>,
     pub(super) mirror_name: Option<String>,
     typed_dir: Option<bool>,
+    /// Every path a stored reading consulted the disk about, with the file- and
+    /// folder-ness that consultation saw. `memo_matches` re-stats these — one stat
+    /// per path the answer actually depended on, none for a reading the rows alone
+    /// gave — so the disk state Accept sees is the disk state now.
+    disk: Vec<(PathBuf, bool, bool)>,
 }
 
 impl PickMemo {
@@ -45,11 +53,24 @@ impl PickMemo {
             answer: None,
             mirror_name: None,
             typed_dir: None,
+            disk: Vec::new(),
         }
     }
 }
 
-/// Whether `memo` was computed for the state `app` and its picker stand in now.
+/// The file- and folder-ness one `metadata` of `path` sees now: the stamp a disk
+/// reading is validated against, and the reading a stamp is taken from.
+fn disk_state(path: &Path) -> (bool, bool) {
+    let meta = crate::vfs::metadata(path).ok();
+    (
+        meta.as_ref().is_some_and(|meta| meta.is_file()),
+        meta.as_ref().is_some_and(|meta| meta.is_dir()),
+    )
+}
+
+/// Whether `memo` was computed for the state `app` and its picker stand in now,
+/// disk included: every stamped path must still be the file or folder it was when
+/// the reading that consulted it was taken.
 fn memo_matches(memo: &PickMemo, app: &App, pick: &Pick) -> bool {
     memo.text == pick.name.text
         && memo.mirror == pick.mirror
@@ -63,6 +84,72 @@ fn memo_matches(memo: &PickMemo, app: &App, pick: &Pick) -> bool {
         && memo.shown_hidden == app.show_hidden
         && memo.listing == app.listing.version()
         && memo.selection == app.listing.selection_version()
+        && memo
+            .disk
+            .iter()
+            .all(|(path, is_file, is_dir)| disk_state(path) == (*is_file, *is_dir))
+}
+
+/// The paths the answer for `pick` in `app` consults the disk about: the typed path
+/// an Open or Folder reading turns on, and for a Save the named path, the path the
+/// filter's extension makes of it, each one's parent folder, and the request's own
+/// bytes when it gave them — every path whose file- or folder-ness the answer in
+/// `name` branches on. A reading the rows alone gave consults nothing, so it stamps
+/// nothing and stays a pure memo hit.
+fn answer_disk_paths(app: &App, pick: &Pick) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    };
+    match pick.mode {
+        Mode::Open | Mode::Folder => {
+            if pick.typed_now() && !pick.name.text.trim().is_empty() {
+                push(super::name::typed_path(&app.cwd, &pick.name.text));
+            }
+        }
+        Mode::Save => {
+            // The row a click chose answers by its own path, wherever it lies: no
+            // disk reading stands behind it, as in `pick_save_answer`.
+            let mirrored = !pick.typed_now()
+                && !pick.mirror.is_empty()
+                && app
+                    .selected_entry()
+                    .is_some_and(|entry| !entry.is_dir && entry.name == pick.mirror);
+            if !mirrored {
+                if !pick.name.text.trim().is_empty() {
+                    // The named path itself, and the folder a Save must land in.
+                    let typed = super::name::typed_path(&app.cwd, &pick.name.text);
+                    if let Some(parent) = typed.parent() {
+                        push(parent.to_path_buf());
+                    }
+                    push(typed);
+                    let named = super::save_name(&pick.name.text, pick.filter());
+                    if !named.is_empty() {
+                        let named_path = super::name::typed_path(&app.cwd, &named);
+                        if let Some(parent) = named_path.parent() {
+                            push(parent.to_path_buf());
+                        }
+                        push(named_path);
+                    }
+                }
+                if let Some(name) = &pick.name_bytes {
+                    let path = if name.is_absolute() {
+                        name.clone()
+                    } else {
+                        app.cwd.join(name)
+                    };
+                    let path = super::name::normalize(path);
+                    if let Some(parent) = path.parent() {
+                        push(parent.to_path_buf());
+                    }
+                    push(path);
+                }
+            }
+        }
+    }
+    paths
 }
 
 /// The path a typed text names and what one `metadata` of it says: the typed branches
@@ -105,6 +192,40 @@ impl App {
         Some(memo)
     }
 
+    /// Stamps `entry` with the disk state of `paths` now, replacing the state of a
+    /// path already stamped: the reading just taken consulted the disk as it stands
+    /// at the stamp, which is what `memo_matches` holds it to from here on.
+    fn stamp_disk(&self, entry: &mut PickMemo, paths: &[PathBuf]) {
+        for path in paths {
+            let state = disk_state(path);
+            if let Some(stamped) = entry.disk.iter_mut().find(|(seen, _, _)| seen == path) {
+                *stamped = (path.clone(), state.0, state.1);
+            } else {
+                entry.disk.push((path.clone(), state.0, state.1));
+            }
+        }
+    }
+
+    /// Stamps `entry` with every path the answer now consulted the disk about.
+    pub(super) fn stamp_answer_disk(&self, entry: &mut PickMemo) {
+        let Some(pick) = &self.pick else {
+            return;
+        };
+        let paths = answer_disk_paths(self, pick);
+        self.stamp_disk(entry, &paths);
+    }
+
+    /// Stamps `entry` with the path the typed-folder reading consulted the disk about.
+    fn stamp_typed_disk(&self, entry: &mut PickMemo) {
+        let Some(pick) = &self.pick else {
+            return;
+        };
+        if !pick.name.text.is_empty() {
+            let paths = [super::name::typed_path(&self.cwd, &pick.name.text)];
+            self.stamp_disk(entry, &paths);
+        }
+    }
+
     /// Whether the path the field names is a folder, from the memo when the state
     /// it was computed for still stands, and one `metadata` when it is not.
     pub(super) fn pick_typed_is_dir(&self) -> bool {
@@ -121,6 +242,7 @@ impl App {
             && let Some(entry) = memo.as_mut()
         {
             entry.typed_dir = Some(is_dir);
+            self.stamp_typed_disk(entry);
         }
         is_dir
     }

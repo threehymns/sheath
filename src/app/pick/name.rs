@@ -175,9 +175,8 @@ impl App {
         filter.matches_name(&name)
     }
 
-    /// The paths an accept would print right now, from the memo when the state it was
-    /// computed for still stands. The footer's count and its disabled state read this,
-    /// so the button can neither promise a choice nor accept one the answer does not hold.
+    /// The paths an accept would print right now, from the memo when its state still
+    /// stands, disk included. The footer's count and disabled state read this.
     pub fn pick_answer(&self) -> Vec<PathBuf> {
         if self.pick.is_none() {
             return Vec::new();
@@ -192,6 +191,7 @@ impl App {
             && let Some(entry) = memo.as_mut()
         {
             entry.answer = Some(answer.clone());
+            self.stamp_answer_disk(entry);
         }
         answer
     }
@@ -432,7 +432,7 @@ fn plain_path(path: PathBuf) -> PathBuf {
 /// points at, not the folder that holds it, so that one step is resolved through the filesystem;
 /// every other step is lexical, so a name that is not there yet still resolves as the path it
 /// spells.
-fn normalize(path: PathBuf) -> PathBuf {
+pub(super) fn normalize(path: PathBuf) -> PathBuf {
     let absolute = path.is_absolute();
     let mut out = PathBuf::new();
     for component in path.components() {
