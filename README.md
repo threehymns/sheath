@@ -208,6 +208,20 @@ cargo build --release --features frame-profile
 
 The run prints a frame-cpu mean/p50/p95 summary and a `rune-frame-profile` line on stderr.
 
+## Rune diagnostics
+
+[docs/rune-diagnostics.md](docs/rune-diagnostics.md) documents Rune's diagnostics here:
+
+| Variable | Fires on | Builds |
+| --- | --- | --- |
+| `RUNE_PERF_WARN=0` | Silences debug stall/overbuild warnings | debug only |
+| `RUNE_COMMIT_BUDGET_MS=N` | Commit over `N` ms: view/layout/text/apply split | any non-wasm |
+| `RUNE_PERF=1` | Slow interaction traces to a loopback OTLP collector | any non-wasm; ambient needs `tooling` |
+| `RUNE_FRAME_LOG=FILE` | Per-frame JSON lines | `frame-profile` |
+
+Headless, only `RUNE_PERF=1` turns tracing on. Sheath's own 250 ms `sheath.log` is
+separate: folder only, every desktop build.
+
 ## Terminal
 
 The terminal is opt-in: build with `--features terminal` (which needs Zig; see "Run" above).
