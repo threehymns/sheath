@@ -144,9 +144,16 @@ impl Finder {
             }
             // The supplement is kept beside its index and cleared when the
             // rebuild lands clean; cached hit rows belong to the generation
-            // being replaced, so they drop with the invalidation.
+            // being replaced, so they drop with the invalidation. Cancelling
+            // both jobs forgets the root key `build` asked with
+            // (`request_if_changed`), so the next search legitimately re-asks
+            // for this folder instead of being deduped against the stale
+            // generation; an answer still in flight is stale for the same
+            // reason and is dropped with it.
             self.stale = true;
             self.hits.clear();
+            self.jobs.cancel();
+            self.supplement_jobs.cancel();
             if self.building.as_deref() == Some(root) {
                 self.dirty = true;
             }
@@ -190,6 +197,15 @@ impl Finder {
                 if !self.jobs.is_pending() && self.building.is_some() {
                     self.building = None;
                     self.stale = true;
+                    // The build that `stale` replaces is gone (vanished, or
+                    // cancelled by an invalidation that also set `dirty`):
+                    // the next `find`'s build already postdates that
+                    // invalidation, so no second walk behind a landing one is
+                    // owed. Forgetting both keys lets that build ask again
+                    // instead of being deduped against the lost generation.
+                    self.dirty = false;
+                    self.jobs.cancel();
+                    self.supplement_jobs.cancel();
                 }
                 self.mark_supplement_missing();
                 return landed;
@@ -214,8 +230,13 @@ impl Finder {
             if self.dirty {
                 // Already behind the folder: serve this index stale (its
                 // supplement beside it kept) while one more walk pair runs.
+                // Forgetting both keys first keeps `build`'s
+                // `request_if_changed` from deduping the owed walk against
+                // the generation that just landed.
                 self.dirty = false;
                 self.stale = true;
+                self.jobs.cancel();
+                self.supplement_jobs.cancel();
                 self.build(&root);
             } else if !promoted {
                 // Clean land: the replaced generation's supplement drops.
@@ -267,7 +288,13 @@ impl Finder {
                 if index.generation != self.supplement_generation
                     || !matches!(&self.supplement, Some(s) if s.root == index.root));
         if missing {
+            // The rebuild this asks for must not be deduped against the
+            // generation whose supplement is missing, so forget both keys
+            // here as `invalidate` does: neither job is pending (the check
+            // above), so cancelling only drops the remembered roots.
             self.stale = true;
+            self.jobs.cancel();
+            self.supplement_jobs.cancel();
         }
     }
 
@@ -363,15 +390,30 @@ impl Finder {
         if self.building.as_deref() == Some(root) {
             return;
         }
+        // A clean served index for this folder is work already had: asking
+        // again would only advance the generation past an answer nothing
+        // pairs with. Guarding here, before the generation moves, is what
+        // makes a repeated same-folder ask a no-op rather than a deduped
+        // request under a fresh generation. A stale or dirty index (each
+        // set only where both jobs were cancelled, forgetting their keys)
+        // falls through and is legitimately asked for again.
+        if !self.stale && !self.dirty && matches!(&self.index, Some(index) if index.root == root) {
+            return;
+        }
         self.generation += 1;
         let generation = self.generation;
         let folder = root.to_path_buf();
         self.building = Some(folder.clone());
+        // Keyed on the root: a repeated ask for the folder already being
+        // walked (or just walked, until an invalidation cancels and forgets
+        // the key) starts no second walk and does not push the index job's
+        // debounce back.
         self.jobs
-            .request(folder.clone(), move |root| Index::read(root, generation));
-        self.supplement_jobs.request(folder, move |root| {
-            TaggedSupplement::read(&root, generation)
-        });
+            .request_if_changed(&folder, move |root| Index::read(root, generation));
+        self.supplement_jobs
+            .request_if_changed(&folder, move |root| {
+                TaggedSupplement::read(&root, generation)
+            });
     }
 
     /// The cached supplement's candidates named like `query`, matched in

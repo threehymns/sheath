@@ -24,6 +24,12 @@ pub(super) struct Total {
 #[derive(Default)]
 pub(super) struct Sizer {
     jobs: Latest<Total>,
+    // The folder of the newest request, mirroring the key `jobs` remembers
+    // for `request_if_changed`: set when a walk starts and cleared by
+    // `cancel` (which forgets the `Latest` key too), so a repeated request
+    // can tell a deduped call, which must leave the walk in flight alone,
+    // from a starting one.
+    asked: Option<PathBuf>,
     // Shared with the walk in flight: set when that walk is no longer wanted.
     stop: Option<Arc<AtomicBool>>,
     // Whether the last landed walk was incomplete. `take` records it here because the
@@ -41,13 +47,22 @@ impl Sizer {
     }
 
     pub(super) fn request(&mut self, path: &Path) {
+        // The folder already asked for -- walking, landed, or taken --
+        // starts no second walk, and must not call off the one in flight:
+        // `stop_walk` is only for a request that actually starts. Moving
+        // the selection away cancels (`cancel` below, via the caller),
+        // which forgets the key, so coming back asks again.
+        if self.asked.as_deref() == Some(path) {
+            return;
+        }
         // Whatever was walking measured a folder nobody is looking at now.
         self.stop_walk();
         self.incomplete = false;
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = Some(stop.clone());
+        self.asked = Some(path.to_path_buf());
         let folder = path.to_path_buf();
-        self.jobs.request(folder, move |folder| {
+        self.jobs.request_if_changed(&folder, move |folder| {
             let (bytes, items, incomplete) = folder_size(&folder, &stop);
             Total {
                 path: folder,
@@ -67,6 +82,7 @@ impl Sizer {
     pub(super) fn cancel(&mut self) {
         self.stop_walk();
         self.incomplete = false;
+        self.asked = None;
         self.jobs.cancel();
     }
 
@@ -173,6 +189,62 @@ mod tests {
             walking(&gone),
             (0, 0, true),
             "a folder that answers no listing was skipped, so nothing here is the whole size"
+        );
+    }
+
+    /// Asking twice for the folder already asked for starts no second walk
+    /// and calls off nothing: the stop flag is only spent on a request that
+    /// actually starts. `cancel` forgets the folder, so asking again after
+    /// it starts a fresh walk that lands.
+    #[test]
+    fn a_repeated_request_for_one_folder_starts_no_second_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "one").unwrap();
+        let mut sizer = Sizer::default();
+
+        sizer.request(dir.path());
+        let called = sizer.called_off();
+        sizer.request(dir.path());
+        assert_eq!(
+            sizer.called_off(),
+            called,
+            "a repeat of the folder being walked calls nothing off"
+        );
+
+        let landed = |sizer: &mut Sizer| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(total) = sizer.take() {
+                    return total;
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the walk did not finish in two seconds"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let total = landed(&mut sizer);
+        assert_eq!(total.path, dir.path());
+        assert_eq!(total.bytes, 3);
+
+        sizer.request(dir.path());
+        assert!(
+            !sizer.is_pending(),
+            "the folder already walked is not walked again"
+        );
+        assert_eq!(
+            sizer.called_off(),
+            called,
+            "and still nothing was called off"
+        );
+
+        sizer.cancel();
+        sizer.request(dir.path());
+        let again = landed(&mut sizer);
+        assert_eq!(
+            again.bytes, 3,
+            "after a cancel the folder is asked for again"
         );
     }
 
