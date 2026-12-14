@@ -1,0 +1,41 @@
+# Throwaway regression runner for the PR #143 thumbs143 fix pair. This file lives
+# only on the ci/thumbs143-fix-base and ci/thumbs143-fix-head branches, never on
+# the PR branch: the repository's own Web workflow builds the bundle but does
+# not run tests, so the pair needs a job that actually executes the new test.
+name: thumbs143 regression (throwaway)
+
+on: push
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thumbs143-regression-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc --version
+
+      - name: Run the pre-epoch thumb window regression test
+        run: cargo test pre_epoch_mtimes_change_the_thumb_window_version -- --nocapture
