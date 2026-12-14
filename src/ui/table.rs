@@ -341,6 +341,55 @@ fn visible_columns(s: &App) -> usize {
         + usize::from(s.config.show_modified)
 }
 
+/// The size a row shows for `entry`: a folder has no size to show, so its cell is a dash,
+/// and a file's is the same formatted size its Size cell carries.
+pub(super) fn entry_size_text(entry: &crate::app::Entry) -> String {
+    if entry.is_dir {
+        "—".to_owned()
+    } else {
+        format::size(entry.size)
+    }
+}
+
+/// What assistive technology hears for a file entry, composed in one place so the list and
+/// the grid cannot drift apart: the name and its search folder when it was found below the
+/// one on screen, then — where the entry does not already carry its own cells for them, as
+/// a grid tile's single cell must — its kind, size and modified date, and finally the
+/// states painting alone would show: a cut entry's dimming and a loaded thumbnail. This
+/// sets only the accessible name; the strings drawn on screen are the separate `text(..)`
+/// elements beside it, so neither changes what is painted.
+pub(super) fn entry_a11y_label(
+    entry: &crate::app::Entry,
+    now: DateTime<Local>,
+    cut: bool,
+    thumbnail_loaded: bool,
+    with_details: bool,
+) -> String {
+    let mut label = match entry
+        .relative
+        .as_deref()
+        .filter(|relative| !relative.is_empty())
+    {
+        Some(relative) => format!("{}, {}", entry.name, relative),
+        None => entry.name.clone(),
+    };
+    if with_details {
+        label.push_str(", ");
+        label.push_str(entry.kind());
+        label.push_str(", ");
+        label.push_str(&entry_size_text(entry));
+        label.push_str(", ");
+        label.push_str(&format::table_time(entry.modified, now));
+    }
+    if cut {
+        label.push_str(", cut");
+    }
+    if with_details && thumbnail_loaded {
+        label.push_str(", thumbnail loaded");
+    }
+    label
+}
+
 fn file_row(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime<Local>) -> El {
     let Some(entry) = s.listing.row(i) else {
         return row().key(format!("row-{i}"));
@@ -478,7 +527,7 @@ fn file_row_body(
         line = line.outline(1.0, -1.0, k.c.border_focus);
     }
     let mut column = 1;
-    line = line.child(name_cell(s, i, k, style));
+    line = line.child(name_cell(s, i, k, style, now));
     if s.config.show_kind {
         column += 1;
         line = line.child(kind_cell(s, i, style, s.kind_width, column));
@@ -509,7 +558,7 @@ fn file_row_body(
     line
 }
 
-fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle) -> El {
+fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime<Local>) -> El {
     let Some(entry) = s.listing.row(i) else {
         return row();
     };
@@ -564,6 +613,16 @@ fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle) -> El {
     row()
         .key(format!("cell-name-{}", entry.id))
         .role("gridcell")
+        // The list's kind, size and date are their own cells, so this cell names only the
+        // entry (and its search folder): a cut entry says so here, where its dimming is
+        // otherwise painting alone.
+        .label(entry_a11y_label(
+            entry,
+            now,
+            s.is_cut(&entry.path),
+            false,
+            false,
+        ))
         .row_index(i + 2)
         .column_index(1)
         .w_full()
@@ -663,11 +722,8 @@ fn size_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) ->
     let Some(entry) = s.listing.row(i) else {
         return row();
     };
-    let (body, font) = if entry.is_dir {
-        ("—".to_owned(), style.font)
-    } else {
-        (format::size(entry.size), style.mono)
-    };
+    let body = entry_size_text(entry);
+    let font = if entry.is_dir { style.font } else { style.mono };
     row()
         .key(format!("cell-size-{}", entry.id))
         .role("gridcell")

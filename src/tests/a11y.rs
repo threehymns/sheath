@@ -1,8 +1,9 @@
 use super::helpers::*;
 use crate::app::SettingsTab;
+use crate::keybinds::Action;
 use crate::places::Places;
 use rune::accesskit::{Node, Role, SortDirection, Toggled, TreeUpdate};
-use rune::{Key, KeyEvent, Mods};
+use rune::{Key, KeyEvent, Mods, Tx};
 
 fn node<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
     tree.nodes
@@ -452,6 +453,22 @@ fn a_search_tile_names_its_folder_in_the_grid() {
         .id
         .clone();
 
+    let expected = |id: &str, relative: Option<&str>| {
+        let entry = app.listing.find(id).expect("the match is listed");
+        let head = match relative {
+            Some(relative) => format!("{}, {}", entry.name, relative),
+            None => entry.name.clone(),
+        };
+        format!(
+            "{head}, {}, {}, {}",
+            entry.kind(),
+            crate::format::size(entry.size),
+            crate::format::table_time(entry.modified, crate::clock::now())
+        )
+    };
+    let elsewhere_label = expected(&elsewhere, Some("alpha/deep"));
+    let own_label = expected(&own, None);
+
     let mut rt = runtime(app);
     rt.frame(0.0);
     click(&mut rt, "toggle-layout");
@@ -459,12 +476,12 @@ fn a_search_tile_names_its_folder_in_the_grid() {
     let tree = rt.accessibility_tree();
     assert_eq!(
         node(&tree, &elsewhere).label(),
-        Some("notes-elsewhere.md, alpha/deep"),
+        Some(elsewhere_label.as_str()),
         "a tile from below reads its folder as well as its name"
     );
     assert_eq!(
         node(&tree, &own).label(),
-        Some("notes.md"),
+        Some(own_label.as_str()),
         "the folder's own tile carries no folder to name"
     );
 }
@@ -750,4 +767,130 @@ fn calculate_size_is_disabled_while_the_walk_is_pending() {
         "the button is disabled while its walk is pending"
     );
     rt.state.settle_size();
+}
+
+#[test]
+fn a_cut_entry_reads_as_cut_in_the_list_and_the_grid() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut tx = Tx::default();
+    app.select_id("f:file2.txt");
+    app.run_action(Action::Cut, &mut tx);
+    assert!(
+        app.is_cut(&dir.path().join("file2.txt")),
+        "cut rows are dimmed"
+    );
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    assert_eq!(
+        node(&tree, "cell-name-f:file2.txt").label(),
+        Some("file2.txt, cut"),
+        "the list's name cell says the entry is cut, not only dimmed"
+    );
+    assert_eq!(
+        node(&tree, "cell-name-f:notes.md").label(),
+        Some("notes.md"),
+        "an entry that is not cut carries no cut marker"
+    );
+
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.3);
+    let tree = rt.accessibility_tree();
+    let cut_tile = node(&tree, "f:file2.txt")
+        .label()
+        .expect("the cut tile is named");
+    assert!(
+        cut_tile.contains("file2.txt") && cut_tile.contains(", cut"),
+        "the grid tile says its entry is cut: {cut_tile}"
+    );
+    let plain_tile = node(&tree, "f:notes.md")
+        .label()
+        .expect("the plain tile is named");
+    assert!(
+        !plain_tile.contains("cut"),
+        "a tile that is not cut carries no cut marker: {plain_tile}"
+    );
+}
+
+#[test]
+fn a_grid_tile_announces_its_kind_size_and_date() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.3);
+    let tree = rt.accessibility_tree();
+    let now = crate::clock::now();
+    for id in ["f:file2.txt", "f:alpha"] {
+        let entry = rt.state.listing.find(id).expect("the entry is listed");
+        let size = if entry.is_dir {
+            "—".to_owned()
+        } else {
+            crate::format::size(entry.size)
+        };
+        let expected = format!(
+            "{}, {}, {}, {}",
+            entry.name,
+            entry.kind(),
+            size,
+            crate::format::table_time(entry.modified, now)
+        );
+        assert_eq!(
+            node(&tree, id).label(),
+            Some(expected.as_str()),
+            "{id} reads the same kind, size and date its list cells carry"
+        );
+    }
+}
+
+fn png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+    use image::codecs::png::PngEncoder;
+    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+    let image = RgbaImage::from_pixel(width, height, Rgba(color));
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
+        .unwrap();
+    bytes
+}
+
+#[test]
+fn a_grid_tile_announces_whether_its_thumbnail_loaded() {
+    let dir = fixture();
+    std::fs::write(
+        dir.path().join("photo.png"),
+        png_bytes(64, 48, [30, 160, 200, 255]),
+    )
+    .unwrap();
+    // Sniffed as a picture but will not decode, so it keeps no thumbnail.
+    std::fs::write(dir.path().join("broken.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.state.settle_thumbs();
+    rt.frame(0.1);
+    click(&mut rt, "toggle-layout");
+    rt.state.settle_thumbs();
+    rt.frame(0.1);
+    assert!(
+        rt.find("thumb-f:photo.png").is_some(),
+        "the grid draws the decoded picture as the tile"
+    );
+    let tree = rt.accessibility_tree();
+    let photo = node(&tree, "f:photo.png")
+        .label()
+        .expect("the picture's tile is named");
+    assert!(
+        photo.contains("thumbnail loaded"),
+        "a tile showing its thumbnail says so: {photo}"
+    );
+    for id in ["f:broken.png", "f:file2.txt"] {
+        let label = node(&tree, id).label().expect("the tile is named");
+        assert!(
+            !label.contains("thumbnail"),
+            "{id} has no thumbnail to announce: {label}"
+        );
+    }
 }

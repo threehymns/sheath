@@ -1,6 +1,7 @@
 use crate::app::{
     App, FILES, GRID_PAD, GRID_ROW_HEIGHT, GRID_TOP_MARGIN, TILE_GAP, TILE_HEIGHT, TILE_WIDTH,
 };
+use chrono::{DateTime, Local};
 use rune::{
     Align, Cursor, El, GrowthSpec, Spring, SurfaceFit, Transition, Tx, col, el, memo, row, text,
 };
@@ -9,7 +10,9 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use super::entry_icon;
-use super::table::{HEADER_HEIGHT, browser_style, folder_entrance, mount, sort_label};
+use super::table::{
+    HEADER_HEIGHT, browser_style, entry_a11y_label, folder_entrance, mount, sort_label,
+};
 
 const SORT_BUTTON_HEIGHT: f32 = 20.0;
 // The thumbnail a tile draws, square so the name below it never shifts when one lands.
@@ -18,6 +21,8 @@ const THUMB_BOX: f32 = 44.0;
 pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
     let columns = s.grid_columns();
     let rows = s.grid_rows();
+    // One clock reading serves every tile's accessible date, as it does every list row.
+    let now = crate::clock::now();
     let grid = folder_entrance(cut, col().key("file-grid").w_full().h_full().min_h(0.0));
     grid.child(grid_toolbar(s, k).transition(mount(cut)))
         .child(scroll::area(
@@ -70,7 +75,7 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
                         Some(id) => Cow::Owned(format!("grid-row:{id}")),
                         None => Cow::Borrowed("grid-row"),
                     },
-                    move |s: &App, r| grid_row(s, r, columns, k),
+                    move |s: &App, r| grid_row(s, r, columns, k, now),
                 )
                 .virtual_overscan(0.5, 0.25)
                 // A fetched thumbnail changes one tile, not the row keys: the tile's own
@@ -151,7 +156,13 @@ fn grid_sort(
         .child(sort_label(k, style, id, title, column, direction))
 }
 
-fn grid_row(s: &App, row_index: usize, columns: usize, k: &'static Kit) -> El {
+fn grid_row(
+    s: &App,
+    row_index: usize,
+    columns: usize,
+    k: &'static Kit,
+    now: DateTime<Local>,
+) -> El {
     let mut line = row()
         .key(format!("grid-row-{row_index}"))
         .role("row")
@@ -166,18 +177,21 @@ fn grid_row(s: &App, row_index: usize, columns: usize, k: &'static Kit) -> El {
         if index >= s.listing.len() {
             break;
         }
-        line = line.child(grid_tile(s, index, column + 1, k).row_index(row_index + 1));
+        line = line.child(grid_tile(s, index, column + 1, k, now).row_index(row_index + 1));
     }
     line
 }
 
-fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
+fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit, now: DateTime<Local>) -> El {
     let Some(entry) = s.listing.row(index) else {
         return row().key(format!("grid-tile-{index}"));
     };
+    use chrono::Datelike;
     // A thumbnail landing only rebuilds its own tile, not the whole grid it shares a row
-    // with: the version names everything the tile paints.
+    // with: the version names everything the tile paints, and everything its accessible
+    // label says (its kind, size and date, whose day the clock's day decides).
     let version = TileVersion {
+        day: (now.year(), now.ordinal()),
         name: &entry.name,
         // The same-named tile in another folder wears the same id: its path is what a
         // drop onto it lands in, so the memo must rebuild when the target moves.
@@ -199,10 +213,13 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit) -> El {
         relative: entry.relative.as_deref(),
         dark: s.dark.get(),
         column,
+        kind: entry.kind(),
+        size: entry.size,
+        modified: entry.modified,
     };
     let picked = version.picked;
     memo(entry.id.clone(), version, || {
-        grid_tile_body(s, index, column, k, picked)
+        grid_tile_body(s, index, column, k, picked, now)
     })
 }
 
@@ -225,9 +242,22 @@ struct TileVersion<'a> {
     dark: bool,
     // Which column of the visual row the tile sits in: the tile's accessible position.
     column: usize,
+    // The details the tile's accessible label carries (the list's separate cells): a
+    // changed kind, size or date rebuilds the tile here, though nothing painted moves.
+    day: (i32, u32),
+    kind: &'a str,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
 }
 
-fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit, picked: bool) -> El {
+fn grid_tile_body(
+    s: &App,
+    index: usize,
+    column: usize,
+    k: &'static Kit,
+    picked: bool,
+    now: DateTime<Local>,
+) -> El {
     let Some(entry) = s.listing.row(index) else {
         return row().key(format!("grid-tile-{index}"));
     };
@@ -243,12 +273,13 @@ fn grid_tile_body(s: &App, index: usize, column: usize, k: &'static Kit, picked:
     } else {
         k.c.icon_muted
     };
-    // A search hit from below carries its folder in its name too, as the caption under
-    // the tile shows it: two same-named tiles from different folders must not read alike.
-    let tile_label = match &entry.relative {
-        Some(relative) => format!("{}, {}", entry.name, relative),
-        None => entry.name.clone(),
-    };
+    // The tile is its entry's only accessible cell, so its label carries everything the
+    // list's cells carry (see `entry_a11y_label`): the search folder as the caption under
+    // the tile shows it, so two same-named tiles from different folders must not read
+    // alike, and whether its picture has decoded, which is a swap of the painting alone.
+    let thumbnail_loaded =
+        s.config.show_thumbnails && (entry.is_image || entry.is_apk) && s.has_thumbnail(entry);
+    let tile_label = entry_a11y_label(entry, now, s.is_cut(&entry.path), thumbnail_loaded, true);
     let mut tile = col()
         .key(entry.id.clone())
         .role("gridcell")
