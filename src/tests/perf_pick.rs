@@ -2,7 +2,7 @@
 //! They live apart from `perf.rs`, which outgrew the pre-commit token limit.
 //!
 //! ```sh
-//! cargo test --release perf_pick_answer_frame perf_pick_completion_broad -- --ignored --nocapture --test-threads=1
+//! cargo test --release perf_pick:: -- --ignored --nocapture --test-threads=1
 //! ```
 
 use super::helpers::*;
