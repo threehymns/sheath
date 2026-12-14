@@ -41,6 +41,8 @@ mod glob;
 mod keys;
 mod memo;
 mod name;
+#[cfg(test)]
+mod request_tests;
 mod suggest;
 
 pub use args::{command_line, rune_args, unknown_flag};
