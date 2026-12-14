@@ -346,7 +346,7 @@ impl App {
         };
         self.select_id(&id);
         if let Some(key) = self.scroll_key(index) {
-            tx.scroll_into_view_in("files-table", key);
+            tx.scroll_center_in_instant("files-table", key);
         }
         true
     }
@@ -465,7 +465,7 @@ impl App {
     fn select_visible(&mut self, index: usize, mods: Mods, tx: &mut Tx) {
         self.select_at(index, mods);
         if let Some(key) = self.scroll_key(index) {
-            tx.scroll_into_view_in("files-table", key);
+            tx.scroll_center_in_instant("files-table", key);
         }
     }
 
