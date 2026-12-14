@@ -96,6 +96,15 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "235bd0b1f95ba84b9982e
 [features]
 # Opt-in Rust hot-patching for desktop development; see "Live editing" in README.md.
 hot = ["rune/hot"]
+# Opt-in Rune developer tooling in release builds: without it Rune lists no
+# command-line flags, Sheath's own classifier refuses every one as unknown, and an
+# explicit headless run fails without tooling. Off by default, so the shipped binary
+# is unchanged; debug builds always have tooling. See "Headless perf runs" in README.md.
+tooling = ["rune/tooling"]
+# Headless frame instrumentation on top of `tooling` (Rune's `frame-profile` already
+# implies it): a `--script` run prints the frame-cpu summary and the
+# `rune-frame-profile` means that release timings need.
+frame-profile = ["rune/frame-profile"]
 # The built-in terminal: a shell on a PTY behind Ghostty's VT core, built with Zig at build
 # time. Off by default so a plain `cargo build` needs no Zig; the pane then opens showing
 # why it has no shell instead of starting one. The standalone `avar` window is a terminal
@@ -194,4 +203,7 @@ js-sys = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+# `Tx::requested`, so the wake bench can read what a poll asked for. Test-only:
+# the feature adds no production code path to the shipped build.
+rune = { workspace = true, features = ["test-support"] }
 
