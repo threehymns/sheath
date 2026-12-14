@@ -155,11 +155,22 @@ impl App {
         }
     }
 
-    pub(super) fn land_scan(&mut self) -> bool {
+    pub(super) fn land_scan(&mut self, tx: &mut Tx) -> bool {
         let Some(scan) = self.scan.take() else {
             return false;
         };
-        self.apply_scan(scan)
+        let landed = self.apply_scan(scan);
+        // Say the folder is ready once, at the landing itself: the rows changing on
+        // screen is the only sign a screen reader otherwise gets, and the walk lands
+        // exactly once because `take` spends the scan. A scan that landed with an
+        // error says the error instead of claiming readiness.
+        if landed && self.error.is_none() {
+            tx.announce(
+                format!("Folder contents ready: {}", self.cwd.display()),
+                rune::LiveRegion::Polite,
+            );
+        }
+        landed
     }
 
     /// An index built on the worker has landed: the search runs again over it, so the rows the
@@ -266,7 +277,7 @@ impl App {
         while self.scan.is_pending() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        self.land_scan();
+        self.land_scan(&mut Tx::default());
         // A folder switch also opens its watcher on a worker; the tests that count the handles
         // the app holds wait for that too. `settle` leaves the open for the next poll, which
         // owes the read the same way a frame does.

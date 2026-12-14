@@ -19,6 +19,7 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             "Choose a new name for the selected item.",
             "Rename",
             "Name",
+            "New name",
             "Press Return to rename. Escape cancels.",
         ),
         SheetKind::RenameMany => prompt_sheet(
@@ -30,6 +31,7 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             "Rename the selected items together, in the order they read.",
             "Rename",
             "Name",
+            "New name",
             "Each item takes this name and a number, keeping its extension: Item 1.txt, \
              Item 2.txt. Press Return to rename. Escape cancels.",
         ),
@@ -42,6 +44,7 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             "Choose a new name for this folder or file itself.",
             "Rename",
             "Name",
+            "New name",
             "Renames it on disk; the sidebar follows. Press Return to rename. Escape cancels.",
         ),
         SheetKind::Move => prompt_sheet(
@@ -56,6 +59,7 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
                 "Move the selected item into another folder."
             },
             "Move",
+            "Destination folder",
             "Destination folder",
             "A folder path. Use ~ for your home folder.",
         ),
@@ -72,6 +76,7 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             },
             "Extract",
             "Destination folder",
+            "Destination folder",
             "A folder path. Use ~ for your home folder.",
         ),
         SheetKind::Trash => trash_sheet(s, sheet, k, layers),
@@ -84,6 +89,7 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             "Go to Folder",
             "Type a path to open its folder.",
             "Go",
+            "Folder path",
             "Folder path",
             "Use ~ for your home folder. Press Return to go. Escape cancels.",
         ),
@@ -100,10 +106,14 @@ fn prompt_sheet(
     description: &str,
     action: &str,
     placeholder: &str,
+    // The field's accessible name: what the field is for, spoken even when it already
+    // holds text the placeholder no longer shows. Accessibility-only; nothing paints.
+    label: &str,
     hint: &str,
 ) {
     let input = TextInput::new(&sheet.edit)
         .placeholder(placeholder)
+        .label(label)
         .width(None)
         .on_edit(|s: &mut App| s.sheet_edit())
         .on_submit(|s: &mut App, tx| s.submit_sheet(tx))
