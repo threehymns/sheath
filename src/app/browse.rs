@@ -246,6 +246,9 @@ impl App {
             },
             None => {}
         }
+        // The landed rows are settled: an open trash/delete sheet can now say if
+        // this read removed one of the targets its snapshot lists.
+        self.refresh_sheet_missing();
         true
     }
 

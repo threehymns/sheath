@@ -1,5 +1,6 @@
 use crate::app::App;
 use rune::{TextEdit, Tx};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -28,6 +29,12 @@ pub struct Sheet {
     pub names: String,
     pub edit: TextEdit,
     pub error: Option<String>,
+    // How many of `targets` a reload since the sheet opened has removed from the
+    // listing (trash and delete sheets): the names snapshot stays as opened, the
+    // sheet says so, and Confirm first refreshes to the remaining targets for
+    // review instead of silently acting on the subset. Zero while the snapshot
+    // still matches.
+    pub missing: usize,
 }
 
 impl Sheet {
@@ -122,6 +129,20 @@ fn destination_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
     })
 }
 
+// The listed names for `names` remaining targets, in the sheet_names shape: the first
+// five and a count of the rest, and nothing for a single item (its heading names it).
+fn snapshot_names(names: &[String]) -> String {
+    if names.len() <= 1 {
+        return String::new();
+    }
+    let shown = &names[..names.len().min(5)];
+    let mut text = shown.join("\n");
+    if names.len() > shown.len() {
+        text.push_str(&format!("\nand {} more", names.len() - shown.len()));
+    }
+    text
+}
+
 impl App {
     pub fn begin_rename(&mut self) {
         if self.archive_read_only() {
@@ -140,6 +161,7 @@ impl App {
                 names: String::new(),
                 edit,
                 error: None,
+                missing: 0,
             });
             return;
         }
@@ -166,6 +188,7 @@ impl App {
             names: String::new(),
             edit,
             error: None,
+            missing: 0,
         });
     }
 
@@ -197,6 +220,7 @@ impl App {
                 names: String::new(),
                 edit,
                 error: None,
+                missing: 0,
             });
         }
     }
@@ -238,6 +262,7 @@ impl App {
             names: String::new(),
             edit,
             error: None,
+            missing: 0,
         });
     }
 
@@ -263,6 +288,7 @@ impl App {
             names,
             edit: TextEdit::new(""),
             error: None,
+            missing: 0,
         });
     }
 
@@ -288,6 +314,7 @@ impl App {
             names,
             edit: TextEdit::new(""),
             error: None,
+            missing: 0,
         });
     }
 
@@ -302,6 +329,7 @@ impl App {
             names: String::new(),
             edit,
             error: None,
+            missing: 0,
         });
     }
 
@@ -324,6 +352,86 @@ impl App {
         }
     }
 
+    // Recomputes how many targets an open trash/delete sheet has lost to a reload, so
+    // the sheet can say the opening snapshot is out of date before Confirm is pressed.
+    // One set built from the current rows per landing read, never per paint: painting
+    // stays the snapshot clone that made the sheet cheap. Confirm re-checks anyway.
+    pub(super) fn refresh_sheet_missing(&mut self) {
+        let missing = match &self.sheet {
+            Some(sheet) if matches!(sheet.kind, SheetKind::Trash | SheetKind::Delete) => {
+                let present: HashSet<&str> = self
+                    .listing
+                    .rows()
+                    .iter()
+                    .map(|entry| entry.id.as_str())
+                    .collect();
+                sheet
+                    .targets
+                    .iter()
+                    .filter(|id| !present.contains(id.as_str()))
+                    .count()
+            }
+            _ => return,
+        };
+        if let Some(sheet) = &mut self.sheet {
+            sheet.missing = missing;
+        }
+    }
+
+    // A trash/delete Confirm whose targets a reload has since removed must not act
+    // silently on the subset that remains: narrow the sheet to those still here,
+    // refresh its heading and names to them, and make the user confirm the refreshed
+    // sheet. An unchanged batch returns `None` and proceeds on the fast path; a batch
+    // with nothing left also returns `None`, so the submit handlers keep reporting
+    // every target gone. Resolution mirrors `entry_snapshot` (the listing's rows),
+    // built as one map here instead of a scan per target.
+    fn review_missing_targets(&mut self, sheet: &mut Sheet) -> Option<String> {
+        if !matches!(sheet.kind, SheetKind::Trash | SheetKind::Delete) {
+            return None;
+        }
+        let names_by_id: HashMap<&str, &str> = self
+            .listing
+            .rows()
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.name.as_str()))
+            .collect();
+        let mut remaining: Vec<String> = Vec::new();
+        let mut remaining_names: Vec<String> = Vec::new();
+        for id in &sheet.targets {
+            if let Some(name) = names_by_id.get(id.as_str()) {
+                remaining.push(id.clone());
+                remaining_names.push((*name).to_owned());
+            }
+        }
+        let missing = sheet.targets.len() - remaining.len();
+        if missing == 0 {
+            sheet.missing = 0;
+            return None;
+        }
+        if remaining.is_empty() {
+            sheet.missing = missing;
+            return None;
+        }
+        sheet.name = if remaining.len() == 1 {
+            remaining_names[0].clone()
+        } else {
+            format!("{} items", remaining.len())
+        };
+        sheet.names = snapshot_names(&remaining_names);
+        sheet.targets = remaining;
+        sheet.missing = 0;
+        let gone = if missing == 1 {
+            "1 item is".to_owned()
+        } else {
+            format!("{missing} items are")
+        };
+        let left = if sheet.targets.len() == 1 { "item" } else { "items" };
+        Some(format!(
+            "{gone} no longer in this folder and won’t be removed. \
+             Review the remaining {left}, then confirm again."
+        ))
+    }
+
     pub fn close_sheet(&mut self) {
         self.sheet = None;
     }
@@ -337,9 +445,15 @@ impl App {
     }
 
     pub fn submit_sheet(&mut self, _tx: &mut Tx) {
-        let Some(sheet) = self.sheet.take() else {
+        let Some(mut sheet) = self.sheet.take() else {
             return;
         };
+        if let Some(message) = self.review_missing_targets(&mut sheet) {
+            sheet.error = Some(message);
+            sheet.edit.focused = sheet.kind != SheetKind::Trash;
+            self.sheet = Some(sheet);
+            return;
+        }
         let result = match sheet.kind {
             SheetKind::Rename => self.rename_entry(&sheet),
             SheetKind::RenameMany => self.rename_many(&sheet),
@@ -352,7 +466,6 @@ impl App {
         };
         if let Err(message) = result {
             let refocus = sheet.kind != SheetKind::Trash;
-            let mut sheet = sheet;
             sheet.error = Some(message);
             sheet.edit.focused = refocus;
             self.sheet = Some(sheet);

@@ -239,6 +239,7 @@ impl App {
             names: String::new(),
             edit,
             error: None,
+            missing: 0,
         });
     }
 

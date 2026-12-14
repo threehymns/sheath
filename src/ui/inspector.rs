@@ -189,11 +189,35 @@ fn selection_size_label(folders: usize, files: usize, size: u64) -> String {
 
 /// The names a trash or delete sheet lists for its batch: taken once when the sheet
 /// opened (see `Sheet::names`), so painting the sheet only clones that short text.
+/// The snapshot stays as opened; when a reload has since removed targets
+/// (`Sheet::missing`), the sheet says so under it instead of presenting the whole
+/// opening batch as what Confirm will remove.
 pub(super) fn selection_names(sheet: &Sheet, k: &Kit) -> El {
-    text(sheet.names.clone())
-        .font(k.ty.caption())
-        .color(k.c.text_muted)
-        .wrap()
+    let mut body = col()
+        .gap(2.0)
+        .child(
+            text(sheet.names.clone())
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    if let Some(note) = selection_stale_note(sheet.missing) {
+        body = body.child(
+            text(note)
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+    body
+}
+
+fn selection_stale_note(missing: usize) -> Option<String> {
+    match missing {
+        0 => None,
+        1 => Some("1 item is no longer here and won’t be removed.".into()),
+        count => Some(format!("{count} items are no longer here and won’t be removed.")),
+    }
 }
 
 fn rule(k: &Kit) -> El {
@@ -431,6 +455,19 @@ mod tests {
             selection_size_label(1, 0, 0),
             "—",
             "folders alone have no shown size, as a single folder does"
+        );
+    }
+
+    #[test]
+    fn a_stale_sheet_batch_names_how_many_targets_a_reload_removed() {
+        assert_eq!(selection_stale_note(0), None, "an unchanged batch is silent");
+        assert_eq!(
+            selection_stale_note(1).as_deref(),
+            Some("1 item is no longer here and won’t be removed.")
+        );
+        assert_eq!(
+            selection_stale_note(2).as_deref(),
+            Some("2 items are no longer here and won’t be removed.")
         );
     }
 
