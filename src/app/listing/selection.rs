@@ -10,6 +10,7 @@ impl Listing {
         }
         self.anchor = Some(id.to_owned());
         self.focused = Some(id.to_owned());
+        self.bump_selection_version();
     }
 
     pub(crate) fn select_only(&mut self, id: &str) {
@@ -17,20 +18,24 @@ impl Listing {
         self.selection.insert(id.to_owned());
         self.anchor = Some(id.to_owned());
         self.focused = Some(id.to_owned());
+        self.bump_selection_version();
     }
 
     pub(crate) fn focus(&mut self, id: &str) {
         self.focused = Some(id.to_owned());
+        self.bump_selection_version();
     }
 
     pub(crate) fn set_anchor(&mut self, id: &str) {
         self.anchor = Some(id.to_owned());
+        self.bump_selection_version();
     }
 
     pub(crate) fn clear_selection(&mut self) {
         self.selection.clear();
         self.anchor = None;
         self.focused = None;
+        self.bump_selection_version();
     }
 
     pub(crate) fn collapse(&mut self) {
@@ -42,6 +47,7 @@ impl Listing {
             self.selection.insert(id.clone());
         }
         self.anchor = Some(id);
+        self.bump_selection_version();
     }
 
     pub(crate) fn select_all(&mut self) {
@@ -56,6 +62,7 @@ impl Listing {
             Some(id) => Some(id),
             None => self.selection.iter().next().cloned(),
         };
+        self.bump_selection_version();
     }
 
     pub(crate) fn invert(&mut self) {
@@ -77,6 +84,7 @@ impl Listing {
             }
             None => self.clear_selection(),
         }
+        self.bump_selection_version();
     }
 
     pub(crate) fn replace_selection(&mut self, ids: BTreeSet<String>) {
@@ -84,6 +92,7 @@ impl Listing {
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
         self.selection = ids.into_iter().filter(|id| shown.contains(id)).collect();
+        self.bump_selection_version();
         if self.selection.is_empty() {
             self.anchor = None;
             self.focused = None;
@@ -98,6 +107,7 @@ impl Listing {
     // is still swept. The anchor is where a shift range starts, not part of the sweep.
     pub(crate) fn set_selection(&mut self, ids: BTreeSet<String>) {
         self.selection = ids;
+        self.bump_selection_version();
         if self.selection.is_empty() {
             self.focused = None;
             return;
@@ -118,6 +128,7 @@ impl Listing {
             }
             return;
         };
+        self.bump_selection_version();
         match mode {
             SelectMode::Replace => {
                 self.selection.clear();
@@ -178,12 +189,21 @@ impl Listing {
             Some(shown) => shown.contains(id),
             None => order.iter().any(|&row| rows[row].id == id),
         };
+        let selection_before = self.selection.len();
+        let anchor_before = self.anchor.clone();
+        let focused_before = self.focused.clone();
         self.selection.retain(|id| is_shown(id));
         if self.anchor.as_deref().is_some_and(|id| !is_shown(id)) {
             self.anchor = None;
         }
         if self.focused.as_deref().is_some_and(|id| !is_shown(id)) {
             self.focused = None;
+        }
+        if selection_before != self.selection.len()
+            || anchor_before != self.anchor
+            || focused_before != self.focused
+        {
+            self.bump_selection_version();
         }
     }
 }

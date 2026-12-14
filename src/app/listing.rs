@@ -33,6 +33,10 @@ pub(crate) struct Listing {
     truncated: bool,
     // Bumped whenever the shown rows or their order change.
     version: u64,
+    // Bumped whenever the selection, its focus, or its anchor changes: a box sweep's
+    // cache keys on it, so a change made outside the sweep (select-all behind a held
+    // pointer) is not mistaken for the sweep's own result at the next same-cell event.
+    selection_version: u64,
     // The folder's own rows while a recursive search below it replaces the shown set.
     parked: Option<Vec<Entry>>,
     // The ids the window has chosen, the row the inspector shows, and the range's start.
@@ -82,6 +86,14 @@ impl Listing {
 
     pub(crate) fn version(&self) -> u64 {
         self.version
+    }
+
+    pub(crate) fn selection_version(&self) -> u64 {
+        self.selection_version
+    }
+
+    fn bump_selection_version(&mut self) {
+        self.selection_version = self.selection_version.wrapping_add(1);
     }
 
     pub(crate) fn is_searching(&self) -> bool {
@@ -154,6 +166,7 @@ impl Listing {
         self.selection.clear();
         self.focused = None;
         self.anchor = None;
+        self.bump_selection_version();
         self.version = self.version.wrapping_add(1);
     }
 
