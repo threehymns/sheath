@@ -264,41 +264,17 @@ impl App {
         }
     }
 
-    /// Whether the footer's field holds the user's typed text right now. The marquee sweep
-    /// asks it before keeping its unchanged-sweep fast path: a keystroke typed behind a held
-    /// pointer leaves the swept rows and both versions untouched, so only this check stops
-    /// the sweep from mistaking the typed name for the rows it already applied. Untouched,
-    /// it is the picker's own typed check alone -- no rebuild, no filesystem look.
-    pub(crate) fn pick_field_is_typed(&self) -> bool {
-        self.pick.as_ref().is_some_and(|pick| pick.typed_now())
-    }
-
     /// A row click hands the footer's field back to the selection: the selection is the answer
     /// again, and a path typed before the click is spent.
     pub(crate) fn pick_adopt_selection(&mut self) {
-        self.adopt_pick_selection(false);
-    }
-
-    /// A box sweep hands the field back to the swept rows even when this mode has no name
-    /// for them: a held sweep is choosing rows continuously, so text typed behind the held
-    /// pointer must not outlive it and answer instead of the rows on screen. Clearing the
-    /// typed state on an empty mirror leaves Accept answering from the swept rows alone
-    /// (nothing in `save`, the folder on screen in `folder`), where a click on a folder in
-    /// `save` keeps the name it had because the click chose no answer.
-    pub(crate) fn pick_adopt_swept_selection(&mut self) {
-        self.adopt_pick_selection(true);
-    }
-
-    fn adopt_pick_selection(&mut self, clear_empty_mirror: bool) {
         let name = self.pick_mirror_name();
         let Some(pick) = self.pick.as_ref() else {
             return;
         };
         // A `save` click on a folder, or a `folder` click on a file, has no name this mode could
         // put in the field, so the field keeps the text it held. `open` takes any row's name,
-        // folder or not: Enter on it steps into the folder. A sweep passes `clear_empty_mirror`
-        // instead, for the reason on `pick_adopt_swept_selection`.
-        if !clear_empty_mirror && pick.mode != Mode::Open && name.is_empty() {
+        // folder or not: Enter on it steps into the folder.
+        if pick.mode != Mode::Open && name.is_empty() {
             return;
         }
         if let Some(pick) = &mut self.pick {
