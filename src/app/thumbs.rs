@@ -393,6 +393,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Settings;
+    use std::time::Duration;
 
     // The pool is offered the whole window in one pass. Offering a dozen at a time made each
     // batch wait for its slowest decode before the next could start, so a folder loaded at the
@@ -415,6 +417,43 @@ mod tests {
             thumbs.pending.len() + thumbs.waiting.len(),
             pictures.len(),
             "every picture in the window is in flight before the first frame"
+        );
+    }
+
+    // A picture rewritten in place at a pre-epoch edit time keeps its path, size and the
+    // listing version, so only the window version can re-queue it: two pre-epoch times, the
+    // epoch itself and a missing time must all fingerprint differently.
+    #[test]
+    fn pre_epoch_mtimes_change_the_thumb_window_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::open_with(dir.path().to_path_buf(), Settings::default());
+        app.settle_scan();
+        let mut version = |modified: Option<SystemTime>| {
+            let mut entry = crate::app::Entry::fixture("photo.png", false);
+            entry.is_image = true;
+            entry.modified = modified;
+            app.listing.adopt(vec![entry]);
+            app.thumb_window_version(0, 1)
+        };
+        let epoch = SystemTime::UNIX_EPOCH;
+        let minus_one = version(Some(epoch - Duration::from_secs(1)));
+        let minus_two = version(Some(epoch - Duration::from_secs(2)));
+        let minus_half = version(Some(epoch - Duration::from_millis(1500)));
+        let at_epoch = version(Some(epoch));
+        let missing = version(None);
+        assert_ne!(
+            minus_one, minus_two,
+            "epoch-1s and epoch-2s are different picture keys"
+        );
+        assert_ne!(minus_half, minus_one, "the sub-second part counts too");
+        assert_ne!(minus_one, at_epoch);
+        assert_ne!(minus_two, at_epoch);
+        assert_ne!(minus_one, missing);
+        assert_ne!(minus_two, missing);
+        assert_eq!(
+            minus_one,
+            version(Some(epoch - Duration::from_secs(1))),
+            "the same time keeps the same version"
         );
     }
 }
