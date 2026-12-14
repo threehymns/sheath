@@ -425,7 +425,11 @@ impl App {
         } else {
             format!("{missing} items are")
         };
-        let left = if sheet.targets.len() == 1 { "item" } else { "items" };
+        let left = if sheet.targets.len() == 1 {
+            "item"
+        } else {
+            "items"
+        };
         Some(format!(
             "{gone} no longer in this folder and won’t be removed. \
              Review the remaining {left}, then confirm again."
