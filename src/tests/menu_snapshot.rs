@@ -57,6 +57,9 @@ fn zip_with(dir: &tempfile::TempDir, name: &str, files: &[(&str, &[u8])]) -> Pat
 
 #[test]
 fn the_place_menu_skips_the_home_check_the_rename_item_does_not_need() {
+    // The real home folder is read here and asked about below; no parallel test
+    // may point HOME elsewhere in between (see `home_lock` in helpers).
+    let _home = home_lock();
     // A place at the real home folder: the plain menu must capture that it is
     // home, because refusing rename-on-disk there is the check's only use.
     let home = crate::app::home_dir().expect("the test has a home folder");

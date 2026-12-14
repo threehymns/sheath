@@ -383,6 +383,9 @@ fn a_typed_name_obeys_the_filter_like_a_clicked_row() {
 
 #[test]
 fn a_save_answer_expands_the_home_shortcut() {
+    // The real home folder is read here and the answer expands `~` against it
+    // below; no parallel test may point HOME elsewhere in between.
+    let _home = home_lock();
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&request(Mode::Save, false)));
