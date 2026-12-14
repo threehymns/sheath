@@ -4,7 +4,7 @@ use crate::app::{
 use rune::{
     Align, Cursor, El, GrowthSpec, Spring, SurfaceFit, Transition, Tx, col, el, memo, row, text,
 };
-use rune_kit::{Kit, SortDir, file_icon, glyphs};
+use rune_kit::{Kit, ScrollBar, ScrollBarStyle, SortDir, file_icon, glyphs};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -19,8 +19,8 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
     let columns = s.grid_columns();
     let rows = s.grid_rows();
     let grid = folder_entrance(cut, col().key("file-grid").w_full().h_full().min_h(0.0));
-    grid.child(grid_toolbar(s, k).transition(mount(cut)))
-        .child(scroll::area(
+    grid.child(grid_toolbar(s, k).transition(mount(cut))).child(
+        scroll::area(
             s,
             FILES,
             col()
@@ -78,7 +78,11 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
                 // make Rune compare every row's key to find that none moved, which on a
                 // large folder costs more than drawing the tile that changed.
                 .virtual_rows_version((s.keys_version(), columns)),
-        ))
+        )
+        // As the list's: the bar follows the system show preference, and the wrapper
+        // keeps the viewport's key and placement; content that fits shows no bar.
+        .scroll_bar_styled(ScrollBarStyle::from_kit(k).row_pitch(GRID_ROW_HEIGHT)),
+    )
 }
 
 fn grid_toolbar(s: &App, k: &'static Kit) -> El {

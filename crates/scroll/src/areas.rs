@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use rune::{ScrollPos, Tx, WheelEvent};
+use rune::{ScrollPos, ScrollSource, Tx, WheelEvent};
 
 use crate::scroll::{Limits, Scroll, Step};
 
@@ -104,8 +104,17 @@ impl Areas {
     /// Starts one area's frame from the offset the viewport reported, and returns the elapsed
     /// time the drag maths needs.
     pub fn begin_frame(&mut self, key: &'static str, t: f64) -> f32 {
-        let told = self.told(key).get().offset[1].max(0.0);
+        let reported = self.told(key).get();
+        let told = reported.offset[1].max(0.0);
         let state = self.state(key);
+        // A hand-driven move — a scroll bar's thumb drag or track page, which drives the
+        // viewport itself — bypasses this physics, so a coast it superseded must not drag
+        // the rows on from the new place. The source sticks in the told cell between
+        // reports, so only an offset changed since the last observe is new motion; the
+        // steps this crate asks for by wheel report Programmatic and keep their coast.
+        if reported.source == ScrollSource::Direct && told != state.observed() {
+            state.stop_coast();
+        }
         state.observe(told);
         state.frame(t)
     }
