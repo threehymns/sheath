@@ -34,6 +34,7 @@ mod selection;
 mod settings;
 mod sheets;
 mod shortcuts;
+mod trash_sheet_missing;
 mod sidebar;
 mod terminal;
 mod thumbs;
