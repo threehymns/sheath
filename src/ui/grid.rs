@@ -55,7 +55,7 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
+        .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(s.list_drag_active()))
         .on_scroll_offset(move |at| scroll.set(at))
         .on_layout_tx(|s: &mut App, rect, tx: &mut Tx| {
             if !s.record_view(rect) {

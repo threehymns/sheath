@@ -1,5 +1,5 @@
 use super::helpers::*;
-use rune::{Mods, PhysicalInput};
+use rune::{Mods, PhysicalInput, WheelEvent};
 use std::fs;
 use std::path::PathBuf;
 
@@ -229,6 +229,74 @@ fn dragging_a_row_against_an_edge_scrolls_the_rows_under_it() {
         dir.path().join("d05").join("d00").is_dir(),
         "the row was dropped on the folder it ended over"
     );
+}
+
+#[test]
+fn dragging_a_column_edge_does_not_scroll_the_rows() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (x, y) = rt.find("files-table").expect("the list is on screen");
+    for _ in 0..3 {
+        rt.wheel_event(WheelEvent::new(0.0, -120.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let before = scroll_offset(&rt);
+    assert!(before > 100.0, "the list is scrolled down: {before}");
+
+    let (gx, gy) = rt.find("size/resize").expect("the resize handle");
+    rt.pointer_down(gx, gy);
+    rt.frame(0.05);
+    rt.pointer_move(gx + 30.0, gy);
+    rt.frame(0.05);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        (scroll_offset(&rt) - before).abs() < 0.01,
+        "resizing a column did not scroll the list: {before} -> {}",
+        scroll_offset(&rt)
+    );
+    rt.pointer_up(gx + 30.0, gy);
+    rt.frame(0.1);
+}
+
+#[test]
+fn dragging_the_terminal_grip_does_not_scroll_the_rows() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.state.term.open(dir.path().to_path_buf());
+    rt.frame(0.1);
+    let (x, y) = rt.find("files-table").expect("the list is on screen");
+    for _ in 0..3 {
+        rt.wheel_event(WheelEvent::new(0.0, -120.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let before = scroll_offset(&rt);
+    assert!(before > 100.0, "the list is scrolled down: {before}");
+
+    let (gx, gy) = rt.find("terminal-grip").expect("the terminal grip");
+    rt.pointer_down(gx, gy);
+    rt.frame(0.05);
+    rt.pointer_move(gx, gy - 12.0);
+    rt.frame(0.05);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        (scroll_offset(&rt) - before).abs() < 0.01,
+        "resizing the terminal did not scroll the list: {before} -> {}",
+        scroll_offset(&rt)
+    );
+    rt.pointer_up(gx, gy - 12.0);
+    rt.frame(0.1);
 }
 
 #[test]

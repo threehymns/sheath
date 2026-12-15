@@ -80,6 +80,13 @@ pub fn list_drag(s: &mut App, drag: &mut Drag, tx: &mut Tx) {
 }
 
 impl App {
+    /// Whether a pointer drag in the file list is in flight: a file drag or a marquee.
+    /// Pointer-drag edge auto-scroll is enabled only for these gestures, so a column or
+    /// terminal grip dragged over the list does not scroll it.
+    pub fn list_drag_active(&self) -> bool {
+        self.file_drag.is_some() || self.marquee.is_some()
+    }
+
     // Rune reports a pointer in the viewport's own points; the app works in window points.
     pub fn window_point(&self, local: (f32, f32)) -> (f32, f32) {
         (self.rows_view[0] + local.0, self.rows_view[1] + local.1)
