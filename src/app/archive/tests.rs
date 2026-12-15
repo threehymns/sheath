@@ -331,3 +331,116 @@ fn perf_tar_folder_extract_20k() {
     bench_folder_extract("tar", &tar_path);
     std::fs::remove_file(&tar_path).ok();
 }
+
+#[test]
+fn a_poll_reporting_change_and_gone_invalidates_the_parked_archive() {
+    use crate::settings::Settings;
+    use rune::text::TextSystem;
+    use rune::{Env, Runtime};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn write_zip(path: &Path, entry: &str) {
+        let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
+        writer
+            .start_file(entry, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"same-size\n").unwrap();
+        writer.finish().unwrap();
+    }
+
+    fn listed(app: &crate::app::App) -> Vec<String> {
+        (0..app.listing.len())
+            .filter_map(|index| app.listing.row(index))
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("bundle.zip");
+    write_zip(&archive_path, "folder/a.txt");
+    let mut app = crate::app::App::open_with(dir.path().to_path_buf(), Settings::default());
+    app.store = crate::config::Store::none();
+    app.keybinds = crate::keybinds::Keybinds::defaults();
+    app.recorders = crate::keybinds::Keybinds::recorders();
+    app.inspector.set_open(app.config.inspector);
+    app.views = crate::views::Views::default();
+    app.rules = crate::rules::Rules::default();
+    app.rule_error = None;
+    app.reload();
+    app.settle_scan();
+    app.open_archive(archive_path.clone());
+    assert_eq!(listed(&app), ["folder"]);
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counted = wakes.clone();
+    let wake: rune::Waker = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    app.watch(wake);
+    app.watch.settle();
+    assert_eq!(
+        app.watchers(),
+        1,
+        "the folder holding the archive is watched"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    wakes.store(0, Ordering::SeqCst);
+
+    let mut rt = Runtime::with_text(
+        app,
+        crate::ui::view,
+        (1180.0, 760.0),
+        Env::new(true, 2.0),
+        TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+    );
+    rt.on_key = Some(crate::app::on_key);
+    rt.poll = Some(crate::app::poll);
+
+    // One observation window, no poll in between: the archive is replaced (a
+    // watcher change), then its folder is removed and recreated with the
+    // replacement in it (the folder gone). Let both reach the watcher before
+    // any frame drains them, so they land in a single poll.
+    write_zip(&archive_path, "folder/b.txt");
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    std::fs::create_dir_all(dir.path()).unwrap();
+    write_zip(&archive_path, "folder/b.txt");
+
+    // The parked entries' stamp is made to match the replacement exactly —
+    // the state a size+mtime-only stamp (off Unix) is in after a replacement
+    // that preserved both — so only the poll's invalidation can make the
+    // reload that follows read the replacement instead of answering a.txt.
+    {
+        let parked = rt.state.archive.as_mut().expect("the archive is open");
+        parked.stamp = file_stamp(&archive_path);
+        assert!(
+            parked.is_fresh(),
+            "the stamp claims the replacement is fresh"
+        );
+    }
+
+    for _ in 0..400 {
+        if wakes.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        wakes.load(Ordering::SeqCst) >= 2,
+        "the watcher reported both the change and the folder gone"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    rt.frame(0.1);
+    assert!(
+        rt.state.in_archive(),
+        "the folder is there again, so the window stays in the archive"
+    );
+    assert_eq!(listed(&rt.state), ["folder"]);
+    rt.state.open_id("f:folder");
+    assert_eq!(
+        listed(&rt.state),
+        ["b.txt"],
+        "the change in the same poll as gone still re-reads the replacement"
+    );
+}
