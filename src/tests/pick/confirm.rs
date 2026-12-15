@@ -4,7 +4,7 @@
 use super::support::request;
 use crate::app::pick::{Mode, Pick};
 use crate::tests::helpers::*;
-use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode};
+use rune::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Shell};
 
 #[test]
 fn a_save_over_a_file_already_there_asks_before_it_answers() {
@@ -213,5 +213,83 @@ fn escape_closes_the_replace_question_before_the_dialog() {
             .pick
             .as_ref()
             .is_some_and(|pick| pick.confirm.is_none())
+    );
+}
+
+#[test]
+fn a_second_accept_replaces_the_file_it_asked_about() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.pick_name().text = "notes.md".to_owned();
+    rt.frame(0.0);
+    let existing = dir.path().join("notes.md");
+    let before = std::fs::read(&existing).unwrap();
+
+    // The status is process-wide, so the lock keeps another test's answer out of the reads.
+    let _status = super::status_lock();
+    click(&mut rt, "pick-accept");
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.confirm.as_deref() == Some(existing.as_path())),
+        "the first Accept only asks about the file that is there"
+    );
+    click(&mut rt, "pick-accept");
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert_eq!(
+        crate::app::pick::exit_status(),
+        Some(crate::app::pick::CHOSE),
+        "the second Accept answers with the file's path"
+    );
+    assert_eq!(
+        rt.take_shell_request(),
+        Some(Shell::Close),
+        "and asks the window to close"
+    );
+    assert_eq!(
+        std::fs::read(&existing).unwrap(),
+        before,
+        "the picker answered the path; writing it is the caller's, so the file is untouched"
+    );
+}
+
+#[test]
+fn an_accepted_save_answers_without_creating_the_file() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.pick = Some(Pick::new(&request(Mode::Save, false)));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    rt.state.pick_name().text = "report.txt".to_owned();
+    rt.frame(0.0);
+    let target = dir.path().join("report.txt");
+    assert!(!target.exists(), "the fixture has no file by that name yet");
+    assert_eq!(rt.state.pick_answer(), [target.clone()]);
+
+    let _status = super::status_lock();
+    click(&mut rt, "pick-accept");
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert_eq!(
+        crate::app::pick::exit_status(),
+        Some(crate::app::pick::CHOSE),
+        "a name that is not there asks nothing and answers at once"
+    );
+    assert_eq!(
+        rt.take_shell_request(),
+        Some(Shell::Close),
+        "and asks the window to close"
+    );
+    assert!(
+        !target.exists(),
+        "the accepted Save named the path only; it created nothing on disk"
     );
 }

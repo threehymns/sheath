@@ -12,12 +12,12 @@ fn new_folder_picks_a_free_name_and_selects_it() {
     app.new_folder(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New Folder").is_dir());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New Folder"));
+    assert_eq!(app.listing.focused(), Some("f:New Folder"));
 
     app.new_folder(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New Folder 2").is_dir());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New Folder 2"));
+    assert_eq!(app.listing.focused(), Some("f:New Folder 2"));
     assert!(names(&app).contains(&"New Folder 2"));
 }
 
@@ -34,7 +34,7 @@ fn the_toolbar_button_creates_and_selects_a_folder() {
     rt.frame(0.1);
     rt.frame(0.1);
     assert!(dir.path().join("New Folder").is_dir());
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:New Folder"));
+    assert_eq!(rt.state.listing.focused(), Some("f:New Folder"));
 }
 
 #[test]
@@ -553,10 +553,10 @@ fn a_cut_paste_whose_batch_collides_moves_nothing_and_keeps_the_cut() {
     fs::write(dir.path().join("free.txt"), "free").unwrap();
     fs::write(dir.path().join("clash.txt"), "the source").unwrap();
     fs::write(dir.path().join("alpha").join("clash.txt"), "already here").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![dir.path().join("free.txt"), dir.path().join("clash.txt")],
-        cut: true,
-    });
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![dir.path().join("free.txt"), dir.path().join("clash.txt")],
+        true,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("alpha"));
@@ -600,13 +600,13 @@ fn a_cut_paste_of_two_sources_with_one_name_moves_nothing() {
     fs::create_dir(dir.path().join("beta")).unwrap();
     fs::write(dir.path().join("dup.txt"), "the root one").unwrap();
     fs::write(dir.path().join("alpha").join("dup.txt"), "alpha's").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
             dir.path().join("dup.txt"),
             dir.path().join("alpha").join("dup.txt"),
         ],
-        cut: true,
-    });
+        true,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("beta"));
@@ -643,13 +643,13 @@ fn a_copy_batch_numbers_a_name_claimed_earlier_in_the_batch() {
     fs::create_dir(dir.path().join("beta")).unwrap();
     fs::write(dir.path().join("shared.txt"), "from the root").unwrap();
     fs::write(dir.path().join("alpha").join("shared.txt"), "from alpha").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
             dir.path().join("shared.txt"),
             dir.path().join("alpha").join("shared.txt"),
         ],
-        cut: false,
-    });
+        false,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("beta"));
@@ -680,10 +680,10 @@ fn a_copy_batch_with_a_folder_for_its_own_destination_copies_nothing() {
     let dir = fixture();
     let mut app = app(&dir);
     fs::write(dir.path().join("free.txt"), "free").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![dir.path().join("free.txt"), dir.path().join("alpha")],
-        cut: false,
-    });
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![dir.path().join("free.txt"), dir.path().join("alpha")],
+        false,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("alpha"));
@@ -897,7 +897,7 @@ fn new_file_picks_a_free_name_and_selects_it() {
     app.new_file(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New File.txt").is_file());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New File.txt"));
+    assert_eq!(app.listing.focused(), Some("f:New File.txt"));
     assert_eq!(
         fs::read_to_string(dir.path().join("New File.txt")).unwrap(),
         ""
@@ -906,7 +906,7 @@ fn new_file_picks_a_free_name_and_selects_it() {
     app.new_file(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New File 2.txt").is_file());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New File 2.txt"));
+    assert_eq!(app.listing.focused(), Some("f:New File 2.txt"));
 }
 
 #[cfg(unix)]
@@ -921,7 +921,7 @@ fn new_file_numbers_past_a_dangling_link_holding_its_name() {
     app.settle_scan();
 
     assert!(dir.path().join("New File 2.txt").is_file());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New File 2.txt"));
+    assert_eq!(app.listing.focused(), Some("f:New File 2.txt"));
     let held = dir.path().join("New File.txt");
     assert!(
         held.symlink_metadata().unwrap().file_type().is_symlink(),
@@ -1312,7 +1312,7 @@ fn making_an_alias_points_a_new_name_at_the_row() {
     assert!(alias.symlink_metadata().unwrap().file_type().is_symlink());
     assert_eq!(fs::read_to_string(&alias).unwrap(), "two");
     assert_eq!(
-        app.listing.focused().as_deref(),
+        app.listing.focused(),
         Some("f:file2 alias.txt"),
         "the alias is chosen"
     );
@@ -1346,13 +1346,13 @@ fn a_copy_batch_of_folded_twins_numbers_the_second_arrival() {
     fs::create_dir(dir.path().join("beta")).unwrap();
     fs::write(dir.path().join("Notes.txt"), "from the root").unwrap();
     fs::write(dir.path().join("alpha").join("notes.txt"), "from alpha").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
             dir.path().join("Notes.txt"),
             dir.path().join("alpha").join("notes.txt"),
         ],
-        cut: false,
-    });
+        false,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("beta"));
@@ -1388,13 +1388,13 @@ fn pasting_a_folder_and_a_file_inside_it_copies_once_under_the_folder() {
     let mut app = app(&dir);
     fs::create_dir(dir.path().join("beta")).unwrap();
     fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
             dir.path().join("alpha"),
             dir.path().join("alpha").join("inner.txt"),
         ],
-        cut: false,
-    });
+        false,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("beta"));
@@ -1423,13 +1423,13 @@ fn pasting_a_cut_folder_and_a_file_inside_it_moves_once_under_the_folder() {
     let mut app = app(&dir);
     fs::create_dir(dir.path().join("beta")).unwrap();
     fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
             dir.path().join("alpha"),
             dir.path().join("alpha").join("inner.txt"),
         ],
-        cut: true,
-    });
+        true,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("beta"));

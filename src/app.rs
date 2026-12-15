@@ -32,7 +32,7 @@ mod thumbs;
 mod watch;
 
 #[cfg(test)]
-pub(crate) use files::without_descendants;
+pub(crate) use files::{folded_name, into_itself_canon, same_folder_canon, without_descendants};
 #[cfg(test)]
 pub(crate) use scrolling::gone_target;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -311,7 +311,7 @@ impl App {
                 let (start, saved_is_dir) = match &command_line {
                     Some((dir, _)) => (dir.clone(), None),
                     None => {
-                        let saved_is_dir = session.folder().map(|path| crate::vfs::is_dir(path));
+                        let saved_is_dir = session.folder().map(crate::vfs::is_dir);
                         let start = session
                             .folder()
                             .filter(|_| saved_is_dir == Some(true))
@@ -758,10 +758,17 @@ impl App {
     /// for the frame the earliest running timer needs, which this late in the frame no poll
     /// has asked for.
     pub(crate) fn notice_layout(&mut self, rect: [f32; 4], tx: &mut rune::Tx) {
+        // An unchanged rect asks for nothing: the poll's keyed toast wake stands. A
+        // changed one re-asks under the same key (a slide lays out every frame), or
+        // cancels it when no timer is running any more.
+        let changed = self.notice_at != rect;
         if let Some(due) = self.notice_rect(rect) {
-            tx.wake_after(std::time::Duration::from_secs_f64(
-                (due - self.toast_now()).max(0.0),
-            ));
+            tx.wake_after_key(
+                scrolling::TOAST_WAKE,
+                std::time::Duration::from_secs_f64((due - self.toast_now()).max(0.0)),
+            );
+        } else if changed {
+            tx.cancel_wake(scrolling::TOAST_WAKE);
         }
     }
 

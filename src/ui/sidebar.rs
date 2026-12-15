@@ -270,6 +270,7 @@ fn unmount_button(k: &'static Kit, id: String, name: String) -> El {
     .key(key)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_row(
     s: &App,
     k: &'static Kit,

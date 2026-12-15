@@ -189,6 +189,94 @@ fn supplement_matches_its_cached_candidates_without_rewalking() {
     );
 }
 
+/// Repeated keystroke-driven finds for one folder start one walk: while it
+/// builds, after it lands clean, and on a direct `build`. An invalidation
+/// of the same folder forgets the remembered root, so the next find does
+/// start a second walk.
+#[test]
+fn repeated_finds_for_one_folder_walk_once_until_invalidated() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("notes.md"), "x").unwrap();
+    let root = dir.path().to_path_buf();
+    let mut finder = Finder::default();
+
+    finder.find(&root, "notes", 10, true);
+    let generation = finder.generation;
+    assert_eq!(generation, 1, "the first find starts the walk");
+    for query in ["notes", "note", "notes.md"] {
+        finder.find(&root, query, 10, true);
+    }
+    assert_eq!(
+        finder.generation, generation,
+        "keystrokes during the walk start no second walk"
+    );
+
+    // Wait for the index and its supplement to land and be taken.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while finder.is_building() {
+        finder.land();
+        assert!(
+            std::time::Instant::now() < until,
+            "the walk did not finish in ten seconds"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    finder.land();
+    assert!(
+        !finder.stale,
+        "a landed walk with its supplement is served clean"
+    );
+
+    for query in ["notes", "note", "notes.md"] {
+        finder.find(&root, query, 10, true);
+    }
+    finder.build(&root);
+    assert_eq!(
+        finder.generation, generation,
+        "an unchanged folder starts no second index or supplement walk"
+    );
+
+    finder.invalidate(&root);
+    finder.find(&root, "notes", 10, true);
+    assert_eq!(
+        finder.generation,
+        generation + 1,
+        "invalidation lets the next keystroke legitimately re-ask"
+    );
+    assert_eq!(
+        finder.building.as_deref(),
+        Some(root.as_path()),
+        "and the re-ask is the walk in flight"
+    );
+}
+
+/// An invalidation that lands while the first walk is still in flight must
+/// not strand the folder: the poll that lands the reload searches before
+/// `land` runs, so the very next `find` has to start the replacement walk
+/// even though nothing has landed yet.
+#[test]
+fn invalidation_mid_build_lets_the_next_find_rebuild_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("notes.md"), "x").unwrap();
+    let root = dir.path().to_path_buf();
+    let mut finder = Finder::default();
+
+    finder.find(&root, "notes", 10, true);
+    assert_eq!(finder.generation, 1, "the first find starts the walk");
+
+    finder.invalidate(&root);
+    finder.find(&root, "notes", 10, true);
+    assert_eq!(
+        finder.generation, 2,
+        "a find straight after a mid-build invalidation starts the replacement walk"
+    );
+    assert_eq!(
+        finder.building.as_deref(),
+        Some(root.as_path()),
+        "and the replacement is the walk in flight"
+    );
+}
+
 #[test]
 fn a_supplement_is_dropped_with_its_index_and_kept_while_it_is_stale() {
     let root = PathBuf::from("/some/root");

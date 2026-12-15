@@ -277,7 +277,7 @@ fn a_zip_opens_as_a_folder_and_navigates_like_one() {
     // once that read does.
     app.settle_scan();
     assert_eq!(
-        app.listing.focused().as_deref(),
+        app.listing.focused(),
         Some("f:bundle.zip"),
         "the archive's own row is chosen in the folder around it"
     );
