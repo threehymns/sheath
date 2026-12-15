@@ -34,11 +34,14 @@ use super::sheets::{Sheet, SheetKind, batch_failure};
 mod regression_tests;
 
 /// What a failed extraction reopens its sheet with, if the window never moved:
-/// the chosen rows, their name and the destination as typed.
+/// the chosen rows, their name and the destination as typed, plus the extract
+/// sheet generation the submit came from, so a landing can refuse to replace
+/// a newer sheet opened while it ran.
 pub(super) struct SheetSnapshot {
     pub(super) targets: Vec<String>,
     pub(super) name: String,
     pub(super) text: String,
+    pub(super) generation: u64,
 }
 
 /// One sheet submit's work, owned for the trip to the worker: the location it
@@ -271,7 +274,17 @@ impl super::App {
                     match error {
                         Some(message) => {
                             self.reload();
-                            self.reopen_extract_sheet(sheet, message);
+                            // Reopen only if no newer sheet owns the UI: a sheet
+                            // opened after this submit (generation moved on), or
+                            // any sheet up now, keeps its rows and its typed
+                            // destination; the failure shows as the banner.
+                            if self.sheet.is_none()
+                                && self.extract_sheet_generation == sheet.generation
+                            {
+                                self.reopen_extract_sheet(sheet, message);
+                            } else {
+                                self.error = Some(message);
+                            }
                         }
                         None => {
                             self.reload();

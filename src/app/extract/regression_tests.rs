@@ -85,17 +85,19 @@ fn reaping_a_worker_with_a_ready_result_retains_it_for_landing() {
         !app.extractor.reap_empty(),
         "a ready result is not an empty settlement to reap"
     );
+    // Land the ready first batch on its own: its failure is reported (as the
+    // banner, since the second submit's sheet has since been and gone).
+    assert!(app.land_extract(), "the ready result lands");
+    assert!(
+        app.error.is_some(),
+        "the landed failure is reported, not dropped with the batch"
+    );
     app.settle_extract();
 
-    let sheet = app
-        .sheet
-        .expect("the ready failure lands and reopens its sheet");
-    assert_eq!(sheet.kind, SheetKind::Extract);
-    assert_eq!(sheet.targets, ["f:pkg"]);
-    assert!(sheet.error.is_some(), "the landed failure is reported");
     assert_eq!(
         fs::read_to_string(out_b.join("readme.txt")).unwrap(),
-        "readme\n"
+        "readme\n",
+        "the queued batch lands after it"
     );
 }
 
@@ -168,5 +170,52 @@ fn an_extraction_failure_survives_navigating_away_and_back_to_its_origin() {
     assert!(
         app.sheet.is_none(),
         "the failure reports as a banner, not a sheet"
+    );
+}
+
+#[test]
+fn a_stale_extraction_failure_does_not_replace_a_newer_sheet() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = corrupt_archive(dir.path(), "many.zip");
+    let blocker_out = dir.path().join("blocker-out");
+    let out = dir.path().join("out");
+    let sentinel = dir.path().join("typed-by-the-user");
+    fs::create_dir(&blocker_out).unwrap();
+    fs::create_dir(&out).unwrap();
+    let mut app = open_app(dir.path(), archive);
+
+    // The corrupt extraction waits behind the blocker; meanwhile the user
+    // opens a fresh extract sheet and types a new destination into it.
+    submit_extract(&mut app, "f:blocker.txt", &blocker_out);
+    submit_extract(&mut app, "f:pkg", &out);
+    app.select_id("f:readme.txt");
+    app.begin_extract();
+    app.sheet
+        .as_mut()
+        .expect("the newer extract sheet opens")
+        .edit
+        .replace_text(sentinel.display().to_string());
+
+    app.settle_extract();
+
+    let sheet = app.sheet.expect("the newer sheet is still up");
+    assert_eq!(sheet.kind, SheetKind::Extract);
+    assert_eq!(
+        sheet.targets,
+        ["f:readme.txt"],
+        "still the newer sheet's rows"
+    );
+    assert_eq!(
+        sheet.edit.text,
+        sentinel.display().to_string(),
+        "the user's typed destination survives"
+    );
+    assert_eq!(
+        sheet.error, None,
+        "the stale failure is not dressed as its error"
+    );
+    assert!(
+        app.error.is_some(),
+        "the stale failure is still reported, without replacing the sheet"
     );
 }

@@ -168,6 +168,7 @@ impl App {
     pub fn begin_extract(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.extract_sheet_generation = self.extract_sheet_generation.wrapping_add(1);
             if !self.in_archive() {
                 return;
             }
@@ -746,6 +747,7 @@ impl App {
                     targets: sheet.targets.clone(),
                     name: sheet.name.clone(),
                     text: sheet.edit.text.clone(),
+                    generation: self.extract_sheet_generation,
                 },
             });
             Ok(())

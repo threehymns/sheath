@@ -140,6 +140,11 @@ pub struct App {
     // never waits out a decompress-and-write on this frame.
     #[cfg(not(target_arch = "wasm32"))]
     extractor: extract::Extractor,
+    // Bumped by every extract sheet opened, so a landing extraction can tell
+    // whether the sheet it would reopen is still the sheet it was submitted
+    // from, or a newer one has taken the UI since.
+    #[cfg(not(target_arch = "wasm32"))]
+    extract_sheet_generation: u64,
     // The recursive search below the folder on screen, and the index behind it.
     finder: find::Finder,
     pub sidebar: PaneState,
@@ -443,6 +448,8 @@ impl App {
             reads: reading::Reader::default(),
             #[cfg(not(target_arch = "wasm32"))]
             extractor: extract::Extractor::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            extract_sheet_generation: 0,
             finder: find::Finder::default(),
             sidebar: PaneState::new(212.0).range(176.0, 330.0),
             inspector,
