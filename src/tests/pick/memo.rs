@@ -176,3 +176,48 @@ fn a_folder_created_while_the_answer_is_computed_is_the_next_answer() {
         "created while the answer was computed, so that reading is stale and the folder is the answer"
     );
 }
+
+// The hook above is scoped to the test thread that armed it: another test's
+// `pick_answer` runs on its own thread in parallel, and must neither consume
+// this test's hook nor miss its own answer to it. The other thread is joined
+// before anything is asserted, so the ordering is exact, not a race.
+#[test]
+fn an_armed_after_compute_hook_runs_only_on_the_thread_that_armed_it() {
+    let dir = fixture();
+    std::fs::create_dir(dir.path().join("b")).unwrap();
+    let mut armed_app = app(&dir);
+    armed_app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+    armed_app.pick_name().text = "b/new".to_owned();
+    armed_app.pick_name().mark_edited();
+
+    let new = dir.path().join("b").join("new");
+    set_after_compute_hook({
+        let new = new.clone();
+        move || std::fs::create_dir(new).unwrap()
+    });
+
+    std::thread::spawn(|| {
+        let dir = fixture();
+        let mut app = app(&dir);
+        app.pick = Some(Pick::new(&request(Mode::Folder, false)));
+        app.pick_name().text = "alpha".to_owned();
+        app.pick_name().mark_edited();
+        assert_eq!(app.pick_answer(), [dir.path().join("alpha")]);
+    })
+    .join()
+    .unwrap();
+    assert!(
+        !new.exists(),
+        "the other thread's answer must not run this test's hook"
+    );
+    assert_eq!(
+        armed_app.pick_answer(),
+        [dir.path().to_path_buf()],
+        "computed before the folder existed, so the folder on screen answered"
+    );
+    assert_eq!(
+        armed_app.pick_answer(),
+        [new],
+        "created while the answer was computed, so that reading is stale and the folder is the answer"
+    );
+}

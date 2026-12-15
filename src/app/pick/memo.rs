@@ -221,33 +221,32 @@ pub(super) fn typed_stat(cwd: &Path, text: &str) -> TypedStat {
 /// Test-only stand-in for another process changing the disk while an answer is
 /// being computed: `pick_answer` runs this between computing an answer from
 /// its disk readings and storing those readings with it — the window a later
-/// disk change must never be recorded into. It runs once, only in tests.
+/// disk change must never be recorded into. It runs once, only in tests, and
+/// only on the thread that armed it: the slot is thread-local, so a parallel
+/// test computing its own answer on its own thread cannot consume another
+/// test's hook, and a hook armed but never run dies with its test thread
+/// instead of leaking into a later test.
 #[cfg(test)]
 type AfterComputeHook = Option<Box<dyn FnOnce() + Send>>;
 
 #[cfg(test)]
-static AFTER_COMPUTE: std::sync::OnceLock<std::sync::Mutex<AfterComputeHook>> =
-    std::sync::OnceLock::new();
+thread_local! {
+    static AFTER_COMPUTE: std::cell::RefCell<AfterComputeHook> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 pub(super) fn run_after_compute_hook() {
-    let hook = AFTER_COMPUTE
-        .get_or_init(|| std::sync::Mutex::new(None))
-        .lock()
-        .unwrap()
-        .take();
+    let hook = AFTER_COMPUTE.with(|hook| hook.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
 }
 
-/// Arms the compute-window hook above; see `run_after_compute_hook`.
+/// Arms the compute-window hook above on this thread; see `run_after_compute_hook`.
 #[cfg(test)]
 pub(crate) fn set_after_compute_hook(hook: impl FnOnce() + Send + 'static) {
-    *AFTER_COMPUTE
-        .get_or_init(|| std::sync::Mutex::new(None))
-        .lock()
-        .unwrap() = Some(Box::new(hook));
+    AFTER_COMPUTE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
 impl App {
