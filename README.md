@@ -101,7 +101,16 @@ sheath portal uninstall   # removes both files again
 While installed, applications that ask the portal for a file dialog get Sheath's picker:
 Firefox on Wayland, or Chrome and other Electron apps with `GTK_USE_PORTAL=1`. GTK and Qt apps
 that draw their own dialog are unaffected, as are macOS and Windows, which do not allow a
-third-party file picker.
+third-party file picker. The picker is parented to the window that asked (its X11 XID or Wayland
+xdg-foreign handle) and modal to it, so it stacks as its transient child; where the compositor
+cannot parent it, it opens centred and sheath says so on stderr.
+
+Verify an install by hand:
+
+- `busctl --user call org.freedesktop.portal.FileChooser /org/freedesktop/portal/desktop org.freedesktop.portal.FileChooser OpenFile ss a{sv} "" "" 0`
+  opens the picker, prints the request handle and exits; choosing or cancelling closes
+  the dialog, but the `Response` goes to a listening caller (Firefox, below).
+- Firefox on Wayland opens the same picker over its window; its close button cancels too.
 
 ## Web build
 
@@ -207,6 +216,20 @@ cargo build --release --features frame-profile
 ```
 
 The run prints a frame-cpu mean/p50/p95 summary and a `rune-frame-profile` line on stderr.
+
+## Rune diagnostics
+
+[docs/rune-diagnostics.md](docs/rune-diagnostics.md) documents Rune's diagnostics here:
+
+| Variable | Fires on | Builds |
+| --- | --- | --- |
+| `RUNE_PERF_WARN=0` | Silences debug stall/overbuild warnings | debug only |
+| `RUNE_COMMIT_BUDGET_MS=N` | Commit over `N` ms: view/layout/text/apply split | any non-wasm |
+| `RUNE_PERF=1` | Slow interaction traces to a loopback OTLP collector | any non-wasm; ambient needs `tooling` |
+| `RUNE_FRAME_LOG=FILE` | Per-frame JSON lines | `frame-profile` |
+
+Headless, only `RUNE_PERF=1` turns tracing on. Sheath's own 250 ms `sheath.log` is
+separate: folder only, every desktop build.
 
 ## Terminal
 

@@ -1,5 +1,5 @@
 use super::read::{stream_tar_entry, stream_tar_matches, stream_zip_entry, stream_zip_matches};
-use super::{Archive, Format, Item, kind};
+use super::{Archive, Format, Item, ZipTarget, kind};
 use crate::vfs as fs;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -143,8 +143,7 @@ impl Archive {
                 stream_tar_matches(&self.file, gz, &targets)?;
             }
             Some(Format::Zip) => {
-                let mut targets: Vec<(usize, String, PathBuf, Option<u32>, Option<SystemTime>)> =
-                    Vec::new();
+                let mut targets: Vec<ZipTarget> = Vec::new();
                 for (sub, rel) in &regulars {
                     let target = to.join(rel);
                     if let Some(parent) = target.parent() {

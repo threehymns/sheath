@@ -18,7 +18,7 @@ fn perf_portal_save_files() {
     let names: Vec<PathBuf> = (0..5_000)
         .map(|index| PathBuf::from(format!("file-{index}.txt")))
         .collect();
-    let mut pass = |folder: &Path| {
+    let pass = |folder: &Path| {
         let at = Instant::now();
         let saved = save_files(folder, &names).unwrap();
         let elapsed = at.elapsed().as_secs_f64() * 1e3;

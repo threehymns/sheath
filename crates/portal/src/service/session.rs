@@ -70,10 +70,10 @@ pub(super) fn cached_display(runtime: &Path, cache: &DisplayCache) -> Option<OsS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if *held != seen {
-        if let Some((cached_runtime, name)) = held.as_ref() {
-            if cached_runtime.as_path() == runtime {
-                return Some(name.clone());
-            }
+        if let Some((cached_runtime, name)) = held.as_ref()
+            && cached_runtime.as_path() == runtime
+        {
+            return Some(name.clone());
         }
         return picked;
     }

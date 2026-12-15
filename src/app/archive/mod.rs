@@ -65,6 +65,10 @@ fn kind(path: &Path) -> Option<Format> {
     }
 }
 
+/// One ZIP member queued for streaming extraction: its central-directory index, the name it
+/// was listed under, where it lands, and the mode and modification time to stamp on it.
+type ZipTarget = (usize, String, PathBuf, Option<u32>, Option<SystemTime>);
+
 pub(super) struct Archive {
     pub(super) file: PathBuf,
     /// The folder inside the archive on screen, empty at its root.
@@ -445,6 +449,7 @@ impl Archive {
     }
 
     /// The entry's uncompressed size, or None when the name is not a file in here.
+    #[cfg(test)]
     fn size_of(&self, inner: &str) -> Option<u64> {
         self.file_item(inner).map(|item| item.size)
     }

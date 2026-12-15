@@ -1,5 +1,5 @@
 use super::extract::{apply_metadata, create_out};
-use super::{Format, Item, kind, normalize};
+use super::{Format, Item, ZipTarget, kind, normalize};
 use crate::app::entry::preview_bytes;
 use crate::app::{PREVIEW_LIMIT, Preview};
 use std::collections::{BTreeMap, BTreeSet};
@@ -407,10 +407,7 @@ fn copy_entry_chunks<R: Read>(
 /// extraction reports it. Each member is claimed exclusively,
 /// streamed in bounded chunks, and stamped with the mode and time the archive
 /// carried it, as a single-entry extraction stamps it.
-pub(super) fn stream_zip_matches(
-    file: &Path,
-    targets: &[(usize, String, PathBuf, Option<u32>, Option<SystemTime>)],
-) -> Result<(), String> {
+pub(super) fn stream_zip_matches(file: &Path, targets: &[ZipTarget]) -> Result<(), String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
     for (index, source, target, mode, modified) in targets {

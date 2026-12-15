@@ -57,7 +57,7 @@ fn timed_build_ms(dir: &TempDir, query: &str) -> f64 {
     let ms = at.elapsed().as_secs_f64() * 1e3;
     app.apply_filter();
     assert!(
-        app.listing.len() > 0,
+        !app.listing.is_empty(),
         "the landed index serves matches for `{query}`"
     );
     black_box(app.listing.len());

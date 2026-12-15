@@ -250,6 +250,11 @@ impl App {
                 if let Some(error) = error {
                     self.preview_image = None;
                     self.preview_error = Some(error);
+                } else {
+                    // Nothing was set (a decode asked for before a cache
+                    // was attached, on a path `request_opt` does not cover):
+                    // landing it asks for no redraw.
+                    return false;
                 }
             }
         }
@@ -288,10 +293,12 @@ impl App {
         self.listing.selection_stats()
     }
 
+    #[cfg(test)]
     pub fn selection_folders(&self) -> usize {
         self.selection_stats().0
     }
 
+    #[cfg(test)]
     pub fn selection_size(&self) -> u64 {
         self.selection_stats().1
     }
