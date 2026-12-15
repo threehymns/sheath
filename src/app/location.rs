@@ -136,8 +136,9 @@ impl App {
         Location::Folder(self.cwd.clone())
     }
 
-    /// Shows a location and lists it. `select` names a row chosen once the read lands, which is
-    /// how Up leaves the archive's own row chosen in the folder around it.
+    /// Shows a location and lists it. `select` names a row chosen and revealed once the read
+    /// lands, which is how Up leaves the archive's own row chosen — and centred — in the
+    /// folder around it.
     pub(super) fn show(&mut self, location: Location, select: Option<String>) {
         #[cfg(not(target_arch = "wasm32"))]
         let shown = self.location();
@@ -252,7 +253,7 @@ impl App {
             self.term.follow(path);
         }
         self.visit = Default::default();
-        self.pending_select = select.map(|name| (vec![super::entry::row_id(None, &name)], false));
+        self.pending_select = select.map(|name| (vec![super::entry::row_id(None, &name)], true));
         self.apply_rules();
         self.reload();
     }

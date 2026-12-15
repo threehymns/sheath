@@ -271,7 +271,7 @@ impl App {
         {
             self.pending_reveal = None;
             let key = self.reveal_key(id);
-            tx.scroll_into_view_in(FILES, key);
+            tx.scroll_center_in_instant(FILES, key);
         }
         if self.store.poll() {
             self.apply_config();
