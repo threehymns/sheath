@@ -21,7 +21,7 @@
 //! queue: its bytes stream to the cache folder on the worker, and only the
 //! landing hands the cached file to the desktop.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use rune::{Latest, TextEdit, Waker};
@@ -94,6 +94,12 @@ struct Finished {
 
 /// Runs one owned extraction off the frame, stopping at its first failure
 /// with the batch wording the synchronous loop reported.
+/// The folder a destination reservation is keyed by: canonical, so two
+/// spellings of one folder (typed differently at two submits) still meet.
+fn reservation_key(path: &Path) -> PathBuf {
+    crate::vfs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn run_owned(owned: OwnedExtraction) -> Option<String> {
     let (archive, entries) = Archive::from_owned_extraction(owned);
     let total = entries.len();
@@ -176,6 +182,13 @@ pub(super) struct Extractor {
     /// its landing is taken. `None` is the only state in which a new
     /// request may start at once.
     active: Option<u64>,
+    /// Destination names each pending extraction plan has claimed, by job
+    /// generation: a queued (or still-running) plan has written nothing, or
+    /// not everything, yet, so the next submit must number against these
+    /// names, or two accepted plans pick the same name and the second fails
+    /// its exclusive claim when it runs. Released as each job lands or is
+    /// reaped; the disk claim in `write_entry` still guards external races.
+    reserved: HashMap<u64, (PathBuf, HashSet<String>)>,
 }
 
 impl Extractor {
@@ -193,6 +206,17 @@ impl Extractor {
 
     fn enqueue(&mut self, kind: Job) {
         self.generation = self.generation.wrapping_add(1);
+        if let Job::Extract(plan) = &kind {
+            let names = plan
+                .owned
+                .entries
+                .iter()
+                .filter_map(|(_, to)| to.file_name())
+                .map(|name| super::files::folded_name(&name.to_string_lossy()))
+                .collect();
+            self.reserved
+                .insert(self.generation, (reservation_key(&plan.destination), names));
+        }
         let job = QueuedJob {
             generation: self.generation,
             kind,
@@ -217,9 +241,21 @@ impl Extractor {
         }
     }
 
+    /// The folded destination names every pending extraction plan has
+    /// already claimed in `destination`, for a new submit to number against.
+    pub(super) fn reserved_names(&self, destination: &Path) -> HashSet<String> {
+        let key = reservation_key(destination);
+        self.reserved
+            .values()
+            .filter(|(folder, _)| *folder == key)
+            .flat_map(|(_, names)| names.iter().cloned())
+            .collect()
+    }
+
     /// The landed batch, once, freeing the slot for the next queued one.
     fn take(&mut self) -> Option<Finished> {
         let finished = self.jobs.take()?;
+        self.reserved.remove(&finished.generation);
         if self.active == Some(finished.generation) {
             self.active = None;
         }
@@ -229,13 +265,16 @@ impl Extractor {
     /// Frees a slot whose worker settled with no answer (it panicked), so a
     /// queued batch behind a dead one still starts.
     fn reap_empty(&mut self) -> bool {
-        if self.active.is_some() && !self.jobs.is_busy() {
-            self.active = None;
-            self.start_next();
-            true
-        } else {
-            false
+        let Some(generation) = self.active else {
+            return false;
+        };
+        if self.jobs.is_busy() {
+            return false;
         }
+        self.reserved.remove(&generation);
+        self.active = None;
+        self.start_next();
+        true
     }
 
     /// Whether a batch is running on its worker (landed-but-untaken does

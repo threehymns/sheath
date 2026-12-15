@@ -219,3 +219,44 @@ fn a_stale_extraction_failure_does_not_replace_a_newer_sheet() {
         "the stale failure is still reported, without replacing the sheet"
     );
 }
+
+#[test]
+fn queued_extractions_reserve_destination_names_across_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = zip_named(
+        dir.path(),
+        "many.zip",
+        &[
+            ("blocker.txt", b"blocker\n".as_slice()),
+            ("readme.txt", b"readme\n".as_slice()),
+        ],
+    );
+    let blocker_out = dir.path().join("blocker-out");
+    let out = dir.path().join("out");
+    fs::create_dir(&blocker_out).unwrap();
+    fs::create_dir(&out).unwrap();
+    let mut app = open_app(dir.path(), archive);
+
+    // The blocker keeps both readme extractions queued (neither has written
+    // anything when the second is planned), so the second must number its
+    // arrival against the first plan's reserved name, not the empty disk.
+    submit_extract(&mut app, "f:blocker.txt", &blocker_out);
+    submit_extract(&mut app, "f:readme.txt", &out);
+    submit_extract(&mut app, "f:readme.txt", &out);
+    app.settle_extract();
+
+    assert!(
+        app.sheet.is_none(),
+        "no accepted extraction fails on the other's name: {:?}",
+        app.error
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("readme.txt")).unwrap(),
+        "readme\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("readme copy.txt")).unwrap(),
+        "readme\n",
+        "the second queued extraction numbers against the first plan"
+    );
+}

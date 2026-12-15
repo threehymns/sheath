@@ -722,12 +722,15 @@ impl App {
                 .as_ref()
                 .ok_or_else(|| "That archive is no longer open.".to_owned())?;
             // Where each entry lands is settled here, on the submit's frame:
-            // names number against the disk and against the names this batch
-            // has already claimed, exactly as they numbered against each
-            // arrival the synchronous loop had just written. The batch then
-            // runs on the extraction worker, so this frame never waits out
-            // the decompress-and-write it asked for.
-            let mut claimed = std::collections::HashSet::new();
+            // names number against the disk, against the names this batch
+            // has already claimed, and against the names still-pending plans
+            // have reserved in this folder — a queued plan has written
+            // nothing yet for the disk to number against, so both plans
+            // would otherwise pick the same name. This matches how names
+            // numbered against each arrival the synchronous loop had just
+            // written. The batch then runs on the extraction worker, so this
+            // frame never waits out the decompress-and-write it asked for.
+            let mut claimed = self.extractor.reserved_names(&destination);
             let mut entries: Vec<(String, PathBuf)> = Vec::with_capacity(plan.len());
             for (inner, name, is_dir) in &plan {
                 let new_name =
