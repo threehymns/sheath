@@ -1828,12 +1828,32 @@ mod tests {
                 ("C:C:foo.txt", b"RIGHT"),
             ] {
                 let mut header = tar::Header::new_gnu();
+                // Store the name as raw header bytes: `append_data` routes it
+                // through path validation, which rejects a Windows drive
+                // prefix before either assertion below can run.
+                header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
                 header.set_size(payload.len() as u64);
                 header.set_mode(0o644);
                 header.set_cksum();
-                builder.append_data(&mut header, name, payload).unwrap();
+                builder.append(&header, payload).unwrap();
             }
             builder.finish().unwrap();
+        }
+        {
+            // The fixture must store the exact dirty names, on every
+            // platform, or the comparison below stops exercising the
+            // unclean-path matcher.
+            let mut archive = tar::Archive::new(File::open(&tar_path).unwrap());
+            let stored: Vec<Vec<u8>> = archive
+                .entries()
+                .unwrap()
+                .map(|entry| entry.unwrap().path_bytes().into_owned())
+                .collect();
+            assert_eq!(
+                stored,
+                vec![b"C:foo.txt".to_vec(), b"C:C:foo.txt".to_vec()],
+                "the fixture stores the exact unclean names"
+            );
         }
         assert_eq!(
             read_entry_bounded(&tar_path, "C:C:foo.txt", None, 1024).unwrap(),
@@ -1850,6 +1870,86 @@ mod tests {
         );
         std::fs::remove_file(&tar_path).ok();
         std::fs::remove_file(&out_path).ok();
+    }
+
+    #[test]
+    fn an_appended_zip_update_is_not_previewed_through_its_stale_span() {
+        // An update that appends a new entry under the same name leaves the
+        // old local header and payload where the captured span points, so
+        // the span still validates against the old CRC: validation alone
+        // cannot tell it is stale. `mark_stale` (a watcher change or
+        // Refresh) is what knows the archive moved on, so it must drop the
+        // captured spans and let the preview read by name.
+        fn zip_with_payload(payload: &[u8]) -> Vec<u8> {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("notes.txt", stored).unwrap();
+            writer.write_all(payload).unwrap();
+            writer.finish().unwrap().into_inner()
+        }
+        fn central_layout(bytes: &[u8]) -> (usize, usize) {
+            let eocd = bytes.len() - 22;
+            assert_eq!(&bytes[eocd..eocd + 4], b"PK\x05\x06");
+            let size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().unwrap());
+            let offset = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap());
+            (offset as usize, size as usize)
+        }
+        let old_zip = zip_with_payload(b"old\n");
+        let new_zip = zip_with_payload(b"new\n");
+        let (old_central, _) = central_layout(&old_zip);
+        let (new_central, new_central_size) = central_layout(&new_zip);
+        assert_eq!(&new_zip[new_central..new_central + 4], b"PK\x01\x02");
+        // Splice: the old local entry, the new local entry appended behind
+        // it, the new entry's central record repointed at the appended
+        // header, and its end-of-central-directory record.
+        let mut appended = old_zip[..old_central].to_vec();
+        appended.extend_from_slice(&new_zip[..new_central]);
+        let mut central = new_zip[new_central..new_central + new_central_size].to_vec();
+        central[42..46].copy_from_slice(&(old_central as u32).to_le_bytes());
+        appended.extend_from_slice(&central);
+        let mut directory = new_zip[new_zip.len() - 22..].to_vec();
+        directory[16..20].copy_from_slice(&((old_central + new_central) as u32).to_le_bytes());
+        appended.extend_from_slice(&directory);
+
+        let zip_path = temp("appended-span.zip");
+        std::fs::write(&zip_path, &old_zip).unwrap();
+        let mut archive = Archive::open(zip_path.clone(), String::new()).unwrap();
+        let seek = archive
+            .item("notes.txt")
+            .and_then(|item| item.zip_seek)
+            .expect("a zip entry carries its span");
+        std::fs::write(&zip_path, &appended).unwrap();
+        assert_eq!(
+            read_entry_bounded(&zip_path, "notes.txt", Some(seek), 1024).unwrap(),
+            b"old\n".to_vec(),
+            "the captured span still validates against the pre-update payload"
+        );
+        assert_eq!(
+            read_entry_bounded(&zip_path, "notes.txt", None, 1024).unwrap(),
+            b"new\n".to_vec(),
+            "a by-name read sees the appended entry"
+        );
+        archive.mark_stale();
+        let item = archive
+            .item("notes.txt")
+            .expect("the entry is still listed");
+        assert_eq!(item.zip_seek, None, "marking stale drops the captured span");
+        assert_eq!(
+            read_entry_bounded(&zip_path, "notes.txt", item.zip_seek, 1024).unwrap(),
+            b"new\n".to_vec(),
+            "after stale marking the preview reads the new entry, not the span"
+        );
+        let Some(Preview::Text(text)) =
+            archived_preview_bytes(&zip_path, "notes.txt", item.zip_seek, item.size)
+        else {
+            panic!("the appended entry previews as the new text");
+        };
+        assert!(
+            text.contains("new"),
+            "the text preview shows the appended payload, got: {text:?}"
+        );
+        std::fs::remove_file(&zip_path).ok();
     }
 
     // Benchmarks for the archive index scans. Fixtures are built before any timing, and
