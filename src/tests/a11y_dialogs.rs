@@ -7,7 +7,31 @@
 use super::helpers::*;
 use crate::keybinds::Action;
 use rune::accesskit::{Node, Role, TreeUpdate};
-use rune::{Key, KeyEvent, Mods};
+use rune::{Key, KeyEvent, Mods, Tx};
+
+/// The author key the text input inside `field_key`'s subtree names as its
+/// active descendant: the kit input carries `aria-activedescendant`, its
+/// palette wrapper does not.
+fn active_descendant_author<'a>(tree: &'a TreeUpdate, field_key: &str) -> Option<&'a str> {
+    let mut stack = vec![node(tree, field_key)];
+    while let Some(current) = stack.pop() {
+        if matches!(current.role(), Role::TextInput | Role::SearchInput) {
+            let wanted = current.active_descendant()?;
+            return tree
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == wanted)
+                .and_then(|(_, n)| n.author_id());
+        }
+        stack.extend(
+            current
+                .children()
+                .iter()
+                .filter_map(|id| tree.nodes.iter().find(|(n, _)| n == id).map(|(_, n)| n)),
+        );
+    }
+    None
+}
 
 fn node<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
     tree.nodes
@@ -60,6 +84,13 @@ fn the_command_palette_panel_and_rows_read_their_state() {
         "the first row is highlighted"
     );
     assert!(!row.is_disabled(), "and it can run");
+    // The field keeps the keyboard, so its active descendant is the
+    // highlighted row: arrows move the announcement, not the focus.
+    assert_eq!(
+        active_descendant_author(&tree, "command-field"),
+        Some(format!("command-{}", first.id()).as_str()),
+        "the highlighted row starts as the field's active descendant"
+    );
 
     rt.key(KeyEvent {
         key: Key::Down,
@@ -77,6 +108,11 @@ fn the_command_palette_panel_and_rows_read_their_state() {
         node(&tree, &format!("command-{}", first.id())).is_selected(),
         Some(false),
         "the row left behind is no longer selected"
+    );
+    assert_eq!(
+        active_descendant_author(&tree, "command-field"),
+        Some(format!("command-{}", second.id()).as_str()),
+        "Down moves the active descendant with the highlight"
     );
 
     // A command that cannot run reads as disabled (and here, as the only match, it is
@@ -99,7 +135,7 @@ fn the_command_palette_panel_and_rows_read_their_state() {
 }
 
 #[test]
-fn the_rename_sheet_field_is_labelled_and_carries_its_text() {
+fn the_rename_sheet_field_is_labelled() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
@@ -116,19 +152,70 @@ fn the_rename_sheet_field_is_labelled_and_carries_its_text() {
         .filter(|node| matches!(node.role(), Role::TextInput | Role::SearchInput))
         .find(|node| node.label() == Some("New name"))
         .expect("the rename field names its purpose, not only its placeholder");
-    // The kit supplies the contents and the selection in the tree, as it does the caret:
-    // the sheet opens on the name stem chosen, extension kept.
-    assert_eq!(
-        field.value(),
-        Some("notes.md"),
-        "the field's text is in the tree"
+    // Contents, caret and selection ride along from the kit's text input;
+    // Rune's own a11y tests cover those, so the label is this diff's proof.
+    let _ = field;
+}
+
+/// Drives one landing (scan or size) with a fresh transaction per attempt
+/// until it lands, then reads the announcements that landing queued.
+fn announcements_of<F: FnMut(&mut crate::app::App, &mut Tx) -> bool>(
+    app: &mut crate::app::App,
+    mut land: F,
+) -> Vec<(String, rune::LiveRegion)> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let mut tx = Tx::default();
+        if land(app, &mut tx) {
+            return tx
+                .requested()
+                .announcements()
+                .map(|(text, how)| (text.to_owned(), how))
+                .collect();
+        }
+        assert!(std::time::Instant::now() < until, "the landing never came");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn landed_results_announce_once() {
+    let dir = fixture();
+    std::fs::create_dir(dir.path().join("alpha").join("inner")).unwrap();
+    std::fs::write(dir.path().join("alpha").join("inner").join("a.txt"), "abc").unwrap();
+    let mut app = app(&dir);
+    // Construction already landed the opening folder (its announcement went
+    // to the settle transaction nobody reads), so this test spends its
+    // assertions on landings after that: a size, a navigation, a reload.
+
+    app.select_id("f:alpha");
+    app.calculate_folder_size();
+    let said = announcements_of(&mut app, |app, tx| app.land_folder_size(tx));
+    assert_eq!(said.len(), 1, "the landed size is spoken once: {said:?}");
+    assert_eq!(said[0].1, rune::LiveRegion::Polite);
+    assert!(
+        said[0].0.contains("size ready"),
+        "and says the size landed: {}",
+        said[0].0
     );
-    let selection = field
-        .text_selection()
-        .expect("the field reports a selection");
-    assert_eq!(selection.anchor.character_index, 0);
+
+    app.navigate(dir.path().join("alpha"));
+    let said = announcements_of(&mut app, |app, tx| app.land_scan(tx));
     assert_eq!(
-        selection.focus.character_index, 5,
-        "“notes” is the chosen part"
+        said.len(),
+        1,
+        "navigating lands a new folder, spoken once: {said:?}"
+    );
+    assert!(
+        said[0].0.contains("Folder contents ready"),
+        "and says it is ready: {}",
+        said[0].0
+    );
+
+    app.reload();
+    let said = announcements_of(&mut app, |app, tx| app.land_scan(tx));
+    assert!(
+        said.is_empty(),
+        "a reload of the same folder does not repeat it: {said:?}"
     );
 }

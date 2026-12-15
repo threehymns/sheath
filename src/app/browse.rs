@@ -155,7 +155,7 @@ impl App {
         }
     }
 
-    pub(super) fn land_scan(&mut self, tx: &mut Tx) -> bool {
+    pub(crate) fn land_scan(&mut self, tx: &mut Tx) -> bool {
         let Some(scan) = self.scan.take() else {
             return false;
         };
@@ -164,7 +164,14 @@ impl App {
         // screen is the only sign a screen reader otherwise gets, and the walk lands
         // exactly once because `take` spends the scan. A scan that landed with an
         // error says the error instead of claiming readiness.
-        if landed && self.error.is_none() {
+        // Only for a folder not just announced: watcher reloads land scans
+        // constantly, and repeating the same folder's readiness per landing
+        // would talk over every other announcement.
+        if landed
+            && self.error.is_none()
+            && self.announced_folder.as_deref() != Some(self.cwd.as_path())
+        {
+            self.announced_folder = Some(self.cwd.clone());
             tx.announce(
                 format!("Folder contents ready: {}", self.cwd.display()),
                 rune::LiveRegion::Polite,
