@@ -250,6 +250,11 @@ impl App {
                 if let Some(error) = error {
                     self.preview_image = None;
                     self.preview_error = Some(error);
+                } else {
+                    // Nothing was set (a decode asked for before a cache
+                    // was attached, on a path `request_opt` does not cover):
+                    // landing it asks for no redraw.
+                    return false;
                 }
             }
         }
