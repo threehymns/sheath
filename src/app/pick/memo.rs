@@ -101,20 +101,11 @@ impl DiskObs {
     }
 }
 
-/// Records `obs` with the readings it was computed for, unless an identical
-/// observation is already recorded. Observations of one path that disagree are
-/// all kept: together they match no single disk state, so `memo_matches`
-/// rejects the entry instead of letting the first reading stand in for an
-/// answer a later, different reading produced — a Save that statted one path
-/// twice and saw it appear between the stats memoizes the empty answer under
-/// neither reading alone, so the next read computes it afresh.
+/// Records `obs` with the readings it was computed for, unless that path is
+/// already recorded: one observation of a path per entry is the one its
+/// readings were all computed from.
 pub(super) fn record_disk(disk: &mut Vec<DiskObs>, obs: DiskObs) {
-    if !disk.iter().any(|seen| {
-        seen.path == obs.path
-            && seen.is_file == obs.is_file
-            && seen.is_dir == obs.is_dir
-            && seen.via == obs.via
-    }) {
+    if !disk.iter().any(|seen| seen.path == obs.path) {
         disk.push(obs);
     }
 }
@@ -221,32 +212,33 @@ pub(super) fn typed_stat(cwd: &Path, text: &str) -> TypedStat {
 /// Test-only stand-in for another process changing the disk while an answer is
 /// being computed: `pick_answer` runs this between computing an answer from
 /// its disk readings and storing those readings with it — the window a later
-/// disk change must never be recorded into. It runs once, only in tests, and
-/// only on the thread that armed it: the slot is thread-local, so a parallel
-/// test computing its own answer on its own thread cannot consume another
-/// test's hook, and a hook armed but never run dies with its test thread
-/// instead of leaking into a later test.
+/// disk change must never be recorded into. It runs once, only in tests.
 #[cfg(test)]
 type AfterComputeHook = Option<Box<dyn FnOnce() + Send>>;
 
 #[cfg(test)]
-thread_local! {
-    static AFTER_COMPUTE: std::cell::RefCell<AfterComputeHook> =
-        const { std::cell::RefCell::new(None) };
-}
+static AFTER_COMPUTE: std::sync::OnceLock<std::sync::Mutex<AfterComputeHook>> =
+    std::sync::OnceLock::new();
 
 #[cfg(test)]
 pub(super) fn run_after_compute_hook() {
-    let hook = AFTER_COMPUTE.with(|hook| hook.borrow_mut().take());
+    let hook = AFTER_COMPUTE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap()
+        .take();
     if let Some(hook) = hook {
         hook();
     }
 }
 
-/// Arms the compute-window hook above on this thread; see `run_after_compute_hook`.
+/// Arms the compute-window hook above; see `run_after_compute_hook`.
 #[cfg(test)]
 pub(crate) fn set_after_compute_hook(hook: impl FnOnce() + Send + 'static) {
-    AFTER_COMPUTE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    *AFTER_COMPUTE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap() = Some(Box::new(hook));
 }
 
 impl App {
