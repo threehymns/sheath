@@ -47,9 +47,6 @@ pub(super) struct Finder {
     // for a rebuild and keeps serving it until the new one lands.
     #[cfg(not(target_arch = "wasm32"))]
     stale: bool,
-    // An invalidation landed mid-build, so `land` asks for one more behind it.
-    #[cfg(not(target_arch = "wasm32"))]
-    dirty: bool,
     // Paths fff never visits (hidden/ignored), enumerated once per generation
     // and following the index's lifecycle. On web: the whole search, cached
     // per folder and cleared by `invalidate` on a reload.
@@ -86,8 +83,6 @@ impl Default for Finder {
             building: None,
             #[cfg(not(target_arch = "wasm32"))]
             stale: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            dirty: false,
             supplement: None,
             #[cfg(not(target_arch = "wasm32"))]
             hits: HashMap::new(),
@@ -133,7 +128,6 @@ impl Finder {
                 self.index = None;
                 self.building = None;
                 self.stale = false;
-                self.dirty = false;
                 self.supplement = None;
                 self.supplement_generation = 0;
                 self.pending_supplement = None;
@@ -154,8 +148,14 @@ impl Finder {
             self.hits.clear();
             self.jobs.cancel();
             self.supplement_jobs.cancel();
+            // Clearing `building` with the cancelled jobs is what lets the
+            // next `find` rebuild at once: `find` starts a walk only when
+            // `building` is clear, and the poll that lands this reload
+            // searches before `land` runs — leaving `building` set here
+            // would strand the folder on the stale generation until the
+            // next keystroke.
             if self.building.as_deref() == Some(root) {
-                self.dirty = true;
+                self.building = None;
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -198,12 +198,10 @@ impl Finder {
                     self.building = None;
                     self.stale = true;
                     // The build that `stale` replaces is gone (vanished, or
-                    // cancelled by an invalidation that also set `dirty`):
-                    // the next `find`'s build already postdates that
-                    // invalidation, so no second walk behind a landing one is
-                    // owed. Forgetting both keys lets that build ask again
-                    // instead of being deduped against the lost generation.
-                    self.dirty = false;
+                    // cancelled by an invalidation, which also clears
+                    // `building`): the next `find` rebuilds. Forgetting both
+                    // keys lets that build ask again instead of being
+                    // deduped against the lost generation.
                     self.jobs.cancel();
                     self.supplement_jobs.cancel();
                 }
@@ -227,18 +225,7 @@ impl Finder {
             } else {
                 self.pending_supplement = None;
             }
-            if self.dirty {
-                // Already behind the folder: serve this index stale (its
-                // supplement beside it kept) while one more walk pair runs.
-                // Forgetting both keys first keeps `build`'s
-                // `request_if_changed` from deduping the owed walk against
-                // the generation that just landed.
-                self.dirty = false;
-                self.stale = true;
-                self.jobs.cancel();
-                self.supplement_jobs.cancel();
-                self.build(&root);
-            } else if !promoted {
+            if !promoted {
                 // Clean land: the replaced generation's supplement drops.
                 self.supplement = None;
                 self.supplement_generation = 0;
@@ -283,6 +270,7 @@ impl Finder {
     #[cfg(not(target_arch = "wasm32"))]
     fn mark_supplement_missing(&mut self) {
         let missing = !self.supplement_jobs.is_pending()
+            && !self.jobs.is_pending()
             && self.pending_supplement.is_none()
             && matches!(&self.index, Some(index)
                 if index.generation != self.supplement_generation
@@ -337,7 +325,6 @@ impl Finder {
             if !same {
                 self.index = None;
                 self.stale = false;
-                self.dirty = false;
                 self.supplement = None;
                 self.supplement_generation = 0;
                 self.hits.clear();
@@ -394,10 +381,10 @@ impl Finder {
         // again would only advance the generation past an answer nothing
         // pairs with. Guarding here, before the generation moves, is what
         // makes a repeated same-folder ask a no-op rather than a deduped
-        // request under a fresh generation. A stale or dirty index (each
-        // set only where both jobs were cancelled, forgetting their keys)
-        // falls through and is legitimately asked for again.
-        if !self.stale && !self.dirty && matches!(&self.index, Some(index) if index.root == root) {
+        // request under a fresh generation. A stale index (set only where
+        // both jobs were cancelled, forgetting their keys) falls through
+        // and is legitimately asked for again.
+        if !self.stale && matches!(&self.index, Some(index) if index.root == root) {
             return;
         }
         self.generation += 1;

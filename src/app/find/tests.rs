@@ -250,6 +250,33 @@ fn repeated_finds_for_one_folder_walk_once_until_invalidated() {
     );
 }
 
+/// An invalidation that lands while the first walk is still in flight must
+/// not strand the folder: the poll that lands the reload searches before
+/// `land` runs, so the very next `find` has to start the replacement walk
+/// even though nothing has landed yet.
+#[test]
+fn invalidation_mid_build_lets_the_next_find_rebuild_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("notes.md"), "x").unwrap();
+    let root = dir.path().to_path_buf();
+    let mut finder = Finder::default();
+
+    finder.find(&root, "notes", 10, true);
+    assert_eq!(finder.generation, 1, "the first find starts the walk");
+
+    finder.invalidate(&root);
+    finder.find(&root, "notes", 10, true);
+    assert_eq!(
+        finder.generation, 2,
+        "a find straight after a mid-build invalidation starts the replacement walk"
+    );
+    assert_eq!(
+        finder.building.as_deref(),
+        Some(root.as_path()),
+        "and the replacement is the walk in flight"
+    );
+}
+
 #[test]
 fn a_supplement_is_dropped_with_its_index_and_kept_while_it_is_stale() {
     let root = PathBuf::from("/some/root");
