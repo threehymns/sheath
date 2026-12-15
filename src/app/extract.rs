@@ -27,6 +27,9 @@ use rune::{Latest, TextEdit, Waker};
 use super::archive::{Archive, OwnedExtraction, remove_created, stream_cached_entry};
 use super::sheets::{Sheet, SheetKind, batch_failure};
 
+#[cfg(test)]
+mod regression_tests;
+
 /// What a failed extraction reopens its sheet with, if the window never moved:
 /// the chosen rows, their name and the destination as typed.
 pub(super) struct SheetSnapshot {
@@ -220,7 +223,7 @@ impl Extractor {
     /// Frees a slot whose worker settled with no answer (it panicked), so a
     /// queued batch behind a dead one still starts.
     fn reap_empty(&mut self) -> bool {
-        if self.active.is_some() && !self.jobs.is_pending() {
+        if self.active.is_some() && !self.jobs.is_busy() {
             self.active = None;
             self.start_next();
             true
