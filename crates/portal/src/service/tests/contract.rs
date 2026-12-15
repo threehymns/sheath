@@ -8,10 +8,16 @@ use std::collections::HashMap;
 use std::time::Duration;
 use zbus::zvariant::{Array, OwnedValue, Structure, Value};
 
+/// One choice row as a frontend sends it: id, label, combo values, and selected value.
+type ChoiceRow<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
+
+/// One choice row as the wire format carries it.
+type OwnedChoiceRow = (String, String, Vec<(String, String)>, String);
+
 /// The `choices` option as a frontend sends it: each row is an id, a label, a combo's values
 /// and the value selected first. No values is the protocol's boolean check button.
-fn choices_value(rows: &[(&str, &str, &[(&str, &str)], &str)]) -> OwnedValue {
-    let rows: Vec<(String, String, Vec<(String, String)>, String)> = rows
+fn choices_value(rows: &[ChoiceRow<'_>]) -> OwnedValue {
+    let rows: Vec<OwnedChoiceRow> = rows
         .iter()
         .map(|(id, label, values, selected)| {
             (

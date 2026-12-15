@@ -71,6 +71,7 @@ pub struct Terminal {
     /// When the engine last took a new grid size, and the size and cell metrics it took:
     /// the throttle's state, and the record of what a poll can skip re-asking for.
     last_resize: Option<Instant>,
+    #[cfg_attr(not(has_engine), allow(dead_code))]
     applied: Option<(u16, u16, f32, f32, f32)>,
     /// The screen's rect from its layout, which the grid size comes from.
     pub rect: [f32; 4],

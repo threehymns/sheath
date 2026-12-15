@@ -288,10 +288,12 @@ impl App {
         self.listing.selection_stats()
     }
 
+    #[cfg(test)]
     pub fn selection_folders(&self) -> usize {
         self.selection_stats().0
     }
 
+    #[cfg(test)]
     pub fn selection_size(&self) -> u64 {
         self.selection_stats().1
     }

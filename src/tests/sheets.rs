@@ -17,7 +17,7 @@ fn renaming_moves_the_file_and_selects_the_new_name() {
     assert!(app.sheet.is_none());
     assert!(!dir.path().join("notes.md").exists());
     assert!(dir.path().join("renamed.md").exists());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:renamed.md"));
+    assert_eq!(app.listing.focused(), Some("f:renamed.md"));
 }
 
 #[test]

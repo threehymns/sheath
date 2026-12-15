@@ -28,7 +28,7 @@ fn perf_portal_exit_poll() {
     serve(&connection, &picker);
 
     // One call, timed from the call to the reply; returns that time minus the picker's sleep.
-    let mut run = |trial: usize, sleep_ms: u32| {
+    let run = |trial: usize, sleep_ms: u32| {
         // SAFETY: this ignored bench runs alone by exact name with --test-threads=1. In-process
         // threads exist (the bus executor and the picker's pipe readers), but none reads this
         // variable; only the picker child inherits it at spawn. This follows the manual-bench
