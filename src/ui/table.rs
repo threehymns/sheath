@@ -365,11 +365,7 @@ pub(super) fn entry_a11y_label(
     thumbnail_loaded: bool,
     with_details: bool,
 ) -> String {
-    let mut label = match entry
-        .relative
-        .as_deref()
-        .filter(|relative| !relative.is_empty())
-    {
+    let mut label = match entry.relative.as_deref() {
         Some(relative) => format!("{}, {}", entry.name, relative),
         None => entry.name.clone(),
     };

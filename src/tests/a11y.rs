@@ -842,6 +842,43 @@ fn a_grid_tile_announces_its_kind_size_and_date() {
             "{id} reads the same kind, size and date its list cells carry"
         );
     }
+
+    // An in-place refresh that changes an entry's size follows into the tile
+    // label: the tile version carries the size, so the memo cannot serve the
+    // old words for the new file.
+    std::fs::write(dir.path().join("file2.txt"), b"now considerably longer").unwrap();
+    // The reload lands on a worker: settle and frame until the listing
+    // itself carries the new size, so the label assertion below measures
+    // the tile memo, not the scan's timing.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        rt.state.reload();
+        rt.state.settle_scan();
+        rt.invalidate();
+        rt.frame(0.1);
+        rt.frame(0.1);
+        let refreshed = rt
+            .state
+            .listing
+            .find("f:file2.txt")
+            .is_some_and(|entry| entry.size == 23);
+        if refreshed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the reload never landed the new size"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let tree = rt.accessibility_tree();
+    let entry = rt.state.listing.find("f:file2.txt").expect("still listed");
+    let size = crate::format::size(entry.size);
+    let label = node(&tree, "f:file2.txt").label().expect("tile named");
+    assert!(
+        label.contains(&size),
+        "the tile label follows the refreshed size {size}: {label}"
+    );
 }
 
 fn png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
