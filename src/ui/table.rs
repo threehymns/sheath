@@ -113,6 +113,9 @@ fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
         .h(style.header_height)
         .center_y()
         .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.open_header_menu(press))
+        // The header sits beside the viewport: a wheel or an edge drag over it belongs to
+        // the list underneath, as the dropped files it already takes do.
+        .wheel_scrolls(FILES)
         .child(
             el().key("header-rule")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))

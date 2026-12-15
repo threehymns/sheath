@@ -202,6 +202,27 @@ fn settings_the_codec_skips_are_reported_and_the_defaults_still_apply() {
 }
 
 #[test]
+fn retired_scroll_settings_are_not_reported_as_unknown() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "settings {\n    scroll-inertia #true\n    overscroll #false\n    show-hidden #true\n}\n",
+    )
+    .unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    assert_eq!(
+        app.notices.entries().len(),
+        0,
+        "retired settings raise no toast"
+    );
+    assert!(
+        app.config.show_hidden,
+        "the other settings in the file still load"
+    );
+}
+
+#[test]
 fn keybinds_the_codec_skips_are_reported_and_the_defaults_still_apply() {
     let dir = fixture();
     fs::write(

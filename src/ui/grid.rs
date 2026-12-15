@@ -114,6 +114,9 @@ fn grid_toolbar(s: &App, k: &'static Kit) -> El {
         .center_y()
         // The list header's menu, so columns can be re-shown from the grid too.
         .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.open_header_menu(press))
+        // The toolbar sits beside the viewport: a wheel or an edge drag over it belongs to
+        // the grid underneath.
+        .wheel_scrolls(FILES)
         .child(
             el().key("grid-toolbar-rule")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))

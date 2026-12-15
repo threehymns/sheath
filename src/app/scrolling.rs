@@ -356,6 +356,16 @@ impl App {
                 redraw = true;
             }
         }
+        // A file drag or a marquee in flight tracks the rows it sits over, and its badge, its
+        // insert line and the box all read the list's position, so a frame that slid the rows
+        // must rebuild. Everything else paints the moved viewport itself and skips the view.
+        let scroll = self.files_scroll_at.get().offset;
+        if scroll != self.files_scroll_seen {
+            self.files_scroll_seen = scroll;
+            let tracking =
+                self.file_drag.is_some() || self.marquee.as_ref().is_some_and(|m| m.dragging);
+            redraw |= tracking;
+        }
         self.follow_drag(tx.mods());
         redraw |= self.poll_terminal(tx);
         if !self.notices_are(&notices) {

@@ -204,15 +204,18 @@ fn dragging_a_row_against_an_edge_scrolls_the_rows_under_it() {
         "the drop follows the rows that passed under the pointer: {aimed} -> {passed}"
     );
 
-    rt.pointer_move(x, top + 4.0);
+    let [_, header_top, _, header_height] = rt.presented("header").expect("the header").0;
+    rt.pointer_move(x, header_top + header_height * 0.5);
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
     assert!(
         scroll_offset(&rt) < after - 10.0,
-        "the top edge scrolled back up: {after} -> {}",
+        "the edge scrolled back up over the header: {after} -> {}",
         scroll_offset(&rt)
     );
+
+    rt.pointer_move(x, top + 4.0);
 
     rt.pointer_move(x, top + 200.0);
     rt.frame(1.0 / 60.0);

@@ -209,6 +209,8 @@ pub struct App {
     pub rows_view: [f32; 4],
     /// The file viewport's last reported scroll position, read by drag and marquee maths.
     files_scroll_at: Rc<Cell<ScrollPos>>,
+    /// The offset the poll last saw, so a drag or marquee whose viewport slid asks for a rebuild.
+    files_scroll_seen: [f32; 2],
     pub places_at: BTreeMap<String, PlaceAt>,
     pub drives_at: BTreeMap<String, DriveAt>,
     // Where each path-bar crumb was laid out, by the folder it goes to.
@@ -485,6 +487,7 @@ impl App {
             store,
             rows_view: [0.0; 4],
             files_scroll_at: Rc::new(Cell::new(ScrollPos::default())),
+            files_scroll_seen: [0.0; 2],
             places_at: BTreeMap::new(),
             drives_at: BTreeMap::new(),
             crumbs_at: BTreeMap::new(),
@@ -655,6 +658,10 @@ impl App {
             for child in node.children().into_iter().flat_map(|kids| kids.nodes()) {
                 let entry = child.name().value();
                 if name == config::CONFIG {
+                    // Retired settings stay in old files without a notice.
+                    if crate::settings::OBSOLETE.contains(&entry) {
+                        continue;
+                    }
                     if !crate::settings::Setting::ALL
                         .iter()
                         .any(|setting| setting.name() == entry)

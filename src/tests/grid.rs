@@ -2,7 +2,7 @@ use super::helpers::*;
 use crate::app::{
     App, GRID_ROW_HEIGHT, GRID_TOP_MARGIN, Layout, TILE_GAP, TILE_HEIGHT, TILE_WIDTH,
 };
-use rune::{Key, KeyEvent, Mods};
+use rune::{Key, KeyEvent, Mods, PhysicalInput, WheelEvent};
 use rune_kit::SortDir;
 use std::fs;
 
@@ -437,6 +437,60 @@ fn the_band_under_the_sort_bar_is_empty_space_and_the_card_starts_at_its_edge() 
         "the tile's own edge picks it up"
     );
     rt.pointer_up(tx + 80.0, ty + th * 0.5 + 20.0);
+    rt.frame(0.1);
+}
+
+#[test]
+fn a_grid_marquee_over_the_sort_toolbar_scrolls_the_tiles() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.1);
+
+    let (x, y) = rt.find("files-table").expect("the grid viewport");
+    for _ in 0..3 {
+        rt.wheel_event(WheelEvent::new(0.0, -120.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        scroll_offset(&rt) > 100.0,
+        "the grid scrolled down first: {}",
+        scroll_offset(&rt)
+    );
+
+    let [gx, gy, _, _] = rt.presented("files-table").expect("the viewport").0;
+    rt.physical_input(PhysicalInput::Modifiers(Mods {
+        alt: true,
+        ..Mods::default()
+    }));
+    rt.pointer_down(gx + 40.0, gy + 50.0);
+    rt.frame(0.05);
+    rt.pointer_move(gx + 100.0, gy + 80.0);
+    rt.frame(0.05);
+    assert!(
+        rt.state.marquee.is_some(),
+        "Option starts a box over the tiles"
+    );
+
+    let [_, ty, _, th] = rt.presented("grid-toolbar").expect("the toolbar").0;
+    rt.pointer_move(gx + 40.0, ty + th * 0.5);
+    rt.frame(0.05);
+    let before = scroll_offset(&rt);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        scroll_offset(&rt) < before - 10.0,
+        "the box's edge over the toolbar scrolled the tiles up: {before} -> {}",
+        scroll_offset(&rt)
+    );
+
+    rt.pointer_up(gx + 40.0, ty + th * 0.5);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
     rt.frame(0.1);
 }
 
