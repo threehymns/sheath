@@ -101,11 +101,20 @@ impl DiskObs {
     }
 }
 
-/// Records `obs` with the readings it was computed for, unless that path is
-/// already recorded: one observation of a path per entry is the one its
-/// readings were all computed from.
+/// Records `obs` with the readings it was computed for, unless an identical
+/// observation is already recorded. Observations of one path that disagree are
+/// all kept: together they match no single disk state, so `memo_matches`
+/// rejects the entry instead of letting the first reading stand in for an
+/// answer a later, different reading produced — a Save that statted one path
+/// twice and saw it appear between the stats memoizes the empty answer under
+/// neither reading alone, so the next read computes it afresh.
 pub(super) fn record_disk(disk: &mut Vec<DiskObs>, obs: DiskObs) {
-    if !disk.iter().any(|seen| seen.path == obs.path) {
+    if !disk.iter().any(|seen| {
+        seen.path == obs.path
+            && seen.is_file == obs.is_file
+            && seen.is_dir == obs.is_dir
+            && seen.via == obs.via
+    }) {
         disk.push(obs);
     }
 }
@@ -380,7 +389,7 @@ pub(super) fn normalize(path: PathBuf) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{ends_in_dot_or_space, unc_root};
+    use super::{DiskObs, PickMemo, ends_in_dot_or_space, record_disk, unc_root};
 
     #[test]
     fn a_name_that_ends_in_a_dot_or_a_space_needs_the_verbatim_form() {
@@ -390,6 +399,77 @@ mod tests {
         assert!(ends_in_dot_or_space(OsStr::new("name ")));
         assert!(!ends_in_dot_or_space(OsStr::new("name")));
         assert!(!ends_in_dot_or_space(OsStr::new("")));
+    }
+
+    // A Save stats the typed path, then the slash-stripped name again: when
+    // the two stats disagree (the folder appeared between them), the empty
+    // answer the second stat produced must not be stored under the first
+    // reading alone, or `memo_matches` would keep serving it once the folder
+    // is gone again. The memo is seeded with the two readings `record_disk`
+    // was asked to keep, and the folder is gone, so only keeping both makes
+    // the next read compute the save name instead of the stale empty answer.
+    #[test]
+    fn conflicting_stats_for_one_path_cannot_leave_a_stale_empty_save_answer() {
+        use crate::app::pick::{Mode, Pick, Request};
+
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("B").join("report");
+        std::fs::create_dir(report.parent().unwrap()).unwrap();
+        let mut app = crate::app::App::open_with(
+            dir.path().to_path_buf(),
+            crate::settings::Settings::default(),
+        );
+        app.settle_scan();
+        app.pick = Some(Pick::new(&Request {
+            mode: Mode::Save,
+            multiple: false,
+            print0: false,
+            name: String::new(),
+            name_bytes: None,
+            filters: Vec::new(),
+            filter_current: None,
+            filter_out: None,
+            accept_label: None,
+            start: None,
+            title: None,
+            parent_window: None,
+            choices: Vec::new(),
+            modal: true,
+        }));
+        app.pick_name().text = format!("{}/", report.display());
+        app.pick_name().mark_edited();
+
+        let mut entry = PickMemo::new(&app, app.pick.as_ref().unwrap());
+        entry.answer = Some(Vec::new());
+        let missing = || DiskObs {
+            path: report.clone(),
+            is_file: false,
+            is_dir: false,
+            via: None,
+        };
+        record_disk(&mut entry.disk, missing());
+        record_disk(&mut entry.disk, missing());
+        record_disk(
+            &mut entry.disk,
+            DiskObs {
+                path: report.clone(),
+                is_file: false,
+                is_dir: true,
+                via: None,
+            },
+        );
+        assert_eq!(
+            entry.disk.len(),
+            2,
+            "an identical duplicate collapses, a conflicting reading is kept"
+        );
+        *app.pick.as_ref().unwrap().memo.borrow_mut() = Some(entry);
+        assert_eq!(
+            app.pick_answer(),
+            [report],
+            "no disk state matches both readings, so the stale empty answer \
+             is not reused and the save name answers again"
+        );
     }
 
     #[test]
