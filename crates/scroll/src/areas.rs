@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use rune::{ScrollPos, Tx, WheelEvent};
+use rune::{Live, ScrollPos, Tx, WheelEvent};
 
 use crate::scroll::{Limits, Scroll, Step};
 
@@ -12,13 +12,14 @@ use crate::scroll::{Limits, Scroll, Step};
 pub struct Areas {
     states: BTreeMap<&'static str, Scroll>,
     told: RefCell<BTreeMap<&'static str, Rc<Cell<ScrollPos>>>>,
+    overs: RefCell<BTreeMap<&'static str, Live<[f32; 2]>>>,
     regions: RefCell<BTreeMap<&'static str, [f32; 4]>>,
     shown: RefCell<BTreeSet<&'static str>>,
 }
 
-/// What one area's frame did. `redraw`: the view must rebuild (the overshoot a pull past an
-/// end draws). `moved`: the viewport's offset changed, for the host to weigh against state the
-/// view reads at its position (a drag or marquee tracking the rows).
+/// What one area's frame did. `redraw`: the view must rebuild for a reason other than the
+/// overshoot, which paints through its live cell. `moved`: the viewport's offset changed, for
+/// the host to weigh against state the view reads at its position (a drag or a marquee).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Progress {
     pub redraw: bool,
@@ -38,6 +39,25 @@ impl Areas {
     /// The offset cell a viewport writes its position into; the view keeps it across frames.
     pub fn offset_cell(&self, key: &'static str) -> Rc<Cell<ScrollPos>> {
         self.told(key)
+    }
+
+    /// The live overshoot cell a view binds its content to, so a pull past an end and the
+    /// spring back paint shifted without rebuilding the view. Seeded from the area's current
+    /// overshoot, so a first build mid-pull starts where the rows already are.
+    pub fn overshoot_cell(&self, key: &'static str) -> Live<[f32; 2]> {
+        if let Some(cell) = self.overs.borrow().get(key) {
+            return cell.clone();
+        }
+        let cell = Live::new([0.0, self.overshoot(key)]);
+        self.overs.borrow_mut().insert(key, cell.clone());
+        cell
+    }
+
+    /// Publishes the area's overshoot to its live cell. Every mutation of the physics ends
+    /// here, so the cell always reads what [`Scroll::overshoot`] holds.
+    fn sync_overshoot(&self, key: &'static str) {
+        let cell = self.overshoot_cell(key);
+        cell.set([0.0, self.overshoot(key)]);
     }
 
     fn state(&mut self, key: &'static str) -> &mut Scroll {
@@ -88,17 +108,25 @@ impl Areas {
     }
 
     pub fn each(&mut self, f: impl Fn(&mut Scroll)) {
+        let keys: Vec<&'static str> = self.states.keys().copied().collect();
         for state in self.states.values_mut() {
             f(state);
+        }
+        for key in keys {
+            self.sync_overshoot(key);
         }
     }
 
     pub fn wheel(&mut self, key: &'static str, wheel: &WheelEvent, limits: Limits) -> Option<Step> {
-        self.state(key).wheel(wheel, limits)
+        let step = self.state(key).wheel(wheel, limits);
+        self.sync_overshoot(key);
+        step
     }
 
     pub fn nudge(&mut self, key: &'static str, points: f32, max: f32) -> Step {
-        self.state(key).nudge(points, max)
+        let step = self.state(key).nudge(points, max);
+        self.sync_overshoot(key);
+        step
     }
 
     /// Starts one area's frame from the offset the viewport reported, and returns the elapsed
@@ -110,8 +138,10 @@ impl Areas {
         state.frame(t)
     }
 
-    /// The drag push and the physics for this frame, applied by the crate. [`Progress::redraw`]
-    /// is the only part that rebuilds the view; the rest paints itself shifted.
+    /// The drag push and the physics for this frame, applied by the crate. The overshoot the
+    /// frame springs publishes to the area's live cell, so [`Progress::redraw`] (kept for a
+    /// step that changes what the view paints) is the only part that rebuilds the view; the
+    /// rest paints itself shifted.
     pub fn step_key(
         &mut self,
         key: &'static str,
@@ -126,6 +156,7 @@ impl Areas {
             redraw: nudged.redraw || stepped.redraw,
             moved: nudged.scroll_to.is_some() || stepped.scroll_to.is_some(),
         };
+        self.sync_overshoot(key);
         crate::area::apply(key, nudged, tx);
         crate::area::apply(key, stepped, tx);
         progress

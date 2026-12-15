@@ -16,11 +16,12 @@ pub trait Host {
 
 /// A vertical scroll area with the crate's wheel: inertia, overscroll past the ends, and the
 /// spring back. Rune gives a wheel delta to the viewport under the pointer, so each one takes its
-/// own, and the content is drawn shifted by the overshoot the scroll holds.
+/// own, and the content is drawn shifted by the overshoot the scroll holds, bound live so a
+/// pull and its spring back never rebuild the view.
 pub fn area<H: Host + 'static>(s: &H, key: &'static str, view: El, content: El) -> El {
     s.areas().mark_shown(key);
     let told = s.areas().offset_cell(key);
-    let overshoot = s.areas().overshoot(key);
+    let overshoot = s.areas().overshoot_cell(key);
     view.key(key)
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -29,8 +30,10 @@ pub fn area<H: Host + 'static>(s: &H, key: &'static str, view: El, content: El) 
             let limits = s.scroll_limits(key);
             match s.areas_mut().wheel(key, &wheel, limits) {
                 Some(step) => {
-                    // The handler keeps bookkeeping only; a moved viewport paints itself shifted,
-                    // so only a step that changed the overshoot rebuilds the view.
+                    // The handler keeps bookkeeping only; a moved viewport paints itself
+                    // shifted, and the overshoot paints through the area's live cell (updated
+                    // by `Areas::wheel`), so only a step that changes what the view paints
+                    // rebuilds it.
                     if !step.redraw {
                         tx.live_only();
                     }
@@ -47,7 +50,7 @@ pub fn area<H: Host + 'static>(s: &H, key: &'static str, view: El, content: El) 
                 tx.live_only();
             }
         })
-        .child(content.offset(0.0, overshoot))
+        .child(content.live_offset(&overshoot))
 }
 
 pub(crate) fn apply(key: &'static str, step: Step, tx: &mut Tx) {
