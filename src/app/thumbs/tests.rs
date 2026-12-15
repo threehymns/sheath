@@ -105,8 +105,11 @@ fn pre_epoch_mtimes_get_distinct_thumb_window_signatures() {
     let seed = 0xcbf2_9ce4_8422_2325u64;
     let before_1s = UNIX_EPOCH - Duration::from_secs(1);
     let before_2s = UNIX_EPOCH - Duration::from_secs(2);
-    let before_1ns = UNIX_EPOCH - Duration::from_nanos(1);
-    let before_2ns = UNIX_EPOCH - Duration::from_nanos(2);
+    // 100ns steps: the finest interval Windows `SystemTime` can represent, so
+    // the sub-second cases stay distinct there (1ns/2ns would both round to
+    // the epoch and rightly fingerprint alike).
+    let before_100ns = UNIX_EPOCH - Duration::from_nanos(100);
+    let before_200ns = UNIX_EPOCH - Duration::from_nanos(200);
     let after_1s = UNIX_EPOCH + Duration::from_secs(1);
     let after_2s = UNIX_EPOCH + Duration::from_secs(2);
 
@@ -116,8 +119,8 @@ fn pre_epoch_mtimes_get_distinct_thumb_window_signatures() {
         "distinct pre-epoch times differ"
     );
     assert_ne!(
-        mix_modified(seed, Some(before_1ns)),
-        mix_modified(seed, Some(before_2ns)),
+        mix_modified(seed, Some(before_100ns)),
+        mix_modified(seed, Some(before_200ns)),
         "distinct pre-epoch sub-second times differ"
     );
     assert_ne!(
