@@ -413,7 +413,7 @@ fn the_store_notices_a_file_changed_by_someone_else() {
 
     let mut changed = false;
     for _ in 0..100 {
-        if store.poll() {
+        if store.poll().changed {
             changed = true;
             break;
         }
@@ -421,7 +421,7 @@ fn the_store_notices_a_file_changed_by_someone_else() {
     }
     assert!(changed, "the watcher reported the change");
     assert!(
-        Settings::from_doc(store.doc(config::CONFIG)).show_hidden,
+        Settings::from_doc(store.doc(config::CONFIG)).0.show_hidden,
         "the changed setting is read"
     );
 }
@@ -439,7 +439,7 @@ fn a_file_that_breaks_after_it_loaded_is_never_written_back() {
     fs::write(&path, broken).unwrap();
 
     for _ in 0..100 {
-        if store.poll() {
+        if store.poll().changed {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));

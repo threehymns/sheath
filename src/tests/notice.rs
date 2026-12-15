@@ -390,7 +390,7 @@ fn a_break_keeps_the_settings_the_file_last_gave() {
     fs::write(&path, "settings {\n    grid #true\n").unwrap();
     let mut reported = false;
     for _ in 0..100 {
-        if app.store.poll() {
+        if app.store.poll().changed {
             reported = true;
             break;
         }

@@ -59,8 +59,7 @@ use rune::time::Instant;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use kdl::KdlDocument;
-use rune::{Latest, PointerPress, Shortcut, TextEdit, Tx, Waker};
+use rune::{Latest, PointerPress, TextEdit, Tx, Waker};
 use rune_kit::shell::Reorder;
 use rune_kit::{PaneState, SortDir, ToastEvent, ToastPage, ToastStackState};
 
@@ -190,6 +189,15 @@ pub struct App {
     /// The monotonic clock the toast stack times by, started with the app.
     started: Instant,
     pub keybinds: Keybinds,
+    /// The entries the settings codec skipped in the config file as last read, joined as
+    /// one message, and the store generation they were read from: `reload_rules`
+    /// re-reads them only when the store has moved on, so a startup or an
+    /// `apply_config` that just read the files does not walk them twice.
+    config_problem: Option<String>,
+    config_problem_generation: u64,
+    /// The keybinds codec's skipped entries, captured the same way as the config's.
+    keybinds_problem: Option<String>,
+    keybinds_problem_generation: u64,
     /// The bottom terminal pane and the shell behind it.
     pub term: rune_tty::Terminal,
     /// The appearance the last frame drew in, so a shell started from a poll gets the same
@@ -200,12 +208,20 @@ pub struct App {
     /// The window's waker, which the terminal's reader thread holds to ask for a frame.
     wake: Option<Waker>,
     pub session: Session,
+    /// Whether the startup problem reported for the session file (a damaged file, or a
+    /// saved folder that is gone) is still standing: the write entering the first folder
+    /// now owes lands on the settled flush, and that landing must not take the startup
+    /// toast away with it -- it reports a file the entering write has already fixed, so
+    /// it keeps the reading time it was shown with.
+    session_notice_held: bool,
     pub recorders: BTreeMap<Action, Recorder>,
     /// The `--pick` window's own state: `None` in the ordinary browser.
     pub pick: Option<pick::Pick>,
     pub store: Store,
     pub rows_view: [f32; 4],
     areas: scroll::Areas,
+    // The scroll areas' keys, refilled per poll instead of allocated per poll.
+    known_areas: Vec<&'static str>,
     pub places_at: BTreeMap<String, PlaceAt>,
     pub drives_at: BTreeMap<String, DriveAt>,
     // Where each path-bar crumb was laid out, by the folder it goes to.
@@ -276,8 +292,15 @@ impl App {
         let request = pick::request();
         let session = Session::load();
         // A picker starts where its request says, even when the browser would reopen the folder
-        // it was left in.
-        let command_line = start_location();
+        // it was left in. Only a picker without a start of its own consults the command line:
+        // with one, the folder it names and any file it selects are both discarded — the start
+        // fallback and the selection below never read them — so `start_location`, and the one
+        // stat it pays when a bare word names a place, is not called at all. The browser
+        // always consults it, for its start folder and its selected file alike.
+        let command_line = match &request {
+            Some(request) if request.start.is_some() => None,
+            _ => start_location(),
+        };
         // A file named on the command line selects its row in the picker too, when no
         // `--in` overrode the start: the browser does this, and the dialog should start
         // on the file the caller named rather than merely beside it.
@@ -334,9 +357,14 @@ impl App {
         saved_is_dir: Option<bool>,
     ) -> App {
         let store = Store::open();
-        let config = Settings::from_doc(store.doc(config::CONFIG));
-        let keybinds = actions_kdl::keybinds::read(store.doc(config::KEYBINDS));
+        let (config, config_problems) = Settings::from_doc(store.doc(config::CONFIG));
+        let (keybinds, keybinds_problems) =
+            actions_kdl::keybinds::read(store.doc(config::KEYBINDS));
         let mut app = App::blank(config, store, keybinds);
+        // Captured from the reads above, at this store's generations, so the
+        // `reload_rules` below raises them without walking the files again.
+        app.capture_config_problems(config_problems);
+        app.capture_keybinds_problems(keybinds_problems);
         app.session = session;
         // Before the first folder is entered, so opening it writes no session or view state.
         app.pick = pick;
@@ -357,28 +385,57 @@ impl App {
         if let Some(open) = app.session.sidebar_open() {
             app.sidebar.set_open(open);
         }
-        // Entering the first folder rewrites the session file, which clears the error it
-        // carried and forgets the folder it named: capture both before that, and report the
-        // capture after, so a damaged session or a saved folder that is gone is not silent.
-        let session_problem = app.session.error().map(str::to_owned).or_else(|| {
-            app.session
-                .dropped_folder(&path, saved_is_dir)
-                .map(|folder| {
-                    format!(
-                        "The saved folder {} is no longer a folder, so the window opened in \
-                         the default folder.",
-                        folder.display()
-                    )
-                })
-        });
+        // Entering the first folder replaces the saved folder in memory (the write it
+        // owes lands settled, clearing the error the file carried): capture both before
+        // that, and report the capture after, so a damaged session or a saved folder
+        // that is gone is not silent. A picker opens where its request says, not where
+        // the browser was left, so neither capture is taken there: the saved-folder
+        // half would stat the saved folder (pick mode hands it no known answer) purely
+        // for a notice the dialog should not show, and the folder it names is never the
+        // one being opened. Its only consumer is the session notice below, which a
+        // picker likewise does not raise for the capture.
+        let session_problem = if app.pick.is_some() {
+            None
+        } else {
+            app.session.error().map(str::to_owned).or_else(|| {
+                app.session
+                    .dropped_folder(&path, saved_is_dir)
+                    .map(|folder| {
+                        format!(
+                            "The saved folder {} is no longer a folder, so the window opened in \
+                             the default folder.",
+                            folder.display()
+                        )
+                    })
+            })
+        };
         app.views = Views::load();
         app.places = Places::load();
-        app.drives = Drives::load();
+        // A picker never mounts or unmounts a drive and lives only until the user answers.
+        // Probing from the first poll would run `lsblk`/`diskutil`/PowerShell in competition
+        // with the gating first folder scan, so a picker with no saved volume place probes
+        // never and stays inactive-shaped — the blank app's shape, whose `poll` and
+        // `next_refresh` are no-ops and whose sidebar shows no Drives section. One with a
+        // saved volume favourite holds its probe until the first listing lands (`poll`
+        // releases it): resolving that favourite's drive id to its current mountpoint
+        // needs the probe's answer, but only deferred, and the picker's mount guards
+        // still keep it from mounting anything. Until the probe lands a volume place
+        // opens at its stored path, as it does whenever no probe found the drive.
+        app.drives = if app.pick.is_some() {
+            if app.places.has_volume_place() {
+                Drives::load_held()
+            } else {
+                Drives::default()
+            }
+        } else {
+            Drives::load()
+        };
         app.reload_rules();
         app.history.push(Location::Folder(path.clone()));
         app.at = 0;
         app.enter(path);
         let session_error = session_problem.or_else(|| app.session.error().map(str::to_owned));
+        app.session_notice_held = session_error.is_some();
         for (file, error) in [
             (crate::session::FILE, session_error),
             (crate::views::FILE, app.views.error().map(str::to_owned)),
@@ -472,16 +529,22 @@ impl App {
             notice_at: [0.0; 4],
             started: Instant::now(),
             keybinds,
+            config_problem: None,
+            config_problem_generation: 0,
+            keybinds_problem: None,
+            keybinds_problem_generation: 0,
             term: rune_tty::Terminal::new(),
             dark: std::cell::Cell::new(true),
             scale: std::cell::Cell::new(1.0),
             wake: None,
             session: Session::default(),
+            session_notice_held: false,
             pick: None,
             recorders,
             store,
             rows_view: [0.0; 4],
             areas: scroll::Areas::default(),
+            known_areas: Vec::new(),
             places_at: BTreeMap::new(),
             drives_at: BTreeMap::new(),
             crumbs_at: BTreeMap::new(),
@@ -532,7 +595,43 @@ impl App {
             }
             None => {}
         }
+        self.refresh_codec_problems();
         self.raise_config_notices();
+    }
+
+    /// The skipped-entry message the codecs returned for `problems`, exactly as the old
+    /// separate validation walk joined them: one string, `; ` between entries.
+    fn joined_problems(problems: Vec<String>) -> Option<String> {
+        (!problems.is_empty()).then(|| problems.join("; "))
+    }
+
+    fn capture_config_problems(&mut self, problems: Vec<String>) {
+        self.config_problem_generation = self.store.generation(config::CONFIG);
+        self.config_problem = Self::joined_problems(problems);
+    }
+
+    fn capture_keybinds_problems(&mut self, problems: Vec<String>) {
+        self.keybinds_problem_generation = self.store.generation(config::KEYBINDS);
+        self.keybinds_problem = Self::joined_problems(problems);
+    }
+
+    /// Re-reads the skipped entries only when the store's documents have moved on since
+    /// they were captured: a `reload_rules` after the store was replaced, or after a UI
+    /// write through `store.edit` (a rule save, a setting toggle) changed a document
+    /// without going through `apply_config`. The values are discarded either way —
+    /// `reload_rules` never re-read settings or chords, only rules — so what is
+    /// refreshed here is only what the toasts report. A capture from the reads in
+    /// `open_in` or `apply_config` stands, and startup walks each file once.
+    fn refresh_codec_problems(&mut self) {
+        if self.config_problem_generation != self.store.generation(config::CONFIG) {
+            let (_, problems) = Settings::from_doc(self.store.doc(config::CONFIG));
+            self.capture_config_problems(problems);
+        }
+        if self.keybinds_problem_generation != self.store.generation(config::KEYBINDS) {
+            let (_, problems) =
+                actions_kdl::keybinds::read::<Action>(self.store.doc(config::KEYBINDS));
+            self.capture_keybinds_problems(problems);
+        }
     }
 
     pub fn raise_config_notices(&mut self) {
@@ -548,12 +647,13 @@ impl App {
             }
         }
         // Entries a codec skips are reported too, one message per file naming each bad entry,
-        // while the codec's defaults still stand in for them. A file that does not parse
-        // reports that instead (its loaded document is the last one that did), and a refused
-        // rule folds any settings problems into its own message below, so a file raises one
-        // toast however many of its entries are wrong.
+        // while the codec's defaults still stand in for them: the message is the one the
+        // codec returned when it read the file, captured with the values it set. A file
+        // that does not parse reports that instead (its loaded document is the last one
+        // that did), and a refused rule folds any settings problems into its own message
+        // below, so a file raises one toast however many of its entries are wrong.
         let config_semantic = if self.store.problem(config::CONFIG).is_none() {
-            Self::semantic_problem(config::CONFIG, self.store.doc(config::CONFIG))
+            self.config_problem.clone()
         } else {
             None
         };
@@ -573,8 +673,7 @@ impl App {
             ));
         }
         if self.store.problem(config::KEYBINDS).is_none()
-            && let Some(detail) =
-                Self::semantic_problem(config::KEYBINDS, self.store.doc(config::KEYBINDS))
+            && let Some(detail) = self.keybinds_problem.clone()
         {
             let report = config::schema_problem(
                 config::KEYBINDS,
@@ -630,52 +729,6 @@ impl App {
                 self.show_notice(notice);
             }
         }
-    }
-
-    /// What a codec would skip in `doc`, as one message naming each bad entry: an unknown
-    /// setting, a setting whose value is not `#true`/`#false`, an unknown command, or a chord
-    /// that does not parse. Validation only; the codecs still apply their defaults.
-    fn semantic_problem(name: &str, doc: Option<&KdlDocument>) -> Option<String> {
-        let doc = doc?;
-        let head = if name == config::CONFIG {
-            "settings"
-        } else if name == config::KEYBINDS {
-            "keybinds"
-        } else {
-            return None;
-        };
-        let mut problems = Vec::new();
-        for node in doc.nodes() {
-            if node.name().value() != head {
-                continue;
-            }
-            for child in node.children().into_iter().flat_map(|kids| kids.nodes()) {
-                let entry = child.name().value();
-                if name == config::CONFIG {
-                    if !crate::settings::Setting::ALL
-                        .iter()
-                        .any(|setting| setting.name() == entry)
-                    {
-                        problems.push(format!("unknown setting `{entry}`"));
-                    } else if child.get(0).and_then(|value| value.as_bool()).is_none() {
-                        problems.push(format!("`{entry}` needs #true or #false"));
-                    }
-                } else if Action::from_id(entry).is_none() {
-                    problems.push(format!("unknown command `{entry}`"));
-                } else {
-                    match child.get(0).and_then(|value| value.as_string()) {
-                        None => problems.push(format!("`{entry}` needs a quoted chord")),
-                        Some(raw) => {
-                            let raw = raw.trim();
-                            if !raw.is_empty() && raw.parse::<Shortcut>().is_err() {
-                                problems.push(format!("`{entry}` chord `{raw}` does not parse"));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        (!problems.is_empty()).then(|| problems.join("; "))
     }
 
     /// Puts a notice on the stack. Showing a key that is already there updates that toast in
@@ -938,8 +991,13 @@ impl App {
             );
         }
         self.rule_delete_ask = None;
-        self.config = Settings::from_doc(self.store.doc(config::CONFIG));
-        self.keybinds = actions_kdl::keybinds::read(self.store.doc(config::KEYBINDS));
+        let (config, config_problems) = Settings::from_doc(self.store.doc(config::CONFIG));
+        self.config = config;
+        self.capture_config_problems(config_problems);
+        let (keybinds, keybinds_problems) =
+            actions_kdl::keybinds::read(self.store.doc(config::KEYBINDS));
+        self.keybinds = keybinds;
+        self.capture_keybinds_problems(keybinds_problems);
         self.recorders = Keybinds::recorders();
         self.inspector.set_open(self.config.inspector);
         self.reload_rules();

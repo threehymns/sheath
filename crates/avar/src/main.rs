@@ -23,6 +23,7 @@ mod panes;
 mod perf;
 mod settings;
 mod tabs;
+mod trailer;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -62,6 +63,8 @@ pub struct Window {
     rail: PaneState,
     /// The appearance the last frame drew in, so the shell starts in the colours on screen.
     dark: Cell<bool>,
+    /// The desktop appearance last adopted from Rune's keeper, as the settings file has it.
+    appearance: Option<rune::Appearance>,
     /// The device scale: a terminal's cell is a whole number of its pixels.
     scale: Cell<f32>,
     /// The window's waker, which the terminal's reader thread holds to ask for a frame.
@@ -117,34 +120,37 @@ impl Window {
     }
 
     pub fn start() -> Window {
-        let store = config::Store::open(config::KEYBINDS);
-        let keybinds = actions_kdl::keybinds::read::<Action>(store.doc());
-        let prefs = config::Store::open(config::SETTINGS);
-        let horizontal = prefs
-            .setting(config::Setting::HorizontalTabs)
+        let config_dir = dirs::config_dir();
+        let store = config::Store::open_in(config_dir.as_deref(), config::KEYBINDS);
+        let (keybinds, _problems) = actions_kdl::keybinds::read::<Action>(store.doc());
+        let prefs = config::Store::open_in(config_dir.as_deref(), config::SETTINGS);
+        let snapshot = prefs.snapshot();
+        let horizontal = snapshot
+            .horizontal_tabs
             .unwrap_or_else(|| config::Setting::HorizontalTabs.default_on());
-        let headers = prefs
-            .setting(config::Setting::PaneHeaders)
+        let headers = snapshot
+            .pane_headers
             .unwrap_or_else(|| config::Setting::PaneHeaders.default_on());
-        let top_bar = prefs
-            .setting(config::Setting::TopBar)
+        let top_bar = snapshot
+            .top_bar
             .unwrap_or_else(|| config::Setting::TopBar.default_on());
-        let tab_transition = prefs
-            .choice(config::TAB_TRANSITION)
+        let tab_transition = snapshot
+            .tab_transition
             .and_then(|name| TabTransition::from_name(&name))
             .unwrap_or_default();
-        let tab_timing = prefs
-            .choice(config::TAB_TIMING)
+        let tab_timing = snapshot
+            .tab_timing
             .and_then(|name| TabTiming::from_name(&name))
             .unwrap_or_default();
-        let tab_direction = prefs
-            .choice(config::TAB_DIRECTION)
+        let tab_direction = snapshot
+            .tab_direction
             .and_then(|name| TabDirection::from_name(&name))
             .unwrap_or_default();
         Window {
             tabs: Tabs::new(start_dir()),
             rail: PaneState::new(tabs::RAIL).range(tabs::RAIL_MIN, tabs::RAIL_MAX),
             dark: Cell::new(true),
+            appearance: prefs.appearance(),
             scale: Cell::new(1.0),
             wake: None,
             palette: None,
@@ -275,6 +281,7 @@ pub fn setup(s: &mut Window, wake: Waker) {
 /// Drains every pane's PTY and rebuilds the frame when it changed. Runs in the frame's poll, so
 /// the waker a reader thread holds only has to ask for the next frame.
 pub fn poll(s: &mut Window, t: f64, tx: &mut Tx) -> bool {
+    config::adopt_appearance(&mut s.prefs, &mut s.appearance);
     let dark = s.dark.get();
     let mono = theme::kit(dark).ty.mono;
     // Every tab's shells keep running, on screen or not: a build in a background tab is still a
@@ -478,24 +485,46 @@ impl scroll::Host for Window {
 }
 
 fn main() {
-    // `--version`, as every launcher answers it: standalone it prints and leaves, no
-    // window; anywhere else before `--` (after a folder, say) it is a usage error
-    // rather than a flag silently ignored on the way into the GUI.
+    // `--version` and `--help`, as every launcher answers them: standalone they print
+    // and leave, no window; anywhere else before `--` they are a usage error (see
+    // `trailer::classify_trailer`).
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let before_dd: Vec<&std::ffi::OsString> = argv
-        .iter()
-        .take_while(|arg| arg.as_os_str() != "--")
-        .collect();
-    if before_dd.iter().any(|arg| arg.as_os_str() == "--version") {
-        if argv.len() == 1 {
+    match trailer::classify_trailer(&argv) {
+        Some(Ok(trailer::Trailer::Version)) => {
             println!("avar {}", env!("CARGO_PKG_VERSION"));
             return;
         }
-        eprintln!("usage: avar [FOLDER|FILE]");
-        std::process::exit(2);
+        Some(Ok(trailer::Trailer::Help)) => {
+            println!("{}", trailer::USAGE);
+            return;
+        }
+        Some(Err(())) => {
+            eprintln!("{}", trailer::USAGE);
+            std::process::exit(2);
+        }
+        None => {}
     }
+    // Seed Rune with the last run's desktop appearance on Linux, where asking the portal
+    // is a wait: the first frame draws at once, and a changed answer redraws it once.
+    #[cfg(target_os = "linux")]
+    rune::last_appearance(config::appearance_seed(), config::keep_appearance);
+    // Start Rune's system-font warm-up on its background thread before the window builds: on
+    // Linux it builds the fontconfig registry and preloads the common symbol, emoji and CJK
+    // fallbacks there, so a headless `--script` run's first uncovered glyph meets a build
+    // already in flight instead of building the registry synchronously on its first frame.
+    // Cheap and once-only, and a no-op where system fonts are off and on the platforms whose
+    // registry needs no eager build. Below the `--version` block above, so standalone
+    // `--version` (and its usage error) never pay the spawn.
+    rune::text::prewarm_system_fonts();
     rune::set_app_id("dev.sheath.Avar");
     let (fonts, families) = rune_tty::fonts::spec();
+    // This window is a terminal, so its font walk starts at launch rather than waiting
+    // for a pane's first shell to ask: the walk runs behind the window opening either way.
+    rune_tty::fonts::start(None);
+    // The shell's integration scripts and terminfo entry install on the first
+    // spawn; on a cold cache that is file writes inside the first poll, so warm
+    // them off-thread here. Warm, each is one stat in ghostty-vt's installer.
+    std::thread::spawn(rune_tty::prewarm_shell_resources);
     rune::run(rune::AppSpec {
         min_size: Some((480.0, 240.0)),
         fonts,

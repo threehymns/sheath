@@ -40,13 +40,30 @@ use ghostty_vt::style::RgbColor;
 
 pub use pane::{COLLAPSE_DRAG, Drain, MAX_HEIGHT, MIN_HEIGHT, Terminal, split};
 
-/// The faces the pane draws with: Inter (variable, so every weight) and IBM Plex Mono Regular
-/// for the grid, at the weight the theme's `mono` style asks for. The theme also ships Plex Mono
-/// Medium, which nothing asks for, and carrying it costs the web build about 157 KB, 55 KB
-/// compressed. The order is `rune_theme_opencode::FONTS`: Inter, Plex Mono Regular, Plex Mono
-/// Medium, pinned by the Rune revision in Cargo.toml. A Nerd Font installed on the system joins
-/// this list at launch as the terminal's fallback for the icons only it draws; see [`fonts`].
+/// The faces the pane draws with: Inter (variable, so every weight) and, off the web, IBM Plex
+/// Mono Regular for the grid, at the weight the theme's `mono` style asks for. The theme also
+/// ships Plex Mono Medium, which nothing asks for, and carrying it costs the web build about
+/// 157 KB, 55 KB compressed. The order is `rune_theme_opencode::FONTS`: Inter, Plex Mono Regular,
+/// Plex Mono Medium, pinned by the Rune revision in Cargo.toml. A Nerd Font installed on the
+/// system joins this list at launch as the terminal's fallback for the icons only it draws; see
+/// [`fonts`].
+///
+/// The web build embeds only Inter: dropping Plex Mono Regular from the wasm saves its 155,940
+/// raw bytes there, and the browser fetches it from `MONO_URL` instead (`scripts/web` copies the
+/// file beside the bundle). That is safe because the one `[1]` index, the raster atlas's
+/// `PRIMARY`, lives in the `has_engine` module the web build never compiles — `has_engine` is
+/// false on wasm32, where the text renderer shapes rows with Rune and needs the face registered,
+/// which the URL fetch does. Native builds keep both faces embedded.
+#[cfg(target_arch = "wasm32")]
+pub const FONTS: &[&[u8]] = &[rune_theme_opencode::FONTS[0]];
+#[cfg(not(target_arch = "wasm32"))]
 pub const FONTS: &[&[u8]] = &[rune_theme_opencode::FONTS[0], rune_theme_opencode::FONTS[1]];
+
+/// The Plex Mono Regular face the web build fetches by URL, beside the page: `scripts/web`
+/// copies the theme's file into the bundle under this name, and `launch` registers it with
+/// `App::font_url`, so the first frame waits for it the way it waited for the embedded bytes.
+#[cfg(target_arch = "wasm32")]
+pub const MONO_URL: &str = "./IBMPlexMono-Regular.ttf";
 
 /// The screen's horizontal padding: the pointer's local points include it, a cell does not.
 /// Kept small: a terminal wants its columns, and the pane's own edge already separates it.
@@ -98,6 +115,18 @@ pub fn theme(dark: bool) -> Theme {
         bg: rgb(kit.c.bg_base),
         cursor: rgb(kit.c.text_accent),
     }
+}
+
+/// Installs the shell-integration scripts and the terminfo entry a spawned shell is
+/// handed, so a cold first run does those file writes on a background thread instead
+/// of inside the first poll that starts a shell — call it from a thread spawned at
+/// launch, as the standalone window does. Warm, each install is one `.complete`
+/// stat, and ghostty-vt stages and renames, so a spawn racing the warm-up still gets
+/// the complete set either way.
+#[cfg(has_engine)]
+pub fn prewarm_shell_resources() {
+    let _ = ghostty_vt::shell_integration::resources_dir();
+    let _ = ghostty_vt::terminfo::dir();
 }
 
 /// A build with no engine has no cells to colour: the empty theme the pane's poll is handed

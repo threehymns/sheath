@@ -3669,6 +3669,7 @@ version = "0.1.0"
 dependencies = [
  "async-io",
  "futures-util",
+ "rustix 1.1.6",
  "tempfile",
  "zbus",
 ]

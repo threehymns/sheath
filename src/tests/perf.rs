@@ -2163,3 +2163,49 @@ fn perf_copy_names() {
         samples[samples.len() / 2]
     );
 }
+
+// The skipped-entry validation `raise_config_notices` runs on every reload: before the
+// codecs reported their own skips it re-walked both config files (every setting name
+// re-checked against the known list, every chord re-parsed) long after the codecs had
+// read the same entries. The fixture's entries are all valid and repeated, so the walk
+// finds nothing and builds no report: what is timed is the walk itself. Report only: no
+// timing assertion, CI noise is not a gate.
+//
+// Run with:
+// `cargo test --release perf_raise_config_notices -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_raise_config_notices() {
+    let dir = fixture();
+    let mut config = String::from("settings {\n");
+    for _ in 0..4_000 {
+        config.push_str("    show-hidden #true\n");
+    }
+    config.push_str("}\n");
+    std::fs::write(dir.path().join("config.kdl"), config).unwrap();
+    let mut keybinds = String::from("keybinds {\n");
+    for _ in 0..4_000 {
+        keybinds.push_str("    rename \"f3\"\n");
+    }
+    keybinds.push_str("}\n");
+    std::fs::write(dir.path().join("keybinds.kdl"), keybinds).unwrap();
+    let (mut app, _path) = app_in_config_dir(&dir);
+    assert!(
+        app.notices.entries().is_empty(),
+        "the bench fixture is all valid entries, so no toast stands"
+    );
+    for _ in 0..20 {
+        app.raise_config_notices();
+    }
+    let mut samples = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let at = Instant::now();
+        app.raise_config_notices();
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    eprintln!(
+        "perf_raise_config_notices 4000 settings + 4000 keybinds entries: \
+         {:.3} ms median per raise",
+        median(&mut samples)
+    );
+}

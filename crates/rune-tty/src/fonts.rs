@@ -45,34 +45,67 @@ static EMOJI: OnceLock<Option<Face>> = OnceLock::new();
 #[cfg(all(has_engine, not(feature = "text-renderer")))]
 static RESOLVED: AtomicU64 = AtomicU64::new(0);
 
+/// The waker [`start`] was given, woken when the walk lands: the pane that started the walk
+/// is the window whose prompt is waiting on the fallback face, and a solid cursor gives it
+/// no blink wake. A slot a later start can still register into, so a walk begun before any
+/// window had a waker (the standalone terminal at launch) still wakes the pane that opens
+/// the first shell while it runs.
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
+static COMPLETION_WAKE: OnceLock<std::sync::Mutex<Option<rune::Waker>>> = OnceLock::new();
+
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
+fn completion_wake() -> &'static std::sync::Mutex<Option<rune::Waker>> {
+    COMPLETION_WAKE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
+fn notify_walk_done() {
+    let wake = completion_wake()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
 /// What a window launches with: the font files to register (the theme's, plus the Nerd Font when
 /// it is already known) and the sans and mono family lists. Every window, the app and the
 /// standalone terminal alike, opens from this one spec, so the fallback is wired the same way.
 ///
-/// This does not wait for the walk. The default renderer rasterizes the grid itself, so the face
-/// can arrive after launch and the atlas picks it up; the text renderer shapes rows with Rune,
-/// which only takes a family at launch, so that build resolves first.
+/// This does not wait for the walk, and outside the text renderer does not start it either.
+/// The default renderer rasterizes the grid itself, so the face can arrive after launch and
+/// the atlas picks it up when the generation moves; whoever actually opens a terminal
+/// therefore starts the walk with [`start`] — the standalone terminal at launch, and a pane
+/// on the poll that starts its first shell. A window that never opens a terminal (a picker,
+/// a file-manager session that stays closed) never pays for the walk or the font reads
+/// behind it. The text renderer shapes rows with Rune, which only takes a family at launch,
+/// so that build resolves first, synchronously, here instead.
 pub fn spec() -> (&'static [&'static [u8]], (&'static str, &'static str)) {
     #[cfg(feature = "text-renderer")]
     {
         let _ = face();
     }
-    #[cfg(not(feature = "text-renderer"))]
-    start();
     (fonts(), families())
 }
 
 /// Looks for the Nerd Font on a thread of its own, once per process: a few thousand directory
 /// entries and an `fc-list` are not something the first frame should wait behind. A thread that
 /// cannot be spawned falls back to resolving here, slow walk and all, so the feature still works.
-/// The text renderer resolves before launch instead, so it never starts this.
-#[cfg(not(feature = "text-renderer"))]
-pub fn start() {
-    // No engine, no glyphs to fall back for: the web build's fonts are the theme's, and a
-    // native build without the terminal feature keeps it that way rather than walking the
-    // font directories for a pane that will only ever show its notice.
-    #[cfg(has_engine)]
+/// Exists on every build so a caller can ask unconditionally: the text renderer resolves before
+/// launch in [`spec`] instead, and a build with no engine has no glyphs to fall back for (the
+/// web build's fonts are the theme's, and a native build without the terminal feature keeps it
+/// that way rather than walking the font directories for a pane that will only ever show its
+/// notice), so there it starts nothing. A caller with a waker hands it here and is woken when
+/// the walk lands, so a prompt drawn before the fallback was found recomposes with it at once.
+pub fn start(wake: Option<&rune::Waker>) {
+    #[cfg(all(has_engine, not(feature = "text-renderer")))]
     {
+        if let Some(wake) = wake {
+            *completion_wake()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(wake.clone());
+        }
         static STARTED: OnceLock<()> = OnceLock::new();
         STARTED.get_or_init(|| {
             let worker = std::thread::Builder::new()
@@ -81,14 +114,18 @@ pub fn start() {
                     let _ = face();
                     let _ = emoji();
                     RESOLVED.store(1, Ordering::Release);
+                    notify_walk_done();
                 });
             if worker.is_err() {
                 let _ = face();
                 let _ = emoji();
                 RESOLVED.store(1, Ordering::Release);
+                notify_walk_done();
             }
         });
     }
+    #[cfg(not(all(has_engine, not(feature = "text-renderer"))))]
+    let _ = wake;
 }
 
 /// Moves when the walk has finished, whether or not it found a face; a cache keyed on it rebuilds

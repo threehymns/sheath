@@ -10,6 +10,7 @@
 //! computed for. Below the threshold, and for the scalar size/modified columns at any size,
 //! the sort stays synchronous: it is cheaper than the snapshot round-trip.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -30,7 +31,7 @@ pub(super) const WORKER_THRESHOLD: usize = 2_000;
 /// One row's compared fields, owned for the trip to the worker.
 struct OwnedRow {
     name: String,
-    kind: String,
+    kind: Cow<'static, str>,
     is_dir: bool,
     size: u64,
     modified: Option<SystemTime>,
@@ -52,7 +53,7 @@ fn snapshot(rows: &[Entry]) -> Vec<OwnedRow> {
     rows.iter()
         .map(|entry| OwnedRow {
             name: entry.name.clone(),
-            kind: entry.kind().to_owned(),
+            kind: entry.kind_cow(),
             is_dir: entry.is_dir,
             size: entry.size,
             modified: entry.modified,

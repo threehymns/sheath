@@ -2,16 +2,19 @@
 //! and which file of each name to hand Rune.
 //!
 //! The theme named by GTK or KDE is searched first, then the themes it inherits and the
-//! `hicolor` fallback, each read once into an index from icon name to the best file of that
-//! name. A picture is handed to Rune's cache the first time a row asks for it and kept, so a
-//! scroll costs nothing after the first frame. A name the theme does not carry is remembered
-//! as missing, so a folder of text files does not rebuild the index on every frame.
+//! `hicolor` fallback. Each theme's `index.theme` list of folders is read once, and a name is
+//! looked up by probing `<folder>/<name>.svg` and `.png` there, keeping the best file by
+//! `rank`; a name no listed folder carries falls back to a whole-tree index, built once, so
+//! themes with no list (like `/usr/share/pixmaps`) behave as they always have. A picture is
+//! handed to Rune's cache the first time a row asks for it and kept, so a scroll costs nothing
+//! after the first frame. A name the themes do not carry is remembered as missing, so a folder
+//! of text files does not re-probe the themes on every frame.
 
 use crate::app::Entry;
 use rune::{Image, ImageCache};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 /// The size an icon is rasterized at: the inspector's 52 points, a little over one device
@@ -68,9 +71,11 @@ impl SystemIcons {
     }
 }
 
-/// One theme's folder, with its icons read from disk the first time it is asked for a name.
+/// One theme's folder: the subfolders its `index.theme` lists, read the first time it is
+/// asked for a name, and the whole-tree index built only if a name is not among them.
 struct Theme {
     dir: PathBuf,
+    listed: RefCell<Option<Vec<PathBuf>>>,
     icons: RefCell<Option<HashMap<String, PathBuf>>>,
 }
 
@@ -78,11 +83,38 @@ impl Theme {
     fn at(dir: PathBuf) -> Theme {
         Theme {
             dir,
+            listed: RefCell::new(None),
             icons: RefCell::new(None),
         }
     }
 
     fn find(&self, name: &str) -> Option<PathBuf> {
+        self.probe(name).or_else(|| self.indexed(name))
+    }
+
+    /// `<folder>/<name>.svg` and `.png` in every listed folder, keeping the best by `rank`;
+    /// equal ranks keep the earliest listed folder.
+    fn probe(&self, name: &str) -> Option<PathBuf> {
+        let mut listed = self.listed.borrow_mut();
+        let listed = listed.get_or_insert_with(|| listed_directories(&self.dir));
+        let mut best: Option<((u8, u16), PathBuf)> = None;
+        for dir in listed.iter() {
+            for ext in ["svg", "png"] {
+                let candidate = dir.join(format!("{name}.{ext}"));
+                if !candidate.is_file() {
+                    continue;
+                }
+                let ranked = rank(&candidate);
+                if best.as_ref().is_none_or(|(kept, _)| ranked > *kept) {
+                    best = Some((ranked, candidate));
+                }
+            }
+        }
+        best.map(|(_, path)| path)
+    }
+
+    /// The whole-tree index, for a name the listed folders did not carry.
+    fn indexed(&self, name: &str) -> Option<PathBuf> {
         let mut icons = self.icons.borrow_mut();
         icons
             .get_or_insert_with(|| index(&self.dir))
@@ -258,7 +290,57 @@ fn ini_value(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|line| pair(line, key))
 }
 
+/// The subfolders a theme's `index.theme` lists in `Directories=` and
+/// `ScaledDirectories=` (the scaled sizes the spec lists beside them), as paths under the
+/// theme in list order. Entries that are empty, absolute, or escape the theme are skipped,
+/// as are those deeper than the walk ever went and folders under a symlinked component,
+/// which the walk does not recurse into either.
+fn listed_directories(dir: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(dir.join("index.theme")) else {
+        return Vec::new();
+    };
+    ["Directories", "ScaledDirectories"]
+        .into_iter()
+        .flat_map(|key| ini_value(&text, key).into_iter())
+        .flat_map(|value| value.split(',').map(str::to_owned).collect::<Vec<_>>())
+        .filter_map(|entry| {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                return None;
+            }
+            let relative = Path::new(entry);
+            let mut depth = 0;
+            for part in relative.components() {
+                match part {
+                    Component::Normal(_) => depth += 1,
+                    Component::CurDir => {}
+                    _ => return None,
+                }
+            }
+            if depth > MAX_DEPTH {
+                return None;
+            }
+            // Every component, not only the last: `lstat` on the whole path never sees
+            // a symlinked parent, and probing through one reaches outside the theme.
+            let mut walked = dir.to_path_buf();
+            for part in relative.components() {
+                if let Component::Normal(part) = part {
+                    walked.push(part);
+                    if walked
+                        .symlink_metadata()
+                        .is_ok_and(|meta| meta.file_type().is_symlink())
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some(dir.join(relative))
+        })
+        .collect()
+}
+
 /// Every picture a theme folder carries, by icon name, keeping the best one of each name.
+/// Built only for a name the listed folders did not carry; see `Theme::probe`.
 fn index(dir: &Path) -> HashMap<String, PathBuf> {
     let mut icons = HashMap::new();
     walk(dir, 0, &mut icons);
@@ -355,6 +437,138 @@ mod tests {
             theme.find("folder"),
             Some(vector),
             "a vector draws at any size, so it beats the raster"
+        );
+    }
+
+    #[test]
+    fn a_listed_theme_keeps_the_best_picture_for_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Theme");
+        for sub in ["16x16/apps", "128x128/apps", "scalable/apps"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        let small = root.join("16x16/apps/folder.png");
+        let near = root.join("128x128/apps/folder.png");
+        for path in [&small, &near] {
+            std::fs::write(path, b"").unwrap();
+        }
+        std::fs::write(
+            root.join("index.theme"),
+            "[Icon Theme]\nDirectories=16x16/apps,128x128/apps,scalable/apps\n",
+        )
+        .unwrap();
+
+        let theme = Theme::at(root.clone());
+        assert_eq!(
+            theme.find("folder"),
+            Some(near),
+            "128 wins over 16, list order aside"
+        );
+
+        let vector = root.join("scalable/apps/folder.svg");
+        std::fs::write(&vector, b"").unwrap();
+        let theme = Theme::at(root);
+        assert_eq!(
+            theme.find("folder"),
+            Some(vector),
+            "a vector beats the rasters, list order aside"
+        );
+    }
+
+    #[test]
+    fn a_name_outside_the_listed_folders_falls_back_to_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let theme = dir.path().join("Theme");
+        for sub in ["16x16/apps", "128x128/apps"] {
+            std::fs::create_dir_all(theme.join(sub)).unwrap();
+        }
+        std::fs::write(theme.join("16x16/apps/other.png"), b"").unwrap();
+        let folder = theme.join("128x128/apps/folder.png");
+        std::fs::write(&folder, b"").unwrap();
+        std::fs::write(
+            theme.join("index.theme"),
+            "[Icon Theme]\nDirectories=16x16/apps\n",
+        )
+        .unwrap();
+
+        let theme = Theme::at(theme);
+        assert_eq!(
+            theme.find("folder"),
+            Some(folder),
+            "the walk still finds a picture the list does not name"
+        );
+    }
+
+    // The first lookup in a fresh theme, against a theme carrying ~6,000 pictures over its
+    // size/context folders: what the first folder row pays before any picture is cached.
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_first_find_in_large_theme() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let theme_dir = dir.path().join("Theme");
+        let sizes = [
+            "16x16", "24x24", "32x32", "48x48", "64x64", "128x128", "256x256", "512x512",
+            "scalable",
+        ];
+        let contexts = [
+            "actions",
+            "apps",
+            "categories",
+            "devices",
+            "emblems",
+            "mimetypes",
+            "places",
+            "status",
+        ];
+        let mut directories = Vec::new();
+        for size in sizes {
+            for context in contexts {
+                let sub = format!("{size}/{context}");
+                std::fs::create_dir_all(theme_dir.join(&sub)).unwrap();
+                directories.push(sub);
+            }
+        }
+        for sub in &directories {
+            for i in 0..84 {
+                let ext = if i % 2 == 0 { "png" } else { "svg" };
+                std::fs::write(theme_dir.join(sub).join(format!("icon-{i:04}.{ext}")), b"")
+                    .unwrap();
+            }
+        }
+        let vector = theme_dir.join("scalable/apps/folder.svg");
+        std::fs::write(&vector, b"").unwrap();
+        std::fs::write(theme_dir.join("128x128/apps/folder.png"), b"").unwrap();
+        std::fs::write(
+            theme_dir.join("index.theme"),
+            format!(
+                "[Icon Theme]\nName=Theme\nDirectories={}\n",
+                directories.join(",")
+            ),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                black_box(Theme::at(theme_dir.clone()).find("folder")),
+                Some(vector.clone()),
+                "the scalable vector is the folder picture the timing relies on"
+            );
+        }
+        let mut samples = Vec::with_capacity(21);
+        for _ in 0..21 {
+            let at = Instant::now();
+            let found = Theme::at(theme_dir.clone()).find("folder");
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(black_box(found), Some(vector.clone()));
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        eprintln!(
+            "perf_first_find_in_large_theme first find(\"folder\") over {} pictures: \
+             median {median:.3} ms",
+            directories.len() * 84 + 2
         );
     }
 }

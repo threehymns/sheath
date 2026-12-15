@@ -1,8 +1,9 @@
 //! Pending wakes the poll's repeating timers stack up, ignored by default.
 //!
-//! The drives refresh, the toast expiry and the terminal blink re-ask for their
-//! next frame on every poll, each time with a slightly shorter wait. Under
-//! unkeyed wakes every re-ask is a new pending entry (scheduling dedups only
+//! The drives refresh, the toast expiry, the terminal blink and the session
+//! settle re-ask for their next frame on every poll, each time with a slightly
+//! shorter wait. Under unkeyed wakes every re-ask is a new pending entry
+//! (scheduling dedups only
 //! exact-equal deadlines); under keyed wakes it replaces the source's one
 //! entry. This drives the real `App::poll` over a fresh `Tx` per poll and
 //! applies each transaction to a simulated scheduler with those semantics, so
@@ -148,6 +149,53 @@ fn perf_wake_keys() {
         "perf_wake_keys polls={polls} unkeyed_requests={} keyed_requests={} \
          pending_unkeyed={} pending_keyed={} pending_total={} \
          median_ns_per_poll={median:.1}",
+        pending.unkeyed_requests,
+        pending.keyed_requests,
+        pending.unkeyed.len(),
+        pending.keyed.len(),
+        pending.total(),
+    );
+}
+
+/// A session value owed over a burst of polls: each poll re-asks for the
+/// settling wake a hair sooner than the last. Report only, like
+/// `perf_wake_keys` — pre-fix every re-ask is a new unkeyed pending entry,
+/// post-fix the one keyed entry is replaced in place.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_wake_keys_session() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let mut pending = Pending::default();
+    let mut session_unkeyed = 0usize;
+    let mut columns = [150.0, 92.0, 158.0];
+    app.session.remember_columns(columns);
+    for i in 0..200 {
+        // A settle that lands mid-burst owes a fresh value, so every poll here
+        // finds one waiting however the wall clock runs.
+        if app.session.settle_wait().is_none_or(|wait| wait.is_zero()) {
+            columns[0] += 1.0;
+            app.session.remember_columns(columns);
+        }
+        let mut tx = Tx::default();
+        black_box(crate::app::poll(&mut app, i as f64 / 60.0, &mut tx));
+        // The settle wait is the poll's only delayed unkeyed ask: the scroll
+        // physics' immediate retries are zero waits and stay out of this count.
+        session_unkeyed += tx
+            .requested()
+            .wakes()
+            .filter(|wait| !wait.is_zero())
+            .count();
+        pending.apply(&tx, i as f64 / 60.0);
+    }
+    assert!(
+        session_unkeyed + pending.keyed_requests > 0,
+        "the burst must actually ask for its settling wake"
+    );
+    println!(
+        "perf_wake_keys_session polls=200 session_unkeyed_requests={session_unkeyed} \
+         unkeyed_requests={} keyed_requests={} pending_unkeyed={} pending_keyed={} \
+         pending_total={}",
         pending.unkeyed_requests,
         pending.keyed_requests,
         pending.unkeyed.len(),

@@ -196,17 +196,55 @@ are unsupported by this backend.
 
 ## Headless perf runs
 
-A release build rejects Rune's headless flags unless built with tooling, so measure with
-`--features frame-profile` (which implies `tooling`); the default build is unchanged. A script
-is a JSON array of timestamped events (`scripts/perf-coast.json` is a small example):
+A release build rejects Rune's headless flags unless built with dev tooling (`hot` and debug
+builds have it too), so measure with `--features frame-profile`, which implies `tooling`; the
+default build is unchanged. A script is a JSON array of timestamped events
+(`scripts/perf-coast.json` is a small example):
 
 ```sh
 cargo build --release --features frame-profile
-./target/release/sheath ~/some/fixtures --script scripts/perf-coast.json \
+RUNE_FRAME_LOG=target/frame.log ./target/release/sheath ~/some/fixtures \
+  --script scripts/perf-coast.json --first-pixels \
   --frames 60 --fps 120 --size 1180x760 --scale 2
 ```
 
-The run prints a frame-cpu mean/p50/p95 summary and a `rune-frame-profile` line on stderr.
+The run prints a frame-cpu summary and a `rune-frame-profile` line on stderr (the mean
+excludes frame 0; p50/p95 include it, and the same line prints the first frame's own time);
+`RUNE_FRAME_LOG` also writes one JSON line per frame to that file, so a run can be read as a
+distribution rather than only the summary.
+
+`--first-pixels` prints one `rune-first-pixels` line on stdout once the first frame's pixels
+are readable. Its `headless_ms` runs from inside the headless run — after argument parsing
+and the app's pre-launch work in `launch()` — to after the first frame's readback and decode,
+so a wrapper timing the whole process reads higher: say which clock a number came from. The
+fields are a breakdown with gaps between them, not a partition of `headless_ms`: `state_ms`
+covers script load through building the app's initial state and window, `runtime_ms` is the
+window-pool assembly interval, `gpu_init_ms` is the isolated GPU device and renderer
+creation slice, and `frame_cpu_ms` is the first frame's wall time despite the name (the
+separate `cpu_ms` in frame-log rows is thread CPU); `readback_ms` and `pixel_bytes` are
+reported too. That line is the startup number; the frame-cpu summary is throughput over the
+run's frames.
+
+Two scripts measure startup itself. `scripts/perf-startup.json` marks `start`, taps the one
+row of a fixture folder holding a single `hello.txt` file (`f:hello.txt`, waiting up to 10 s
+for the row to mount) and marks `interactive`, then `end` at 0.25 s — exit 0 proves the row
+mounted and the tap found it. `scripts/perf-avar.json` does the same for the standalone
+terminal window: it taps the first pane's grid (`grid-1`), types `echo PERFSTARTUPOK` and
+presses Enter; snapshot the tree at the end mark (`--tree out.json --tree-at mark:end`) to
+verify the shell's answer was drawn. Build `avar` with its own flags,
+`cargo build --release -p avar --features frame-profile`; those are off by default there too,
+so the shipped `avar` is unchanged. With `--realtime` each mark also prints a `rune-mark`
+line on stdout as it is reached; the number it carries is script time (`start` and
+`interactive` are both `t` 0), so a harness must timestamp line arrivals, and the
+`start`-to-`interactive` arrival delta excludes the init before frame 0 — the await
+succeeding (and process wall time) is the evidence.
+
+A run reaches `(frames - 1) / fps` seconds of script time, counting expanded events (a tap's
+release lands 0.08 s after its press; typed characters every 0.035 s): cover the last
+expanded event or later events never run — avar's Enter at 0.8 s and end at 1.0 s need at
+least `--frames 121` at 120 fps. Discard the first run and report the median of the next
+seven like-for-like runs: the first carries cold caches the rest do not, and one run's
+first-pixels time is not yet a measurement.
 
 ## Rune diagnostics
 

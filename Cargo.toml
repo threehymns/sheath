@@ -137,12 +137,14 @@ rune-kit.workspace = true
 rune-theme-opencode.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Platform integration the desktop build uses: notifications over D-Bus, Rune's audio and
-# the OS accessibility adapters. Rune builds nothing for the tree until an assistive client
+# Platform integration the desktop build uses: notifications over D-Bus and the OS
+# accessibility adapters. Rune builds nothing for the tree until an assistive client
 # asks, and the adapters are named only here so the web build does not grow them.
 # `x11` lets a drag out of the window start on X11 as it does on Wayland/macOS/Windows;
-# without it drag-out silently does not exist there.
-rune = { workspace = true, features = ["accessibility", "dbus", "ogg-audio", "svg", "x11"] }
+# without it drag-out silently does not exist there. `ogg-audio` stays off: nothing
+# here plays audio (`AudioClip`/`Player`/`AudioOutput` appear nowhere in src/ or crates/),
+# and it alone pulls `rune-media` -- and with it symphonia/opuscule -- into the binary.
+rune = { workspace = true, features = ["accessibility", "dbus", "svg", "x11"] }
 avif-decode = { version = "3", default-features = false }
 # fff is the file finder behind the recursive search: it indexes the folder on screen and ranks
 # the matches, so the app does not carry its own tree walk. Its index is native-only (LMDB,
@@ -150,7 +152,9 @@ avif-decode = { version = "3", default-features = false }
 # The xdg-desktop-portal FileChooser backend behind `sheath --portal`. Linux only, and only the
 # desktop build has a session bus to serve it on.
 portal-backend = { package = "portal", path = "crates/portal", version = "0.1.0" }
-fff-search = "0.11.1-nightly.f64bab2"
+# Pinned exactly, not caret-floating: the fff trio (search/grep/query-parser) publishes in lockstep
+# from one nightly, so all three move together only by a deliberate bump.
+fff-search = { version = "=0.11.1-nightly.f64bab2", default-features = false, features = ["ripgrep"] }
 notify = "8"
 trash = "5.2.9"
 heif-oxide = "0.1"

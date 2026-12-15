@@ -17,6 +17,8 @@ mod perf_preview;
 mod perf_rules_glob;
 mod perf_selection;
 mod perf_startup;
+mod perf_startup_b;
+mod perf_startup_c;
 mod perf_wake;
 mod pick;
 mod place_menu;

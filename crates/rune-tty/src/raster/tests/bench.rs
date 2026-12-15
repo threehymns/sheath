@@ -206,7 +206,7 @@ fn perf_emoji_face_first() {
 
     use crate::raster::atlas::Atlas;
 
-    crate::fonts::start();
+    crate::fonts::start(None);
     let generation_before = crate::fonts::generation();
     let at = Instant::now();
     let face = black_box(crate::fonts::emoji_face());

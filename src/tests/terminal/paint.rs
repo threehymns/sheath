@@ -84,6 +84,11 @@ fn a_wheel_moves_the_drawn_rows_before_the_next_poll() {
     let wake: rune::Waker = std::sync::Arc::new(|| {});
     let theme = rune_tty::theme(true);
     let mut pane = Terminal::new();
+    pane.cell = 8.0;
+    pane.line = 16.0;
+    // A laid-out screen first: a shell no longer spawns at the clamped 2x1 grid
+    // a poll before layout would give it (see the gate in `Terminal::poll`).
+    rune_tty::layout_screen(&mut pane, [0.0, 0.0, 400.0, 200.0]);
     pane.open(dir.path().to_path_buf());
     let pump = |pane: &mut Terminal| {
         for _ in 0..40 {

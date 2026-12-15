@@ -1,7 +1,8 @@
 //! A link's own dates, for a target that reports none of its own. Only the
-//! fallback in `super::Entry::build` asks, and only on a platform that has links.
-//! One stat serves both: on a filesystem without birth times both dates fall
-//! back, and asking for each separately would stat the link twice.
+//! fallback in `super::Entry::build` and the inspector's on-demand created
+//! date ask, and only on a platform that has links. One stat serves both:
+//! on a filesystem without birth times both dates fall back, and asking for
+//! each separately would stat the link twice.
 
 use std::path::Path;
 use std::time::SystemTime;

@@ -18,6 +18,8 @@ pub const FILES: &str = "files-table";
 pub(super) const DRIVES_WAKE: WakeKey = WakeKey::new(1);
 pub(super) const WATCH_WAKE: WakeKey = WakeKey::new(2);
 pub(super) const TOAST_WAKE: WakeKey = WakeKey::new(3);
+// 4 is the terminal blink's token (`terminal.rs`): ids are unique per window.
+pub(super) const SESSION_WAKE: WakeKey = WakeKey::new(5);
 
 pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
     let redraw = s.poll(t, tx);
@@ -71,6 +73,12 @@ impl scroll::Host for App {
             if self.is_grid() && had_width && self.grid_columns() != columns {
                 self.reveal_focused();
             }
+        }
+        if sized {
+            // The new extent changes the thumbnail window (past the first page asked for
+            // before any layout sized the viewport), and a layout requests no poll, so
+            // ask here or the rows past it wait for the next unrelated wake.
+            self.request_thumbs();
         }
         self.areas.set_region(key, rect);
         sized
@@ -176,14 +184,26 @@ impl App {
     /// keyboard step just changed, restarting their quiet spell for this same write.
     fn flush_settled_session(&mut self, tx: &mut Tx) {
         if self.pick.is_some() {
+            tx.cancel_wake(SESSION_WAKE);
             return;
         }
         if self.session.flush_settled() {
+            // The first settled write after startup is the entering folder's owed write
+            // landing: it must not dismiss the startup toast that file's problem raised
+            // (see `open_in`), only a later write fixing a failure of its own may.
+            let held = std::mem::take(&mut self.session_notice_held);
             let error = self.session.error().map(str::to_owned);
-            self.report_state(crate::session::FILE, error);
+            if error.is_some() || !held {
+                self.report_state(crate::session::FILE, error);
+            }
         }
+        // Keyed, as for the drives: every poll re-asks with a slightly shorter
+        // wait, and the key replaces the one pending entry instead of stacking
+        // one per frame while the value settles.
         if let Some(wait) = self.session.settle_wait() {
-            tx.wake_after(wait);
+            tx.wake_after_key(SESSION_WAKE, wait);
+        } else {
+            tx.cancel_wake(SESSION_WAKE);
         }
     }
 
@@ -219,6 +239,11 @@ impl App {
             .map(|entry| entry.id)
             .collect();
         let mut redraw = self.land_scan();
+        if redraw {
+            // The picker's held drive probe (see `open_in`) starts only once a listing
+            // has landed, so it never competed with the scan that gated it.
+            self.drives.release_held();
+        }
         redraw |= self.land_sort();
         redraw |= self.land_pick(tx);
         redraw |= self.sync_pick_name();
@@ -227,56 +252,10 @@ impl App {
         redraw |= self.land_preview();
         redraw |= self.land_read();
         redraw |= self.land_thumbs();
-        self.request_thumbs();
-        redraw |= self.land_folder_size();
-        let drive_poll = self.drives.poll();
-        redraw |= drive_poll.changed;
-        if drive_poll.cleared {
-            // A working probe after a failed one takes the notice away; the list itself need not
-            // have changed, so the frame still redraws to drop it.
-            self.report_drives(None);
-            redraw = true;
-        }
-        if let Some(error) = drive_poll.error {
-            self.report_drives(Some(error));
-            redraw = true;
-        }
-        // A probe that found a mounted drive gone or remounted elsewhere moves a window
-        // inside it (or leaves it) before any finished command lands: the watcher's `gone`
-        // alone misses a drive pulled out from under its mountpoint, whose empty folder
-        // husk still looks present on Linux.
-        if self.follow_gone_mounts(&drive_poll.gone_mounts) {
-            redraw = true;
-        }
-        for finished in drive_poll.finished {
-            self.finish_drive(finished);
-            redraw = true;
-        }
-        // A window resting between probes draws nothing, so the next refresh has to be asked
-        // for here or a drive plugged in later waits for whatever wakes the window next.
-        // Keyed: every poll re-asks with a slightly shorter wait, and the key replaces
-        // the one pending entry instead of stacking one per frame.
-        if let Some(wait) = self.drives.next_refresh() {
-            tx.wake_after_key(DRIVES_WAKE, wait);
-        } else {
-            tx.cancel_wake(DRIVES_WAKE);
-        }
-        // Only a reveal owed before this poll began is issued here: it names rows in the tree
-        // already on screen, where a landing this poll may have replaced the listing (and
-        // with it the grid's row keys) under a reveal raised during the poll itself. That
-        // one waits for the next poll, when the tree built from the landed listing is the
-        // one on screen and its row keys are the ones `reveal_key` now computes.
-        if let Some(id) = &owed_reveal
-            && self.pending_reveal.as_deref() == Some(id.as_str())
-        {
-            self.pending_reveal = None;
-            let key = self.reveal_key(id);
-            tx.scroll_into_view_in(FILES, key);
-        }
-        if self.store.poll() {
-            self.apply_config();
-            redraw = true;
-        }
+        // Watch before thumbnails: a landed watcher's reconciliation read must
+        // reach the shared pool ahead of the thumbnail flood below, not behind
+        // it. Config still polls after this: its navigations supersede a scan
+        // submitted here (latest-wins; stale paths never land).
         let watch = self.watch.poll();
         // A folder the platform would not watch is reported once and left unwatched: entering
         // a folder again asks afresh through the same retarget a navigation already makes.
@@ -287,7 +266,17 @@ impl App {
         } else if watch.installed {
             self.report_watch(None);
         }
-        if watch.gone {
+        // Drives ahead of the watcher's `gone` fallback: a probe that found this folder's
+        // drive remounted elsewhere moves the window mount-relative, suffix kept, only
+        // while `cwd` still names the old mount — the fallback below would replace it
+        // with the nearest surviving ancestor first and lose the suffix (or miss the
+        // mount entirely). The rest of the drive poll lands below, after thumbnails.
+        let drive_poll = self.drives.poll();
+        let drive_followed = self.follow_gone_mounts(&drive_poll.gone_mounts);
+        if drive_followed {
+            redraw = true;
+        }
+        if watch.gone && !drive_followed {
             // The folder itself went, or its watcher ended: leave it if it is really no
             // longer there, and watch and read it again if it still is. A reload owed by
             // the folder being left must not fire in the one landed on.
@@ -295,7 +284,7 @@ impl App {
             self.watch_reload_first = None;
             tx.cancel_wake(WATCH_WAKE);
             redraw |= self.leave_gone_folder();
-        } else {
+        } else if !watch.gone {
             // A watcher that opens asks for one read: the folder was listed before it existed,
             // so a change in between was never seen. An archive's listing is re-read on this
             // thread and a search's rows are parked, so the request waits for the first frame
@@ -356,6 +345,58 @@ impl App {
                 Some(at) => tx.wake_after_key(WATCH_WAKE, at.saturating_duration_since(now)),
                 None => tx.cancel_wake(WATCH_WAKE),
             }
+        } else {
+            // Gone, but the drive follow above already navigated away from the folder it
+            // named: that watch result is discarded, and the navigation cleared the
+            // reload dues owed there.
+            tx.cancel_wake(WATCH_WAKE);
+        }
+        self.request_thumbs();
+        redraw |= self.land_folder_size();
+        redraw |= drive_poll.changed;
+        if drive_poll.cleared {
+            // A working probe after a failed one takes the notice away; the list itself need not
+            // have changed, so the frame still redraws to drop it.
+            self.report_drives(None);
+            redraw = true;
+        }
+        if let Some(error) = drive_poll.error {
+            self.report_drives(Some(error));
+            redraw = true;
+        }
+        for finished in drive_poll.finished {
+            self.finish_drive(finished);
+            redraw = true;
+        }
+        // A window resting between probes draws nothing, so the next refresh has to be asked
+        // for here or a drive plugged in later waits for whatever wakes the window next.
+        // Keyed: every poll re-asks with a slightly shorter wait, and the key replaces
+        // the one pending entry instead of stacking one per frame.
+        if let Some(wait) = self.drives.next_refresh() {
+            tx.wake_after_key(DRIVES_WAKE, wait);
+        } else {
+            tx.cancel_wake(DRIVES_WAKE);
+        }
+        // Only a reveal owed before this poll began is issued here: it names rows in the tree
+        // already on screen, where a landing this poll may have replaced the listing (and
+        // with it the grid's row keys) under a reveal raised during the poll itself. That
+        // one waits for the next poll, when the tree built from the landed listing is the
+        // one on screen and its row keys are the ones `reveal_key` now computes.
+        if let Some(id) = &owed_reveal
+            && self.pending_reveal.as_deref() == Some(id.as_str())
+        {
+            self.pending_reveal = None;
+            let key = self.reveal_key(id);
+            tx.scroll_into_view_in(FILES, key);
+        }
+        let config_poll = self.store.poll();
+        if config_poll.changed {
+            self.apply_config();
+            redraw = true;
+        } else if config_poll.warned {
+            // A watcher warning with no document change: redraw so it shows, without
+            // reloading documents that did not change.
+            redraw = true;
         }
         // A folder listing, a file read, or the folder picker finished in the browser.
         if crate::vfs::take_dirty() {
@@ -411,7 +452,8 @@ impl App {
         // must rebuild. Everything else paints the moved viewport itself and skips the view.
         let tracking =
             self.file_drag.is_some() || self.marquee.as_ref().is_some_and(|m| m.dragging);
-        for key in self.areas.known() {
+        self.areas.known_into(&mut self.known_areas);
+        for &key in &self.known_areas {
             let dt = self.areas.begin_frame(key, t);
             let limits = self.scroll_limits(key);
             // A drag pushes the area under the pointer; the other areas stand still.

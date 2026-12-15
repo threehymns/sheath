@@ -1,0 +1,6 @@
+[
+  { "t": 0.0, "type": "mark", "name": "start" },
+  { "t": 0.0, "type": "tap", "key": "f:hello.txt", "wait_s": 10 },
+  { "t": 0.0, "type": "mark", "name": "interactive" },
+  { "t": 0.25, "type": "mark", "name": "end" }
+]

@@ -9,15 +9,14 @@ use rune::{Latest, Waker};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The config folder's watcher. A browser tab has no folder to watch, so the store reads its
-/// defaults once and never wakes for a change.
-#[cfg(not(target_arch = "wasm32"))]
-type WatchHandle = notify::RecommendedWatcher;
-#[cfg(target_arch = "wasm32")]
-type WatchHandle = ();
+/// What a worker answers once it has the config folder watched: the channel its events
+/// arrive on, or why opening failed. The watcher itself never leaves the worker thread. A
+/// browser tab has no folder to watch, so the store reads its defaults once and never wakes
+/// for a change there.
+type Opened = Result<Receiver<()>, String>;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 pub const CONFIG: &str = "config.kdl";
 
@@ -100,6 +99,15 @@ pub fn state_dir() -> Option<PathBuf> {
 /// two writers (this process's own overlapping saves, or a second Sheath window) must never
 /// share one temp file and rename each other's half-written text into place.
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts document installs and successful edits across every store in this process, so a
+/// generation never repeats: a reader can tell the stored document it last read from the
+/// one now stored, even when the whole store was replaced underneath it.
+static GENERATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Writes a sibling temporary file, then renames it, so a failed write leaves the old file whole.
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
@@ -307,13 +315,32 @@ struct Loaded {
     /// pristine text is the only untouched copy left. Set and cleared together
     /// with `doc` by every install and every successful edit.
     text: Option<String>,
+    /// Which install or successful edit put this document here. `0` until the first
+    /// one, so a never-read file (a store holding no documents) stays distinguishable
+    /// from every read one.
+    generation: u64,
+}
+
+/// What one [`Store::poll`] landed, kept in two parts so a warning redraws without
+/// reloading documents that did not change.
+pub struct Poll {
+    /// A document changed: apply the config again.
+    pub changed: bool,
+    /// A watcher warning was newly recorded in `write_error`: redraw so it shows.
+    pub warned: bool,
 }
 
 pub struct Store {
     dir: Option<PathBuf>,
     files: BTreeMap<&'static str, Loaded>,
     changes: Option<Receiver<()>>,
-    _watcher: Option<WatchHandle>,
+    /// The worker's answer once its watcher is open (see `Opened`); until it lands, changes
+    /// reach this store on no channel at all, which the landing read covers.
+    opened: Option<Receiver<Opened>>,
+    /// Dropping this tells the worker to drop its watcher and stop.
+    stopped: Option<Sender<()>>,
+    /// Why no worker could be started at all, held for the next poll to report once.
+    pending_error: Option<String>,
     /// Reads run on a worker, so `poll` never touches the disk; the newest request wins.
     reads: Latest<Vec<Readback>>,
     /// Counts writes, so a read that started before one can't put the text it replaced back.
@@ -341,6 +368,7 @@ impl Store {
                     problem: None,
                     stamp: None,
                     text: None,
+                    generation: 0,
                 },
             );
         }
@@ -348,7 +376,9 @@ impl Store {
             dir: None,
             files,
             changes: None,
-            _watcher: None,
+            opened: None,
+            stopped: None,
+            pending_error: None,
             reads: Latest::default(),
             writes: 0,
             read_writes: 0,
@@ -382,6 +412,12 @@ impl Store {
 
     pub fn problem(&self, name: &str) -> Option<&Problem> {
         self.files.get(name).and_then(|file| file.problem.as_ref())
+    }
+
+    /// The generation of the document last stored for `name`: it changes on every
+    /// install and every successful edit, and never repeats within the process.
+    pub fn generation(&self, name: &str) -> u64 {
+        self.files.get(name).map_or(0, |file| file.generation)
     }
 
     pub fn writable(&self, name: &str) -> bool {
@@ -463,6 +499,7 @@ impl Store {
             });
             file.text = Some(text);
             file.problem = None;
+            file.generation = next_generation();
         }
         Ok(())
     }
@@ -493,10 +530,15 @@ impl Store {
             if file.doc.is_none() {
                 file.text = None;
             }
+            // A fresh document (or none) stands where the edit's did: readers must not
+            // take problems captured from the taken document as this one's.
+            file.generation = next_generation();
         }
     }
 
     /// Re-reads a file when it changes; the watcher reports which file changed, not what changed.
+    /// Opening the watcher happens on a worker, so the frame that asks to watch — setup,
+    /// before the first frame — never waits on the platform watcher or the folder being made.
     pub fn watch(&mut self, wake: Waker) {
         #[cfg(target_arch = "wasm32")]
         let _ = wake;
@@ -505,46 +547,120 @@ impl Store {
             let Some(dir) = self.dir.clone() else {
                 return;
             };
-            let _ = fs::create_dir_all(&dir);
             self.reads.set_waker(wake.clone());
-            let (tx, rx) = mpsc::channel();
-            let watcher =
-                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                    let Ok(event) = event else {
-                        return;
+            // A watch asked for again replaces the last: dropping the old stop channel
+            // ends its worker, and dropping its answer channel leaves it nothing to land on.
+            self.changes = None;
+            self.opened = None;
+            self.stopped = None;
+            self.pending_error = None;
+            let (opened_tx, opened) = mpsc::channel();
+            let (stopped_tx, stopped) = mpsc::channel();
+            // The callback owns one wake clone; the worker keeps one to signal the open.
+            let notify_wake = wake.clone();
+            let watched = dir;
+            let spawned = std::thread::Builder::new()
+                .name("sheath-config-watch".to_owned())
+                .spawn(move || {
+                    let _ = fs::create_dir_all(&watched);
+                    let (tx, rx) = mpsc::channel();
+                    let built =
+                        notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                            let Ok(event) = event else {
+                                return;
+                            };
+                            let ours = event.paths.iter().any(|path| {
+                                path.file_name()
+                                    .is_some_and(|name| name == CONFIG || name == KEYBINDS)
+                            });
+                            if ours && tx.send(()).is_ok() {
+                                notify_wake();
+                            }
+                        });
+                    let mut watcher = match built {
+                        Ok(watcher) => watcher,
+                        Err(err) => {
+                            let _ = opened_tx.send(Err(err.to_string()));
+                            wake();
+                            return;
+                        }
                     };
-                    let ours = event.paths.iter().any(|path| {
-                        path.file_name()
-                            .is_some_and(|name| name == CONFIG || name == KEYBINDS)
-                    });
-                    if ours && tx.send(()).is_ok() {
-                        wake();
+                    // Opening is slow and the store may have moved on: do not watch a
+                    // folder already left.
+                    if matches!(stopped.try_recv(), Err(TryRecvError::Disconnected)) {
+                        return;
                     }
+                    let mode = notify::RecursiveMode::NonRecursive;
+                    if let Err(err) = watcher.watch(&watched, mode) {
+                        let _ = opened_tx.send(Err(err.to_string()));
+                        wake();
+                        return;
+                    }
+                    // Hand changes over, then hold the watcher here until told to stop.
+                    if opened_tx.send(Ok(rx)).is_err() {
+                        return;
+                    }
+                    // Wake a frame so the landing installs and its read happens now, not
+                    // on the next event or click.
+                    wake();
+                    let _ = stopped.recv();
                 });
-            let mut watcher = match watcher {
-                Ok(watcher) => watcher,
-                Err(err) => {
-                    self.watch_failed(&err.to_string());
-                    return;
-                }
-            };
-            if let Err(err) = watcher.watch(&dir, notify::RecursiveMode::NonRecursive) {
-                self.watch_failed(&err.to_string());
+            if let Err(err) = spawned {
+                self.pending_error = Some(err.to_string());
                 return;
             }
-            self.changes = Some(rx);
-            self._watcher = Some(watcher);
+            self.opened = Some(opened);
+            self.stopped = Some(stopped_tx);
         }
+    }
+
+    /// Lands a worker-opened watcher and reports why opening failed, once. A landed watcher
+    /// asks for one read: the files were read before the watcher existed, so a change made
+    /// while it opened was never reported and this read is what notices it. Until a landing
+    /// or failure is reported here, `pending_error` from a worker that never started waits
+    /// for the same report. Returns whether a failure was newly recorded.
+    fn install_watcher(&mut self) -> bool {
+        let mut warned = false;
+        if let Some(problem) = self.pending_error.take() {
+            warned |= self.watch_failed(&problem);
+        }
+        let Some(opened) = self.opened.take() else {
+            return warned;
+        };
+        match opened.try_recv() {
+            Ok(Ok(changes)) => {
+                self.changes = Some(changes);
+                self.ask();
+            }
+            Ok(Err(problem)) => {
+                self.stopped = None;
+                warned |= self.watch_failed(&problem);
+            }
+            Err(TryRecvError::Empty) => {
+                self.opened = Some(opened);
+            }
+            // Worker ended without answering (open failures report above): still wanted,
+            // that is a failure to report, not to give up on in silence.
+            Err(TryRecvError::Disconnected) => {
+                self.stopped = None;
+                warned |= self.watch_failed("the watcher stopped");
+            }
+        }
+        warned
     }
 
     /// Records a watcher failure where the settings and rules surfaces already show write
     /// problems, once per failure: a store whose `write_error` already says something keeps
-    /// that word, and a later successful edit clears this one like any other.
-    fn watch_failed(&mut self, problem: &str) {
+    /// that word, and a later successful edit clears this one like any other. Returns
+    /// whether this failure is the one newly recorded.
+    fn watch_failed(&mut self, problem: &str) -> bool {
         if self.write_error.is_none() {
             self.write_error = Some(format!(
                 "Couldn’t watch config files for changes: {problem}"
             ));
+            true
+        } else {
+            false
         }
     }
 
@@ -621,11 +737,15 @@ impl Store {
                 problem,
                 stamp,
                 text,
+                generation: next_generation(),
             },
         );
     }
 
-    pub fn poll(&mut self) -> bool {
+    /// Lands whatever finished since the last poll: a watcher installation or failure, a
+    /// read's documents, and the change signals themselves.
+    pub fn poll(&mut self) -> Poll {
+        let mut warned = self.install_watcher();
         let mut changed = false;
         if let Some(reads) = self.reads.take() {
             // A write since the request already put the newer text in place.
@@ -649,15 +769,17 @@ impl Store {
         }
         if lost {
             self.changes = None;
+            self.opened = None;
+            self.stopped = None;
             // The sender hung up: no watcher will ever report a change again, which is a
             // failure to surface once, not a quiet end to watching.
-            self.watch_failed("the watcher stopped");
+            warned |= self.watch_failed("the watcher stopped");
         }
         if fired {
             // The read lands in a later poll, woken by its answer; this one reports no change.
             self.ask();
         }
-        changed
+        Poll { changed, warned }
     }
 }
 
@@ -674,7 +796,11 @@ mod tests {
         let mut store = Store::none();
         store.changes = Some(rx);
 
-        assert!(!store.poll());
+        let first = store.poll();
+        assert!(
+            first.warned && !first.changed,
+            "the lost watcher warns once, changing no document"
+        );
         let reported = store
             .write_error
             .clone()
@@ -684,7 +810,11 @@ mod tests {
             "{reported}"
         );
 
-        assert!(!store.poll());
+        let second = store.poll();
+        assert!(
+            !second.warned && !second.changed,
+            "a second poll warns and changes nothing"
+        );
         assert_eq!(
             store.write_error.as_deref(),
             Some(reported.as_str()),
@@ -702,6 +832,55 @@ mod tests {
         assert_eq!(
             store.write_error.as_deref(),
             Some("Couldn’t write somewhere: no")
+        );
+    }
+
+    /// The watcher opens on a worker and lands in a poll; a change written at once —
+    /// quite possibly before the worker has the folder watched, so no event reported it —
+    /// is still noticed, by the landing read the install asks for.
+    #[test]
+    fn a_change_made_while_the_watcher_opens_is_noticed_on_poll() {
+        use crate::settings::Settings;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG);
+        std::fs::write(&path, "settings {\n    show-hidden #false\n}\n").unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+        let wake: Waker = std::sync::Arc::new(|| {});
+        store.watch(wake);
+        std::fs::write(&path, "settings {\n    show-hidden #true\n}\n").unwrap();
+
+        let mut landed = false;
+        for _ in 0..100 {
+            store.poll();
+            if store.changes.is_some() {
+                landed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(landed, "the worker-opened watcher lands in a poll");
+        assert!(
+            store.write_error.is_none(),
+            "the landed watcher reports no failure: {:?}",
+            store.write_error
+        );
+
+        // The installed value, not a poll's changed flag: the poll that lands the watcher
+        // can land this read in the same call, so no poll need ever return the change.
+        let mut changed = false;
+        for _ in 0..100 {
+            store.poll();
+            if Settings::from_doc(store.doc(CONFIG)).0.show_hidden {
+                changed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(changed, "the change made while opening is noticed");
+        assert!(
+            Settings::from_doc(store.doc(CONFIG)).0.show_hidden,
+            "the changed setting is read"
         );
     }
 
@@ -1001,6 +1180,67 @@ mod tests {
         assert!(
             noop_left_file_alone,
             "a no-op edit rewrote the config file (its mtime or content changed)"
+        );
+    }
+
+    /// Perf bench (print-only): the wall time one startup `Store::at` takes on
+    /// a minimal config directory — `config.kdl` holding just a `settings`
+    /// block and `keybinds.kdl` holding one bind — after 5 warm-up reads, as
+    /// the median of 21 timed reads. `Store::at` is the startup read: it reads
+    /// and parses both files before any window exists, so this is the number
+    /// a slower disk or a larger config will move. Run with:
+    /// `cargo test --release perf_store_read -- --ignored --nocapture --test-threads=1`
+    ///
+    /// Syscall recipe, to see what the read costs the kernel rather than the
+    /// clock: run the same command under strace and count only the lines that
+    /// name a config file:
+    /// `strace -f -e trace=openat,newfstatat -o trace.txt cargo test --release perf_store_read -- --ignored --nocapture --test-threads=1`
+    /// `grep -E 'config\.kdl|keybinds\.kdl' trace.txt`
+    /// Before the single-open read, each file costs an `openat` plus a
+    /// path-argument `newfstatat` for its stamp on top of the read (2 of each
+    /// for the two files, the stamps being the `newfstatat` lines that name
+    /// the file). After it, each file costs one `openat` and its stamp comes
+    /// from an `fstat` on that open handle — a `newfstatat` whose first
+    /// argument is a descriptor, so no line names the file for the stamp:
+    /// the path-argument `newfstatat` count for the config files drops to
+    /// zero while `openat` stays at one per file. (Other handle `newfstatat`
+    /// lines from the standard library's own read sizing are unchanged
+    /// either way and never name a path.)
+    #[test]
+    #[ignore = "perf bench: cargo test --release perf_store_read -- --ignored --nocapture --test-threads=1"]
+    fn perf_store_read() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().expect("a tempdir for the bench config");
+        let config = "settings {\n    show-hidden #false\n}\n";
+        let keybinds = "keybinds {\n    rename \"f2\"\n}\n";
+        std::fs::write(dir.path().join(CONFIG), config).expect("the bench config writes");
+        std::fs::write(dir.path().join(KEYBINDS), keybinds).expect("the bench keybinds write");
+        let probe = Store::at(dir.path().to_path_buf());
+        assert!(probe.doc(CONFIG).is_some(), "the bench config parses");
+        assert!(probe.doc(KEYBINDS).is_some(), "the bench keybinds parse");
+        drop(probe);
+
+        for _ in 0..5 {
+            let store = Store::at(dir.path().to_path_buf());
+            black_box(&store);
+        }
+        let mut samples_ms: Vec<f64> = Vec::with_capacity(21);
+        for _ in 0..21 {
+            let started = Instant::now();
+            let store = Store::at(dir.path().to_path_buf());
+            let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+            black_box(&store);
+            samples_ms.push(elapsed);
+        }
+        samples_ms.sort_by(|a, b| a.partial_cmp(b).expect("bench samples are finite"));
+        eprintln!(
+            "perf_store_read median_ms={:.3} iterations={} config_bytes={} keybinds_bytes={}",
+            samples_ms[samples_ms.len() / 2],
+            samples_ms.len(),
+            config.len(),
+            keybinds.len(),
         );
     }
 }

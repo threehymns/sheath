@@ -201,6 +201,15 @@ impl Places {
         section.list(self)
     }
 
+    /// Whether any saved place is a volume remembered by drive id, whose current
+    /// mountpoint only a drive list can resolve.
+    pub fn has_volume_place(&self) -> bool {
+        Section::ALL
+            .iter()
+            .flat_map(|section| section.list(self))
+            .any(|place| place.is_volume())
+    }
+
     pub fn get(&self, id: &str) -> Option<&Place> {
         Section::ALL
             .iter()

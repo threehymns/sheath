@@ -32,7 +32,7 @@ fn run(pen: Pen, cols: (u16, u16), start: usize, end: usize) -> Run {
 /// generation rebuild — so a glyph comparison reads the same faces in every atlas it builds,
 /// and an emoji test still knows whether there is a font to draw with.
 fn emoji_font_present() -> bool {
-    crate::fonts::start();
+    crate::fonts::start(None);
     for _ in 0..3000 {
         if crate::fonts::generation() != 0 {
             break;

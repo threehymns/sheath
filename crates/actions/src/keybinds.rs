@@ -21,14 +21,20 @@ struct Rendered {
 
 impl<A: Action> Keybinds<A> {
     pub fn defaults() -> Keybinds<A> {
+        let mut binds = Keybinds::unrendered_defaults();
+        binds.rebuild_rendered();
+        binds
+    }
+
+    /// The defaults with no rendered labels, for a caller that applies its own entries and
+    /// renders once afterwards: rendering here would be thrown away by that caller's rebuild.
+    fn unrendered_defaults() -> Keybinds<A> {
         let defaults = default_chords();
-        let mut binds = Keybinds {
+        Keybinds {
             chords: defaults.clone(),
             defaults,
             rendered: BTreeMap::new(),
-        };
-        binds.rebuild_rendered();
-        binds
+        }
     }
 
     /// The defaults with `entries` applied: a chord overrides, `None` clears. A chord two
@@ -36,7 +42,7 @@ impl<A: Action> Keybinds<A> {
     /// duplicates are dropped unbound, so loading a file cannot create the conflict `set`
     /// refuses.
     pub fn from_entries(entries: impl IntoIterator<Item = (A, Option<Shortcut>)>) -> Keybinds<A> {
-        let mut binds = Keybinds::defaults();
+        let mut binds = Keybinds::unrendered_defaults();
         for (action, chord) in entries {
             match chord {
                 Some(chord) => {

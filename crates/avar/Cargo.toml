@@ -4,6 +4,17 @@ version = "0.1.0"
 edition = "2024"
 description = "A terminal window: rune-tty's pane, a shell, and nothing else"
 
+[features]
+# Opt-in Rune developer tooling, as in Sheath's own `Cargo.toml`: without it a release
+# `avar` lists no headless flags and an explicit headless run fails. Off by default, so
+# the shipped window is unchanged; debug builds always have tooling. See "Headless perf
+# runs" in Sheath's README.md.
+tooling = ["rune/tooling"]
+# Headless frame instrumentation on top of `tooling` (Rune's `frame-profile` already
+# implies it): a `--script` run prints the frame-cpu summary and the
+# `rune-frame-profile` means that release timings need.
+frame-profile = ["rune/frame-profile"]
+
 [dependencies]
 # The pane with its engine, named explicitly: the workspace takes rune-tty without its
 # `ghostty` default, but this window is a terminal, so it builds one (and libghostty with
@@ -24,3 +35,8 @@ kdl.workspace = true
 scroll.workspace = true
 # The config folder `keybinds.kdl` lives in.
 dirs = "6"
+
+# The portal worker behind the appearance seed in main: standalone avar otherwise
+# builds Rune without it, which leaves `rune::last_appearance` a no-op stub.
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { workspace = true, features = ["dbus"] }
