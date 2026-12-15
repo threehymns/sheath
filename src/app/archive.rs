@@ -169,7 +169,8 @@ struct Item {
     // that span (the local header there still names the entry) instead of
     // re-parsing the whole directory per selection, the way the folder
     // extraction above already seeks by position. None for a tar entry or a
-    // synthesized folder.
+    // synthesized folder, and none once `mark_stale` drops the captures of a
+    // parse the archive on disk has moved past.
     zip_seek: Option<ZipSeek>,
 }
 
@@ -211,6 +212,18 @@ impl Archive {
     /// explicit Refresh and a watcher change to the archive file ask for.
     pub(super) fn mark_stale(&mut self) {
         self.fresh = false;
+        // The captured ZIP spans describe the parse that produced these
+        // items, and an archive rewritten since can leave a span pointing
+        // at a local entry that still validates — an appended update keeps
+        // the old header and payload at the captured offset while the
+        // central directory names a newer entry elsewhere. Dropping the
+        // spans here makes every preview requested until the next parse
+        // (Refresh, a watcher reload) read by name, which sees the archive
+        // as it stands. The clear runs once per stale marking, never per
+        // preview, so an unchanged archive keeps its direct span reads.
+        for item in &mut self.items {
+            item.zip_seek = None;
+        }
     }
 
     /// The read `show` runs after opening, answered from the items `open` just read —
