@@ -1,0 +1,49 @@
+# Throwaway residual verification for PR #146 fix2, on ci/** branches only.
+# Runs the two new regression tests (conflicting memo observations, and the
+# after-compute hook's thread scope) plus the pre-existing compute-window
+# regression they build on. Not part of the PR branch.
+name: CI residual
+
+on:
+  push:
+    branches: ["ci/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pr146-fix2-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nasm
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc --version
+
+      - name: cargo test conflicting_stats_for_one_path
+        if: always()
+        run: cargo test conflicting_stats_for_one_path -- --nocapture
+
+      - name: cargo test an_armed_after_compute_hook_runs_only
+        if: always()
+        run: cargo test an_armed_after_compute_hook_runs_only -- --nocapture
+
+      - name: cargo test a_folder_created_while_the_answer_is_computed
+        if: always()
+        run: cargo test a_folder_created_while_the_answer_is_computed -- --nocapture
