@@ -85,8 +85,6 @@ settings! {
         ShowKind => show_kind: "show-kind", "kind-column", true;
         ShowSize => show_size: "show-size", "size-column", true;
         ShowModified => show_modified: "show-modified", "modified-column", true;
-        ScrollInertia => scroll_inertia: "scroll-inertia", "inertia", true;
-        Overscroll => overscroll: "overscroll", "overscroll", true;
         ShowThumbnails => show_thumbnails: "show-thumbnails", "thumbnails", true;
         SystemIcons => system_icons: "system-icons", "system-icons", false;
     }

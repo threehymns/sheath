@@ -2,13 +2,7 @@
 
 const MANIFEST: &str = include_str!("../Cargo.toml");
 const README: &str = include_str!("../README.md");
-const SIBLINGS: &[&str] = &[
-    "actions::",
-    "actions_ui::",
-    "rune_kit::",
-    "rune_tty::",
-    "scroll::",
-];
+const SIBLINGS: &[&str] = &["actions::", "actions_ui::", "rune_kit::", "rune_tty::"];
 
 #[test]
 fn depends_on_rune_only() {

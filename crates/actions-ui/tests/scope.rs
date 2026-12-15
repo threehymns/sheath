@@ -2,14 +2,7 @@
 
 const MANIFEST: &str = include_str!("../Cargo.toml");
 const README: &str = include_str!("../README.md");
-const FORBIDDEN: &[&str] = &[
-    "std::fs",
-    "notify::",
-    "kdl::",
-    "chrome::",
-    "scroll::",
-    "rune_tty::",
-];
+const FORBIDDEN: &[&str] = &["std::fs", "notify::", "kdl::", "chrome::", "rune_tty::"];
 
 #[test]
 fn depends_on_the_kernel_and_the_framework() {

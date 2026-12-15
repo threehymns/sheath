@@ -1,5 +1,5 @@
 use super::{
-    App, DragExport, FILES, FileDrag, PLACE_EDGE_BAND, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer,
+    App, DragExport, FileDrag, PLACE_EDGE_BAND, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer,
 };
 use crate::places::Section;
 use rune::{
@@ -392,10 +392,7 @@ impl App {
         if !inside(self.rows_view, x, y) {
             return;
         }
-        let local = (
-            x - self.rows_view[0],
-            y - self.rows_view[1] + scroll - self.overshoot(FILES),
-        );
+        let local = (x - self.rows_view[0], y - self.rows_view[1] + scroll);
         let Some(index) = self.index_at(local) else {
             return;
         };

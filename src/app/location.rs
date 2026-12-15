@@ -184,7 +184,6 @@ impl App {
                 }
             }
         };
-        self.stop_scrolling();
         // A reveal, an error banner or a watcher reconcile owed by the folder being left
         // must not land in this one. (The archive failure above returns before this and
         // keeps the error it just raised.)

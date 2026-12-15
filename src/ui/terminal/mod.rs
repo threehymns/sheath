@@ -1,4 +1,4 @@
-use crate::app::App;
+use crate::app::{App, FILES};
 use crate::icons;
 use rune::{Cursor, Drag, El, Key, Orientation, Phase, Transition, Tx, col, el, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
@@ -43,6 +43,9 @@ pub(super) fn grip(s: &App, k: &'static Kit) -> El {
         )
         .h(GRIP_HEIGHT)
         .pt(GRIP_HEIGHT - 1.0)
+        // The grip overlays the list's bottom edge: a wheel or an edge drag over it belongs to
+        // the list underneath, as the dropped files it already takes do.
+        .wheel_scrolls(FILES)
         .cursor(Cursor::ResizeRow)
         .hover(k.alpha(k.c.text_accent, 0.25))
         // A labelled Tab stop, as the sidebar's grip is: the separator between the list

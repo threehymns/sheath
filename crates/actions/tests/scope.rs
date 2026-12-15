@@ -7,7 +7,6 @@ const FORBIDDEN: &[&str] = &[
     "actions_kdl::",
     "rune_kit::",
     "rune_tty::",
-    "scroll::",
     "std::fs",
     "kdl::",
     "notify::",

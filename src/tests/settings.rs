@@ -135,27 +135,10 @@ fn the_general_category_toggles_what_the_browser_shows() {
         !rt.state.inspector.is_open(),
         "the switch hides the inspector"
     );
-    // The page is taller than the panel, so the scrolling section starts below the fold.
-    scroll_settings_into_view(&mut rt, "setting-inertia");
-    assert!(rt.state.config.scroll_inertia, "inertia starts on");
-    click(&mut rt, "setting-inertia");
-    assert!(
-        !rt.state.config.scroll_inertia,
-        "the switch turns inertia off"
-    );
-    scroll_settings_into_view(&mut rt, "setting-overscroll");
-    assert!(rt.state.config.overscroll, "overscroll starts on");
-    click(&mut rt, "setting-overscroll");
-    assert!(
-        !rt.state.config.overscroll,
-        "the switch turns overscroll off"
-    );
 
     let config = fs::read_to_string(dir.path().join("config.kdl")).unwrap();
     assert!(config.contains("show-hidden #true"), "{config}");
     assert!(config.contains("inspector #false"), "{config}");
-    assert!(config.contains("scroll-inertia #false"), "{config}");
-    assert!(config.contains("overscroll #false"), "{config}");
 }
 
 #[test]
@@ -335,27 +318,6 @@ fn saved_settings_load_at_launch() {
 }
 
 #[test]
-fn saved_scroll_settings_load_at_launch() {
-    let dir = fixture();
-    let path = dir.path().join("config.kdl");
-    fs::write(
-        &path,
-        "settings {\n    scroll-inertia #true\n    overscroll #true\n}\n",
-    )
-    .unwrap();
-
-    let saved = saved_settings(&dir);
-    assert!(saved.scroll_inertia);
-    assert!(saved.overscroll);
-    assert!(!saved.show_hidden, "the rest keep their defaults");
-    assert!(saved.inspector);
-
-    let app = App::open_with(dir.path().to_path_buf(), saved);
-    assert!(app.config.scroll_inertia);
-    assert!(app.config.overscroll);
-}
-
-#[test]
 fn settings_and_keybinds_save_to_separate_files() {
     let dir = fixture();
     let (mut app, keybinds_path) = app_in_config_dir(&dir);
@@ -405,8 +367,6 @@ fn a_broken_config_file_keeps_the_defaults_and_says_so() {
     let saved = Settings::from_doc(store.doc(crate::config::CONFIG));
     assert!(!saved.show_hidden);
     assert!(saved.inspector);
-    assert!(saved.scroll_inertia);
-    assert!(saved.overscroll);
 }
 
 #[test]

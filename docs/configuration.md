@@ -31,8 +31,6 @@ settings {
     show-modified #true
     show-thumbnails #true
     system-icons #false
-    scroll-inertia #true
-    overscroll #true
 }
 ```
 
@@ -44,9 +42,7 @@ with the desktop's own icons.
 `folders-first` keeps folders
 above files, `confirm-trash` asks before trashing, and `confirm-delete` asks
 before deleting something for good. `show-kind`, `show-size` and `show-modified` keep or drop
-those columns. `scroll-inertia` lets every
-scroll area coast after the wheel stops; `overscroll` lets it pull past its first or last row and
-spring back.
+those columns.
 
 `config.kdl` also holds folder and entry rules, as top-level nodes beside `settings`, in file
 order:
