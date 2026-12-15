@@ -287,6 +287,22 @@ impl App {
         } else if watch.installed {
             self.report_watch(None);
         }
+        if watch.changed {
+            // A watcher change reached the folder holding the archive (or the
+            // archive file itself). The change clears the archive's stamp
+            // trust here, at observation time, and stays cleared until the
+            // next archive read re-parses: a rename-replacement that
+            // preserved size+mtime would otherwise sail past the stamp check
+            // when the debounced reload fires, and any read landing in the
+            // wait must not answer from entries this change made stale. This
+            // runs before the `gone` branch below, so a poll reporting both a
+            // change and the folder gone still clears the trust the gone
+            // handling's reload would otherwise answer from.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(archive) = self.archive.as_mut() {
+                archive.invalidate();
+            }
+        }
         if watch.gone {
             // The folder itself went, or its watcher ended: leave it if it is really no
             // longer there, and watch and read it again if it still is. A reload owed by
@@ -323,17 +339,6 @@ impl App {
             // already waiting, whose reload covers it.
             let now = std::time::Instant::now();
             if watch.changed {
-                // A watcher change reached the folder holding the archive (or the
-                // archive file itself). The change clears the archive's stamp
-                // trust here, at observation time, and stays cleared until the
-                // next archive read re-parses: a rename-replacement that
-                // preserved size+mtime would otherwise sail past the stamp check
-                // when the debounced reload fires, and any read landing in the
-                // wait must not answer from entries this change made stale.
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(archive) = self.archive.as_mut() {
-                    archive.invalidate();
-                }
                 let quiet = if self.listing.is_searching() {
                     std::time::Duration::from_millis(200)
                 } else {

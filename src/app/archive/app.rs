@@ -6,6 +6,16 @@ use rune::Image;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+impl Archive {
+    /// Whether the entries in memory still describe the file at `file` right now:
+    /// the stamp check `show_archive_location` re-runs after a parse, before it
+    /// commits to the destination, so a file swapped in during the parse is
+    /// caught there rather than by a check after the commit.
+    pub(super) fn still_fresh(&self) -> bool {
+        self.is_fresh()
+    }
+}
+
 impl App {
     /// The row's path inside the open archive, or None when the row is a folder on disk.
     pub(crate) fn archive_inner(&self, path: &Path) -> Option<String> {
@@ -60,35 +70,79 @@ impl App {
             return;
         }
         if let Location::Archive { file, inner } = &location {
-            // The archive already in memory, when it is this file, serves the new
-            // folder — but only once it is known to still read: a file corrupted
-            // or replaced under the window must fail here, before `inner` or the
-            // history (and its Forward steps) move, exactly as a fresh open's
-            // failure leaves both where they were. Fresh items cost one stamp
-            // check and no parse; a moved stamp re-reads once, here, instead of
-            // in the showing below. A different (or no) archive is opened and
-            // parked in `self.archive` for `show` to take: parsed once for this
-            // navigation, not once to prove it opens and again to show it.
+            // The destination archive is prepared here, before anything commits
+            // to it — not parked into `self.archive` or retargeted in place for
+            // `show` to check again after the push. The archive already in
+            // memory, when it is this file, serves the new folder once it is
+            // known to still read; a different (or no) archive is opened into a
+            // local. Either way the prepared archive is freshness-checked once
+            // more after its parse, still before the retarget, the push (and the
+            // Forward steps it truncates) or the showing: a file corrupted or
+            // replaced while it was being read re-reads here and fails here,
+            // leaving the location on screen, the parked archive and the history
+            // exactly where they were, as a failed fresh open always has. Only
+            // then is the prepared archive passed to `show_prepared`, which
+            // lists from it without repeating the check after the commit. Fresh
+            // items cost stamp checks and no parse; a moved stamp re-reads once,
+            // here, instead of in the showing below.
             let parked_here = self
                 .archive
                 .as_ref()
                 .is_some_and(|parked| parked.file == *file);
-            if parked_here {
+            let prepared = if parked_here {
                 let parked = self.archive.as_mut().expect("checked parked above");
-                if let Err(error) = parked.ensure_fresh() {
+                let previous_inner = parked.inner.clone();
+                let checked = parked
+                    .ensure_fresh()
+                    .and_then(|()| {
+                        if parked.still_fresh() {
+                            Ok(())
+                        } else {
+                            parked.ensure_fresh()
+                        }
+                    })
+                    .and_then(|()| {
+                        if parked.still_fresh() {
+                            Ok(())
+                        } else {
+                            Err("the archive changed while it was opening".to_owned())
+                        }
+                    });
+                if let Err(error) = checked {
+                    parked.inner = previous_inner;
                     self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
                     return;
                 }
                 parked.retarget(file, inner);
+                self.archive.take().expect("checked parked above")
             } else {
-                match Archive::open(file.clone(), inner.clone()) {
-                    Ok(opened) => self.archive = Some(opened),
+                let mut opened = match Archive::open(file.clone(), inner.clone()) {
+                    Ok(opened) => opened,
                     Err(error) => {
                         self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
                         return;
                     }
+                };
+                let checked = if opened.still_fresh() {
+                    Ok(())
+                } else {
+                    opened.ensure_fresh().and_then(|()| {
+                        if opened.still_fresh() {
+                            Ok(())
+                        } else {
+                            Err("the archive changed while it was opening".to_owned())
+                        }
+                    })
+                };
+                if let Err(error) = checked {
+                    self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                    return;
                 }
-            }
+                opened
+            };
+            self.push(location.clone());
+            self.show_prepared(location, prepared);
+            return;
         }
         self.push(location.clone());
         self.show(location, None);
