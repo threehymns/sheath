@@ -1,12 +1,14 @@
 //! What the footer's field holds and what Accept would answer: the names the rows mirror, the
 //! path a typed name resolves to, and the exact paths the current answer is made of.
 
-use super::cli::expand;
-use super::memo::{path_is_dir, typed_stat};
+use super::memo::{
+    DiskObs, normalize, normalize_via, record_disk, record_observe, record_parent, record_stat,
+    typed_path_via, typed_stat,
+};
 use super::save_name;
 use super::{Mode, Pick};
 use crate::app::{App, Entry};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 impl App {
     /// Whether a row passes the picker's filter. Folders always do, so a picker can be navigated.
@@ -186,32 +188,36 @@ impl App {
         {
             return answer.clone();
         }
-        let answer = self.pick_answer_fresh();
+        let mut disk = Vec::new();
+        let answer = self.pick_answer_fresh(&mut disk);
         #[cfg(test)]
         super::memo::run_after_compute_hook();
         if let Some(mut memo) = self.pick_memo()
             && let Some(entry) = memo.as_mut()
         {
             entry.answer = Some(answer.clone());
-            self.stamp_answer_disk(entry);
+            for obs in disk {
+                record_disk(&mut entry.disk, obs);
+            }
         }
         answer
     }
 
-    /// The paths an accept would print right now, computed afresh.
-    fn pick_answer_fresh(&self) -> Vec<PathBuf> {
+    /// Computed afresh; every disk reading is recorded in `disk` as made, so
+    /// the memo stores the observations behind the answer, not a later re-read.
+    fn pick_answer_fresh(&self, disk: &mut Vec<DiskObs>) -> Vec<PathBuf> {
         let Some(pick) = &self.pick else {
             return Vec::new();
         };
         match pick.mode {
-            Mode::Open => self.pick_open_answer(pick),
-            Mode::Save => self.pick_save_answer(pick),
-            Mode::Folder => self.pick_folder_answer(pick),
+            Mode::Open => self.pick_open_answer(pick, disk),
+            Mode::Save => self.pick_save_answer(pick, disk),
+            Mode::Folder => self.pick_folder_answer(pick, disk),
         }
     }
 
     /// An open answers the name or path typed in the field, or else the rows chosen.
-    fn pick_open_answer(&self, pick: &Pick) -> Vec<PathBuf> {
+    fn pick_open_answer(&self, pick: &Pick, disk: &mut Vec<DiskObs>) -> Vec<PathBuf> {
         if pick.typed_now() {
             // Only spaces name nothing here; any other text is the path itself, spaces
             // and all, because a folder's name may begin or end with one.
@@ -219,6 +225,7 @@ impl App {
                 return Vec::new();
             }
             let stat = typed_stat(&self.cwd, &pick.name.text);
+            record_stat(disk, &stat);
             return if stat.is_file && self.pick_typed_matches(&stat.path) {
                 vec![stat.path]
             } else {
@@ -230,7 +237,7 @@ impl App {
 
     /// A folder answers the folders chosen while the field is still theirs, the folder the field
     /// names, or the one on screen when neither says anything.
-    fn pick_folder_answer(&self, pick: &Pick) -> Vec<PathBuf> {
+    fn pick_folder_answer(&self, pick: &Pick, disk: &mut Vec<DiskObs>) -> Vec<PathBuf> {
         if !pick.typed_now() {
             let folders = if pick.multiple {
                 self.pick_folders()
@@ -250,6 +257,7 @@ impl App {
             return vec![self.cwd.clone()];
         }
         let stat = typed_stat(&self.cwd, &pick.name.text);
+        record_stat(disk, &stat);
         if stat.is_dir {
             vec![stat.path]
         } else {
@@ -259,7 +267,7 @@ impl App {
 
     /// A save answers the request's own name by its bytes, the row it mirrors by its own path,
     /// or else the path the field names.
-    fn pick_save_answer(&self, pick: &Pick) -> Vec<PathBuf> {
+    fn pick_save_answer(&self, pick: &Pick, disk: &mut Vec<DiskObs>) -> Vec<PathBuf> {
         let typed = pick.typed_now();
         // The name the request carried, still in the field: it names the file by its own bytes,
         // which a UTF-8 field could only show as a replacement. No filter extension is added:
@@ -268,14 +276,16 @@ impl App {
             && pick.name.text == pick.mirror
             && let Some(name) = &pick.name_bytes
         {
-            let path = if name.is_absolute() {
+            let pre = if name.is_absolute() {
                 name.clone()
             } else {
                 self.cwd.join(name)
             };
-            let path = normalize(path);
-            let folder = path.parent().is_some_and(path_is_dir);
-            return if folder && !path_is_dir(&path) {
+            let via = normalize_via(&pre);
+            let path = normalize(pre);
+            let folder = path.parent().is_some_and(|p| record_parent(disk, p));
+            let is_dir = record_observe(disk, &path, via);
+            return if folder && !is_dir {
                 vec![path]
             } else {
                 Vec::new()
@@ -295,6 +305,9 @@ impl App {
         // too when the filter adds no extension.
         let mut named =
             (!pick.name.text.trim().is_empty()).then(|| typed_stat(&self.cwd, &pick.name.text));
+        if let Some(stat) = &named {
+            record_stat(disk, stat);
+        }
         // A folder the field names is entered, not saved over: an extension a filter would add
         // must not turn `alpha` into `alpha.pdf` before the folder is seen.
         if named.as_ref().is_some_and(|stat| stat.is_dir) {
@@ -314,11 +327,15 @@ impl App {
         }
         let stat = match (name == pick.name.text, named.take()) {
             (true, Some(stat)) => stat,
-            _ => typed_stat(&self.cwd, &name),
+            _ => {
+                let stat = typed_stat(&self.cwd, &name);
+                record_stat(disk, &stat);
+                stat
+            }
         };
         // A Save names a file in a folder that is already there. A path below a folder that is
         // not there is one the program that asked could never create.
-        let folder = stat.path.parent().is_some_and(path_is_dir);
+        let folder = stat.path.parent().is_some_and(|p| record_parent(disk, p));
         if folder && !stat.is_dir {
             vec![stat.path]
         } else {
@@ -354,138 +371,12 @@ impl App {
 /// and `.`/`..` resolved before it is looked up or answered. A dialog that walked into `..` would
 /// show its own steps in the path bar, and a caller would receive a path that walks them.
 pub(super) fn typed_path(cwd: &Path, text: &str) -> PathBuf {
-    // A path the field names is answered as the place it really is: `here/link/../new` walks
-    // out of the folder the link points at, not the folder that holds the link.
-    let path = expand(text);
-    let path = if path.is_absolute() {
-        path
-    } else {
-        cwd.join(path)
-    };
-    normalize(path)
-}
-
-/// Whether Win32 would read a name as a different one: only the verbatim form keeps a name
-/// that ends in a dot or a space.
-#[cfg(any(windows, test))]
-fn ends_in_dot_or_space(name: &std::ffi::OsStr) -> bool {
-    name.as_encoded_bytes()
-        .last()
-        .is_some_and(|byte| *byte == b'.' || *byte == b' ')
-}
-
-/// The plain spelling of a verbatim UNC root. Server and share go into one path, because a
-/// path that holds only the root separator would lose them to the root component that follows.
-#[cfg(any(windows, test))]
-fn unc_root(server: &std::ffi::OsStr, share: &std::ffi::OsStr) -> std::ffi::OsString {
-    let mut root = std::ffi::OsString::from("\\\\");
-    root.push(server);
-    root.push("\\");
-    root.push(share);
-    root
-}
-
-/// A resolved path as the picker shows it. `canonicalize` answers a verbatim `\\?\…` path on
-/// Windows, while the dialog and its caller both want the ordinary spelling. A name that ends
-/// in a dot or a space keeps the verbatim form, because plain Win32 would read it as another
-/// name.
-#[cfg(not(target_arch = "wasm32"))]
-fn plain_path(path: PathBuf) -> PathBuf {
-    #[cfg(not(windows))]
-    {
-        path
-    }
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-
-        let mut components = path.components();
-        let Some(Component::Prefix(prefix)) = components.next() else {
-            return path;
-        };
-        let kind = prefix.kind();
-        let unnamed = match &kind {
-            Prefix::VerbatimUNC(server, share) => {
-                ends_in_dot_or_space(server) || ends_in_dot_or_space(share)
-            }
-            _ => false,
-        };
-        if unnamed
-            || components
-                .clone()
-                .any(|part| ends_in_dot_or_space(part.as_os_str()))
-        {
-            return path;
-        }
-        let mut plain = PathBuf::new();
-        match kind {
-            Prefix::VerbatimDisk(disk) => plain.push(format!("{}:", disk as char)),
-            Prefix::VerbatimUNC(server, share) => plain.push(unc_root(server, share)),
-            _ => return path,
-        }
-        for component in components {
-            plain.push(component.as_os_str());
-        }
-        plain
-    }
-}
-
-/// A path with its `.` and `..` steps resolved. A `..` out of a link names the folder the link
-/// points at, not the folder that holds it, so that one step is resolved through the filesystem;
-/// every other step is lexical, so a name that is not there yet still resolves as the path it
-/// spells.
-pub(super) fn normalize(path: PathBuf) -> PathBuf {
-    let absolute = path.is_absolute();
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                // Resolve the step through the filesystem when the component walked out of is a
-                // link. A name that is not there yet, or a plain folder, pops lexically, which
-                // keeps ordinary `.` and `..` navigation working for a path that does not
-                // exist. The browser build has no links in its demo tree, so it stays lexical.
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Ok(meta) = crate::vfs::symlink_metadata(&out)
-                    && meta.file_type().is_symlink()
-                    && let Ok(target) = crate::vfs::canonicalize(&out)
-                {
-                    out = plain_path(target);
-                }
-                let popped = out.pop();
-                if !popped && !absolute {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    typed_path_via(cwd, text).0
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ends_in_dot_or_space, typed_path, unc_root};
-
-    #[test]
-    fn a_name_that_ends_in_a_dot_or_a_space_needs_the_verbatim_form() {
-        use std::ffi::OsStr;
-
-        assert!(ends_in_dot_or_space(OsStr::new("name.")));
-        assert!(ends_in_dot_or_space(OsStr::new("name ")));
-        assert!(!ends_in_dot_or_space(OsStr::new("name")));
-        assert!(!ends_in_dot_or_space(OsStr::new("")));
-    }
-
-    #[test]
-    fn a_verbatim_unc_root_loses_only_its_verbatim_prefix() {
-        use std::ffi::OsStr;
-
-        assert_eq!(
-            unc_root(OsStr::new("server"), OsStr::new("share")),
-            OsStr::new("\\\\server\\share")
-        );
-    }
+    use super::typed_path;
 
     #[cfg(unix)]
     #[test]
