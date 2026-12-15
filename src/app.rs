@@ -211,6 +211,8 @@ pub struct App {
     files_scroll_at: Rc<Cell<ScrollPos>>,
     /// The offset the poll last saw, so a drag or marquee whose viewport slid asks for a rebuild.
     files_scroll_seen: [f32; 2],
+    /// The poll clock of the last edge-scroll step, for its speed times elapsed time.
+    drag_scroll_clock: Option<f64>,
     pub places_at: BTreeMap<String, PlaceAt>,
     pub drives_at: BTreeMap<String, DriveAt>,
     // Where each path-bar crumb was laid out, by the folder it goes to.
@@ -488,6 +490,7 @@ impl App {
             rows_view: [0.0; 4],
             files_scroll_at: Rc::new(Cell::new(ScrollPos::default())),
             files_scroll_seen: [0.0; 2],
+            drag_scroll_clock: None,
             places_at: BTreeMap::new(),
             drives_at: BTreeMap::new(),
             crumbs_at: BTreeMap::new(),

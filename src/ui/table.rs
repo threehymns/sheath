@@ -4,8 +4,8 @@ use crate::icons;
 use crate::keybinds::Action;
 use chrono::{DateTime, Local};
 use rune::{
-    Align, Cursor, Drag, DragAutoScroll, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec,
-    Spring, SurfaceFit, Transition, Tx, col, el, icon, memo, row, text,
+    Align, Cursor, Drag, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec, Spring, SurfaceFit,
+    Transition, Tx, col, el, icon, memo, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SortDir, TableStyle, file_icon, glyphs};
 use std::borrow::Cow;
@@ -91,9 +91,6 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .scroll_drag_auto_scroll(
-                DragAutoScroll::default().on_pointer_drag(s.list_drag_active()),
-            )
             .on_scroll_offset(move |at| scroll.set(at))
             .on_layout_tx(|s: &mut App, rect, tx: &mut Tx| {
                 if !s.record_view(rect) {

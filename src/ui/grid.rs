@@ -3,8 +3,8 @@ use crate::app::{
 };
 use chrono::{DateTime, Local};
 use rune::{
-    Align, Cursor, DragAutoScroll, El, GrowthSpec, ScrollSpec, Spring, SurfaceFit, Transition, Tx,
-    col, el, memo, row, text,
+    Align, Cursor, El, GrowthSpec, ScrollSpec, Spring, SurfaceFit, Transition, Tx, col, el, memo,
+    row, text,
 };
 use rune_kit::{Kit, SortDir, file_icon, glyphs};
 use std::borrow::Cow;
@@ -55,7 +55,6 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(s.list_drag_active()))
         .on_scroll_offset(move |at| scroll.set(at))
         .on_layout_tx(|s: &mut App, rect, tx: &mut Tx| {
             if !s.record_view(rect) {

@@ -232,6 +232,58 @@ fn dragging_a_row_against_an_edge_scrolls_the_rows_under_it() {
 }
 
 #[test]
+fn a_press_near_the_edge_does_not_scroll_before_the_drag_starts() {
+    let dir = long_folder(40);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (vx, vy) = rt.find("files-table").expect("the list is on screen");
+    for _ in 0..2 {
+        rt.wheel_event(WheelEvent::new(0.0, -120.0).at(vx, vy));
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let [_, top, _, height] = rt.presented("files-table").expect("the list").0;
+    let bottom = top + height;
+    let (x, y) = (0..40)
+        .filter_map(|i| {
+            let [x, y, _, h] = rt.presented(&format!("name-f:file{i:02}.txt"))?.0;
+            let center = y + h * 0.5;
+            (center > top && center < bottom).then_some((x + 4.0, center))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("a row is on screen");
+    assert!(
+        y > bottom - 48.0,
+        "the row is in the bottom edge zone: {y} against {bottom}"
+    );
+    let before = scroll_offset(&rt);
+
+    rt.pointer_down(x, y);
+    rt.frame(0.05);
+    rt.pointer_move(x, y + 1.0);
+    rt.frame(0.05);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state
+            .file_drag
+            .as_ref()
+            .is_some_and(|drag| !drag.dragging),
+        "a one-point move is still a press, not a drag"
+    );
+    assert!(
+        (scroll_offset(&rt) - before).abs() < 0.01,
+        "the edge did not scroll during the press: {before} -> {}",
+        scroll_offset(&rt)
+    );
+    rt.pointer_up(x, y + 1.0);
+    rt.frame(0.1);
+}
+
+#[test]
 fn dragging_a_column_edge_does_not_scroll_the_rows() {
     let dir = long_folder(60);
     let mut rt = runtime(app(&dir));
