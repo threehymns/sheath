@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::App;
+use crate::app::{App, Location};
 use crate::settings::Settings;
 use std::fs;
 use std::io::Write;
@@ -96,5 +96,77 @@ fn reaping_a_worker_with_a_ready_result_retains_it_for_landing() {
     assert_eq!(
         fs::read_to_string(out_b.join("readme.txt")).unwrap(),
         "readme\n"
+    );
+}
+
+#[test]
+fn an_extraction_failure_from_one_archive_does_not_reopen_its_sheet_over_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive_a = corrupt_archive(dir.path(), "a.zip");
+    let archive_b = zip_named(dir.path(), "b.zip", &[("other.txt", b"other\n".as_slice())]);
+    let blocker_out = dir.path().join("blocker-out");
+    let out = dir.path().join("out");
+    fs::create_dir(&blocker_out).unwrap();
+    fs::create_dir(&out).unwrap();
+    let mut app = open_app(dir.path(), archive_a.clone());
+
+    // A blocker batch keeps the corrupt extraction queued behind it, so it
+    // cannot land until the window has moved to the other archive: both
+    // archives share this folder as their cwd, so cwd alone cannot tell
+    // the two locations apart.
+    submit_extract(&mut app, "f:blocker.txt", &blocker_out);
+    submit_extract(&mut app, "f:pkg", &out);
+    app.open_archive(archive_b.clone());
+    app.settle_extract();
+
+    assert_eq!(
+        app.location(),
+        Location::Archive {
+            file: archive_b,
+            inner: String::new(),
+        },
+        "still showing the second archive"
+    );
+    assert!(
+        app.sheet.is_none(),
+        "the first archive's failed sheet must not reopen over the second"
+    );
+    assert_eq!(app.error, None, "no banner from the archive left behind");
+
+    app.open_archive(archive_a);
+    let error = app.error.expect("the failure surfaces back at its origin");
+    assert!(error.contains("checksum"), "{error}");
+}
+
+#[test]
+fn an_extraction_failure_survives_navigating_away_and_back_to_its_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = corrupt_archive(dir.path(), "many.zip");
+    let elsewhere = dir.path().join("elsewhere");
+    let blocker_out = dir.path().join("blocker-out");
+    let out = dir.path().join("out");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::create_dir(&blocker_out).unwrap();
+    fs::create_dir(&out).unwrap();
+    let mut app = open_app(dir.path(), archive);
+
+    submit_extract(&mut app, "f:blocker.txt", &blocker_out);
+    submit_extract(&mut app, "f:pkg", &out);
+    app.navigate(elsewhere);
+    app.settle_extract();
+
+    assert_eq!(app.error, None, "no banner in the folder navigated to");
+    assert!(app.sheet.is_none(), "no sheet over the folder navigated to");
+
+    app.back();
+    app.settle_scan();
+
+    let error = app
+        .error
+        .expect("the deferred failure surfaces on returning to its origin");
+    assert!(error.contains("checksum"), "{error}");
+    assert!(
+        app.sheet.is_none(),
+        "the failure reports as a banner, not a sheet"
     );
 }

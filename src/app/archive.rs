@@ -810,7 +810,7 @@ impl App {
             target.push(part);
         }
         self.extractor.request_open(super::extract::OpenPlan {
-            origin_cwd: self.cwd.clone(),
+            origin: self.location(),
             file,
             source,
             target,

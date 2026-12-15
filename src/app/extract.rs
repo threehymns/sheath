@@ -7,9 +7,11 @@
 //! now only validates the destination and snapshots an owned plan (where each
 //! entry lands is settled there, numbering included); the worker streams the
 //! entries out of a reconstructed archive, and the landing poll reloads and
-//! reports, guarded by the folder the batch started in: a window that moved
+//! reports, guarded by the location the batch started in: a window that moved
 //! on keeps the extraction's effects but takes neither its reload nor its
-//! sheet, deferring an error to the folder left behind instead.
+//! sheet, deferring an error to the location left behind instead. The guard
+//! is the full location, not its folder: two archives in one folder share a
+//! cwd, so only the archive (and its inner folder) tells them apart.
 //!
 //! A transfer is an effect, not a read, so it cannot ride `Latest` bare: a
 //! newer request would drop an older answer even when it already ran, losing
@@ -25,6 +27,7 @@ use std::path::{Path, PathBuf};
 use rune::{Latest, TextEdit, Waker};
 
 use super::archive::{Archive, OwnedExtraction, remove_created, stream_cached_entry};
+use super::location::Location;
 use super::sheets::{Sheet, SheetKind, batch_failure};
 
 #[cfg(test)]
@@ -38,11 +41,11 @@ pub(super) struct SheetSnapshot {
     pub(super) text: String,
 }
 
-/// One sheet submit's work, owned for the trip to the worker: the folder it
+/// One sheet submit's work, owned for the trip to the worker: the location it
 /// started in, where its entries land, the archive items it reads, and the
 /// sheet to reopen if it fails while the window is still where it started.
 pub(super) struct ExtractPlan {
-    pub(super) origin_cwd: PathBuf,
+    pub(super) origin: Location,
     pub(super) destination: PathBuf,
     pub(super) owned: OwnedExtraction,
     pub(super) sheet: SheetSnapshot,
@@ -50,7 +53,7 @@ pub(super) struct ExtractPlan {
 
 /// One archived entry's trip to the cache folder a double-click opens.
 pub(super) struct OpenPlan {
-    pub(super) origin_cwd: PathBuf,
+    pub(super) origin: Location,
     pub(super) file: PathBuf,
     pub(super) source: String,
     pub(super) target: PathBuf,
@@ -68,13 +71,13 @@ struct QueuedJob {
 
 enum Outcome {
     Extracted {
-        origin_cwd: PathBuf,
+        origin: Location,
         destination: PathBuf,
         sheet: SheetSnapshot,
         error: Option<String>,
     },
     Opened {
-        origin_cwd: PathBuf,
+        origin: Location,
         target: PathBuf,
         error: Option<String>,
     },
@@ -119,7 +122,7 @@ fn run(job: QueuedJob) -> Finished {
     match job.kind {
         Job::Extract(plan) => {
             let ExtractPlan {
-                origin_cwd,
+                origin,
                 destination,
                 owned,
                 sheet,
@@ -128,7 +131,7 @@ fn run(job: QueuedJob) -> Finished {
             Finished {
                 generation,
                 outcome: Outcome::Extracted {
-                    origin_cwd,
+                    origin,
                     destination,
                     sheet,
                     error,
@@ -137,7 +140,7 @@ fn run(job: QueuedJob) -> Finished {
         }
         Job::Open(plan) => {
             let OpenPlan {
-                origin_cwd,
+                origin,
                 file,
                 source,
                 target,
@@ -146,7 +149,7 @@ fn run(job: QueuedJob) -> Finished {
             Finished {
                 generation,
                 outcome: Outcome::Opened {
-                    origin_cwd,
+                    origin,
                     target,
                     error,
                 },
@@ -251,7 +254,7 @@ impl super::App {
     /// still started lands where it always did — reload, and on failure the
     /// sheet back up with its error — while one it has moved away from
     /// keeps its effects only: the folder on screen reloads when it is the
-    /// destination, and an error rides the deferred tag for the folder left
+    /// destination, and an error rides the deferred tag for the location left
     /// behind. The next queued batch starts either way.
     pub(super) fn land_extract(&mut self) -> bool {
         let Some(finished) = self.extractor.take() else {
@@ -259,12 +262,12 @@ impl super::App {
         };
         match finished.outcome {
             Outcome::Extracted {
-                origin_cwd,
+                origin,
                 destination,
                 sheet,
                 error,
             } => {
-                if self.cwd == origin_cwd {
+                if self.location() == origin {
                     match error {
                         Some(message) => {
                             self.reload();
@@ -278,17 +281,9 @@ impl super::App {
                 } else {
                     match &error {
                         Some(message) => {
-                            self.deferred_error = Some((origin_cwd.clone(), message.clone()));
+                            self.defer_location_error(origin.clone(), message.clone());
                         }
-                        None => {
-                            if self
-                                .deferred_error
-                                .as_ref()
-                                .is_some_and(|(folder, _)| folder == &origin_cwd)
-                            {
-                                self.deferred_error = None;
-                            }
-                        }
+                        None => self.clear_location_error(&origin),
                     }
                     if self.cwd == destination {
                         self.reload();
@@ -296,7 +291,7 @@ impl super::App {
                 }
             }
             Outcome::Opened {
-                origin_cwd,
+                origin,
                 target,
                 error,
             } => {
@@ -306,21 +301,13 @@ impl super::App {
                 };
                 match report {
                     Some(message) => {
-                        if self.cwd == origin_cwd {
+                        if self.location() == origin {
                             self.error = Some(message);
                         } else {
-                            self.deferred_error = Some((origin_cwd, message));
+                            self.defer_location_error(origin, message);
                         }
                     }
-                    None => {
-                        if self
-                            .deferred_error
-                            .as_ref()
-                            .is_some_and(|(folder, _)| folder == &origin_cwd)
-                        {
-                            self.deferred_error = None;
-                        }
-                    }
+                    None => self.clear_location_error(&origin),
                 }
             }
         }

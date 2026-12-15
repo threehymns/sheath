@@ -739,7 +739,7 @@ impl App {
             // archive on screen, and their bare names could re-select a
             // same-named archive entry instead.
             self.extractor.request_extract(super::extract::ExtractPlan {
-                origin_cwd: self.cwd.clone(),
+                origin: self.location(),
                 destination: destination.clone(),
                 owned,
                 sheet: super::extract::SheetSnapshot {

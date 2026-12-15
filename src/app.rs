@@ -154,6 +154,10 @@ pub struct App {
     // Tagged with the folder it belongs to, so a stale scan for another folder landing first
     // neither applies nor discards it.
     deferred_error: Option<(PathBuf, String)>,
+    // An extraction or cached-open failure owed to a location the window has left, held
+    // until a scan at that location consumes it. Unlike the paste slot above, `show`
+    // does not clear this one: leaving and returning to the origin must not lose it.
+    deferred_location_error: Option<(Location, String)>,
     pub sheet: Option<Sheet>,
     pub menu: Option<PointerPress>,
     pub menu_rules: bool,
@@ -448,6 +452,7 @@ impl App {
             at: 0,
             error: None,
             deferred_error: None,
+            deferred_location_error: None,
             sheet: None,
             menu: None,
             menu_rules: false,
