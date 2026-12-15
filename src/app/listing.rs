@@ -11,6 +11,8 @@ use crate::rules::{EntryRef, Rules};
 use rune_kit::SortDir;
 use std::collections::{BTreeSet, HashSet};
 
+mod stats;
+
 #[derive(Clone, Copy)]
 pub(crate) enum SelectMode {
     Replace,
@@ -31,16 +33,20 @@ pub(crate) struct Listing {
     truncated: bool,
     // Bumped whenever the shown rows or their order change.
     version: u64,
-    // Bumped whenever the selection, the focused row or the anchor changes: `version`
-    // stands through a selection change, and the picker's memoized answer and mirror
-    // key on this beside it.
-    selection_version: u64,
     // The folder's own rows while a recursive search below it replaces the shown set.
     parked: Option<Vec<Entry>>,
     // The ids the window has chosen, the row the inspector shows, and the range's start.
     selection: BTreeSet<String>,
     focused: Option<String>,
     anchor: Option<String>,
+    // Bumped by every mutator that can change the selection, the focused row, the anchor or
+    // the shown rows, so the cached selection stats never outlive the rows they summed and
+    // the picker's memoized answer and mirror — keyed on this beside `version`, which stands
+    // through a selection change — never outlive the selection they were computed from.
+    // `Cell` because the readers that ask (`phrase_for_count`, the inspector) hold only `&self`
+    // for the cache beside it.
+    selection_version: u64,
+    stats_cache: std::cell::Cell<Option<(u64, usize, u64)>>,
 }
 
 impl Listing {
@@ -90,10 +96,6 @@ impl Listing {
         self.selection_version
     }
 
-    fn bump_selection(&mut self) {
-        self.selection_version = self.selection_version.wrapping_add(1);
-    }
-
     pub(crate) fn is_searching(&self) -> bool {
         self.parked.is_some()
     }
@@ -141,6 +143,7 @@ impl Listing {
 
     // A read landing for the current location: every row is a candidate until `apply` filters it.
     pub(crate) fn adopt(&mut self, rows: Vec<Entry>) {
+        self.bump_selection();
         if self.parked.is_some() {
             // A read for the folder around a search refreshes the copy the query will restore,
             // not the matches on screen.
@@ -156,6 +159,7 @@ impl Listing {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.bump_selection();
         self.rows.clear();
         self.order.clear();
         self.parked = None;
@@ -165,7 +169,6 @@ impl Listing {
         self.focused = None;
         self.anchor = None;
         self.version = self.version.wrapping_add(1);
-        self.bump_selection();
     }
 
     // Rebuilds the shown set from the query. `Some(found)` is a recursive search; the folder's
@@ -178,6 +181,7 @@ impl Listing {
         rules: &Rules,
         show_hidden: bool,
     ) {
+        self.bump_selection();
         if query.is_empty() {
             if let Some(parked) = self.parked.take() {
                 self.rows = parked;
@@ -352,10 +356,10 @@ impl Listing {
     }
 
     pub(crate) fn collapse(&mut self) {
-        self.bump_selection();
         let Some(id) = self.focused.clone() else {
             return;
         };
+        self.bump_selection();
         self.selection.clear();
         if self.is_shown(&id) {
             self.selection.insert(id.clone());
@@ -490,6 +494,7 @@ impl Listing {
         if self.selection.is_empty() && self.anchor.is_none() && self.focused.is_none() {
             return;
         }
+        self.bump_selection();
         // Borrow the two row fields directly: a method call here would borrow all of `self` and
         // fight the selection's mutable borrow.
         let rows = &self.rows;

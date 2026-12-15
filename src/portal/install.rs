@@ -273,10 +273,13 @@ fn version_of(text: &str) -> Option<(u32, u32, u32)> {
 }
 
 fn portal_body() -> String {
+    // An empty UseIn leaves the backend selectable on every desktop, not only the session's
+    // own: the portals.conf snippet, not this file, is what opts a session in.
     format!(
         "[portal]\n\
          DBusName={BUS}\n\
-         Interfaces=org.freedesktop.impl.portal.FileChooser\n"
+         Interfaces=org.freedesktop.impl.portal.FileChooser\n\
+         UseIn=\n"
     )
 }
 
