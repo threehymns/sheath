@@ -257,26 +257,14 @@ impl Thumbs {
     }
 }
 
-/// Mixes one row's edit time into a thumbnail-window fingerprint. Missing, pre-epoch, and
-/// post-epoch times get separate tags, each retaining its duration from the epoch, so two
-/// distinct pre-epoch times (which `duration_since(UNIX_EPOCH)` rejects alike) never fold
-/// into the missing-time marker that would skip re-queuing their picture.
+/// Mixes one row's edit time into a thumbnail-window fingerprint.
 fn mix_modified(hash: u64, modified: Option<SystemTime>) -> u64 {
-    match modified {
-        None => fnv_mix(hash, &[0]),
-        Some(time) => match time.duration_since(std::time::UNIX_EPOCH) {
-            Ok(after) => {
-                let hash = fnv_mix(hash, &[1]);
-                let hash = fnv_mix(hash, &after.as_secs().to_le_bytes());
-                fnv_mix(hash, &after.subsec_nanos().to_le_bytes())
-            }
-            Err(before) => {
-                let before = before.duration();
-                let hash = fnv_mix(hash, &[2]);
-                let hash = fnv_mix(hash, &before.as_secs().to_le_bytes());
-                fnv_mix(hash, &before.subsec_nanos().to_le_bytes())
-            }
-        },
+    match modified.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(during) => {
+            let hash = fnv_mix(hash, &during.as_secs().to_le_bytes());
+            fnv_mix(hash, &during.subsec_nanos().to_le_bytes())
+        }
+        None => fnv_mix(hash, &[0xff]),
     }
 }
 
