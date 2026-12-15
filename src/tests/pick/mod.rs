@@ -7,6 +7,7 @@ mod answer;
 mod cli;
 mod confirm;
 mod field;
+mod memo;
 mod portal;
 mod shell;
 mod state;

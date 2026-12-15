@@ -125,3 +125,35 @@ impl App {
         is_dir
     }
 }
+
+/// Test-only stand-in for another process changing the disk while an answer is
+/// being computed: `pick_answer` runs this between computing an answer and
+/// storing it. It runs once, only in tests. (Throwaway base for PR #146 CI
+/// pair: test support only, no fix.)
+#[cfg(test)]
+type AfterComputeHook = Option<Box<dyn FnOnce() + Send>>;
+
+#[cfg(test)]
+static AFTER_COMPUTE: std::sync::OnceLock<std::sync::Mutex<AfterComputeHook>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(super) fn run_after_compute_hook() {
+    let hook = AFTER_COMPUTE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap()
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Arms the compute-window hook above; see `run_after_compute_hook`.
+#[cfg(test)]
+pub(crate) fn set_after_compute_hook(hook: impl FnOnce() + Send + 'static) {
+    *AFTER_COMPUTE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap() = Some(Box::new(hook));
+}

@@ -41,6 +41,8 @@ mod glob;
 mod keys;
 mod memo;
 mod name;
+#[cfg(test)]
+mod request_tests;
 mod suggest;
 
 pub use args::{command_line, rune_args, unknown_flag};
@@ -49,6 +51,8 @@ pub(crate) use args::{split, unknown};
 pub use cli::{parse, save_name};
 pub use filter::Filter;
 pub use glob::glob_matches;
+#[cfg(test)]
+pub(crate) use memo::set_after_compute_hook;
 
 /// The picker request the command line asks for, worked out once: the launch reads it
 /// for the window, `requested` reads it for the failure report, and the app reads it to
