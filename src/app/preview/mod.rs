@@ -55,14 +55,19 @@ pub(super) struct ArchiveSource {
 }
 
 /// Where one ZIP entry's compressed bytes sit in its file: the local header's
-/// offset, the compressed span that follows it, and the uncompressed size and
-/// CRC-32 the central directory declares for the entry.
+/// offset, the compressed span that follows it, and the compression method,
+/// uncompressed size and CRC-32 the central directory declares for the
+/// entry. The method travels with the sizes and CRC because they all come
+/// from the central directory: a by-name read decodes by that method, and
+/// the local header's method (which need not agree) must not pick a
+/// different decoder for the same span.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ZipSeek {
     pub(super) header: u64,
     pub(super) compressed: u64,
     pub(super) size: u64,
     pub(super) crc32: u32,
+    pub(super) method: u16,
 }
 
 #[derive(Clone, Debug)]

@@ -890,6 +890,7 @@ fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
             compressed: entry.compressed_size(),
             size,
             crc32: entry.crc32(),
+            method: entry.compression().to_u16(),
         };
         let dir_named = entry.is_dir();
         // A symlink's unix file-type bits mark it, and its target is its content.
@@ -1177,10 +1178,16 @@ fn read_zip_bounded(
     seek: Option<ZipSeek>,
     limit: u64,
 ) -> Result<Vec<u8>, String> {
+    // A span answer is taken only when it validates whole. `None` (the
+    // header there is not this entry's) and a validation error alike fall
+    // through to the by-name read below, under the same limit: the archive
+    // may have been rewritten since it opened at the same name and offset,
+    // leaving the captured sizes or CRC describing bytes that are no
+    // longer there, and the by-name read reports the entry as it stands.
     if let Some(seek) = seek
-        && let Some(read) = read_zip_at(file, name, seek, limit)
+        && let Some(Ok(bytes)) = read_zip_at(file, name, seek, limit)
     {
-        return read;
+        return Ok(bytes);
     }
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
@@ -1205,10 +1212,14 @@ fn read_zip_bounded(
 /// header still names this entry (the archive may have changed since it opened, or the
 /// stored name may not round-trip through the reader's decoding), then inflates the
 /// compressed span the central directory declared, bounded like the by-name read and
-/// checked against its declared size and CRC, as that read checks them. `None` hands
-/// the fetch back to the by-name read: a header that is not this entry's, an encrypted
-/// entry, or a compression this direct span does not inflate (stored and deflate are
-/// the spans read here; anything else the by-name read refuses or handles as before).
+/// checked against its declared size and CRC, as that read checks them. The decoder
+/// is the central directory's method (`seek.method`), as a by-name read's is: the
+/// captured sizes and CRC describe decoding that way, and the local header's method
+/// need not agree with it. `None` hands the fetch back to the by-name read: a header
+/// that is not this entry's, an encrypted entry, or a compression this direct span
+/// does not inflate (stored and deflate are the spans read here; anything else the
+/// by-name read refuses or handles as before). A validation mismatch is reported
+/// as `Some(Err(..))` for the caller to retry by name.
 fn read_zip_at(
     file: &Path,
     name: &str,
@@ -1229,8 +1240,10 @@ fn read_zip_at(
         return None;
     }
     let flags = u16::from_le_bytes([header[6], header[7]]);
-    let method = u16::from_le_bytes([header[8], header[9]]);
-    if flags & 1 != 0 || !matches!(method, 0 | 8) {
+    // The local header's method field (bytes 8..10) deliberately plays no
+    // part here: the decoder is chosen by the central directory's method
+    // captured in `seek`, matching the by-name read.
+    if flags & 1 != 0 || !matches!(seek.method, 0 | 8) {
         return None;
     }
     let name_len = u16::from_le_bytes([header[26], header[27]]) as usize;
@@ -1242,7 +1255,7 @@ fn read_zip_at(
     }
     handle.seek(SeekFrom::Current(extra_len as i64)).ok()?;
     let mut bytes = Vec::with_capacity(seek.size.min(8 * 1024 * 1024) as usize);
-    let read = if method == 0 {
+    let read = if seek.method == 0 {
         match handle
             .take(seek.compressed)
             .take(limit.saturating_add(1))
@@ -1304,12 +1317,23 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
 
 /// Whether a tar entry's stored path `raw` names the entry asked for: `source` is
 /// that name as the archive stored it and `target` is its normalized form, hoisted
-/// by the caller out of the scan. A clean stored path (no backslash, no empty, `.`
-/// or `..` part, no drive prefix) is its own normalized form, so comparing it
-/// directly decides the match with no allocation; only a dirty one is normalized,
-/// and only on that mismatch path.
+/// by the caller out of the scan. An exact stored-name match decides at once. A
+/// clean stored path (no backslash, no empty, `.` or `..` part, no drive prefix)
+/// is its own normalized form, so comparing it directly decides the match with no
+/// allocation; a dirty one is normalized before comparing — never compared
+/// directly with `target`, because `normalize` is not always a fixed point:
+/// `normalize("C:C:foo.txt")` is `"C:foo.txt"`, but normalizing that gives
+/// `"foo.txt"`, so an unclean path string-equal to `target` need not name the
+/// target entry at all.
 fn tar_entry_matches(raw: &str, source: &str, target: &str) -> bool {
-    raw == source || raw == target || (!is_clean_path(raw) && normalize(raw) == target)
+    if raw == source {
+        return true;
+    }
+    if is_clean_path(raw) {
+        raw == target
+    } else {
+        normalize(raw) == target
+    }
 }
 
 /// Whether `raw` is already in normalized form: normalizing it would hand it back
