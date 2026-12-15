@@ -13,7 +13,7 @@ host, so two apps share them without sharing state.
   `KeybindHost`. There is no `App` type here.
 * **It draws, it does not decide.** `enabled`, `run`, `record`, `reset` and `saved_in` are host
   methods. The crate has no policy about what a command does or where a binding is saved.
-* **Dependencies stay at `actions`, `rune` and `rune-kit`.** No `chrome`, no `scroll`, no theme.
+* **Dependencies stay at `actions`, `rune` and `rune-kit`.** No `chrome`, no theme.
 
 The dialog shell, nav rail and corner notch are the host's: a settings dialog differs between
 apps, while a row and a recorder field do not. The host wraps these pieces in its own frame.
@@ -21,7 +21,7 @@ apps, while a row and a recorder field do not. The host wraps these pieces in it
 ## How the rule is enforced
 
 `tests/scope.rs` fails on a dependency beyond `actions`/`rune`/`rune-kit`, on a source that
-names `std::fs`, `notify`, `kdl`, `chrome`, `scroll` or `rune_tty`, and when the README loses
+names `std::fs`, `notify`, `kdl`, `chrome` or `rune_tty`, and when the README loses
 its `## Scope` section. The trait bounds are the second enforcement: without
 `PaletteHost`/`KeybindHost`, a widget cannot reach into app state, so a leak shows up as a
 compile error at the call site.
@@ -29,7 +29,7 @@ compile error at the call site.
 ## Using it
 
 ```rust
-impl actions_ui::PaletteHost<Action> for App { /* eight methods */ }
+impl actions_ui::PaletteHost<Action> for App { /* seven methods */ }
 impl actions_ui::KeybindHost<Action> for App { /* seven methods */ }
 
 let (scrim, slot) = actions_ui::palette::layers(self, k, Action::icon);

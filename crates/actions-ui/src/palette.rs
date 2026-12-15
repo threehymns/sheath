@@ -1,7 +1,7 @@
 use actions::{Action, Keybinds};
 use rune::{
-    Color, Cursor, El, GrowthSpec, Icon, Key, KeyEvent, Spring, TextEdit, Tx, col, el, icon, row,
-    text,
+    Color, Cursor, DragAutoScroll, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, Spring,
+    TextEdit, Tx, col, el, icon, row, text,
 };
 use rune_kit::{Kit, TextInput, scrim};
 use std::borrow::Cow;
@@ -62,8 +62,6 @@ pub trait PaletteHost<A: Action>: Sized {
     fn palette_enabled(&self, action: A) -> bool;
     fn palette_run(&mut self, action: A, tx: &mut Tx);
     fn palette_close(&mut self);
-    /// Wraps the list in the host's scroll area. Each app keeps its own scroll bookkeeping.
-    fn palette_scroll(&self, content: El) -> El;
 
     fn palette_edit(&mut self) -> &mut TextEdit {
         &mut self.palette_mut().query
@@ -152,8 +150,8 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
             ),
         );
     } else {
-        // The rows are virtual: the panel shows about eleven at a time (each host's scroll
-        // area caps the list at 380pt), so building and laying out every filtered action on
+        // The rows are virtual: the panel shows about eleven at a time (the scroll viewport
+        // caps the list at 380pt), so building and laying out every filtered action on
         // every keystroke paid for rows nobody sees. Only the mounted window builds;
         // `scroll_into_view` still reaches any row by its key, which is what the arrow keys
         // drive. The estimate is the plain row height: Rune adds the container gap to the
@@ -186,6 +184,17 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
             .virtual_overscan(0.5, 0.25);
         list = list.child(window);
     }
+    let list = col()
+        .key("command-scroll")
+        .w_full()
+        .max_h(380.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(12.0)
+        .scroll_margin(CLEARANCE_ROWS * (ROW_HEIGHT + ROW_GAP))
+        .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
+        .child(list);
     let panel = col()
         .key("command-bar")
         .w(560.0)
@@ -202,7 +211,7 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
                 .w_full()
                 .fill(k.c.border_muted),
         )
-        .child(s.palette_scroll(list));
+        .child(list);
     (
         scrim("command-scrim", |s: &mut H| s.palette_close()).fill(k.alpha(k.c.black, 0.28)),
         col()

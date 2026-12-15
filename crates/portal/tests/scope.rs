@@ -8,7 +8,6 @@ const SIBLINGS: &[&str] = &[
     "rune::",
     "rune_kit::",
     "rune_tty::",
-    "scroll::",
     "sheath::",
 ];
 

@@ -4,7 +4,7 @@ use crate::icons;
 use crate::keybinds::Action;
 use crate::settings::Setting;
 use chrome::{Corner, CornerControl};
-use rune::{El, Icon, Tx, col, icon, row, text};
+use rune::{El, Icon, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Switch, glyphs, scrim,
 };
@@ -98,19 +98,27 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         .padding(0.5)
         .clip_rounded(panel_radius)
         .child(settings_header(k, tab))
-        .child(scroll::area(
-            s,
-            "settings-scroll",
-            col().w_full().grow(1.0).min_h(0.0).scroll_edge_fade(16.0),
+        .child(
             col()
-                .key("settings-content")
+                .key("settings-scroll")
                 .w_full()
-                .px(SETTINGS_GUTTER - SETTINGS_ROW_INSET)
-                .pt(4.0)
-                .pb(24.0)
-                .gap(24.0)
-                .child(body),
-        ));
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll_edge_fade(16.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .key("settings-content")
+                        .w_full()
+                        .px(SETTINGS_GUTTER - SETTINGS_ROW_INSET)
+                        .pt(4.0)
+                        .pb(24.0)
+                        .gap(24.0)
+                        .child(body),
+                ),
+        );
     let done = CornerControl {
         panel: [0.0, 0.0, SETTINGS_DIALOG_WIDTH, 0.0],
         corner: Corner::TopRight,
@@ -230,15 +238,13 @@ enum SettingsGroup {
     Browser,
     Behavior,
     Columns,
-    Scrolling,
 }
 
 impl SettingsGroup {
-    const ALL: [SettingsGroup; 4] = [
+    const ALL: [SettingsGroup; 3] = [
         SettingsGroup::Browser,
         SettingsGroup::Behavior,
         SettingsGroup::Columns,
-        SettingsGroup::Scrolling,
     ];
 
     fn of(setting: Setting) -> SettingsGroup {
@@ -253,7 +259,6 @@ impl SettingsGroup {
                 SettingsGroup::Behavior
             }
             Setting::ShowKind | Setting::ShowSize | Setting::ShowModified => SettingsGroup::Columns,
-            Setting::ScrollInertia | Setting::Overscroll => SettingsGroup::Scrolling,
         }
     }
 
@@ -262,7 +267,6 @@ impl SettingsGroup {
             SettingsGroup::Browser => "Browser",
             SettingsGroup::Behavior => "Behavior",
             SettingsGroup::Columns => "Columns",
-            SettingsGroup::Scrolling => "Scrolling",
         }
     }
 
@@ -271,7 +275,6 @@ impl SettingsGroup {
             SettingsGroup::Browser => "settings-browser",
             SettingsGroup::Behavior => "settings-behavior",
             SettingsGroup::Columns => "settings-columns",
-            SettingsGroup::Scrolling => "settings-scrolling",
         }
     }
 }
@@ -306,8 +309,6 @@ fn setting_label(setting: Setting) -> &'static str {
         Setting::ShowKind => "Kind column",
         Setting::ShowSize => "Size column",
         Setting::ShowModified => "Date Modified column",
-        Setting::ScrollInertia => "Scroll inertia",
-        Setting::Overscroll => "Overscroll",
     }
 }
 
@@ -333,10 +334,6 @@ fn setting_help(setting: Setting) -> Option<&'static str> {
         Setting::ShowKind => Some("Show what each row is beside its name."),
         Setting::ShowSize => Some("Show each file's size in the list."),
         Setting::ShowModified => Some("Show when each row last changed."),
-        Setting::ScrollInertia => Some("Keep the list coasting after the wheel stops."),
-        Setting::Overscroll => {
-            Some("Pull the list past its first and last row, then let it spring back.")
-        }
     }
 }
 
@@ -354,8 +351,6 @@ fn setting_icon(setting: Setting, k: &Kit) -> &'static Icon {
         Setting::ShowKind => &icons::LIST,
         Setting::ShowSize => &icons::INSPECTOR,
         Setting::ShowModified => &icons::REFRESH,
-        Setting::ScrollInertia => &icons::ARROW_UP,
-        Setting::Overscroll => &icons::REFRESH,
     }
 }
 

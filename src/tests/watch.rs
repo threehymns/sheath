@@ -65,7 +65,6 @@ fn a_file_added_by_someone_else_lands_in_the_list() {
 fn a_file_added_above_the_view_leaves_the_rows_where_they_are() {
     let dir = long_folder(60);
     let mut app = app(&dir);
-    app.config.scroll_inertia = false;
     let wake: rune::Waker = std::sync::Arc::new(|| {});
     app.watch(wake);
     let mut rt = runtime(app);

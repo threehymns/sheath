@@ -56,11 +56,13 @@ pub use scrolling::{FILES, poll};
 pub use sheets::{Sheet, SheetKind};
 
 use rune::time::Instant;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use kdl::KdlDocument;
-use rune::{Latest, PointerPress, Shortcut, TextEdit, Tx, Waker};
+use rune::{Latest, PointerPress, ScrollPos, Shortcut, TextEdit, Tx, Waker};
 use rune_kit::shell::Reorder;
 use rune_kit::{PaneState, SortDir, ToastEvent, ToastPage, ToastStackState};
 
@@ -205,7 +207,12 @@ pub struct App {
     pub pick: Option<pick::Pick>,
     pub store: Store,
     pub rows_view: [f32; 4],
-    areas: scroll::Areas,
+    /// The file viewport's last reported scroll position, read by drag and marquee maths.
+    files_scroll_at: Rc<Cell<ScrollPos>>,
+    /// The offset the poll last saw, so a drag or marquee whose viewport slid asks for a rebuild.
+    files_scroll_seen: [f32; 2],
+    /// The poll clock of the last edge-scroll step, for its speed times elapsed time.
+    drag_scroll_clock: Option<f64>,
     pub places_at: BTreeMap<String, PlaceAt>,
     pub drives_at: BTreeMap<String, DriveAt>,
     // Where each path-bar crumb was laid out, by the folder it goes to.
@@ -481,7 +488,9 @@ impl App {
             recorders,
             store,
             rows_view: [0.0; 4],
-            areas: scroll::Areas::default(),
+            files_scroll_at: Rc::new(Cell::new(ScrollPos::default())),
+            files_scroll_seen: [0.0; 2],
+            drag_scroll_clock: None,
             places_at: BTreeMap::new(),
             drives_at: BTreeMap::new(),
             crumbs_at: BTreeMap::new(),
@@ -652,6 +661,10 @@ impl App {
             for child in node.children().into_iter().flat_map(|kids| kids.nodes()) {
                 let entry = child.name().value();
                 if name == config::CONFIG {
+                    // Retired settings stay in old files without a notice.
+                    if crate::settings::OBSOLETE.contains(&entry) {
+                        continue;
+                    }
                     if !crate::settings::Setting::ALL
                         .iter()
                         .any(|setting| setting.name() == entry)

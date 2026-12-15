@@ -88,8 +88,6 @@ fn print(reports: &[Report]) {
 fn list_runtime(count: usize) -> (TempDir, Runtime<App>) {
     let dir = long_folder(count);
     let mut rt = runtime(app(&dir));
-    rt.state.config.scroll_inertia = true;
-    rt.state.config.overscroll = true;
     rt.frame(0.0);
     (dir, rt)
 }
@@ -358,8 +356,6 @@ fn perf_resolution() {
     let mut reports = Vec::new();
     for (w, h, scale) in sizes {
         let mut rt = sized(app(&dir), (w, h), scale);
-        rt.state.config.scroll_inertia = true;
-        rt.state.config.overscroll = true;
         rt.frame(0.0);
         reports.push(measure(
             &format!("list {w}x{h}@{scale}x wheel"),
@@ -368,7 +364,6 @@ fn perf_resolution() {
             wheel,
         ));
         let mut rt = sized(app(&dir), (w, h), scale);
-        rt.state.config.scroll_inertia = true;
         rt.state.toggle_layout();
         rt.frame(0.0);
         reports.push(measure(

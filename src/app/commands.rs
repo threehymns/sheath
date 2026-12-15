@@ -4,7 +4,7 @@ use crate::keybinds::{Action, Keybinds};
 use crate::settings::Setting;
 use actions::{Outcome, Recorder, default_shortcut};
 use actions_ui::{KeybindHost, Palette, PaletteHost};
-use rune::{El, PhysicalInput, Shortcut, ShortcutError, Tx, col};
+use rune::{PhysicalInput, Shortcut, ShortcutError, Tx};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -335,22 +335,6 @@ impl PaletteHost<Action> for App {
 
     fn palette_close(&mut self) {
         self.close_palette();
-    }
-
-    fn palette_scroll(&self, content: El) -> El {
-        scroll::area(
-            self,
-            "command-scroll",
-            col()
-                .w_full()
-                .max_h(380.0)
-                .scroll_edge_fade(12.0)
-                .scroll_margin(
-                    actions_ui::palette::CLEARANCE_ROWS
-                        * (actions_ui::palette::ROW_HEIGHT + actions_ui::palette::ROW_GAP),
-                ),
-            content,
-        )
     }
 }
 

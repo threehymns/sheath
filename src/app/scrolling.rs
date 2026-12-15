@@ -2,9 +2,8 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use rune::{ScrollPos, Tx, WakeKey};
+use rune::{DragAutoScroll, ScrollPos, Tx, WakeKey};
 use rune_kit::ToastEvent;
-use scroll::{Areas, Host, Limits};
 
 use super::*;
 
@@ -18,6 +17,7 @@ pub const FILES: &str = "files-table";
 pub(super) const DRIVES_WAKE: WakeKey = WakeKey::new(1);
 pub(super) const WATCH_WAKE: WakeKey = WakeKey::new(2);
 pub(super) const TOAST_WAKE: WakeKey = WakeKey::new(3);
+pub(super) const DRAG_EDGE_WAKE: WakeKey = WakeKey::new(4);
 
 pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
     let redraw = s.poll(t, tx);
@@ -38,62 +38,29 @@ pub(crate) fn gone_target(cwd: &Path, exists: impl Fn(&Path) -> bool) -> Option<
         .map(Path::to_path_buf)
 }
 
-impl scroll::Host for App {
-    fn areas(&self) -> &Areas {
-        &self.areas
-    }
-
-    fn areas_mut(&mut self) -> &mut Areas {
-        &mut self.areas
-    }
-
-    fn scroll_limits(&self, key: &'static str) -> Limits {
-        Limits {
-            max: self.told(key).get().max[1].max(0.0),
-            inertia: self.config.scroll_inertia,
-            bounce: self.config.overscroll,
-        }
-    }
-
-    /// Records a viewport's rect from its layout, and says whether anything the view reads
-    /// moved: only the list's own rect sizes the marquee and the grid's columns.
-    fn record_area(&mut self, key: &'static str, rect: [f32; 4]) -> bool {
-        let sized = key == FILES && self.rows_view != rect;
-        if key == FILES {
-            // A new column count reflows the grid around the focused tile, so reveal it
-            // again under the new columns instead of leaving the old offset pointing at a
-            // different row. A width that keeps the count reflows nothing — the tile's row
-            // is unchanged — so no reveal is owed and its whole-listing scan is skipped.
-            // The count before this rect is the stored `rows_view`'s.
-            let columns = self.grid_columns();
-            let had_width = self.rows_view[2] > 0.0;
-            self.rows_view = rect;
-            if self.is_grid() && had_width && self.grid_columns() != columns {
-                self.reveal_focused();
-            }
-        }
-        self.areas.set_region(key, rect);
-        sized
-    }
-}
-
 impl App {
-    // A view tells every scroll area it builds where it is, so drags know what they are over.
-    pub fn begin_view(&self) {
-        self.areas.begin_view();
+    /// The file viewport's offset cell, written by its `on_scroll_offset` observer and read by
+    /// hit-testing, drags and the marquee.
+    pub fn files_scroll(&self) -> Rc<Cell<ScrollPos>> {
+        self.files_scroll_at.clone()
     }
 
-    // The offset cell a viewport writes its position into; the view keeps it across frames.
-    pub fn told(&self, key: &'static str) -> Rc<Cell<ScrollPos>> {
-        self.areas.offset_cell(key)
-    }
-
-    fn told_offset_of(&self, key: &'static str) -> f32 {
-        self.told(key).get().offset[1].max(0.0)
-    }
-
-    pub(super) fn told_offset(&self) -> f32 {
-        self.told_offset_of(FILES)
+    /// Records the file viewport's rect from its layout and says whether it changed. A new
+    /// column count reflows the grid around the focused tile, so reveal it again under the new
+    /// columns instead of leaving the old offset pointing at a different row. A width that keeps
+    /// the count reflows nothing — the tile's row is unchanged — so no reveal is owed and its
+    /// whole-listing scan is skipped.
+    pub fn record_view(&mut self, rect: [f32; 4]) -> bool {
+        if self.rows_view == rect {
+            return false;
+        }
+        let columns = self.grid_columns();
+        let had_width = self.rows_view[2] > 0.0;
+        self.rows_view = rect;
+        if self.is_grid() && had_width && self.grid_columns() != columns {
+            self.reveal_focused();
+        }
+        true
     }
 
     /// Whether the toast stack still holds exactly `ids`, in order. A toast replaced by
@@ -106,17 +73,55 @@ impl App {
             .eq(ids.iter().copied())
     }
 
-    pub fn overshoot(&self, key: &str) -> f32 {
-        self.areas.overshoot(key)
+    /// The list's offset, which the drag, marquee and drop maths work from.
+    pub(crate) fn list_scroll(&self) -> f32 {
+        self.files_scroll_at.get().offset[1]
     }
 
-    // The list's offset, which the drag and marquee maths work from.
-    pub(super) fn list_scroll(&self) -> f32 {
-        self.areas.current(FILES)
-    }
-
-    pub(super) fn stop_scrolling(&mut self) {
-        self.areas.stop();
+    /// Scrolls the list at the edge while a file drag or marquee holds the pointer there.
+    /// Rune's pointer-drag mode would also scroll for column and terminal grips dragged over
+    /// the list, so the two list gestures use Rune's auto-scroll speed curve directly on the
+    /// native viewport's instant scroll request instead.
+    fn drag_edge_scroll(&mut self, t: f64, tx: &mut Tx) -> bool {
+        let pointer = match (&self.file_drag, &self.marquee) {
+            (Some(drag), _) if drag.dragging => Some(drag.pointer),
+            (_, Some(marquee)) if marquee.dragging => Some(marquee.current),
+            _ => None,
+        };
+        let Some((x, y)) = pointer else {
+            self.drag_scroll_clock = None;
+            tx.cancel_wake(DRAG_EDGE_WAKE);
+            return false;
+        };
+        let dt = self
+            .drag_scroll_clock
+            .replace(t)
+            .map_or(0.0, |last| (t - last).clamp(0.0, 0.05));
+        let rect = self.rows_view;
+        let speed = if rect[3] > 0.0 && x >= rect[0] && x <= rect[0] + rect[2] {
+            DragAutoScroll::default().speed(y, rect[1], rect[1] + rect[3])
+        } else {
+            0.0
+        };
+        if speed == 0.0 {
+            tx.cancel_wake(DRAG_EDGE_WAKE);
+            return false;
+        }
+        if dt <= 0.0 {
+            tx.wake_after_key(DRAG_EDGE_WAKE, std::time::Duration::from_millis(16));
+            return false;
+        }
+        let pos = self.files_scroll_at.get();
+        let offset = f64::from(pos.offset[1].max(0.0));
+        let max = f64::from(pos.max[1].max(0.0));
+        let next = (offset + f64::from(speed) * dt).clamp(0.0, max);
+        if (next - offset).abs() <= f64::EPSILON {
+            tx.cancel_wake(DRAG_EDGE_WAKE);
+            return false;
+        }
+        tx.scroll_to_y_f64(FILES, next);
+        tx.wake_after_key(DRAG_EDGE_WAKE, std::time::Duration::from_millis(16));
+        true
     }
 
     /// Asks the next poll to reveal the focused row, through the same `pending_reveal` a
@@ -138,14 +143,6 @@ impl App {
             .find(|&index| self.listing.row_id(index) == Some(id))
             .and_then(|index| self.scroll_key(index))
             .unwrap_or_else(|| id.to_owned())
-    }
-
-    pub(super) fn stop_coasting(&mut self) {
-        self.areas.stop_coasting();
-    }
-
-    pub(super) fn stop_bouncing(&mut self) {
-        self.areas.stop_bouncing();
     }
 
     /// Answers a `gone` watch poll: the watched folder was removed or moved, or its watcher
@@ -406,21 +403,16 @@ impl App {
                 redraw = true;
             }
         }
+        redraw |= self.drag_edge_scroll(t, tx);
         // A file drag or a marquee in flight tracks the rows it sits over, and its badge, its
         // insert line and the box all read the list's position, so a frame that slid the rows
         // must rebuild. Everything else paints the moved viewport itself and skips the view.
-        let tracking =
-            self.file_drag.is_some() || self.marquee.as_ref().is_some_and(|m| m.dragging);
-        for key in self.areas.known() {
-            let dt = self.areas.begin_frame(key, t);
-            let limits = self.scroll_limits(key);
-            // A drag pushes the area under the pointer; the other areas stand still.
-            let push = self
-                .drag_push(dt)
-                .filter(|(target, _)| *target == key)
-                .map_or(0.0, |(_, points)| points);
-            let out = self.areas.step_key(key, limits, push, tx);
-            redraw |= out.redraw || (tracking && out.moved);
+        let scroll = self.files_scroll_at.get().offset;
+        if scroll != self.files_scroll_seen {
+            self.files_scroll_seen = scroll;
+            let tracking =
+                self.file_drag.is_some() || self.marquee.as_ref().is_some_and(|m| m.dragging);
+            redraw |= tracking;
         }
         self.follow_drag(tx.mods());
         redraw |= self.poll_terminal(tx);
