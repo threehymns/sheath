@@ -218,4 +218,15 @@ fn landed_results_announce_once() {
         said.is_empty(),
         "a reload of the same folder does not repeat it: {said:?}"
     );
+
+    // Leaving and returning is a new arrival: the announcement memory resets
+    // on navigation (`show`), so the round trip speaks again — the same path
+    // an archive exit takes back to its holding folder.
+    app.navigate(dir.path().to_path_buf());
+    let said = announcements_of(&mut app, |app, tx| app.land_scan(tx));
+    assert_eq!(
+        said.len(),
+        1,
+        "returning to a folder announces it again: {said:?}"
+    );
 }
