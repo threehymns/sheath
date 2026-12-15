@@ -5,6 +5,7 @@ use crate::settings::Setting;
 use actions::{Outcome, Recorder, default_shortcut};
 use actions_ui::{KeybindHost, Palette, PaletteHost};
 use rune::{El, PhysicalInput, Shortcut, ShortcutError, Tx, col};
+use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -337,7 +338,9 @@ impl PaletteHost<Action> for App {
         self.close_palette();
     }
 
-    fn palette_scroll(&self, content: El) -> El {
+    fn palette_scroll(&self, k: &Kit, content: El) -> El {
+        // As the file views': the bar follows the system show preference, pitched at the
+        // palette rows' stride; content that fits shows no bar.
         scroll::area(
             self,
             "command-scroll",
@@ -350,6 +353,10 @@ impl PaletteHost<Action> for App {
                         * (actions_ui::palette::ROW_HEIGHT + actions_ui::palette::ROW_GAP),
                 ),
             content,
+        )
+        .scroll_bar_styled(
+            ScrollBarStyle::from_kit(k)
+                .row_pitch(actions_ui::palette::ROW_HEIGHT + actions_ui::palette::ROW_GAP),
         )
     }
 }

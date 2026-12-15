@@ -62,8 +62,9 @@ pub trait PaletteHost<A: Action>: Sized {
     fn palette_enabled(&self, action: A) -> bool;
     fn palette_run(&mut self, action: A, tx: &mut Tx);
     fn palette_close(&mut self);
-    /// Wraps the list in the host's scroll area. Each app keeps its own scroll bookkeeping.
-    fn palette_scroll(&self, content: El) -> El;
+    /// Wraps the list in the host's scroll area, its bar styled from `k`, so the bar follows
+    /// the theme and the system show preference. Each app keeps its own scroll bookkeeping.
+    fn palette_scroll(&self, k: &Kit, content: El) -> El;
 
     fn palette_edit(&mut self) -> &mut TextEdit {
         &mut self.palette_mut().query
@@ -202,7 +203,7 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
                 .w_full()
                 .fill(k.c.border_muted),
         )
-        .child(s.palette_scroll(list));
+        .child(s.palette_scroll(k, list));
     (
         scrim("command-scrim", |s: &mut H| s.palette_close()).fill(k.alpha(k.c.black, 0.28)),
         col()
