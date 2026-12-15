@@ -1,0 +1,70 @@
+# Throwaway residual verification on ci/** branches (and manual dispatch).
+# Focused pair for PR #139's second CodeRabbit review: fmt/check/clippy plus
+# the two new regression tests, by exact name. The base of the pair carries
+# the tests without the fixes (both fail); the head carries the final PR head
+# (both pass).
+name: CI residual
+
+on:
+  push:
+    branches: ["ci/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update \
+            --component rustfmt --component clippy
+          rustc --version
+          cargo fmt --version
+
+      # rav1d (via the root crate's image stack) shells out to `nasm`, which
+      # the hosted runner image does not ship.
+      - name: Install nasm
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nasm
+          nasm --version
+
+      # ghostty-vt-sys (native-only dependency) panics at build time without
+      # Zig 0.17.x on PATH (`zig version` or $ZIG). Pinned + checksum-verified.
+      - name: Install Zig 0.17.1
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig-x86_64-linux-0.17.1.tar.xz" \
+            | sha256sum -c -
+          tar -xf zig-x86_64-linux-0.17.1.tar.xz
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig-x86_64-linux-0.17.1/zig" version
+
+      - name: cargo fmt --all --check
+        run: cargo fmt --all --check
+
+      - name: cargo check
+        run: cargo check
+
+      - name: cargo clippy --all-targets
+        run: cargo clippy --all-targets
+
+      - name: PR #139 second-review regression pair
+        run: |
+          cargo test --lib -- --test-threads=1 \
+            an_archive_corrupted_during_its_open_leaves_the_location_forward_and_parked_archive \
+            a_poll_reporting_change_and_gone_invalidates_the_parked_archive
