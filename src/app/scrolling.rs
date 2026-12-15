@@ -103,8 +103,12 @@ impl App {
         } else {
             0.0
         };
-        if speed == 0.0 || dt <= 0.0 {
+        if speed == 0.0 {
             tx.cancel_wake(DRAG_EDGE_WAKE);
+            return false;
+        }
+        if dt <= 0.0 {
+            tx.wake_after_key(DRAG_EDGE_WAKE, std::time::Duration::from_millis(16));
             return false;
         }
         let pos = self.files_scroll_at.get();
