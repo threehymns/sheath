@@ -39,6 +39,7 @@ use rune::{El, Key, KeyEvent, PhysicalInput, Shortcut, ShortcutError, Tx, WakeKe
 /// pending entry instead of stacking one per frame.
 const BLINK_WAKE: WakeKey = WakeKey::new(1);
 use rune_kit::shell::PaneState;
+use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 use rune_theme_opencode as theme;
 use scroll::Host;
 use settings::{Pick, SettingsTab};
@@ -403,9 +404,10 @@ impl PaletteHost<Action> for Window {
         self.palette = None;
     }
 
-    fn palette_scroll(&self, content: El) -> El {
+    fn palette_scroll(&self, k: &Kit, content: El) -> El {
         // The margin is what keeps three rows visible around the highlight while it walks the
-        // list; without it the selected row can sit under the panel's edge.
+        // list; without it the selected row can sit under the panel's edge. The bar follows
+        // the system show preference, pitched at the rows' stride; a list that fits shows none.
         scroll::area(
             self,
             "command-scroll",
@@ -418,6 +420,10 @@ impl PaletteHost<Action> for Window {
                         * (actions_ui::palette::ROW_HEIGHT + actions_ui::palette::ROW_GAP),
                 ),
             content,
+        )
+        .scroll_bar_styled(
+            ScrollBarStyle::from_kit(k)
+                .row_pitch(actions_ui::palette::ROW_HEIGHT + actions_ui::palette::ROW_GAP),
         )
     }
 }

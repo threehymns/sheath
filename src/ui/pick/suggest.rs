@@ -4,7 +4,7 @@
 
 use crate::app::App;
 use rune::{Cursor, El, col, el, row, text};
-use rune_kit::Kit;
+use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 
 pub(super) fn panel(s: &App, k: &Kit) -> El {
     let Some(pick) = &s.pick else {
@@ -54,12 +54,15 @@ pub(super) fn panel(s: &App, k: &Kit) -> El {
         }
         list = list.child(line);
     }
+    // The bar follows the system show preference, pitched at the rows' stride
+    // (32pt rows, 1pt apart); a panel that fits shows none.
     let list = scroll::area(
         s,
         "pick-suggest-scroll",
         col().w_full().max_h(232.0).scroll_edge_fade(8.0),
         list,
-    );
+    )
+    .scroll_bar_styled(ScrollBarStyle::from_kit(k).row_pitch(33.0));
     col()
         .w(440.0)
         .radius(10.0)

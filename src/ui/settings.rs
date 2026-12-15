@@ -6,7 +6,8 @@ use crate::settings::Setting;
 use chrome::{Corner, CornerControl};
 use rune::{El, Icon, Tx, col, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Switch, glyphs, scrim,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar,
+    ScrollBarStyle, Switch, glyphs, scrim,
 };
 
 use rune_theme_opencode as theme;
@@ -98,19 +99,23 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         .padding(0.5)
         .clip_rounded(panel_radius)
         .child(settings_header(k, tab))
-        .child(scroll::area(
-            s,
-            "settings-scroll",
-            col().w_full().grow(1.0).min_h(0.0).scroll_edge_fade(16.0),
-            col()
-                .key("settings-content")
-                .w_full()
-                .px(SETTINGS_GUTTER - SETTINGS_ROW_INSET)
-                .pt(4.0)
-                .pb(24.0)
-                .gap(24.0)
-                .child(body),
-        ));
+        // The page's bar follows the system show preference; a page that fits shows none.
+        .child(
+            scroll::area(
+                s,
+                "settings-scroll",
+                col().w_full().grow(1.0).min_h(0.0).scroll_edge_fade(16.0),
+                col()
+                    .key("settings-content")
+                    .w_full()
+                    .px(SETTINGS_GUTTER - SETTINGS_ROW_INSET)
+                    .pt(4.0)
+                    .pb(24.0)
+                    .gap(24.0)
+                    .child(body),
+            )
+            .scroll_bar_styled(ScrollBarStyle::from_kit(k)),
+        );
     let done = CornerControl {
         panel: [0.0, 0.0, SETTINGS_DIALOG_WIDTH, 0.0],
         corner: Corner::TopRight,

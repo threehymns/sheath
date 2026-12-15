@@ -1,6 +1,6 @@
 use crate::app::App;
 use rune::{Cursor, El, col, el, row, text};
-use rune_kit::{Kit, scrim};
+use rune_kit::{Kit, ScrollBar, ScrollBarStyle, scrim};
 
 pub(super) fn rule_picker_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let Some(selected) = s.rule_picker else {
@@ -95,12 +95,17 @@ pub(super) fn rule_picker_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 .w_full()
                 .fill(k.c.border_muted),
         )
-        .child(scroll::area(
-            s,
-            "rule-picker-scroll",
-            col().w_full().max_h(380.0).scroll_edge_fade(12.0),
-            list,
-        ));
+        // The bar follows the system show preference, pitched at the rows' stride
+        // (40pt rows, 1pt apart); a list that fits shows none.
+        .child(
+            scroll::area(
+                s,
+                "rule-picker-scroll",
+                col().w_full().max_h(380.0).scroll_edge_fade(12.0),
+                list,
+            )
+            .scroll_bar_styled(ScrollBarStyle::from_kit(k).row_pitch(41.0)),
+        );
     layers.push(
         scrim("rule-picker-scrim", |s: &mut App| s.close_rule_picker())
             .fill(k.alpha(k.c.black, 0.28)),

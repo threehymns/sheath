@@ -7,7 +7,8 @@ use actions_ui::settings::{settings_row, settings_section};
 use chrome::{Corner, CornerControl};
 use rune::{El, Icon, Tx, col, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance, Switch, glyphs, scrim,
+    Button, ButtonVariant, ControlSize, Kit, ScrollBar, ScrollBarStyle, Select, SelectAppearance,
+    Switch, glyphs, scrim,
 };
 
 use crate::Window;
@@ -141,19 +142,23 @@ pub fn layer(s: &Window, tab: SettingsTab, k: &Kit, layers: &mut Vec<El>) {
         .padding(0.5)
         .clip_rounded(panel_radius)
         .child(header(k, tab))
-        .child(scroll::area(
-            s,
-            "settings-scroll",
-            col().w_full().grow(1.0).min_h(0.0).scroll_edge_fade(16.0),
-            col()
-                .key("settings-content")
-                .w_full()
-                .px(GUTTER - actions_ui::settings::ROW_INSET)
-                .pt(4.0)
-                .pb(24.0)
-                .gap(24.0)
-                .child(body),
-        ));
+        // The page's bar follows the system show preference; a page that fits shows none.
+        .child(
+            scroll::area(
+                s,
+                "settings-scroll",
+                col().w_full().grow(1.0).min_h(0.0).scroll_edge_fade(16.0),
+                col()
+                    .key("settings-content")
+                    .w_full()
+                    .px(GUTTER - actions_ui::settings::ROW_INSET)
+                    .pt(4.0)
+                    .pb(24.0)
+                    .gap(24.0)
+                    .child(body),
+            )
+            .scroll_bar_styled(ScrollBarStyle::from_kit(k)),
+        );
     // The Done button sits in a bite taken out of the dialog's top-right corner.
     let done = CornerControl {
         panel: [0.0, 0.0, DIALOG_WIDTH, 0.0],

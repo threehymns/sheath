@@ -8,7 +8,10 @@ use crate::app::App;
 use crate::app::pick::Mode;
 use rune::{AutoComplete, Cursor, El, HasPopup, col, el, row, text};
 use rune_kit::headless::Popover;
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, Switch, TextInput, scrim};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, Placement, ScrollBar, ScrollBarStyle, Switch,
+    TextInput, scrim,
+};
 
 use super::divider;
 
@@ -296,7 +299,8 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         pick.menu_at == pick.filters.len(),
     ));
     // A request can carry a long list of types, and the sheet must not grow past the window:
-    // it scrolls, with a row of clearance around the highlight the keyboard walks.
+    // it scrolls, with a row of clearance around the highlight the keyboard walks. The bar
+    // follows the system show preference, pitched at the rows' stride (36pt rows, 1pt apart).
     let list = scroll::area(
         s,
         "pick-menu-scroll",
@@ -306,7 +310,8 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .scroll_edge_fade(10.0)
             .scroll_margin(36.0),
         list,
-    );
+    )
+    .scroll_bar_styled(ScrollBarStyle::from_kit(k).row_pitch(37.0));
     let panel = col()
         .key("pick-menu")
         .role("dialog")
@@ -395,6 +400,8 @@ fn choice_menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         }
         list = list.child(line);
     }
+    // As the filter sheet's: the bar follows the system show preference, pitched at the
+    // rows' stride (36pt rows, 1pt apart).
     let list = scroll::area(
         s,
         "pick-choice-scroll",
@@ -404,7 +411,8 @@ fn choice_menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .scroll_edge_fade(10.0)
             .scroll_margin(36.0),
         list,
-    );
+    )
+    .scroll_bar_styled(ScrollBarStyle::from_kit(k).row_pitch(37.0));
     let panel = col()
         .key("pick-choice-menu")
         .role("dialog")

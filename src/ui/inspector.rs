@@ -1,7 +1,9 @@
 use crate::app::{App, PREVIEW_LIMIT, Preview};
 use crate::format;
 use rune::{Align, El, SurfaceFit, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, file_icon, glyphs};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, ScrollBar, ScrollBarStyle, file_icon, glyphs,
+};
 
 use super::entry_icon;
 
@@ -339,21 +341,26 @@ fn preview_section(s: &App, k: &'static Kit) -> El {
         }
         Some(Preview::Text(body)) => {
             let body = preview_text(body);
-            panel = panel.child(scroll::area(
-                s,
-                "preview-scroll",
-                col().w_full().grow(1.0).min_h(0.0).scroll_edge_fade(12.0),
-                el().w_full()
-                    .padding(10.0)
-                    .radius(k.radius.md)
-                    .fill(k.c.layer_02)
-                    .child(
-                        text(body)
-                            .font(k.ty.mono.lh(16.0))
-                            .color(k.c.text_muted)
-                            .wrap_anywhere(),
-                    ),
-            ));
+            // The panel itself does not scroll; only the text does, and its bar follows the
+            // system show preference. A preview that fits shows no bar.
+            panel = panel.child(
+                scroll::area(
+                    s,
+                    "preview-scroll",
+                    col().w_full().grow(1.0).min_h(0.0).scroll_edge_fade(12.0),
+                    el().w_full()
+                        .padding(10.0)
+                        .radius(k.radius.md)
+                        .fill(k.c.layer_02)
+                        .child(
+                            text(body)
+                                .font(k.ty.mono.lh(16.0))
+                                .color(k.c.text_muted)
+                                .wrap_anywhere(),
+                        ),
+                )
+                .scroll_bar_styled(ScrollBarStyle::from_kit(k)),
+            );
         }
         Some(Preview::Image) => {
             let picture = s.preview_image.as_ref().and_then(|image| {
