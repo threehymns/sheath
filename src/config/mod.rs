@@ -952,7 +952,7 @@ mod tests {
                 .and_then(|meta| meta.modified())
                 .ok();
 
-            let mut empty_one = |store: &mut Store| {
+            let empty_one = |store: &mut Store| {
                 let started = Instant::now();
                 let result = store.edit(CONFIG, |_| {});
                 let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
@@ -967,7 +967,7 @@ mod tests {
             // Clearing a setting the fixture never names (only `show-hidden`
             // is in it) is the reset-of-an-already-default path: it changes
             // no node, so it too must leave the file alone.
-            let mut clear_one = |store: &mut Store| {
+            let clear_one = |store: &mut Store| {
                 let started = Instant::now();
                 let result = store.edit(CONFIG, |doc| Settings::clear(doc, Setting::GridLayout));
                 let elapsed = started.elapsed().as_secs_f64() * 1_000.0;

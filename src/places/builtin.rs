@@ -101,10 +101,6 @@ impl Builtin {
     // A builtin whose folder is missing still gets its place: the sidebar filters by live
     // existence each frame, so recreating the folder while the app runs makes the row appear
     // again instead of the place being forgotten until the next launch.
-    pub(super) fn place(&self) -> Option<Place> {
-        self.place_with(home_dir().as_deref())
-    }
-
     pub(super) fn place_with(&self, home: Option<&Path>) -> Option<Place> {
         Some(Place {
             id: self.id.to_owned(),

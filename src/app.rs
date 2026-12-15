@@ -305,7 +305,7 @@ impl App {
                 let (start, saved_is_dir) = match &command_line {
                     Some((dir, _)) => (dir.clone(), None),
                     None => {
-                        let saved_is_dir = session.folder().map(|path| crate::vfs::is_dir(path));
+                        let saved_is_dir = session.folder().map(crate::vfs::is_dir);
                         let start = session
                             .folder()
                             .filter(|_| saved_is_dir == Some(true))

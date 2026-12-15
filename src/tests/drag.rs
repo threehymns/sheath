@@ -82,7 +82,7 @@ fn a_drag_from_an_unselected_rows_columns_sweeps_a_box() {
         rt.pointer_up(at, y);
         rt.frame(0.1);
         assert_eq!(
-            rt.state.listing.focused().as_deref(),
+            rt.state.listing.focused(),
             Some("f:file2.txt"),
             "a click in the {column} column selects the row"
         );
