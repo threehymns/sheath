@@ -4,7 +4,7 @@ use crate::icons;
 use crate::keybinds::Action;
 use crate::settings::Setting;
 use chrome::{Corner, CornerControl};
-use rune::{DragAutoScroll, El, Icon, ScrollSpec, Tx, col, icon, row, text};
+use rune::{El, Icon, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Switch, glyphs, scrim,
 };
@@ -108,7 +108,6 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
                 .child(
                     col()
                         .key("settings-content")

@@ -77,6 +77,55 @@ fn dragging_a_rule_rewrites_the_file_order() {
 }
 
 #[test]
+fn dragging_a_rule_at_the_settings_edge_does_not_scroll_the_page() {
+    let dir = fixture();
+    let mut config = String::new();
+    for i in 0..30 {
+        config.push_str(&format!(
+            "folder-rule \"r{i:02}\" {{\n    match path=\"/p{i:02}\"\n    layout list\n}}\n"
+        ));
+    }
+    fs::write(dir.path().join("config.kdl"), config).unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    click(&mut rt, "open-settings");
+    click(&mut rt, "settings-tab-rules");
+
+    let [_, top, _, height] = rt.presented("settings-scroll").expect("the page scrolls").0;
+    let bottom = top + height;
+    let (x, y) = (0..30)
+        .filter_map(|i| {
+            let [x, y, _, h] = rt.presented(&format!("rule-r{i:02}-0"))?.0;
+            let center = y + h * 0.5;
+            (center > top && center < bottom).then_some((x + 30.0, center))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("a rule near the bottom edge is on screen");
+    let before = rt.presented("rule-r00-0").expect("the first rule").0[1];
+
+    rt.pointer_down(x, y);
+    rt.frame(0.02);
+    rt.pointer_move(x, bottom - 2.0);
+    rt.frame(0.05);
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.rule_drag.dragging().is_some(),
+        "the rule drag is active at the edge"
+    );
+    let after = rt.presented("rule-r00-0").expect("the first rule").0[1];
+    assert!(
+        (after - before).abs() < 0.01,
+        "the settings page did not scroll under the rule drag: {before} -> {after}"
+    );
+    rt.pointer_up(x, bottom - 2.0);
+    rt.frame(0.1);
+}
+
+#[test]
 fn a_press_without_movement_leaves_the_order_alone() {
     let dir = fixture();
     fs::write(
