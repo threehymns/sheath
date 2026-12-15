@@ -95,3 +95,54 @@ fn the_whole_window_is_offered_at_once() {
         "every picture in the window is in flight before the first frame"
     );
 }
+
+/// Two pictures alike in path and size but differing only in a pre-epoch edit
+/// time must fingerprint differently, or `request_thumbs` skips the second
+/// as an unchanged window even though `Key` distinguishes the times.
+#[test]
+fn pre_epoch_mtimes_get_distinct_thumb_window_signatures() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let seed = 0xcbf2_9ce4_8422_2325u64;
+    let before_1s = UNIX_EPOCH - Duration::from_secs(1);
+    let before_2s = UNIX_EPOCH - Duration::from_secs(2);
+    let before_1ns = UNIX_EPOCH - Duration::from_nanos(1);
+    let before_2ns = UNIX_EPOCH - Duration::from_nanos(2);
+    let after_1s = UNIX_EPOCH + Duration::from_secs(1);
+    let after_2s = UNIX_EPOCH + Duration::from_secs(2);
+
+    assert_ne!(
+        mix_modified(seed, Some(before_1s)),
+        mix_modified(seed, Some(before_2s)),
+        "distinct pre-epoch times differ"
+    );
+    assert_ne!(
+        mix_modified(seed, Some(before_1ns)),
+        mix_modified(seed, Some(before_2ns)),
+        "distinct pre-epoch sub-second times differ"
+    );
+    assert_ne!(
+        mix_modified(seed, Some(before_1s)),
+        mix_modified(seed, None),
+        "a pre-epoch time is not the missing-time marker"
+    );
+    assert_ne!(
+        mix_modified(seed, Some(before_2s)),
+        mix_modified(seed, None),
+        "nor is another pre-epoch time"
+    );
+    assert_ne!(
+        mix_modified(seed, Some(after_1s)),
+        mix_modified(seed, Some(after_2s)),
+        "post-epoch controls still differ"
+    );
+    assert_ne!(
+        mix_modified(seed, Some(after_1s)),
+        mix_modified(seed, Some(before_1s)),
+        "and differ from pre-epoch times"
+    );
+    assert_ne!(
+        mix_modified(seed, Some(UNIX_EPOCH)),
+        mix_modified(seed, None),
+        "the epoch itself is not missing"
+    );
+}
