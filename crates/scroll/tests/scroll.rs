@@ -1,6 +1,6 @@
-use rune::{GesturePhase, WheelEvent};
+use rune::{GesturePhase, ScrollSource, WheelEvent};
 
-use scroll::{Limits, Scroll, Step};
+use scroll::{Areas, Limits, Scroll, Step};
 
 /// The viewport as the tests drive it: it applies what a step asks for and reports where it
 /// landed.
@@ -366,6 +366,134 @@ fn a_gesture_that_never_reports_its_end_still_lets_inertia_run() {
     assert!(
         v.at > lifted + 5.0,
         "inertia still runs after a lost gesture end: {lifted} -> {}",
+        v.at
+    );
+}
+
+const AREA: &str = "files-table";
+
+fn report(areas: &Areas, at: f32, source: ScrollSource) {
+    let cell = areas.offset_cell(AREA);
+    let mut pos = cell.get();
+    pos.offset = [0.0, at];
+    pos.source = source;
+    cell.set(pos);
+}
+
+/// One frame the way the poll runs it: the viewport's report is observed, then the physics
+/// steps and the viewport applies what the step asks for.
+fn areas_frame(
+    areas: &mut Areas,
+    v: &mut Viewport,
+    l: Limits,
+    t: f64,
+    source: ScrollSource,
+) -> Step {
+    report(areas, v.at, source);
+    areas.begin_frame(AREA, t);
+    let stepped = std::cell::Cell::new(Step::NONE);
+    areas.each(|s| stepped.set(s.step(l)));
+    v.apply(&stepped.get());
+    stepped.get()
+}
+
+/// A frame with no new report: the told cell still holds its last one.
+fn raw_frame(areas: &mut Areas, v: &mut Viewport, l: Limits, t: f64) {
+    areas.begin_frame(AREA, t);
+    let stepped = std::cell::Cell::new(Step::NONE);
+    areas.each(|s| stepped.set(s.step(l)));
+    v.apply(&stepped.get());
+}
+
+/// An area a flick has set coasting: the next frames move the viewport on their own.
+fn coasting() -> (Areas, Viewport, f64) {
+    let l = limits(6000.0);
+    let mut areas = Areas::default();
+    let mut v = Viewport::new(l.max);
+    let mut t = 0.0;
+    areas_frame(&mut areas, &mut v, l, t, ScrollSource::Programmatic);
+    for _ in 0..4 {
+        let event = WheelEvent::new(0.0, -30.0)
+            .precise(true)
+            .phase(GesturePhase::Moved);
+        if let Some(step) = areas.wheel(AREA, &event, l) {
+            v.apply(&step);
+        }
+        t = tick(&mut t);
+        areas_frame(&mut areas, &mut v, l, t, ScrollSource::Programmatic);
+    }
+    for _ in 0..3 {
+        t = tick(&mut t);
+        areas_frame(&mut areas, &mut v, l, t, ScrollSource::Programmatic);
+    }
+    (areas, v, t)
+}
+
+#[test]
+fn a_scroll_bar_drag_stops_the_coast() {
+    let l = limits(6000.0);
+    let (mut areas, mut v, mut t) = coasting();
+    assert!(v.at > 100.0, "the flick is coasting: {}", v.at);
+    // The bar drives the viewport itself, landing further on with no step of ours.
+    v.at += 300.0;
+    t = tick(&mut t);
+    areas_frame(&mut areas, &mut v, l, t, ScrollSource::Direct);
+    let landed = v.at;
+    for _ in 0..10 {
+        t = tick(&mut t);
+        areas_frame(&mut areas, &mut v, l, t, ScrollSource::Direct);
+    }
+    assert!(
+        (v.at - landed).abs() < 0.01,
+        "the bar's landing stops the coast: {landed} -> {}",
+        v.at
+    );
+}
+
+#[test]
+fn a_programmatic_jump_keeps_the_coast() {
+    let l = limits(6000.0);
+    let (mut areas, mut v, mut t) = coasting();
+    // A reveal lands the viewport where the app wants it; the steps carrying the coast
+    // are the app's own, so it runs on from the new place.
+    v.at += 300.0;
+    t = tick(&mut t);
+    areas_frame(&mut areas, &mut v, l, t, ScrollSource::Programmatic);
+    let landed = v.at;
+    for _ in 0..10 {
+        t = tick(&mut t);
+        areas_frame(&mut areas, &mut v, l, t, ScrollSource::Programmatic);
+    }
+    assert!(
+        v.at > landed + 10.0,
+        "the coast runs on from the jump: {landed} -> {}",
+        v.at
+    );
+}
+
+#[test]
+fn a_direct_report_that_did_not_move_keeps_a_new_coast() {
+    let l = limits(6000.0);
+    let (mut areas, mut v, mut t) = coasting();
+    // Land the bar and let that report be observed, stopping the first coast.
+    v.at += 300.0;
+    t = tick(&mut t);
+    areas_frame(&mut areas, &mut v, l, t, ScrollSource::Direct);
+    // A new flick's deltas arrive while the told cell still holds the bar's last Direct
+    // report at the offset just observed. Re-reading it must not stop the new coast:
+    // nothing in it moved.
+    let event = WheelEvent::new(0.0, -30.0)
+        .precise(true)
+        .phase(GesturePhase::Moved);
+    let _ = areas.wheel(AREA, &event, l);
+    let held = v.at;
+    for _ in 0..10 {
+        t = tick(&mut t);
+        raw_frame(&mut areas, &mut v, l, t);
+    }
+    assert!(
+        v.at > held + 10.0,
+        "the sticky Direct report stops nothing: {held} -> {}",
         v.at
     );
 }

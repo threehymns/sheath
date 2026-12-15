@@ -122,6 +122,11 @@ impl Scroll {
         self.request = None;
     }
 
+    /// The offset the last [`Self::observe`] recorded: the newest report is a change from this.
+    pub(crate) fn observed(&self) -> f32 {
+        self.told
+    }
+
     pub fn frame(&mut self, t: f64) -> f32 {
         let since = match self.last_t {
             Some(last) => (t - last).max(0.0) as f32,
