@@ -353,7 +353,7 @@ impl App {
         (depth != 0.0).then_some((key, depth))
     }
 
-    pub(super) fn follow_drag(&mut self, mods: Mods) {
+    pub(crate) fn follow_drag(&mut self, mods: Mods) {
         if let Some(mut drag) = self.file_drag.take() {
             let scroll = self.list_scroll();
             let moved = drag.aim_pointer != Some(drag.pointer) || drag.aim_scroll != scroll;
@@ -395,12 +395,12 @@ impl App {
                 {
                     drag.terminal = false;
                 }
-                if let Some(path) = &drag.row_path
-                    && !(0..self.listing.len()).any(|index| {
-                        self.listing
-                            .row(index)
-                            .is_some_and(|entry| entry.is_dir && &entry.path == path)
-                    })
+                // The aimed folder stands while `aimed_row` still names a folder at its
+                // path: the cached index answers at once, and a miss is the memoized
+                // version-keyed scan `drop_row` shares, so resting polls do not rescan
+                // the listing. A folder replaced by a file at the same path clears it.
+                if drag.row_path.is_some()
+                    && !self.aimed_row(&drag).is_some_and(|(_, is_dir)| is_dir)
                 {
                     drag.row = None;
                     drag.row_path = None;

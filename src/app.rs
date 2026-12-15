@@ -112,9 +112,11 @@ pub struct App {
     pub marquee: Option<Marquee>,
     pub file_drag: Option<FileDrag>,
     // The last stale-index resolution `drop_row` scanned for: the listing version and aimed
-    // path it ran under, and the row it found. Every visible row asks per commit, so an
-    // unmemoized scan at 20k rows walked the listing once per row.
-    drop_row_cache: std::cell::RefCell<Option<(u64, PathBuf, Option<usize>)>>,
+    // path it ran under, and the row it found with whether that row is a folder. Every
+    // visible row asks per commit, so an unmemoized scan at 20k rows walked the listing
+    // once per row; `follow_drag` at rest reads the folder flag from the same memo, so a
+    // folder replaced by a file at its path still clears the aim without a rescan.
+    drop_row_cache: std::cell::RefCell<Option<(u64, PathBuf, Option<(usize, bool)>)>>,
     pub clipboard: Option<Clipboard>,
     pub typeahead: String,
     typeahead_at: Option<Instant>,

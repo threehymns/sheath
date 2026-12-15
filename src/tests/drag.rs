@@ -377,6 +377,65 @@ fn a_stale_drop_row_follows_a_readopted_and_resorted_listing() {
 }
 
 #[test]
+fn a_resting_drag_drops_its_aim_when_the_folder_is_replaced_by_a_file() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    let (x1, y1) = rt.find("f:alpha").expect("the folder row is on screen");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+
+    let alpha = dir.path().join("alpha");
+    let alpha_index = (0..rt.state.listing.len())
+        .find(|&i| {
+            rt.state
+                .listing
+                .row(i)
+                .is_some_and(|entry| entry.path == alpha)
+        })
+        .expect("alpha is listed");
+    // Record the resting aim, then confirm it stands while the folder stands.
+    rt.state.follow_drag(Mods::default());
+    assert_eq!(
+        rt.state
+            .file_drag
+            .as_ref()
+            .expect("the drag stands")
+            .row_path
+            .as_deref(),
+        Some(alpha.as_path()),
+        "the aimed folder stands at rest"
+    );
+
+    // A reload lands a file at the folder's path, with the cached index stale: the
+    // resting poll must clear the aim, not keep aiming at a file.
+    let rows: Vec<_> = (0..rt.state.listing.len())
+        .map(|i| {
+            let entry = rt.state.listing.row(i).expect("a shown row");
+            let mut row = crate::app::Entry::fixture(&entry.name, entry.is_dir);
+            row.path = entry.path.clone();
+            if row.path == alpha {
+                row.is_dir = false;
+            }
+            row
+        })
+        .collect();
+    rt.state.listing.adopt(rows);
+    let stale = (alpha_index + 1) % rt.state.listing.len();
+    rt.state.file_drag.as_mut().expect("the drag stands").row = Some(stale);
+    rt.state.follow_drag(Mods::default());
+
+    let drag = rt.state.file_drag.as_ref().expect("the drag stands");
+    assert_eq!(drag.row, None, "the replaced aim clears its row");
+    assert_eq!(drag.row_path, None, "the replaced aim clears its path");
+    assert_eq!(drag.target_name, None, "the replaced aim clears its badge");
+}
+
+#[test]
 fn resolve_transfer_reads_the_first_selected_row_not_the_first_row() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));

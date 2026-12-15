@@ -466,16 +466,22 @@ impl App {
         let drag = self.file_drag.as_ref()?;
         // The highlight follows the folder aimed at, even if a reload has since reordered
         // the rows under the same index.
-        let Some(path) = &drag.row_path else {
+        if drag.row_path.is_none() {
             return drag.row;
-        };
+        }
+        self.aimed_row(drag).map(|(index, _)| index)
+    }
+
+    // The row `drag.row_path` names right now, with whether that row is a folder: the
+    // cached index first (a match there is current by construction), else the memoized
+    // scan under the listing version it ran against, so repeats are one comparison.
+    pub(super) fn aimed_row(&self, drag: &FileDrag) -> Option<(usize, bool)> {
+        let path = drag.row_path.as_ref()?;
         if let Some(index) = drag.row
-            && self
-                .listing
-                .row(index)
-                .is_some_and(|entry| &entry.path == path)
+            && let Some(entry) = self.listing.row(index)
+            && &entry.path == path
         {
-            return drag.row;
+            return Some((index, entry.is_dir));
         }
         // Every visible row asks again in its version and its body: memoize the scan under
         // the listing version it ran against, so repeats are one comparison.
@@ -490,8 +496,12 @@ impl App {
         if let Some(row) = cached {
             return row;
         }
-        let row = (0..self.listing.len())
-            .find(|&i| self.listing.row(i).is_some_and(|entry| &entry.path == path));
+        let row = (0..self.listing.len()).find_map(|i| {
+            self.listing
+                .row(i)
+                .filter(|entry| &entry.path == path)
+                .map(|entry| (i, entry.is_dir))
+        });
         *self.drop_row_cache.borrow_mut() = Some((version, path.clone(), row));
         row
     }
@@ -653,11 +663,7 @@ impl App {
         }
         let drag = self.file_drag.as_ref().filter(|drag| drag.dragging)?;
         let count = self.listing.selection_len();
-        let first = self
-            .selected_ids()
-            .into_iter()
-            .next()
-            .and_then(|id| self.listing.find(&id));
+        let first = self.listing.selected_rows().next();
         let icon = match first {
             Some(entry) if entry.is_dir => &glyphs::FOLDER,
             _ => &glyphs::FILE,
