@@ -374,7 +374,7 @@ impl Previewer {
         let cache = self.cache.clone();
         let handed = self.handed.clone();
         self.jobs
-            .request(key, move |key| render(&key, cache.as_deref(), &handed));
+            .request_opt(key, move |key| render(&key, cache.as_deref(), &handed));
         None
     }
 
@@ -400,7 +400,7 @@ impl Previewer {
         let cache = self.cache.clone();
         let handed = self.handed.clone();
         self.jobs
-            .request(key, move |key| render(&key, cache.as_deref(), &handed));
+            .request_opt(key, move |key| render(&key, cache.as_deref(), &handed));
         None
     }
 
@@ -474,14 +474,21 @@ pub(crate) fn bench_decode(path: &Path, max: u32) -> Result<(u32, u32, Vec<u8>),
 }
 
 /// Decode and hand the result to Rune's cache, waiting for its mips on this worker. The landed
-/// preview is therefore ready to draw, and the UI thread does no image work at all.
-fn render(key: &Key, cache: Option<&ImageCache>, handed: &HandedOffs) -> Finished {
+/// preview is therefore ready to draw, and the UI thread does no image work at all. A decode
+/// with no picture and no error -- asked before a cache was attached -- returns `None`, so
+/// `request_opt` settles it without landing or waking the window; a failure returns its
+/// `Finished` with the error, and still lands. Asking again once a cache is attached (the
+/// next selection of the file) decodes it for real.
+fn render(key: &Key, cache: Option<&ImageCache>, handed: &HandedOffs) -> Option<Finished> {
     let (image, error) = decode(key).into_image(cache, key, handed);
-    Finished {
+    if image.is_none() && error.is_none() {
+        return None;
+    }
+    Some(Finished {
         key: key.clone(),
         image,
         error,
-    }
+    })
 }
 
 /// Block until Rune has built the handle's mips. On the web there is no blocking; the handle
@@ -711,6 +718,81 @@ mod tests {
         assert_ne!(second.id(), first.id(), "under a key Rune never held");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A decode with no cache attached yields no picture and no error: it
+    /// settles quietly, waking nobody and landing nothing. Once attached
+    /// and asked again the picture lands with one wake, and a decode
+    /// failure still lands with its error.
+    #[test]
+    fn a_decode_with_no_cache_settles_quietly_and_lands_once_attached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawing.svg");
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48" viewBox="0 0 64 48"><rect width="64" height="48" fill="#c82828"/></svg>"##,
+        )
+        .unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let (modified, size) = (meta.modified().ok(), meta.len());
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counting = wakes.clone();
+        let mut previewer = Previewer::default();
+        previewer.set_waker(Arc::new(move || {
+            counting.fetch_add(1, Ordering::Relaxed);
+        }));
+        let settled = |previewer: &Previewer| {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while previewer.is_pending() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the decode did not settle in two seconds"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        assert!(previewer.request(&path, modified, size).is_none());
+        settled(&previewer);
+        assert_eq!(
+            wakes.load(Ordering::Relaxed),
+            0,
+            "a quiet settle wakes nobody"
+        );
+        assert!(previewer.take().is_none(), "and lands nothing");
+
+        previewer.attach(Arc::new(ImageCache::new(Arc::new(|| {}))));
+        assert!(previewer.request(&path, modified, size).is_none());
+        settled(&previewer);
+        let finished = previewer.take().expect("the attached decode lands");
+        assert!(finished.image.is_some(), "with its picture");
+        assert_eq!(finished.error, None);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "with one wake");
+
+        let broken = dir.path().join("broken.png");
+        std::fs::write(&broken, b"\x89PNG\r\n\x1a\n").unwrap();
+        let meta = std::fs::metadata(&broken).unwrap();
+        assert!(
+            previewer
+                .request(&broken, meta.modified().ok(), meta.len())
+                .is_none()
+        );
+        settled(&previewer);
+        let finished = previewer.take().expect("the failure lands");
+        assert!(finished.image.is_none());
+        assert!(
+            finished.error.is_some(),
+            "carrying why it could not decode: {:?}",
+            finished.error
+        );
+        assert_eq!(
+            wakes.load(Ordering::Relaxed),
+            2,
+            "and wakes for the failure"
+        );
     }
 
     #[test]

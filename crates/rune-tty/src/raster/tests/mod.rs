@@ -27,6 +27,21 @@ fn run(pen: Pen, cols: (u16, u16), start: usize, end: usize) -> Run {
     }
 }
 
+/// Whether the system has a colour emoji font, once the walk that finds it has landed. Tests
+/// may wait for the walk where production never does — the atlas picks the face up on a
+/// generation rebuild — so a glyph comparison reads the same faces in every atlas it builds,
+/// and an emoji test still knows whether there is a font to draw with.
+fn emoji_font_present() -> bool {
+    crate::fonts::start();
+    for _ in 0..3000 {
+        if crate::fonts::generation() != 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    crate::fonts::emoji_face().is_some()
+}
+
 /// The image carries the overscan rows in order: lead, the viewport, trail. A fractional
 /// scroll hangs it one row up, so those are the rows that enter at the edges.
 #[test]

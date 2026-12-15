@@ -8,12 +8,61 @@ fn the_portal_file_names_the_backend_and_its_one_interface() {
 }
 
 #[test]
+fn the_portal_file_is_selectable_on_any_desktop() {
+    let body = portal_body();
+    assert!(
+        body.lines().any(|line| line == "UseIn="),
+        "an empty UseIn names every desktop: {body:?}"
+    );
+}
+
+#[test]
 fn the_service_file_runs_this_binary_as_the_backend() {
     let body = service_body().unwrap();
     assert!(body.contains("Name=org.freedesktop.impl.portal.desktop.sheath"));
     assert!(
         body.contains("--portal"),
         "the service file starts the headless backend, not a window"
+    );
+}
+
+#[test]
+fn the_service_file_exec_is_this_binarys_absolute_path() {
+    let body = service_body().unwrap();
+    let exec = body
+        .lines()
+        .find_map(|line| line.strip_prefix("Exec="))
+        .expect("the service file carries an Exec field");
+    // The field is argv-quoted, then key-file-escaped: decode the escapes, drop the backend
+    // flag, and unquote what is left, as the reader that starts the backend does.
+    let decoded = unescape(exec);
+    let decoded = decoded
+        .strip_suffix(" --portal")
+        .expect("Exec starts this binary as the backend");
+    let quoted = decoded.starts_with('"') && decoded.ends_with('"');
+    let path = if quoted {
+        let mut unquoted = String::new();
+        let mut chars = decoded[1..decoded.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                unquoted.push(chars.next().unwrap_or('\\'));
+            } else {
+                unquoted.push(c);
+            }
+        }
+        unquoted
+    } else {
+        decoded.to_owned()
+    };
+    let exe = std::env::current_exe().unwrap();
+    assert!(
+        exe.is_absolute(),
+        "the path Exec names is absolute: {exe:?}"
+    );
+    assert_eq!(
+        path,
+        exe.to_str().unwrap(),
+        "Exec runs this binary, nowhere else"
     );
 }
 
@@ -46,6 +95,33 @@ fn install_writes_both_files_and_uninstall_removes_them() {
     uninstall_in(&layout).unwrap();
     assert!(!portal.exists() && !service.exists(), "both files are gone");
     uninstall_in(&layout).unwrap();
+}
+
+#[test]
+fn install_never_touches_portals_conf() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let scan_dir = tempfile::tempdir().unwrap();
+    let data = data_dir.path();
+    let scan = scan_dir.path();
+    // The scan folder's layout names a portals.conf install can be checked against: the
+    // no-scan layout's conf follows the real environment, so no sentinel could guard it.
+    let layout = layout_with(data, Some(scan));
+    let sentinel = b"[preferred]\norg.freedesktop.impl.portal.FileChooser=gtk\n";
+    std::fs::write(&layout.conf, sentinel).unwrap();
+
+    install_in(&layout).unwrap();
+    assert_eq!(
+        std::fs::read(&layout.conf).unwrap(),
+        sentinel,
+        "install only prints the snippet for portals.conf; it never writes the file"
+    );
+    assert!(layout.portal.is_file(), "the .portal file was written");
+    assert!(
+        layout.service.is_file(),
+        "the D-Bus service file was written"
+    );
+
+    install_in(&layout).unwrap();
 }
 
 #[test]
