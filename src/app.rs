@@ -130,6 +130,9 @@ pub struct App {
     // Only a folder on demand: walking a tree costs too much to do for every row. The walk runs
     // on a worker, so the frame that asks for it never waits.
     pub folder_size: Option<(u64, usize)>,
+    // The folder whose contents-ready announcement was last spoken, so a
+    // watcher reload of the same folder does not repeat it.
+    announced_folder: Option<PathBuf>,
     sizer: size::Sizer,
     // Reads the selected row: a folder's entry count or a file's text. On a worker, because a
     // sleeping drive does not answer a read on the frame.
@@ -429,6 +432,7 @@ impl App {
             thumbs: thumbs::Thumbs::default(),
             system_icons: SystemIcons::default(),
             folder_size: None,
+            announced_folder: None,
             sizer: size::Sizer::default(),
             reads: reading::Reader::default(),
             finder: find::Finder::default(),
