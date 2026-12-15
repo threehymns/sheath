@@ -1709,6 +1709,125 @@ mod tests {
         std::fs::remove_file(&zip_path).ok();
     }
 
+    #[test]
+    fn a_rewritten_zip_entry_is_read_by_name_when_its_span_goes_stale() {
+        let zip_path = temp("rewritten-span.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("notes.txt", stored).unwrap();
+            writer.write_all(b"old\n").unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(zip_path.clone(), String::new()).unwrap();
+        let seek = archive
+            .item("notes.txt")
+            .and_then(|item| item.zip_seek)
+            .expect("a zip entry carries its span");
+        // Rewrite the archive in place: same entry name, same offset, same
+        // length, new bytes (and so a new CRC in the new central directory).
+        // The captured span's local header still names the entry, but its
+        // declared CRC no longer validates the bytes now there.
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("notes.txt", stored).unwrap();
+            writer.write_all(b"new\n").unwrap();
+            writer.finish().unwrap();
+        }
+        assert_eq!(
+            read_entry_bounded(&zip_path, "notes.txt", Some(seek), 1024).unwrap(),
+            b"new\n".to_vec(),
+            "a span that fails validation retries by name and serves the new entry"
+        );
+        std::fs::remove_file(&zip_path).ok();
+    }
+
+    #[test]
+    fn a_zip_span_decodes_by_its_central_directory_method() {
+        let zip_path = temp("cd-method.zip");
+        let payload = b"deflated bytes, deflated bytes, deflated bytes, deflated bytes";
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let deflated = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("data.bin", deflated).unwrap();
+            writer.write_all(payload).unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(zip_path.clone(), String::new()).unwrap();
+        let seek = archive
+            .item("data.bin")
+            .and_then(|item| item.zip_seek)
+            .expect("a zip entry carries its span");
+        // Patch only the local header's compression method to Stored (0):
+        // the central directory still declares Deflated (8), its sizes and
+        // CRC still describe the deflated span, and a by-name read decodes
+        // by that central method.
+        let mut bytes = std::fs::read(&zip_path).unwrap();
+        let method_at = seek.header as usize + 8;
+        assert_eq!(
+            u16::from_le_bytes([bytes[method_at], bytes[method_at + 1]]),
+            8,
+            "the fixture's local method starts out deflated"
+        );
+        bytes[method_at] = 0;
+        bytes[method_at + 1] = 0;
+        std::fs::write(&zip_path, &bytes).unwrap();
+        assert_eq!(
+            read_zip_at(&zip_path, "data.bin", seek, 1024),
+            Some(Ok(payload.to_vec())),
+            "the span decoder follows the central-directory method, not the local header's"
+        );
+        assert_eq!(
+            read_entry_bounded(&zip_path, "data.bin", Some(seek), 1024).unwrap(),
+            payload.to_vec()
+        );
+        std::fs::remove_file(&zip_path).ok();
+    }
+
+    #[test]
+    fn a_tar_match_does_not_accept_an_unclean_path_equal_to_the_target() {
+        // normalize is not a fixed point here: "C:C:foo.txt" normalizes to
+        // "C:foo.txt", which itself normalizes to "foo.txt". So the first
+        // member's stored path equals the second member's normalized target
+        // as a string, without naming that member.
+        assert_eq!(normalize("C:C:foo.txt"), "C:foo.txt");
+        assert_eq!(normalize("C:foo.txt"), "foo.txt");
+        let tar_path = temp("unclean-target.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            for (name, payload) in [
+                ("C:foo.txt", b"WRONG".as_slice()),
+                ("C:C:foo.txt", b"RIGHT"),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, name, payload).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        assert_eq!(
+            read_entry_bounded(&tar_path, "C:C:foo.txt", None, 1024).unwrap(),
+            b"RIGHT".to_vec(),
+            "the bounded read reaches the member actually stored under the source name"
+        );
+        let out_path = temp("unclean-target-out.txt");
+        std::fs::remove_file(&out_path).ok();
+        stream_tar_entry(&tar_path, false, "C:C:foo.txt", &out_path, false).unwrap();
+        assert_eq!(
+            std::fs::read(&out_path).unwrap(),
+            b"RIGHT".to_vec(),
+            "the streaming read shares the matcher and reaches the same member"
+        );
+        std::fs::remove_file(&tar_path).ok();
+        std::fs::remove_file(&out_path).ok();
+    }
+
     // Benchmarks for the archive index scans. Fixtures are built before any timing, and
     // nothing asserts here: run `--release` and compare the printed medians.
     //
