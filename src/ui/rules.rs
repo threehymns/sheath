@@ -261,9 +261,9 @@ fn rule_row(
                         let travel = s.rule_drag.travel(drag.dy, s.settings_scroll_offset());
                         if s.rule_edit.is_some() {
                             if s.rule_edit.as_ref().is_some_and(|edit| edit.dirty())
-                                || !RuleDrag::travelled(travel)
+                                || !RuleDrag::travelled(drag.dy)
                             {
-                                if RuleDrag::travelled(travel) {
+                                if RuleDrag::travelled(drag.dy) {
                                     s.rule_dragged = true;
                                 }
                                 return;
@@ -277,8 +277,14 @@ fn rule_row(
                             .iter()
                             .filter(|rule| rule.kind == kind)
                             .count();
-                        s.rule_drag
-                            .follow(kind, slot, count, travel, drag.h, RULE_ROW_GAP);
+                        s.rule_drag.follow(
+                            kind,
+                            slot,
+                            count,
+                            drag.dy,
+                            travel,
+                            drag.h + RULE_ROW_GAP,
+                        );
                         if s.rule_drag.moves() {
                             s.rule_dragged = true;
                         }
@@ -292,8 +298,14 @@ fn rule_row(
                                 .iter()
                                 .filter(|rule| rule.kind == kind)
                                 .count();
-                            s.rule_drag
-                                .follow(kind, slot, count, travel, drag.h, RULE_ROW_GAP);
+                            s.rule_drag.follow(
+                                kind,
+                                slot,
+                                count,
+                                drag.dy,
+                                travel,
+                                drag.h + RULE_ROW_GAP,
+                            );
                         }
                         if let Some((from, to)) = s.rule_drag.end(drag.cancelled()) {
                             let members = section_indices(s, kind);

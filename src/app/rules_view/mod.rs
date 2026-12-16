@@ -53,21 +53,23 @@ impl RuleDrag {
         self.from.is_some_and(|(_, from)| from != self.to)
     }
 
+    /// Starts the drag once the pointer itself, not page scrolling, has passed the slop,
+    /// then places the preview and drop slot from its `travel` over the content.
     pub fn follow(
         &mut self,
         kind: Kind,
         index: usize,
         count: usize,
+        dy: f32,
         travel: f32,
-        h: f32,
-        gap: f32,
+        pitch: f32,
     ) {
         if self.from.is_none() {
-            if !Self::travelled(travel) {
+            if !Self::travelled(dy) {
                 return;
             }
             self.from = Some((kind, index));
-            self.pitch = (h + gap).max(1.0);
+            self.pitch = pitch.max(1.0);
         }
         self.travel = travel;
         let to = index as f32 + (travel / self.pitch).round();

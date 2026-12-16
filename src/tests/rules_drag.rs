@@ -166,6 +166,74 @@ fn dragging_a_rule_at_the_settings_edge_scrolls_and_carries_its_slot() {
 }
 
 #[test]
+fn a_small_move_at_the_edge_does_not_start_a_rule_drag() {
+    let dir = fixture();
+    let mut config = String::new();
+    for i in 0..30 {
+        config.push_str(&format!(
+            "folder-rule \"r{i:02}\" {{\n    match path=\"/p{i:02}\"\n    layout list\n}}\n"
+        ));
+    }
+    fs::write(dir.path().join("config.kdl"), config).unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    click(&mut rt, "open-settings");
+    click(&mut rt, "settings-tab-rules");
+
+    let [_, top, _, height] = rt.presented("settings-scroll").expect("the page scrolls").0;
+    let bottom = top + height;
+    let (x, y) = (0..30)
+        .filter_map(|i| {
+            let [rx, ry, _, rh] = rt.presented(&format!("rule-r{i:02}-0"))?.0;
+            let y = (bottom - 2.0).min(ry + rh - 2.0).max(ry + 2.0);
+            (y > bottom - 48.0 && y < bottom && ry < bottom && ry + rh > top)
+                .then_some((rx + 30.0, y))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("a rule row reaches the bottom edge zone");
+    let original = fs::read_to_string(dir.path().join("config.kdl")).unwrap();
+    let scroll_before = rt
+        .scroll_offset_f64("settings-scroll")
+        .expect("the settings page scrolls")
+        .1;
+
+    rt.pointer_down(x, y);
+    rt.frame(0.02);
+    rt.pointer_move(x, y + 1.0);
+    rt.frame(0.05);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    let scroll_after = rt
+        .scroll_offset_f64("settings-scroll")
+        .expect("the settings page scrolls")
+        .1;
+    assert!(
+        scroll_after > scroll_before,
+        "Rune's edge auto-scroll moved the page under the small pointer move: \
+         {scroll_before} -> {scroll_after}"
+    );
+    assert_eq!(
+        rt.state.rule_drag.dragging(),
+        None,
+        "a one-point move at the edge does not start a rule drag"
+    );
+    rt.pointer_up(x, y + 1.0);
+    rt.frame(0.1);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("config.kdl")).unwrap(),
+        original,
+        "the rule order is unchanged"
+    );
+    assert!(
+        rt.state.rule_edit.is_some(),
+        "the small move still reads as a click on the rule"
+    );
+}
+
+#[test]
 fn a_press_without_movement_leaves_the_order_alone() {
     let dir = fixture();
     fs::write(
@@ -203,7 +271,7 @@ fn a_press_without_movement_leaves_the_order_alone() {
 #[test]
 fn a_cancelled_rule_drag_puts_the_row_back() {
     let mut drag = crate::app::RuleDrag::default();
-    drag.follow(Kind::Folder, 0, 2, 60.0, 56.0, 1.0);
+    drag.follow(Kind::Folder, 0, 2, 60.0, 60.0, 57.0);
     assert_eq!(drag.dragging(), Some((Kind::Folder, 0)));
     assert_eq!(
         drag.shift(Kind::Folder, 0),
@@ -248,7 +316,15 @@ fn a_rule_drag_travel_adds_the_pages_scroll_displacement() {
         -50.0,
         "scrolling up carries it over earlier content"
     );
-    drag.follow(Kind::Folder, 2, 10, drag.travel(40.0, 200.0), 56.0, 1.0);
+    let mut idle = crate::app::RuleDrag::default();
+    idle.press(120.0);
+    idle.follow(Kind::Folder, 0, 10, 1.0, idle.travel(1.0, 200.0), 57.0);
+    assert_eq!(
+        idle.dragging(),
+        None,
+        "page scrolling alone does not start a rule drag"
+    );
+    drag.follow(Kind::Folder, 2, 10, 40.0, drag.travel(40.0, 200.0), 57.0);
     assert_eq!(
         drag.shift(Kind::Folder, 2),
         120.0,
