@@ -12,6 +12,7 @@ mod marquee;
 mod menu;
 mod notice;
 mod perf;
+mod perf_extend;
 mod perf_find;
 mod perf_preview;
 mod perf_rules_glob;

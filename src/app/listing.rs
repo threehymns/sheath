@@ -4,10 +4,13 @@
 //! painters index, the count the path bar reads, and the version Rune keys rows by. A recursive
 //! search parks the folder's rows here while its matches are shown.
 
+mod helpers;
+
 use super::Entry;
 pub(crate) use super::scan::sort_rows;
 use super::scan::{Found, contains_folded};
-use crate::rules::{EntryRef, Rules};
+use crate::rules::Rules;
+use helpers::permute;
 use rune_kit::SortDir;
 use std::collections::{BTreeSet, HashSet};
 
@@ -33,12 +36,21 @@ pub(crate) struct Listing {
     truncated: bool,
     // Bumped whenever the shown rows or their order change.
     version: u64,
+    // Whether the shown ids are all distinct, recomputed on the adopt/apply walks that rebuild
+    // the shown rows and cleared by a sort/reorder until the next apply. The delta extend
+    // removes ids row by row, so a repeated id would take its duplicate with it: see `extend_to`.
+    shown_ids_unique: bool,
     // The folder's own rows while a recursive search below it replaces the shown set.
     parked: Option<Vec<Entry>>,
     // The ids the window has chosen, the row the inspector shows, and the range's start.
     selection: BTreeSet<String>,
     focused: Option<String>,
     anchor: Option<String>,
+    // The anchor's last resolved position, rechecked against the anchor id on use.
+    anchor_at: Option<usize>,
+    // The last extend step: (anchor position, focus position, listing version, selection is
+    // exactly the anchor-to-focus range). Any other selection or row change drops it.
+    extend: Option<(usize, usize, u64, bool)>,
     // Bumped by every mutator that can change the selection or the shown rows, so the cached
     // selection stats never outlive the rows they summed. `Cell` because the readers that ask
     // (`phrase_for_count`, the inspector) hold only `&self`.
@@ -126,8 +138,18 @@ impl Listing {
         self.position(self.focused.as_deref()?)
     }
 
-    pub(crate) fn anchor_index(&self) -> Option<usize> {
-        self.position(self.anchor.as_deref()?)
+    pub(crate) fn anchor_index(&mut self) -> Option<usize> {
+        let anchor = self.anchor.as_deref()?;
+        // With repeated shown ids the cache may name a later duplicate, not the first.
+        if self.shown_ids_unique
+            && let Some(at) = self.anchor_at
+            && self.row_id(at) == Some(anchor)
+        {
+            return Some(at);
+        }
+        let at = self.position(anchor);
+        self.anchor_at = at;
+        at
     }
 
     fn position(&self, id: &str) -> Option<usize> {
@@ -147,17 +169,21 @@ impl Listing {
         self.order = (0..self.rows.len()).collect();
         self.total = self.rows.len();
         self.truncated = false;
+        let mut seen = HashSet::new();
+        self.shown_ids_unique = self.rows.iter().all(|entry| seen.insert(entry.id.as_str()));
         self.prune();
         self.version = self.version.wrapping_add(1);
     }
 
     pub(crate) fn reset(&mut self) {
+        self.extend = None;
         self.bump_selection();
         self.rows.clear();
         self.order.clear();
         self.parked = None;
         self.total = 0;
         self.truncated = false;
+        self.shown_ids_unique = true;
         self.selection.clear();
         self.focused = None;
         self.anchor = None;
@@ -196,16 +222,22 @@ impl Listing {
         // would re-run every row's rule checks for a number already known here. While
         // searching the count is the parked folder's, which this pass never sees.
         let mut unhidden = 0;
+        let mut seen = HashSet::new();
+        let mut shown_ids_unique = true;
         for (index, entry) in self.rows.iter().enumerate() {
             if Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path) {
                 continue;
             }
             unhidden += 1;
             if query.is_empty() || searching || contains_folded(&entry.name, query) {
+                if shown_ids_unique && !seen.insert(entry.id.as_str()) {
+                    shown_ids_unique = false;
+                }
                 order.push(index);
             }
         }
         self.order = order;
+        self.shown_ids_unique = shown_ids_unique;
         self.total = if searching {
             Self::count_unhidden_rows(
                 self.parked.as_deref().unwrap_or(&[]),
@@ -221,26 +253,17 @@ impl Listing {
         self.version = self.version.wrapping_add(1);
     }
 
-    fn count_unhidden_rows(
-        rows: &[Entry],
-        rules: &Rules,
-        show_hidden: bool,
-        has_entries: bool,
-        needs_path: bool,
-    ) -> usize {
-        rows.iter()
-            .filter(|entry| !Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path))
-            .count()
-    }
-
     // A sort reorders every row; the caller's next `apply` rebuilds the shown order. While a
     // search shows, the rows are its ranked results and the next `apply` replaces them outright,
     // so only the parked rows sort: clearing the query then shows the order the window asks for.
     pub(crate) fn sort(&mut self, sort: &(String, SortDir), folders_first: bool) {
+        self.extend = None;
         if let Some(parked) = &mut self.parked {
             sort_rows(parked, &sort.0, sort.1, folders_first);
         } else {
             sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
+            // The caller's next `apply` rebuilds the shown rows and the flag with them.
+            self.shown_ids_unique = false;
         }
         self.version = self.version.wrapping_add(1);
     }
@@ -269,52 +292,28 @@ impl Listing {
     /// length, an index out of range, or an index twice — so a stale or corrupt answer can
     /// never half-shuffle the listing; the caller sorts synchronously instead.
     pub(crate) fn reorder_rows(&mut self, permutation: &[usize]) -> bool {
-        permute(&mut self.rows, permutation)
+        let moved = permute(&mut self.rows, permutation);
+        if moved {
+            self.extend = None;
+            self.shown_ids_unique = false;
+        }
+        moved
     }
 
     /// `reorder_rows` for the parked folder rows.
     pub(crate) fn reorder_parked(&mut self, permutation: &[usize]) -> bool {
-        match &mut self.parked {
+        let moved = match &mut self.parked {
             Some(parked) => permute(parked, permutation),
             None => false,
-        }
-    }
-
-    /// A fingerprint of everything a sort compares, in row order: whether a worker sort's
-    /// snapshot still names the rows on screen when its permutation lands. Equal rows give
-    /// an equal fingerprint, and a permutation computed for equal rows sorts these too.
-    pub(crate) fn fingerprint(rows: &[Entry]) -> u64 {
-        // FNV-1a over the compared fields; cheap, allocation-free, and only ever compared
-        // against a fingerprint taken the same way in this process.
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        let mut mix = |bytes: &[u8]| {
-            for &byte in bytes {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
         };
-        mix(&(rows.len() as u64).to_le_bytes());
-        for row in rows {
-            mix(row.name.as_bytes());
-            mix(&[0xff]);
-            mix(row.kind().as_bytes());
-            mix(&[0xff, u8::from(row.is_dir)]);
-            mix(&row.size.to_le_bytes());
-            match row
-                .modified
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            {
-                Some(during) => {
-                    mix(&during.as_secs().to_le_bytes());
-                    mix(&during.subsec_nanos().to_le_bytes());
-                }
-                None => mix(&[0xff]),
-            }
+        if moved {
+            self.extend = None;
         }
-        hash
+        moved
     }
 
     pub(crate) fn toggle(&mut self, id: &str) {
+        self.extend = None;
         self.bump_selection();
         if !self.selection.remove(id) {
             self.selection.insert(id.to_owned());
@@ -324,6 +323,7 @@ impl Listing {
     }
 
     pub(crate) fn select_only(&mut self, id: &str) {
+        self.extend = None;
         self.bump_selection();
         self.selection.clear();
         self.selection.insert(id.to_owned());
@@ -332,14 +332,17 @@ impl Listing {
     }
 
     pub(crate) fn focus(&mut self, id: &str) {
+        self.extend = None;
         self.focused = Some(id.to_owned());
     }
 
     pub(crate) fn set_anchor(&mut self, id: &str) {
+        self.extend = None;
         self.anchor = Some(id.to_owned());
     }
 
     pub(crate) fn clear_selection(&mut self) {
+        self.extend = None;
         self.bump_selection();
         self.selection.clear();
         self.anchor = None;
@@ -347,6 +350,7 @@ impl Listing {
     }
 
     pub(crate) fn collapse(&mut self) {
+        self.extend = None;
         let Some(id) = self.focused.clone() else {
             return;
         };
@@ -359,6 +363,7 @@ impl Listing {
     }
 
     pub(crate) fn select_all(&mut self) {
+        self.extend = None;
         self.bump_selection();
         self.selection = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
@@ -374,6 +379,7 @@ impl Listing {
     }
 
     pub(crate) fn invert(&mut self) {
+        self.extend = None;
         self.bump_selection();
         let shown: Vec<String> = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
@@ -396,6 +402,7 @@ impl Listing {
     }
 
     pub(crate) fn replace_selection(&mut self, ids: BTreeSet<String>) {
+        self.extend = None;
         self.bump_selection();
         let shown: BTreeSet<String> = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
@@ -414,6 +421,7 @@ impl Listing {
     // A box sweep gathers its ids from the shown rows and keeps the focus it had when that row
     // is still swept. The anchor is where a shift range starts, not part of the sweep.
     pub(crate) fn set_selection(&mut self, ids: BTreeSet<String>) {
+        self.extend = None;
         self.bump_selection();
         self.selection = ids;
         if self.selection.is_empty() {
@@ -439,21 +447,18 @@ impl Listing {
         };
         match mode {
             SelectMode::Replace => {
+                self.extend = None;
                 self.selection.clear();
                 self.selection.insert(id.clone());
                 self.anchor = Some(id.clone());
             }
             SelectMode::Toggle => self.toggle(&id),
-            SelectMode::Extend => {
+            SelectMode::Extend | SelectMode::ExtendToggle => {
                 // A first Shift-click is where the range starts, not a one-row range that the
                 // next Shift-click cannot extend.
                 self.anchor.get_or_insert_with(|| id.clone());
-                self.selection = self.range_to(index);
-            }
-            SelectMode::ExtendToggle => {
-                self.anchor.get_or_insert_with(|| id.clone());
-                let range = self.range_to(index);
-                self.selection.extend(range);
+                let toggle = matches!(mode, SelectMode::ExtendToggle);
+                self.extend_to(index, toggle);
             }
         }
         self.focused = Some(id.clone());
@@ -464,7 +469,59 @@ impl Listing {
         }
     }
 
-    fn range_to(&self, index: usize) -> BTreeSet<String> {
+    // One Extend/ExtendToggle step to `index`. A chained step (same anchor and listing version,
+    // focus still at the last step's row, and the selection exactly that range for Extend)
+    // inserts or removes only the rows whose range membership flips between the old and new
+    // focus; any break rebuilds the range once and chains from there. Repeated shown ids also
+    // break the chain, so duplicates keep the rebuild above instead of the delta.
+    fn extend_to(&mut self, index: usize, toggle: bool) {
+        let anchor = self.anchor_index().unwrap_or(index);
+        let chained = self.extend.filter(|&(at, prev, version, exact)| {
+            version == self.version
+                && at == anchor
+                && (exact || toggle)
+                && self.shown_ids_unique
+                && self.row_id(prev) == self.focused.as_deref()
+        });
+        match chained {
+            Some((_, prev, _, _)) => {
+                let between =
+                    |end: usize, at: usize| (anchor.min(end)..=anchor.max(end)).contains(&at);
+                for at in prev.min(index)..=prev.max(index) {
+                    if at == anchor {
+                        continue;
+                    }
+                    let (was, now) = (between(prev, at), between(index, at));
+                    match (was, now) {
+                        (false, true) => {
+                            if let Some(row) = self.row_id(at) {
+                                let row = row.to_owned();
+                                self.selection.insert(row);
+                            }
+                        }
+                        (true, false) if !toggle => {
+                            if let Some(row) = self.row_id(at) {
+                                let row = row.to_owned();
+                                self.selection.remove(&row);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None => {
+                let range = self.range_to(index);
+                if toggle {
+                    self.selection.extend(range);
+                } else {
+                    self.selection = range;
+                }
+            }
+        }
+        self.extend = Some((anchor, index, self.version, !toggle));
+    }
+
+    fn range_to(&mut self, index: usize) -> BTreeSet<String> {
         let from = self.anchor_index().unwrap_or(index);
         let (a, b) = (from.min(index), from.max(index));
         (a..=b)
@@ -482,6 +539,8 @@ impl Listing {
     }
 
     fn prune(&mut self) {
+        // `adopt`/`apply` rebuilt the shown rows: no extend step chains across them.
+        self.extend = None;
         if self.selection.is_empty() && self.anchor.is_none() && self.focused.is_none() {
             return;
         }
@@ -506,56 +565,4 @@ impl Listing {
             self.focused = None;
         }
     }
-
-    pub(crate) fn hidden(entry: &Entry, rules: &Rules, show_hidden: bool) -> bool {
-        let (has_entries, needs_path) = rules.entry_flags();
-        Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path)
-    }
-
-    // `has_entries`/`needs_path` are the caller's once-per-pass `entry_flags`: asking per row
-    // would rescan every rule for every row. With no entry rules a row hides nothing by rule,
-    // and with no path pattern no matcher reads the path, so the empty path stands in for it
-    // and the row's path is never turned into a string.
-    fn hidden_with(
-        entry: &Entry,
-        rules: &Rules,
-        show_hidden: bool,
-        has_entries: bool,
-        needs_path: bool,
-    ) -> bool {
-        if has_entries {
-            let path = needs_path.then(|| entry.path.to_string_lossy());
-            if let Some(hidden) = rules.hidden(&EntryRef {
-                path: path.as_deref().unwrap_or(""),
-                name: &entry.name,
-                is_dir: entry.is_dir,
-            }) {
-                return hidden;
-            }
-        }
-        !show_hidden && entry.hidden()
-    }
-}
-
-/// Reorders `rows` so the row at each new position is the one `permutation` names from the
-/// old order. The permutation is fully checked before any row moves, so a bad one (see
-/// [`Listing::reorder_rows`]) changes nothing.
-fn permute(rows: &mut Vec<Entry>, permutation: &[usize]) -> bool {
-    if rows.len() != permutation.len() {
-        return false;
-    }
-    let mut seen = vec![false; rows.len()];
-    for &index in permutation {
-        if index >= rows.len() || seen[index] {
-            return false;
-        }
-        seen[index] = true;
-    }
-    let mut taken: Vec<Option<Entry>> = rows.drain(..).map(Some).collect();
-    rows.extend(
-        permutation
-            .iter()
-            .map(|&index| taken[index].take().expect("the permutation was checked")),
-    );
-    true
 }
