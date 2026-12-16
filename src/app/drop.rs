@@ -215,7 +215,7 @@ fn source_readable(_source: &Path, _meta: &crate::vfs::Metadata) -> bool {
 /// The identity of the entry at `path` itself (a link's own, not its target's), for
 /// telling a moved original from a replacement that took its path afterwards.
 #[cfg(unix)]
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
+pub(super) fn file_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     crate::vfs::symlink_metadata(path)
         .ok()
@@ -223,7 +223,7 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(windows)]
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
+pub(super) fn file_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -264,7 +264,7 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn file_identity(_path: &Path) -> Option<(u64, u64)> {
+pub(super) fn file_identity(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
@@ -828,7 +828,8 @@ impl App {
                     // The error is deferred only when a reload starts (so it survives
                     // that read landing); with nothing left behind, it simply shows.
                     if !stuck.is_empty() {
-                        self.deferred_error = Some((self.cwd.clone(), message));
+                        self.deferred_errors
+                            .insert(self.cwd.clone(), (message, true));
                         self.reload();
                     }
                     return false;
@@ -837,14 +838,8 @@ impl App {
         }
         self.clear_error();
         // A successful copy settles this folder's last failure: clear its deferred
-        // error so the reload this starts cannot restore the stale one.
-        if self
-            .deferred_error
-            .as_ref()
-            .is_some_and(|(folder, _)| folder == &self.cwd)
-        {
-            self.deferred_error = None;
-        }
+        // error so the reload this starts cannot restore the stale one (clear_error
+        // above already took this folder's entry; no other folder's is touched).
         self.reload();
         true
     }
@@ -1240,7 +1235,14 @@ impl App {
         }
         if !failures.is_empty() {
             let message = format!("{}.", failures.join("; "));
-            self.deferred_error = Some((self.cwd.clone(), message.clone()));
+            // Deferred (as already-shown) only against a read that could overwrite
+            // the banner just shown: the reload below when something was removed,
+            // or a scan already outstanding. Otherwise the banner itself is the
+            // report, and a deferred copy would replay it on the next visit.
+            if removed || self.scan_outstanding() {
+                self.deferred_errors
+                    .insert(self.cwd.clone(), (message.clone(), true));
+            }
             self.error = Some(message);
         }
         if removed {
@@ -1287,7 +1289,14 @@ impl App {
         // moved cleanup, so a refused or no-op own drop can never delete its originals.
         let refuse = |this: &mut Self, message: String| -> bool {
             this.record_drop_left(sources);
-            this.deferred_error = Some((this.cwd.clone(), message.clone()));
+            // Deferred (as already-shown) only against a scan already outstanding,
+            // whose landing would overwrite this banner with its own empty error:
+            // with none outstanding the banner itself is the whole report, and a
+            // deferred copy would replay this refusal on the folder's next visit.
+            if this.scan_outstanding() {
+                this.deferred_errors
+                    .insert(this.cwd.clone(), (message.clone(), true));
+            }
             this.error = Some(message);
             false
         };
@@ -1421,17 +1430,16 @@ impl App {
             }
         }
         match &error {
-            Some(message) => {
-                self.deferred_error = Some((self.cwd.clone(), message.clone()));
+            // Deferred (as already-shown) only against a read that could overwrite
+            // the banner just shown: the reload below when something landed, or a
+            // scan already outstanding. Otherwise the banner itself is the report.
+            Some(message) if !made.is_empty() || self.scan_outstanding() => {
+                self.deferred_errors
+                    .insert(self.cwd.clone(), (message.clone(), true));
             }
+            Some(_) => {}
             None => {
-                if self
-                    .deferred_error
-                    .as_ref()
-                    .is_some_and(|(folder, _)| folder == &self.cwd)
-                {
-                    self.deferred_error = None;
-                }
+                self.deferred_errors.remove(&self.cwd);
             }
         }
         self.error = error;

@@ -142,17 +142,24 @@ impl App {
         self.scan.is_pending()
     }
 
+    /// Whether a folder read is outstanding for the folder on screen — still running,
+    /// or landed but not yet taken by a poll: either landing would overwrite a banner
+    /// set right now, which is what a displayed deferred error protects against.
+    pub(super) fn scan_outstanding(&self) -> bool {
+        self.scan.is_pending() || self.scan.has_ready()
+    }
+
     /// Clears the error a successful action leaves behind, including a deferred one for
     /// this folder: a refusal deferred against an outstanding refresh must not resurrect
     /// on some later refresh after the user has moved on and succeeded at something else.
     pub(super) fn clear_error(&mut self) {
         self.error = None;
-        if self
-            .deferred_error
-            .as_ref()
-            .is_some_and(|(folder, _)| folder == &self.cwd)
-        {
-            self.deferred_error = None;
+        // Only the folder view's own success expires its deferred entry: an archive
+        // opened inside this folder shares the `cwd`, and an action there (Copy Name
+        // clears the banner the same way) must not discard an error the folder itself
+        // has not shown yet.
+        if !self.in_archive() {
+            self.deferred_errors.remove(&self.cwd);
         }
     }
 
@@ -209,11 +216,12 @@ impl App {
         // now rather than as it was when the search began.
         self.listing.adopt(scan.entries);
         self.error = scan.error;
-        if self
-            .deferred_error
-            .as_ref()
-            .is_some_and(|(folder, _)| folder == &self.cwd)
-            && let Some((_, error)) = self.deferred_error.take()
+        // An error deferred for this folder spends here, where its folder is the view on
+        // screen: an archive opened inside the folder reads through the same `cwd`, and
+        // the folder's error waits for the folder itself rather than landing over the
+        // archive's rows. Another folder's deferred error is untouched either way.
+        if !self.in_archive()
+            && let Some((error, _)) = self.deferred_errors.remove(&self.cwd)
         {
             self.error = Some(error);
         }
