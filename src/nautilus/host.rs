@@ -24,6 +24,7 @@ use super::scripts;
 
 /// The extension host. It is Python because the extensions it loads are Python: it has to
 /// import their modules and hand them the Nautilus objects their menu providers expect.
+#[cfg(not(target_arch = "wasm32"))]
 const HOST: &str = concat!(
     include_str!("host.py"),
     "\n",
@@ -45,7 +46,7 @@ pub struct Host {
     process: Mutex<HostProcess>,
     /// One request at a time, so answers cannot interleave on stdout.
     requests: Mutex<()>,
-    lines: Arc<HostLines>,
+    lines: Mutex<Arc<HostLines>>,
     wake: Mutex<Option<Waker>>,
 }
 
@@ -74,14 +75,9 @@ impl HostLines {
         }
     }
 
-    fn restart(&self) {
-        self.queue.lock().unwrap().clear();
-        self.closed.store(false, Ordering::Relaxed);
-        self.updated.store(false, Ordering::Relaxed);
-    }
-
     fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        let _queue = self.queue.lock().unwrap();
+        self.closed.store(true, Ordering::Release);
         self.ready.notify_all();
     }
 
@@ -93,7 +89,7 @@ impl HostLines {
             if let Some(line) = queue.pop_front() {
                 return Ok(line);
             }
-            if self.closed.load(Ordering::Relaxed) {
+            if self.closed.load(Ordering::Acquire) {
                 return Err("The Nautilus extension host stopped.".into());
             }
             let now = Instant::now();
@@ -117,7 +113,7 @@ impl Host {
             dirs,
             process: Mutex::new(HostProcess::default()),
             requests: Mutex::new(()),
-            lines: Arc::new(HostLines::new()),
+            lines: Mutex::new(Arc::new(HostLines::new())),
             wake: Mutex::new(None),
         }
     }
@@ -132,7 +128,11 @@ impl Host {
 
     /// Whether an extension announced new items since the last call.
     pub fn take_update(&self) -> bool {
-        self.lines.updated.swap(false, Ordering::Relaxed)
+        self.lines
+            .lock()
+            .unwrap()
+            .updated
+            .swap(false, Ordering::Relaxed)
     }
 
     /// Starts the host when the setting is on. Best effort: the request that needs it reports
@@ -178,8 +178,8 @@ impl Host {
             let _ = child.kill();
             return Err("Couldn’t talk to python3.".into());
         };
-        self.lines.restart();
-        let lines = self.lines.clone();
+        let lines = Arc::new(HostLines::new());
+        *self.lines.lock().unwrap() = lines.clone();
         let wake = self.wake.lock().unwrap().clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -210,13 +210,27 @@ impl Host {
 
     pub fn stop(&self) {
         let mut process = self.process.lock().unwrap();
+        let lines = self.lines.lock().unwrap().clone();
+        Self::stop_process(&mut process, &lines);
+    }
+
+    /// Stops the process for one host generation, if it is still the current one. A stale
+    /// request from an earlier generation must not kill the host that replaced it.
+    fn stop_lines(&self, lines: &Arc<HostLines>) {
+        let mut process = self.process.lock().unwrap();
+        if !Arc::ptr_eq(&self.lines.lock().unwrap(), lines) {
+            return;
+        }
+        Self::stop_process(&mut process, lines);
+    }
+
+    fn stop_process(process: &mut HostProcess, lines: &HostLines) {
         if let Some(mut child) = process.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
         process.stdin = None;
-        drop(process);
-        self.lines.close();
+        lines.close();
     }
 
     /// Sends one request and waits for the `end` line. The tokens are percent-encoded so a path
@@ -233,8 +247,9 @@ impl Host {
             line.push_str(&encode(arg));
         }
         line.push('\n');
-        {
+        let lines = {
             let mut process = self.process.lock().unwrap();
+            let lines = self.lines.lock().unwrap().clone();
             let Some(stdin) = process.stdin.as_mut() else {
                 return Err("The Nautilus extension host is not running.".into());
             };
@@ -244,20 +259,21 @@ impl Host {
                 .is_err()
             {
                 drop(process);
-                self.stop();
+                self.stop_lines(&lines);
                 return Err("Couldn’t talk to the Nautilus extension host.".into());
             }
-        }
+            lines
+        };
         let mut out = String::new();
         loop {
-            match self.lines.wait() {
+            match lines.wait() {
                 Ok(line) if line == "end" => return Ok(out),
                 Ok(line) => {
                     out.push_str(&line);
                     out.push('\n');
                 }
                 Err(err) => {
-                    self.stop();
+                    self.stop_lines(&lines);
                     return Err(err);
                 }
             }
