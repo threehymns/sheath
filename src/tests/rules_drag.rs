@@ -77,7 +77,7 @@ fn dragging_a_rule_rewrites_the_file_order() {
 }
 
 #[test]
-fn dragging_a_rule_at_the_settings_edge_does_not_scroll_the_page() {
+fn dragging_a_rule_at_the_settings_edge_scrolls_and_carries_its_slot() {
     let dir = fixture();
     let mut config = String::new();
     for i in 0..30 {
@@ -95,34 +95,74 @@ fn dragging_a_rule_at_the_settings_edge_does_not_scroll_the_page() {
 
     let [_, top, _, height] = rt.presented("settings-scroll").expect("the page scrolls").0;
     let bottom = top + height;
-    let (x, y) = (0..30)
+    let (x, y, slot) = (0..30)
         .filter_map(|i| {
-            let [x, y, _, h] = rt.presented(&format!("rule-r{i:02}-0"))?.0;
+            let key = format!("rule-r{i:02}-0");
+            let [x, y, _, h] = rt.presented(&key)?.0;
             let center = y + h * 0.5;
-            (center > top && center < bottom).then_some((x + 30.0, center))
+            (center > top && center < bottom).then_some((x + 30.0, center, i))
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .expect("a rule near the bottom edge is on screen");
-    let before = rt.presented("rule-r00-0").expect("the first rule").0[1];
+    let scroll_before = rt
+        .scroll_offset_f64("settings-scroll")
+        .expect("the settings page scrolls")
+        .1;
+    let pointer_y = bottom - 2.0;
 
     rt.pointer_down(x, y);
     rt.frame(0.02);
-    rt.pointer_move(x, bottom - 2.0);
+    rt.pointer_move(x, pointer_y);
     rt.frame(0.05);
-    for _ in 0..10 {
+    for _ in 0..16 {
         rt.frame(1.0 / 60.0);
     }
+
+    let scroll_after = rt
+        .scroll_offset_f64("settings-scroll")
+        .expect("the settings page scrolls")
+        .1;
+    let scrolled = scroll_after - scroll_before;
+    assert!(
+        scrolled > 40.0,
+        "Rune's pointer-drag auto-scroll scrolled the settings page: {scroll_before} -> {scroll_after}"
+    );
     assert!(
         rt.state.rule_drag.dragging().is_some(),
         "the rule drag is active at the edge"
     );
-    let after = rt.presented("rule-r00-0").expect("the first rule").0[1];
+    let travel = pointer_y - y;
+    let scrolled = scrolled as f32;
+    let preview = rt.state.rule_drag.shift(Kind::Folder, slot);
     assert!(
-        (after - before).abs() < 0.01,
-        "the settings page did not scroll under the rule drag: {before} -> {after}"
+        preview > travel + scrolled - 30.0,
+        "the row preview adds the page's scroll displacement to the pointer travel: \
+         preview {preview}, pointer travel {travel}, scroll {scrolled}"
     );
-    rt.pointer_up(x, bottom - 2.0);
+    let dragged = format!("rule-r{slot:02}-0");
+    let (row, _) = rt.presented(&dragged).expect("the dragged row is drawn");
+    let center = row[1] + row[3] * 0.5;
+    assert!(
+        (center - pointer_y).abs() < 30.0,
+        "the row in hand stays under the pointer as the page scrolls: {center} vs {pointer_y}"
+    );
+
+    rt.pointer_up(x, pointer_y);
     rt.frame(0.1);
+
+    let name = format!("r{slot:02}");
+    let landed = rt
+        .state
+        .rules
+        .rules
+        .iter()
+        .position(|rule| rule.name.as_deref() == Some(name.as_str()))
+        .expect("the dragged rule is still there");
+    assert!(
+        landed >= slot + 2,
+        "the drop lands at the slot the scrolled page showed: {slot} -> {landed} \
+         after {scrolled} points scrolled"
+    );
 }
 
 #[test]
@@ -187,6 +227,39 @@ fn a_cancelled_rule_drag_puts_the_row_back() {
     );
     assert_eq!(drag.shift(Kind::Folder, 0), 0.0, "and every row goes back");
     assert_eq!(drag.shift(Kind::Folder, 1), 0.0);
+}
+
+#[test]
+fn a_rule_drag_travel_adds_the_pages_scroll_displacement() {
+    let mut drag = crate::app::RuleDrag::default();
+    drag.press(120.0);
+    assert_eq!(
+        drag.travel(10.0, 120.0),
+        10.0,
+        "a page that did not move keeps the pointer travel"
+    );
+    assert_eq!(
+        drag.travel(10.0, 180.0),
+        70.0,
+        "scrolling down carries the pointer over later content"
+    );
+    assert_eq!(
+        drag.travel(10.0, 60.0),
+        -50.0,
+        "scrolling up carries it over earlier content"
+    );
+    drag.follow(Kind::Folder, 2, 10, drag.travel(40.0, 200.0), 56.0, 1.0);
+    assert_eq!(
+        drag.shift(Kind::Folder, 2),
+        120.0,
+        "the row in hand follows the content travel"
+    );
+    assert_eq!(
+        drag.shift(Kind::Folder, 4),
+        -57.0,
+        "the slot it passed opens above it"
+    );
+    assert_eq!(drag.end(false), Some((2, 4)));
 }
 
 #[test]

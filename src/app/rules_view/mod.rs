@@ -19,13 +19,30 @@ const DRAG_SLOP: f32 = 4.0;
 pub struct RuleDrag {
     from: Option<(Kind, usize)>,
     to: usize,
-    dy: f32,
+    travel: f32,
     pitch: f32,
+    scroll_from: f32,
 }
 
 impl RuleDrag {
     pub fn travelled(dy: f32) -> bool {
         dy.abs() >= DRAG_SLOP
+    }
+
+    /// Starts a press with the settings page scrolled to `scroll`, the base later page
+    /// scrolling is measured from.
+    pub fn press(&mut self, scroll: f32) {
+        *self = Self {
+            scroll_from: scroll,
+            ..Self::default()
+        };
+    }
+
+    /// The pointer's travel over the settings content: its travel in the window plus how far
+    /// the page scrolled down since the press. A row dragged to the edge keeps its place under
+    /// the pointer as Rune scrolls the page, and passes the rows that slide beneath it.
+    pub fn travel(&self, dy: f32, scroll: f32) -> f32 {
+        dy + (scroll - self.scroll_from)
     }
 
     pub fn dragging(&self) -> Option<(Kind, usize)> {
@@ -36,22 +53,30 @@ impl RuleDrag {
         self.from.is_some_and(|(_, from)| from != self.to)
     }
 
-    pub fn follow(&mut self, kind: Kind, index: usize, count: usize, dy: f32, h: f32, gap: f32) {
+    pub fn follow(
+        &mut self,
+        kind: Kind,
+        index: usize,
+        count: usize,
+        travel: f32,
+        h: f32,
+        gap: f32,
+    ) {
         if self.from.is_none() {
-            if !Self::travelled(dy) {
+            if !Self::travelled(travel) {
                 return;
             }
             self.from = Some((kind, index));
             self.pitch = (h + gap).max(1.0);
         }
-        self.dy = dy;
-        let to = index as f32 + (dy / self.pitch).round();
+        self.travel = travel;
+        let to = index as f32 + (travel / self.pitch).round();
         self.to = to.clamp(0.0, count.saturating_sub(1) as f32) as usize;
     }
 
     pub fn end(&mut self, cancelled: bool) -> Option<(usize, usize)> {
         let (_, from) = self.from.take()?;
-        self.dy = 0.0;
+        self.travel = 0.0;
         (!cancelled && from != self.to).then_some((from, self.to))
     }
 
@@ -63,7 +88,7 @@ impl RuleDrag {
             return 0.0;
         }
         if index == from {
-            self.dy
+            self.travel
         } else if from < index && index <= self.to {
             -self.pitch
         } else if self.to <= index && index < from {

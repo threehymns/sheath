@@ -45,6 +45,17 @@ impl App {
         self.files_scroll_at.clone()
     }
 
+    /// The settings viewport's offset cell, written by its `on_scroll_offset` observer and
+    /// read by rule reordering.
+    pub(crate) fn settings_scroll(&self) -> Rc<Cell<ScrollPos>> {
+        self.settings_scroll_at.clone()
+    }
+
+    /// The settings page's scroll offset, which rule reordering adds to the pointer's travel.
+    pub(crate) fn settings_scroll_offset(&self) -> f32 {
+        self.settings_scroll_at.get().offset[1]
+    }
+
     /// Records the file viewport's rect from its layout and says whether it changed. A new
     /// column count reflows the grid around the focused tile, so reveal it again under the new
     /// columns instead of leaving the old offset pointing at a different row. A width that keeps

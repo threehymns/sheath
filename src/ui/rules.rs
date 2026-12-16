@@ -251,13 +251,19 @@ fn rule_row(
         line = line
             .on_drag(
                 move |s: &mut App, drag: &mut Drag, tx: &mut Tx| match drag.phase {
-                    Phase::Down => s.rule_dragged = false,
+                    Phase::Down => {
+                        s.rule_dragged = false;
+                        s.rule_drag.press(s.settings_scroll_offset());
+                    }
                     Phase::Move => {
+                        // The page may have scrolled under the pointer since the press: count
+                        // that displacement so the row preview and drop slot stay in step.
+                        let travel = s.rule_drag.travel(drag.dy, s.settings_scroll_offset());
                         if s.rule_edit.is_some() {
                             if s.rule_edit.as_ref().is_some_and(|edit| edit.dirty())
-                                || !RuleDrag::travelled(drag.dy)
+                                || !RuleDrag::travelled(travel)
                             {
-                                if RuleDrag::travelled(drag.dy) {
+                                if RuleDrag::travelled(travel) {
                                     s.rule_dragged = true;
                                 }
                                 return;
@@ -272,12 +278,23 @@ fn rule_row(
                             .filter(|rule| rule.kind == kind)
                             .count();
                         s.rule_drag
-                            .follow(kind, slot, count, drag.dy, drag.h, RULE_ROW_GAP);
+                            .follow(kind, slot, count, travel, drag.h, RULE_ROW_GAP);
                         if s.rule_drag.moves() {
                             s.rule_dragged = true;
                         }
                     }
                     Phase::Up => {
+                        if s.rule_drag.dragging().is_some() {
+                            let travel = s.rule_drag.travel(drag.dy, s.settings_scroll_offset());
+                            let count = s
+                                .rules
+                                .rules
+                                .iter()
+                                .filter(|rule| rule.kind == kind)
+                                .count();
+                            s.rule_drag
+                                .follow(kind, slot, count, travel, drag.h, RULE_ROW_GAP);
+                        }
                         if let Some((from, to)) = s.rule_drag.end(drag.cancelled()) {
                             let members = section_indices(s, kind);
                             if let (Some(&from), Some(&to)) = (members.get(from), members.get(to)) {
