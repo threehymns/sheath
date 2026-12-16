@@ -11,6 +11,13 @@ use super::scan::starts_with_folded;
 
 use super::*;
 
+/// The menu behind a right click past the last row. `cwd_is_dir` is snapshotted at open,
+/// so building the menu per frame does not stat the folder on screen again.
+pub struct EmptyMenu {
+    pub press: PointerPress,
+    pub cwd_is_dir: bool,
+}
+
 impl App {
     pub fn select_id(&mut self, id: &str) {
         self.listing.select_only(id);
@@ -599,7 +606,15 @@ impl App {
             None if inside => {
                 self.menu = None;
                 self.menu_rules = false;
-                self.empty_menu = Some(at);
+                self.empty_menu = Some(EmptyMenu {
+                    press: at,
+                    // Only the terminal item reads this, and a picker has none while
+                    // an archive's is disabled. Statting the folder for those menus
+                    // would wait on a sleeping volume for an answer nothing uses.
+                    cwd_is_dir: self.pick.is_none()
+                        && !self.in_archive()
+                        && crate::vfs::is_dir(&self.cwd),
+                });
             }
             None => {
                 self.menu = None;

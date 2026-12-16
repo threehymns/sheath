@@ -100,7 +100,7 @@ fn resolved_leaf(path: &Path) -> Option<PathBuf> {
 }
 
 /// Home's resolutions, cached under its env value (read every call; a different value
-/// recomputes): `is_home_path` runs per frame while a place menu is open.
+/// recomputes).
 #[derive(Clone)]
 struct HomeCache {
     key: PathBuf,

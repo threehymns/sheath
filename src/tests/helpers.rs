@@ -7,10 +7,27 @@ use rune::text::TextSystem;
 use rune::{Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime, WheelEvent};
 use tempfile::TempDir;
 
+use std::sync::{Mutex, MutexGuard};
+
 use crate::app::App;
 use crate::keybinds::{Action, Keybinds};
 use crate::settings::Settings;
 use crate::ui;
+
+/// One process-wide lock for the tests whose outcome depends on `HOME` agreeing
+/// with itself for the whole test: the sidebar test that overrides `HOME` to
+/// load its places, and the tests that read the real home folder and then ask
+/// a menu or a saved answer to agree with it. `cached_home` re-reads the
+/// environment on every call, so without the lock a parallel test could flip
+/// `HOME` between a reader's snapshot and its assertion. Taken the way the
+/// pick tests take their status lock: a poisoned lock still guards.
+static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn home_lock() -> MutexGuard<'static, ()> {
+    HOME_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub(super) fn fixture() -> TempDir {
     let dir = tempfile::tempdir().unwrap();

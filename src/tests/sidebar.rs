@@ -382,9 +382,11 @@ fn a_builtin_missing_at_open_appears_when_its_folder_is_created() {
     let state = tempfile::tempdir().unwrap();
     let file = state.path().join("places.kdl");
     // The builtin anchors under the real home folder, so point HOME at an empty one for the
-    // load alone and put it back at once.
+    // load alone and put it back at once. The lock keeps the HOME-reading tests
+    // (see `home_lock` in helpers) from observing the override mid-flight.
+    let _home = home_lock();
     // SAFETY: the test process owns its environment; the window where HOME differs covers
-    // only this `Places::at` call.
+    // only this `Places::at` call, under the lock above.
     let previous = std::env::var_os("HOME");
     unsafe { std::env::set_var("HOME", home.path()) };
     let places = Places::at(file);
