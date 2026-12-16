@@ -309,4 +309,3 @@ def _emit_tree(path, found):
     for item, depth, label, sensitive, children in found:
         _emit(path, item, depth, label, sensitive)
         _emit_tree(path, children)
-
