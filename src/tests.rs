@@ -13,6 +13,7 @@ mod menu;
 mod notice;
 mod perf;
 mod perf_find;
+mod perf_marquee;
 mod perf_preview;
 mod perf_rules_glob;
 mod perf_selection;
