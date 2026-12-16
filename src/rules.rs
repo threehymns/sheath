@@ -350,6 +350,10 @@ fn directive(name: &str, matcher: &Matcher) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
     pub rules: Vec<Rule>,
+    // Indices into `rules` of the entry rules whose `hidden` word is not unset, in file
+    // order: the only rules `hidden` reads, so a row pass never runs the matchers of an
+    // entry rule that decides nothing.
+    hidden_entries: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -398,7 +402,16 @@ impl Rules {
                 }
             }
         }
-        Ok(Rules { rules })
+        let hidden_entries = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.kind == Kind::Entry && rule.props.hidden != Prop::Unset)
+            .map(|(index, _)| index)
+            .collect();
+        Ok(Rules {
+            rules,
+            hidden_entries,
+        })
     }
 
     pub fn resolve(&self, path: &Path, count: usize) -> Resolved {
@@ -458,13 +471,75 @@ impl Rules {
     }
 
     pub fn hidden(&self, entry: &EntryRef<'_>) -> Option<bool> {
-        let mut hidden = None;
-        for rule in &self.rules {
-            if rule.applies_to_entry(entry) {
-                merge(&mut hidden, rule.props.hidden);
+        // The last deciding rule wins, so walk the deciding entry rules backwards and
+        // take the first that applies: its word is the answer outright (`inherit`
+        // clears to nothing), and every earlier rule is already outvoted.
+        for &index in self.hidden_entries.iter().rev() {
+            let rule = &self.rules[index];
+            if !rule.applies_to_entry(entry) {
+                continue;
+            }
+            match rule.props.hidden {
+                Prop::Set(hidden) => return Some(hidden),
+                Prop::Inherit => return None,
+                Prop::Unset => {}
             }
         }
-        hidden
+        None
+    }
+
+    /// FNV-1a over the deciding entry rules `hidden` reads: their matchers, in order,
+    /// and the hidden word each sets. A listing keys its cached parked-row count by
+    /// this stamp, so a rule reload that changes a deciding rule misses the cache,
+    /// while one that leaves them alone keeps it.
+    pub(crate) fn hidden_fingerprint(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |bytes: &[u8]| {
+            for &byte in bytes {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        for &index in &self.hidden_entries {
+            let rule = &self.rules[index];
+            mix(&(rule.matches.len() as u64).to_le_bytes());
+            for matcher in rule.matches.iter().chain(&rule.excludes) {
+                for pattern in [&matcher.path, &matcher.name, &matcher.extension] {
+                    match pattern {
+                        Some(pattern) => {
+                            mix(&[1]);
+                            mix(pattern.as_bytes());
+                        }
+                        None => mix(&[0]),
+                    }
+                }
+                let kind = match matcher.kind {
+                    Some(EntryKind::File) => 1,
+                    Some(EntryKind::Folder) => 2,
+                    None => 0,
+                };
+                mix(&[kind]);
+                for count in [matcher.min_items, matcher.max_items] {
+                    match count {
+                        Some(count) => {
+                            mix(&[1]);
+                            mix(&count.to_le_bytes());
+                        }
+                        None => mix(&[0]),
+                    }
+                }
+            }
+            match rule.props.hidden {
+                Prop::Set(hidden) => {
+                    mix(&[1]);
+                    mix(&[u8::from(hidden)]);
+                }
+                Prop::Inherit => mix(&[2]),
+                Prop::Unset => mix(&[0]),
+            }
+            mix(&[0xff]);
+        }
+        hash
     }
 }
 
