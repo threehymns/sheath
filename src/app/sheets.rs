@@ -168,6 +168,7 @@ impl App {
     pub fn begin_extract(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.extract_sheet_generation = self.extract_sheet_generation.wrapping_add(1);
             if !self.in_archive() {
                 return;
             }
@@ -720,18 +721,38 @@ impl App {
                 .archive
                 .as_ref()
                 .ok_or_else(|| "That archive is no longer open.".to_owned())?;
-            let total = plan.len();
-            for (done, (inner, name, is_dir)) in plan.iter().enumerate() {
-                let new_name = super::files::paste_name(&destination, name, *is_dir);
-                if let Err(failure) = archive.write_entry(inner, &destination.join(&new_name)) {
-                    self.reload();
-                    return Err(batch_failure(done, total, "Extracted", "", failure));
-                }
+            // Where each entry lands is settled here, on the submit's frame:
+            // names number against the disk, against the names this batch
+            // has already claimed, and against the names still-pending plans
+            // have reserved in this folder — a queued plan has written
+            // nothing yet for the disk to number against, so both plans
+            // would otherwise pick the same name. This matches how names
+            // numbered against each arrival the synchronous loop had just
+            // written. The batch then runs on the extraction worker, so this
+            // frame never waits out the decompress-and-write it asked for.
+            let mut claimed = self.extractor.reserved_names(&destination);
+            let mut entries: Vec<(String, PathBuf)> = Vec::with_capacity(plan.len());
+            for (inner, name, is_dir) in &plan {
+                let new_name =
+                    super::files::paste_name_claimed(&destination, name, *is_dir, &claimed);
+                claimed.insert(super::files::folded_name(&new_name));
+                entries.push((inner.clone(), destination.join(new_name)));
             }
-            // No selection is owed: the made items are outside the archive on screen, and
-            // their bare names could re-select a same-named archive entry instead.
-            self.reload();
-            self.clear_error();
+            let owned = archive.owned_extraction(&entries);
+            // No selection is owed on landing: the made items are outside the
+            // archive on screen, and their bare names could re-select a
+            // same-named archive entry instead.
+            self.extractor.request_extract(super::extract::ExtractPlan {
+                origin: self.location(),
+                destination: destination.clone(),
+                owned,
+                sheet: super::extract::SheetSnapshot {
+                    targets: sheet.targets.clone(),
+                    name: sheet.name.clone(),
+                    text: sheet.edit.text.clone(),
+                    generation: self.extract_sheet_generation,
+                },
+            });
             Ok(())
         }
     }

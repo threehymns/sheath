@@ -154,6 +154,26 @@ impl App {
         {
             self.deferred_error = None;
         }
+        let here = self.location();
+        self.clear_location_error(&here);
+    }
+
+    /// Holds an extraction or cached-open failure for the location it belongs to,
+    /// until a scan there consumes it. Navigation does not clear it (unlike the
+    /// paste slot `show` clears), so going away and back still surfaces it.
+    pub(super) fn defer_location_error(&mut self, location: Location, message: String) {
+        self.deferred_location_error = Some((location, message));
+    }
+
+    /// Drops the deferred location error owed to `location`, if that is the one held.
+    pub(super) fn clear_location_error(&mut self, location: &Location) {
+        if self
+            .deferred_location_error
+            .as_ref()
+            .is_some_and(|(held, _)| held == location)
+        {
+            self.deferred_location_error = None;
+        }
     }
 
     pub(super) fn land_scan(&mut self) -> bool {
@@ -209,6 +229,17 @@ impl App {
         // now rather than as it was when the search began.
         self.listing.adopt(scan.entries);
         self.error = scan.error;
+        // A deferred extraction failure owed to this location surfaces here, over the
+        // scan's own error: it survived the navigation away and back that `show`
+        // clears the paste slot for.
+        if self
+            .deferred_location_error
+            .as_ref()
+            .is_some_and(|(location, _)| location == &self.location())
+            && let Some((_, error)) = self.deferred_location_error.take()
+        {
+            self.error = Some(error);
+        }
         if self
             .deferred_error
             .as_ref()
