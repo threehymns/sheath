@@ -284,6 +284,12 @@ def _activate(path, name, targets):
     except Exception as exc:
         _warn(path, exc)
         return 1
+    # Nautilus runs the info providers before the menu providers, including when a menu
+    # item's callback reads attributes an info provider set on the files.
+    deadline = time.monotonic() + ASYNC_WAIT
+    for provider in providers:
+        if isinstance(provider, InfoProvider):
+            _update(path, provider, targets, deadline)
     folder = targets[0] if targets else None
     for provider in providers:
         if not isinstance(provider, MenuProvider):
