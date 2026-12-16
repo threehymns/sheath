@@ -332,6 +332,10 @@ fn place_row(
     };
     let hover_id = place.id.clone();
     let drop_id = hover_id.clone();
+    // The internal drag's badge names the same destination this row's feedback does,
+    // computed here from the probe: storing it at layout spares every aim over the
+    // row a fresh probe of the place's folder.
+    let layout_name = dest_name.clone();
     row.build(k)
         .key(format!("place-{id}"))
         .on_secondary_press(move |s: &mut App, press, _: &mut Tx| {
@@ -339,7 +343,14 @@ fn place_row(
         })
         .on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
             // The drop indicator reads this; a report that moved the row commits.
-            if !s.set_place_at(id.clone(), rect, target.clone(), section, index) {
+            if !s.set_place_at_named(
+                id.clone(),
+                rect,
+                target.clone(),
+                section,
+                index,
+                Some(layout_name.clone()),
+            ) {
                 tx.live_only();
             }
         })

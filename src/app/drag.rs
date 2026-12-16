@@ -21,6 +21,28 @@ pub enum Transfer {
     Copy,
 }
 
+/// The last sidebar-place aim resolved for a drag, keyed on everything that aim read:
+/// the place row and the folder it landed in, the name it badge shows at layout, the
+/// folder on screen, the live modifiers, and the first selected source (the volume
+/// question `resolve_transfer` asks). A pointer wiggle inside the same row's middle
+/// replays it on comparisons alone instead of re-asking the disk per move; any key
+/// change resolves afresh, live. `active` is false when the place is the folder on
+/// screen and no copy key is held, so the row aims at nothing.
+#[derive(Clone, PartialEq)]
+pub struct PlaceAim {
+    pub id: String,
+    pub path: PathBuf,
+    pub dest_name: Option<String>,
+    pub cwd: PathBuf,
+    pub mods: Mods,
+    pub source: Option<PathBuf>,
+    pub active: bool,
+    pub op: Transfer,
+    // The badge name the miss resolved (from `dest_name`, or from the place a row
+    // seeded without one fell back to), replayed with the rest of the aim.
+    pub target_name: Option<String>,
+}
+
 pub struct FileDrag {
     pub start: (f32, f32),
     pub pointer: (f32, f32),
@@ -38,6 +60,8 @@ pub struct FileDrag {
     aim_scroll: f32,
     pub place: Option<PathBuf>,
     pub place_id: Option<String>,
+    // The last place-row aim this drag resolved, replayed while its key stands.
+    pub place_aim: Option<PlaceAim>,
     pub drive: Option<String>,
     // The ancestor folder under the pointer, as a path-bar crumb.
     pub crumb: Option<PathBuf>,
@@ -174,6 +198,7 @@ impl App {
             aim_scroll: 0.0,
             place: None,
             place_id: None,
+            place_aim: None,
             drive: None,
             crumb: None,
             terminal: false,

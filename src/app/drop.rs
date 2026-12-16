@@ -1,3 +1,4 @@
+use super::drag::PlaceAim;
 use super::{
     App, DragExport, FileDrag, PLACE_EDGE_BAND, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer,
 };
@@ -13,6 +14,11 @@ use std::path::{Path, PathBuf};
 pub struct PlaceAt {
     pub rect: [f32; 4],
     pub path: PathBuf,
+    // The name a drop on this row badges, computed once where the row is laid out
+    // (the sidebar's probe already knows the folder a file place lands in), so an
+    // aim mid-drag reads it instead of re-probing the place's folder per move.
+    // `None` for a row seeded without one: the aim then falls back to the place.
+    pub dest_name: Option<String>,
     pub section: Section,
     pub index: usize,
 }
@@ -269,6 +275,23 @@ fn file_identity(_path: &Path) -> Option<(u64, u64)> {
 }
 
 impl App {
+    /// Whether `path` names the folder on screen, reusing `cwd`'s canonical form
+    /// from the last aim at this `cwd`: a drag asks this of every target it passes,
+    /// and canonicalizing both sides per move paid two walks of the disk for one
+    /// question whose `cwd` half never changes mid-drag.
+    fn same_folder_cwd(&self, path: &Path) -> bool {
+        if path == self.cwd.as_path() {
+            return true;
+        }
+        let mut cache = self.cwd_canon_cache.borrow_mut();
+        let stale = cache.as_ref().is_none_or(|(cwd, _)| cwd != &self.cwd);
+        if stale {
+            *cache = Some((self.cwd.clone(), crate::vfs::canonicalize(&self.cwd).ok()));
+        }
+        let canon_cwd = cache.as_ref().and_then(|(_, canon)| canon.as_deref());
+        super::files::same_folder_canon(path, &self.cwd, canon_cwd)
+    }
+
     pub(super) fn aim_drag(&self, drag: &mut FileDrag) {
         // A picker changes nothing on disk: no folder or sidebar row is a drop target, though
         // the rows can still be swept and clicked.
@@ -324,7 +347,7 @@ impl App {
             && self.drives.busy(id).is_none()
             // A rect from before a remount names a folder the drive is no longer at.
             && self.drives.find(id).and_then(|drive| drive.path()) == Some(path.as_path())
-            && (!super::files::same_folder(path, &self.cwd) || copy_held)
+            && (!self.same_folder_cwd(path) || copy_held)
         {
             drag.place = Some(path.clone());
             drag.drive = Some(id.clone());
@@ -335,19 +358,82 @@ impl App {
         if let Some((id, at)) = self.place_at(x, y) {
             let edge = PLACE_EDGE_BAND;
             if (edge..=at.rect[3] - edge).contains(&(y - at.rect[1])) {
-                if !super::files::same_folder(&at.path, &self.cwd) || copy_held {
-                    drag.place = Some(at.path.clone());
-                    drag.place_id = Some(id.clone());
-                    // `at.path` is the place's folder — a file place's holding folder — so a
-                    // file place is named by that folder here, as the drop lands there.
-                    drag.target_name = self.places.get(id).map(|place| {
-                        if place.folder() == place.path {
-                            place.name.clone()
+                // Mid-row, this aim used to ask the disk four times on every move: both
+                // folders canonicalized, the place's folder probed twice to name it,
+                // and the volumes compared. It resolves once per (row, folder, name,
+                // cwd, modifiers, first source) and replays while that key stands —
+                // a wiggle inside the row answers with comparisons alone, and any
+                // key a move actually changes resolves from the live disk again.
+                let source = self
+                    .listing
+                    .selected_rows()
+                    .next()
+                    .map(|entry| entry.path.clone());
+                let replay = drag
+                    .place_aim
+                    .as_ref()
+                    .filter(|aim| {
+                        aim.id == *id
+                            && aim.path == at.path
+                            && aim.dest_name == at.dest_name
+                            && aim.cwd == self.cwd
+                            && aim.mods == drag.mods
+                            && aim.source == source
+                    })
+                    .map(|aim| (aim.active, aim.op, aim.target_name.clone()));
+                match replay {
+                    Some((true, op, target_name)) => {
+                        drag.place = Some(at.path.clone());
+                        drag.place_id = Some(id.clone());
+                        drag.target_name = target_name;
+                        drag.op = op;
+                    }
+                    Some((false, _, _)) => {}
+                    None => {
+                        let active = !self.same_folder_cwd(&at.path) || copy_held;
+                        let op = if active {
+                            self.resolve_transfer(drag, &at.path, false)
                         } else {
-                            crumb_name(&place.folder())
+                            Transfer::Move
+                        };
+                        // `at.path` is the place's folder — a file place's holding
+                        // folder — so a file place is named by that folder here, as
+                        // the drop lands there. The sidebar stored that name at
+                        // layout; a row seeded without one falls back to the place,
+                        // its folder bound once rather than probed per clause.
+                        let target_name = if active {
+                            match &at.dest_name {
+                                Some(name) => Some(name.clone()),
+                                None => self.places.get(id).map(|place| {
+                                    let folder = place.folder();
+                                    if folder == place.path {
+                                        place.name.clone()
+                                    } else {
+                                        crumb_name(&folder)
+                                    }
+                                }),
+                            }
+                        } else {
+                            None
+                        };
+                        if active {
+                            drag.place = Some(at.path.clone());
+                            drag.place_id = Some(id.clone());
+                            drag.target_name = target_name.clone();
+                            drag.op = op;
                         }
-                    });
-                    drag.op = self.resolve_transfer(drag, &at.path.clone(), false);
+                        drag.place_aim = Some(PlaceAim {
+                            id: id.clone(),
+                            path: at.path.clone(),
+                            dest_name: at.dest_name.clone(),
+                            cwd: self.cwd.clone(),
+                            mods: drag.mods,
+                            source,
+                            active,
+                            op,
+                            target_name,
+                        });
+                    }
                 }
             } else {
                 let index = if y - at.rect[1] < at.rect[3] * 0.5 {
@@ -374,7 +460,7 @@ impl App {
             .iter()
             .find(|(path, rect)| inside(**rect, x, y) && self.cwd.starts_with(path))
         {
-            if !super::files::same_folder(path, &self.cwd) || copy_held {
+            if !self.same_folder_cwd(path) || copy_held {
                 drag.place = Some(path.clone());
                 drag.crumb = Some(path.clone());
                 drag.target_name = Some(crumb_name(path));
@@ -582,8 +668,11 @@ impl App {
         changed
     }
 
-    /// Records where a sidebar row was laid out, and says whether what the drop indicator reads
-    /// moved: false lets the layout report skip the view.
+    /// Records where a sidebar row was laid out, deriving the badge name from the place
+    /// itself: its folder bound once here, at seeding, rather than probed by every aim
+    /// that passes over the row. The sidebar passes the name its probe already computed
+    /// to [`set_place_at_named`](Self::set_place_at_named) instead, asking the disk
+    /// nothing more.
     pub fn set_place_at(
         &mut self,
         id: String,
@@ -592,16 +681,50 @@ impl App {
         section: Section,
         index: usize,
     ) -> bool {
-        let at = PlaceAt {
-            rect,
-            path,
-            section,
-            index,
-        };
-        match self.places_at.insert(id, at) {
-            Some(old) => old.rect != rect || old.index != index || old.section != section,
+        let dest_name = self.places.get(&id).map(|place| {
+            let folder = place.folder();
+            if folder == place.path {
+                place.name.clone()
+            } else {
+                crumb_name(&folder)
+            }
+        });
+        self.set_place_at_named(id, rect, path, section, index, dest_name)
+    }
+
+    /// Records where a sidebar row was laid out, with the name a drop on it badges,
+    /// and says whether what the drop indicator reads moved: false lets the layout
+    /// report skip the view.
+    pub fn set_place_at_named(
+        &mut self,
+        id: String,
+        rect: [f32; 4],
+        path: PathBuf,
+        section: Section,
+        index: usize,
+        dest_name: Option<String>,
+    ) -> bool {
+        let changed = match self.places_at.get(&id) {
+            Some(old) => {
+                old.rect != rect
+                    || old.path != path
+                    || old.dest_name != dest_name
+                    || old.index != index
+                    || old.section != section
+            }
             None => true,
-        }
+        };
+        self.places_at.insert(
+            id,
+            PlaceAt {
+                rect,
+                path,
+                dest_name,
+                section,
+                index,
+            },
+        );
+        changed
     }
 
     fn place_rows(&self, section: Section) -> Vec<&PlaceAt> {

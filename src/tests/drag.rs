@@ -594,6 +594,7 @@ fn a_drag_onto_a_sidebar_place_moves_the_selection_there() {
         crate::app::PlaceAt {
             rect,
             path: destination.clone(),
+            dest_name: None,
             section: crate::places::Section::Favourites,
             index: 0,
         },
