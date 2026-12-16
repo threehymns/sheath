@@ -1,18 +1,20 @@
 """Loads the user's GNOME Files extensions and prints the menu items they offer.
 
-Sheath cannot load a Nautilus extension into its own process: the Python ones are written
-against libnautilus-extension and are normally imported by nautilus-python inside GNOME Files.
-This script stands in for that loader. It imports each extension from the nautilus-python
-extension folders, asks it for its items, and prints them one per line as
+Sheath cannot load a Nautilus extension into its own process: the Python ones are written for
+nautilus-python and are normally imported by it inside GNOME Files. This script stands in for
+that loader. It imports each extension from the nautilus-python extension folders, asks it for
+its items, and prints them one per line as
 
-    <extension path> TAB <item name> TAB <label>
+    <extension path> TAB <depth> TAB <item name> TAB <label> TAB <sensitive>
 
-With ``activate`` it loads one extension again, finds the item with that name, and calls the
-callback behind it. GObject, Gio and the other namespaces come from the system's PyGObject
-when it is installed, as it is wherever nautilus-python is; only Nautilus itself is a stand-in,
-made of the small objects extensions call. An extension that needs a real GTK window (property
-pages, dialogs) fails while loading or while listing its items, is reported on stderr, and is
-skipped without taking the other extensions down.
+Submenus follow their parent with a larger depth; columns and attributes use their own
+tab-separated lines. With ``activate`` it loads the extensions, runs their InfoProviders, finds
+an item with that name in the chosen extension, and calls the callback behind it. GObject, Gio
+and the other namespaces come from the system's PyGObject when it is installed, as it is
+wherever nautilus-python is; only Nautilus itself is a stand-in, made of the small objects
+extensions call. An extension that needs a real GTK window (property pages, dialogs) fails
+while loading or while listing its items, is reported on stderr, and is skipped without
+taking the other extensions down.
 """
 
 import importlib.util
