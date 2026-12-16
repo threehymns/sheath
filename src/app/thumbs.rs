@@ -21,6 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use super::listing::fnv_mix;
 use super::preview::{Finished, HandedOffs, Key, decode_at};
 use super::{App, GRID_ROW_HEIGHT, ROW_HEIGHT};
 
@@ -47,7 +48,7 @@ pub(super) struct Thumbs {
     // on screen, even if there are more of them than the offscreen cache keeps.
     pinned: HashSet<Key>,
     // The window the queue was built for, so an unchanged window costs nothing per frame.
-    window: Option<(usize, usize, u64)>,
+    window: Option<(usize, usize, u64, u64)>,
     // An answer arrived before the image cache was attached and must be asked for again.
     retry: bool,
     cache: Option<Arc<ImageCache>>,
@@ -77,7 +78,7 @@ impl Thumbs {
 
     /// Starts a request pass for one window's pictures: pins them against eviction, drops
     /// pending jobs for pictures that left the window, and starts the missing ones in order.
-    pub(super) fn queue(&mut self, pictures: &[Key], sig: (usize, usize, u64)) {
+    pub(super) fn queue(&mut self, pictures: &[Key], sig: (usize, usize, u64, u64)) {
         self.window = Some(sig);
         self.retry = false;
         self.pinned = pictures.iter().cloned().collect();
@@ -256,6 +257,29 @@ impl Thumbs {
     }
 }
 
+/// Mixes one row's edit time into a thumbnail-window fingerprint. Missing, pre-epoch, and
+/// post-epoch times get separate tags, each retaining its duration from the epoch, so two
+/// distinct pre-epoch times (which `duration_since(UNIX_EPOCH)` rejects alike) never fold
+/// into the missing-time marker that would skip re-queuing their picture.
+fn mix_modified(hash: u64, modified: Option<SystemTime>) -> u64 {
+    match modified {
+        None => fnv_mix(hash, &[0]),
+        Some(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => {
+                let hash = fnv_mix(hash, &[1]);
+                let hash = fnv_mix(hash, &after.as_secs().to_le_bytes());
+                fnv_mix(hash, &after.subsec_nanos().to_le_bytes())
+            }
+            Err(before) => {
+                let before = before.duration();
+                let hash = fnv_mix(hash, &[2]);
+                let hash = fnv_mix(hash, &before.as_secs().to_le_bytes());
+                fnv_mix(hash, &before.subsec_nanos().to_le_bytes())
+            }
+        },
+    }
+}
+
 impl App {
     /// The rows the thumbnail window covers: the viewport's slice of the list or grid, plus
     /// overscan. Before the first layout sized the viewport, one page is asked for.
@@ -286,6 +310,23 @@ impl App {
         }
     }
 
+    /// Fingerprint of the picture keys the window would queue, in window order. The listing
+    /// version names the shown ids, so a picture rewritten in place (a new size or edit time
+    /// under the same name) keeps it: this is what re-queues the window's pictures then.
+    fn thumb_window_version(&self, first: usize, last: usize) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for entry in (first..last).filter_map(|i| self.listing.row(i)) {
+            if !(entry.is_image || entry.is_apk) {
+                continue;
+            }
+            hash = fnv_mix(hash, entry.path.as_os_str().as_encoded_bytes());
+            hash = fnv_mix(hash, &[0xff]);
+            hash = fnv_mix(hash, &entry.size.to_le_bytes());
+            hash = mix_modified(hash, entry.modified);
+        }
+        hash
+    }
+
     /// Queues the thumbnails the window shows and the rows it is scrolling into, once per
     /// window. An unchanged window is skipped entirely, so an idle scroll does no work here.
     pub(super) fn request_thumbs(&mut self) {
@@ -298,7 +339,12 @@ impl App {
             return;
         }
         let (first, last) = self.thumb_window();
-        let sig = (first, last, self.keys_version());
+        let sig = (
+            first,
+            last,
+            self.keys_version(),
+            self.thumb_window_version(first, last),
+        );
         if self.thumbs.window == Some(sig) && !self.thumbs.retry {
             return;
         }
