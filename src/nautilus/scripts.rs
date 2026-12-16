@@ -47,8 +47,9 @@ fn count(items: &[Item]) -> usize {
 }
 
 /// The executables below one Scripts folder, by name, with subfolders as submenus. Hidden names
-/// are skipped; a file needs an execute bit. A symlink to a file is a Script, and a symlinked
-/// folder is followed once by canonical path, so a link cannot walk back into the tree.
+/// are skipped; a file needs execute access for this user. A symlink to a file is a Script, and
+/// a symlinked folder is followed once by canonical path, so a link cannot walk back into the
+/// tree.
 #[cfg(unix)]
 pub(super) fn discover(folder: &Path) -> Vec<Item> {
     discover_in(folder, &mut std::collections::HashSet::new())
@@ -56,8 +57,6 @@ pub(super) fn discover(folder: &Path) -> Vec<Item> {
 
 #[cfg(unix)]
 fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> Vec<Item> {
-    use std::os::unix::fs::PermissionsExt;
-
     let Ok(canonical) = std::fs::canonicalize(folder) else {
         return Vec::new();
     };
@@ -77,7 +76,7 @@ fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> 
             let path = entry.path();
             let metadata = std::fs::metadata(&path).ok()?;
             if metadata.is_file() {
-                if metadata.permissions().mode() & 0o111 == 0 {
+                if !executable(&path) {
                     return None;
                 }
             } else if !metadata.is_dir() {
@@ -125,6 +124,19 @@ fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> 
 #[cfg(not(unix))]
 pub(super) fn discover(_folder: &Path) -> Vec<Item> {
     Vec::new()
+}
+
+/// Whether this user can execute the file, rather than whether some class has an execute bit.
+#[cfg(unix)]
+fn executable(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string, and `access` only reads it.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
 }
 
 /// Adds the Scripts submenu after the extension items, numbered into their preorder so the
@@ -332,6 +344,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_file_needs_execute_access_for_this_user() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("group-only");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o010)).unwrap();
+        // The owner's execute bit is clear, so an ordinary user cannot run it. Root may run a
+        // file with an execute bit in any class.
+        // SAFETY: geteuid has no preconditions and reads no memory.
+        let expected = unsafe { libc::geteuid() } == 0;
+        assert_eq!(executable(&path), expected, "execute access decides");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn subfolders_become_submenus() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -527,6 +555,51 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_reopened_menu_sees_scripts_changed_meanwhile() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let scripts = root.path().join("scripts");
+        let view = root.path().join("view");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::create_dir_all(&view).unwrap();
+        let old = scripts.join("old.sh");
+        std::fs::write(&old, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut menu = super::super::Menu::at(Vec::new());
+        menu.scripts = Some(scripts.clone());
+        menu.open_folder(&view);
+        land(&mut menu);
+        assert_eq!(labels(&menu), vec!["old.sh".to_owned()]);
+
+        menu.close();
+        std::fs::remove_file(&old).unwrap();
+        let new = scripts.join("new.sh");
+        std::fs::write(&new, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+        menu.open_folder(&view);
+        assert_eq!(
+            labels(&menu),
+            vec!["old.sh".to_owned()],
+            "the cached Scripts show before the rescan lands"
+        );
+
+        let started = Instant::now();
+        while labels(&menu) != vec!["new.sh".to_owned()] {
+            menu.land_scripts();
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the rescan did not land: {:?}",
+                labels(&menu)
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_folder_menu_script_gets_no_selection_and_the_view_folder() {
         use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
@@ -570,6 +643,7 @@ mod tests {
             items[0].children[0].index
         };
 
+        // A delayed callback still has the loaded answer after the menu closes.
         menu.close();
         menu.activate(index).expect("the script starts");
         let marker = scripts.join("marker");
@@ -589,6 +663,36 @@ mod tests {
         assert!(text.contains("paths=\n"), "no selection: {text}");
         assert!(text.contains(&format!("current={}", uri(&view))), "{text}");
         assert!(!text.contains("arg="), "no argv: {text}");
+    }
+
+    /// Waits for the menu's first answer, as the window's poll would.
+    #[cfg(unix)]
+    fn land(menu: &mut super::super::Menu) {
+        use std::time::Duration;
+
+        for _ in 0..2_000 {
+            menu.land_scripts();
+            if let Some(result) = menu.land() {
+                result.expect("the Scripts are listed");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the menu did not answer");
+    }
+
+    #[cfg(unix)]
+    fn labels(menu: &super::super::Menu) -> Vec<String> {
+        menu.items()
+            .iter()
+            .find(|item| item.label == "Scripts")
+            .map(|item| {
+                item.children
+                    .iter()
+                    .map(|item| item.label.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     #[cfg(unix)]
@@ -647,10 +751,9 @@ mod tests {
             leaf.index
         };
 
-        // A callback may close the menu before it activates the item, so a closed menu still
-        // runs the item its loaded answer holds.
-        menu.close();
+        // The real callback activates while the menu is still shown, then closes it.
         menu.activate(index).expect("the script starts");
+        menu.close();
         let marker = tools.join("marker");
         let started = Instant::now();
         while !marker.exists() {

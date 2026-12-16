@@ -31,6 +31,8 @@ use std::process::{Child, ChildStdin};
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -100,38 +102,57 @@ impl Ask {
         }
     }
 
-    /// The items this menu would offer: the extension host's, then the user's Scripts. A host
+    /// The extension items this menu would offer and the Scripts beside them. They stay apart
+    /// so a later Scripts scan can replace its own half without asking the host again. A host
     /// failure comes back with the Scripts, so one broken extension does not hide them.
-    fn run(&self, host: &Host, scripts_dir: Option<&Path>) -> (Vec<Item>, Option<String>) {
-        let found = scripts_dir.map(scripts::discover).unwrap_or_default();
+    fn run(&self, host: &Host, scripts_dir: Option<&Path>) -> Answer {
+        let scripts = scripts_dir.map(scripts::discover).unwrap_or_default();
         let result = match self {
             Ask::Files { targets, .. } => host.files(targets),
             Ask::Folder(folder) => host.background(folder),
         };
-        with_scripts(result, found)
+        Answer::new(self.clone(), result, scripts)
     }
 }
 
-/// Puts the Scripts after whatever the host answered. A host failure is still reported, but the
-/// Scripts stay in the list because they do not need Python.
-fn with_scripts(
-    result: Result<Vec<Item>, String>,
-    scripts: Vec<Item>,
-) -> (Vec<Item>, Option<String>) {
-    let (mut items, error) = match result {
-        Ok(items) => (items, None),
-        Err(err) => (Vec::new(), Some(err)),
-    };
+/// Puts the Scripts after extension items already in hand.
+fn combine(mut items: Vec<Item>, scripts: Vec<Item>) -> Vec<Item> {
     scripts::append(&mut items, scripts);
-    (items, error)
+    items
 }
 
 /// One answer, with what it answered, so a late answer cannot label another menu.
 struct Answer {
     ask: Ask,
-    items: Vec<Item>,
+    /// The extension host's items, without the Scripts submenu.
+    base: Vec<Item>,
+    /// The Scripts the answer discovered.
+    scripts: Vec<Item>,
     /// A host failure to report while still showing the Scripts, which do not need Python.
     error: Option<String>,
+}
+
+impl Answer {
+    /// Keeps the Scripts when the host fails: they do not need Python.
+    fn new(ask: Ask, result: Result<Vec<Item>, String>, scripts: Vec<Item>) -> Answer {
+        let (base, error) = match result {
+            Ok(items) => (items, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
+        Answer {
+            ask,
+            base,
+            scripts,
+            error,
+        }
+    }
+}
+
+/// A fresh listing of the Scripts folder, running beside the window.
+#[cfg(not(target_arch = "wasm32"))]
+struct ScriptScan {
+    ask: Ask,
+    result: Receiver<Vec<Item>>,
 }
 
 /// How long a selection has to hold still before the host is started for it. Arrow-keying down
@@ -151,6 +172,13 @@ pub struct Menu {
     items: Vec<Item>,
     /// The folder the user's Scripts live in, when they have one.
     scripts: Option<PathBuf>,
+    /// The extension host's items in `items`, without the Scripts submenu.
+    base: Vec<Item>,
+    /// The Scripts currently in `items`, which a rescan can replace on its own.
+    script_items: Vec<Item>,
+    /// A Scripts rescan started when the current menu opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    scan: Option<ScriptScan>,
     /// What `items` are for.
     loaded: Option<Ask>,
     /// The menu on screen, when one is; items show only while this matches `loaded`.
@@ -170,6 +198,10 @@ impl Menu {
             host,
             items: Vec::new(),
             scripts: scripts::dir(),
+            base: Vec::new(),
+            script_items: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            scan: None,
             loaded: None,
             shown: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
@@ -215,14 +247,16 @@ impl Menu {
             folder: folder.to_path_buf(),
         };
         self.shown = Some(ask.clone());
-        self.request(ask);
+        self.request(ask.clone());
+        self.scan_scripts(ask);
     }
 
     /// Shows the items that act on this folder in the folder menu that is opening.
     pub fn open_folder(&mut self, folder: &Path) {
         let ask = Ask::Folder(folder.to_path_buf());
         self.shown = Some(ask.clone());
-        self.request(ask);
+        self.request(ask.clone());
+        self.scan_scripts(ask);
     }
 
     /// The open menu is gone; its items stay cached for the next one over the same selection.
@@ -236,6 +270,8 @@ impl Menu {
         self.jobs.cancel();
         self.loaded = None;
         self.items.clear();
+        self.base.clear();
+        self.script_items.clear();
     }
 
     /// The setting went off, or the folder is an archive: nothing to offer and nothing to ask.
@@ -249,6 +285,12 @@ impl Menu {
         }
         self.jobs.cancel();
         self.items.clear();
+        self.base.clear();
+        self.script_items.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.scan = None;
+        }
         self.loaded = None;
         self.shown = None;
     }
@@ -259,10 +301,8 @@ impl Menu {
         }
         let host = self.host.clone();
         let scripts = self.scripts.clone();
-        self.jobs.request_if_changed(&ask, move |ask| {
-            let (items, error) = ask.run(&host, scripts.as_deref());
-            Answer { ask, items, error }
-        });
+        self.jobs
+            .request_if_changed(&ask, move |ask| ask.run(&host, scripts.as_deref()));
     }
 
     /// The items the open menu offers, each with its submenu. Empty while the host is still
@@ -280,12 +320,63 @@ impl Menu {
     pub fn land(&mut self) -> Option<Result<(), String>> {
         let answer = self.jobs.take()?;
         self.loaded = Some(answer.ask.clone());
-        self.items = answer.items;
+        self.base = answer.base;
+        self.script_items = answer.scripts;
+        self.items = combine(self.base.clone(), self.script_items.clone());
         Some(match answer.error {
             Some(error) => Err(error),
             None => Ok(()),
         })
     }
+
+    /// Applies a Scripts rescan. A menu that is open updates in place; a closed one keeps the
+    /// fresh list for the next time the same selection is opened. Returns whether the items
+    /// the window draws changed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn land_scripts(&mut self) -> bool {
+        let Some(scan) = self.scan.take() else {
+            return false;
+        };
+        match scan.result.try_recv() {
+            Ok(scripts) => {
+                // A menu that changed selection while this ran has its own answer on the way;
+                // the extension items in hand belong to the selection that asked for them.
+                if self.loaded.as_ref() != Some(&scan.ask) {
+                    return false;
+                }
+                self.script_items = scripts;
+                self.items = combine(self.base.clone(), self.script_items.clone());
+                true
+            }
+            Err(TryRecvError::Empty) => {
+                self.scan = Some(scan);
+                false
+            }
+            Err(TryRecvError::Disconnected) => false,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn land_scripts(&mut self) -> bool {
+        false
+    }
+
+    /// Lists the Scripts folder again on a worker, so reopening a menu shows what is there
+    /// now without waiting for the folder and without asking the extension host again.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn scan_scripts(&mut self, ask: Ask) {
+        let Some(dir) = self.scripts.clone() else {
+            return;
+        };
+        let (send, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(scripts::discover(&dir));
+        });
+        self.scan = Some(ScriptScan { ask, result });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn scan_scripts(&mut self, _ask: Ask) {}
 
     /// Runs one of the items — a Script directly, or an extension's callback — on the files the
     /// menu was opened for. A callback that has already closed its menu still runs the loaded
@@ -1073,8 +1164,17 @@ mod tests {
             index: 0,
             children: Vec::new(),
         };
-        let (items, error) = with_scripts(Err("python3 is missing".into()), vec![script]);
-        assert_eq!(error.as_deref(), Some("python3 is missing"));
+        let answer = Answer::new(
+            Ask::Folder(PathBuf::from("/view")),
+            Err("python3 is missing".into()),
+            vec![script],
+        );
+        assert_eq!(answer.error.as_deref(), Some("python3 is missing"));
+        assert!(
+            answer.base.is_empty(),
+            "the host failed, so it has no items"
+        );
+        let items = combine(answer.base, answer.scripts);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "Scripts");
         assert_eq!(items[0].children[0].label, "run");

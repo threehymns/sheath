@@ -202,8 +202,13 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
 /// One extension or Scripts item, with its submenu kept as a submenu. `empty` says which menu
 /// is closing so activating an item clears the one it was opened from.
 fn nautilus_item(item: &crate::nautilus::Item, empty: bool) -> MenuItem {
+    let icon = if item.children.is_empty() {
+        &glyphs::FILE
+    } else {
+        &glyphs::FOLDER
+    };
     let mut entry = MenuItem::new(item.label.clone())
-        .icon(&glyphs::FILE)
+        .icon(icon)
         .disabled(!item.sensitive);
     if item.children.is_empty() {
         let index = item.index;

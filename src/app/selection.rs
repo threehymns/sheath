@@ -547,6 +547,9 @@ impl App {
             self.nautilus_attributes.stop();
             self.nautilus_host.stop();
         }
+        if self.nautilus.land_scripts() {
+            redraw = true;
+        }
         if let Some(result) = self.nautilus.land() {
             redraw = true;
             if let Err(err) = result {

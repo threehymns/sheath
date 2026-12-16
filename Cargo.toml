@@ -85,6 +85,10 @@ rune.workspace = true
 rune-kit.workspace = true
 rune-theme-opencode.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# A Script is executable when this user can execute it, not merely when an execute bit is set.
+libc = "0.2"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Platform integration the desktop build uses: notifications over D-Bus, Rune's audio and
 # the OS accessibility adapters. Rune builds nothing for the tree until an assistive client
