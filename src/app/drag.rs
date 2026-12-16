@@ -89,7 +89,10 @@ impl App {
         let Some(entry) = self.listing.row(index) else {
             return false;
         };
-        let cell_right = self.rows_view[0] + self.rows_view[2] - self.size_width - self.date_width;
+        let cell_right = self.rows_view[0] + self.rows_view[2]
+            - self.size_width
+            - self.date_width
+            - self.extension_columns_width();
         let widest = (self.rows_view[0] + NAME_HANDLE_MIN).min(cell_right);
         match self.name_at.get(&entry.id) {
             Some(&right) => at.0 <= (right + NAME_HANDLE_SLOP).max(widest).min(cell_right),

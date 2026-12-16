@@ -550,6 +550,16 @@ impl App {
         }
         self.sync_focus();
         self.menu = Some(at);
+        if self.config.nautilus_extensions && !self.in_archive() {
+            let targets: Vec<PathBuf> = self
+                .selected_ids()
+                .iter()
+                .filter_map(|id| self.entry_snapshot(id).map(|(path, _, _)| path))
+                .collect();
+            self.nautilus.open_files(&targets, &self.cwd);
+        } else {
+            self.nautilus.close();
+        }
     }
 
     pub fn row_menu_at(&mut self, at: PointerPress) {
@@ -567,6 +577,11 @@ impl App {
             None if inside => {
                 self.menu = None;
                 self.empty_menu = Some(at);
+                if self.config.nautilus_extensions && !self.in_archive() {
+                    self.nautilus.open_folder(&self.cwd);
+                } else {
+                    self.nautilus.close();
+                }
             }
             None => {
                 self.menu = None;
@@ -577,10 +592,124 @@ impl App {
 
     pub fn close_menu(&mut self) {
         self.menu = None;
+        self.nautilus.close();
     }
 
     pub fn close_empty_menu(&mut self) {
         self.empty_menu = None;
+        self.nautilus.close();
+    }
+
+    pub fn activate_nautilus(&mut self, index: usize) {
+        if let Err(err) = self.nautilus.activate(index) {
+            self.report_nautilus(err);
+        }
+    }
+
+    /// Keeps the extension and Scripts menu's items and columns ready for what is on screen,
+    /// and lands the host's answers.
+    pub(super) fn poll_nautilus(&mut self) -> bool {
+        let mut redraw = false;
+        if self.config.nautilus_extensions && !self.in_archive() {
+            self.nautilus_host.ensure_started();
+            if self.nautilus_host.take_update() {
+                self.nautilus.refresh();
+                redraw = true;
+            }
+            let targets: Vec<PathBuf> = self
+                .selected_ids()
+                .iter()
+                .filter_map(|id| self.entry_snapshot(id).map(|(path, _, _)| path))
+                .collect();
+            self.nautilus.preload(&targets, &self.cwd);
+            self.nautilus_columns.preload();
+            self.preload_nautilus_attributes();
+        } else {
+            self.nautilus.stop();
+            self.nautilus_columns.stop();
+            self.nautilus_attributes.stop();
+            self.nautilus_host.stop();
+        }
+        if self.nautilus.land_scripts() {
+            redraw = true;
+        }
+        if let Some(result) = self.nautilus.land() {
+            redraw = true;
+            if let Err(err) = result {
+                self.report_nautilus(err);
+            }
+        }
+        if let Some(result) = self.nautilus_columns.land() {
+            redraw = true;
+            if let Err(err) = result {
+                self.report_nautilus(err);
+            }
+        }
+        if let Some(result) = self.nautilus_attributes.land() {
+            redraw = true;
+            if let Err(err) = result {
+                self.report_nautilus(err);
+            }
+        }
+        redraw
+    }
+
+    /// Asks for the attributes the extension columns show, for every row in the view.
+    fn preload_nautilus_attributes(&mut self) {
+        let attributes: Vec<String> = self
+            .nautilus_columns
+            .columns()
+            .iter()
+            .map(|column| column.attribute.clone())
+            .collect();
+        if attributes.is_empty() {
+            self.nautilus_attributes.stop();
+            return;
+        }
+        let paths: Vec<PathBuf> = (0..self.listing.len())
+            .filter_map(|index| self.listing.row(index))
+            .map(|entry| entry.path.clone())
+            .collect();
+        self.nautilus_attributes.preload(&attributes, &paths);
+    }
+
+    /// How much of a row the extension columns take, so the name cell ends before them.
+    pub fn extension_columns_width(&self) -> f32 {
+        self.nautilus_columns.columns().len() as f32 * crate::nautilus::COLUMN_WIDTH
+    }
+
+    /// Says why turning the setting on cannot help yet, so the switch is not silently inert.
+    pub fn check_nautilus(&mut self) {
+        if !crate::nautilus::supported() {
+            self.report_nautilus("Nautilus extensions are only available on Linux.".into());
+            return;
+        }
+        let extensions = crate::nautilus::installed();
+        let scripts = crate::nautilus::installed_scripts();
+        if extensions > 0 && crate::nautilus::python().is_none() {
+            self.report_nautilus(
+                if scripts > 0 {
+                    "Nautilus extensions need python3 on the PATH; Scripts still work."
+                } else {
+                    "Nautilus extensions need python3 on the PATH."
+                }
+                .into(),
+            );
+        } else if extensions == 0 && scripts == 0 {
+            self.report_nautilus(
+                "No Nautilus extensions or Scripts were found in the usual folders.".into(),
+            );
+        }
+    }
+
+    /// One toast per kind of problem, refreshed rather than stacked.
+    fn report_nautilus(&mut self, detail: String) {
+        self.show_notice(Notice::new(
+            "nautilus-extensions",
+            "Nautilus extensions and Scripts".into(),
+            detail.clone(),
+            detail,
+        ));
     }
 
     pub(super) fn entry_snapshot(&self, id: &str) -> Option<(PathBuf, String, bool)> {
