@@ -116,6 +116,40 @@ class Info(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProvider, Naut
     dir
 }
 
+fn info_activation() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("nautilus-info-activate.py"),
+        r#"
+import os
+from gi.repository import Nautilus, GObject
+
+class InfoActivate(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvider):
+    def __init__(self):
+        self.files = []
+
+    def update_file_info(self, file):
+        file.add_string_attribute("state", "activated")
+
+    def get_file_items(self, files):
+        self.files = files
+        item = Nautilus.MenuItem(
+            name="InfoActivate::state",
+            label="State: " + files[0].get_string_attribute("state"),
+        )
+        item.connect("activate", self.activate)
+        return [item]
+
+    def activate(self, item):
+        marker = os.path.join(os.path.dirname(__file__), "marker")
+        with open(marker, "w") as handle:
+            handle.write(self.files[0].get_string_attribute("state") + "\n")
+"#,
+    )
+    .unwrap();
+    dir
+}
+
 /// An info provider that answers from another thread and imports a helper module beside
 /// it, as nautilus-python lets an extension do.
 fn asynchronous() -> tempfile::TempDir {
@@ -270,6 +304,29 @@ fn info_providers_fill_attributes_for_menus_and_columns() {
             .and_then(|attributes| attributes.get("state"))
             .map(String::as_str),
         Some("ready")
+    );
+}
+
+#[test]
+fn activating_an_item_updates_info_providers_first() {
+    if python().is_none() {
+        return;
+    }
+    let dir = info_activation();
+    let target = dir.path().join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let marker = dir.path().join("marker");
+
+    let items = host(&[dir.path().to_path_buf()])
+        .files(std::slice::from_ref(&target))
+        .unwrap();
+    let targets = [target];
+    let args = host_args(&items[0], &targets);
+    run(&[dir.path().to_path_buf()], &args).expect("the host activates the item");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "activated\n",
+        "the callback sees the attribute its InfoProvider set"
     );
 }
 
