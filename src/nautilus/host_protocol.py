@@ -110,15 +110,18 @@ def _update(path, provider, files, deadline):
             _update_full(path, provider, file, deadline)
 
 
+def _add_extension_folder(path):
+    """Puts an extension's folder on sys.path, as nautilus-python lets sibling imports work."""
+    folder = os.path.dirname(path)
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+
+
 def _load(dirs):
     """One instance of every provider in every extension, kept for as long as the host lives."""
     loaded = []
     for path in _extensions(dirs):
-        # nautilus-python puts an extension's folder on sys.path, so one file can import a
-        # helper module beside it; the host does the same.
-        folder = os.path.dirname(path)
-        if folder not in sys.path:
-            sys.path.insert(0, folder)
+        _add_extension_folder(path)
         try:
             loaded.append((path, _providers(path)))
         except Exception as exc:
@@ -278,18 +281,29 @@ def _flatten(found):
         yield from _flatten(children)
 
 
-def _activate(path, name, targets):
-    try:
-        providers = _providers(path)
-    except Exception as exc:
-        _warn(path, exc)
-        return 1
-    # Nautilus runs the info providers before the menu providers, including when a menu
-    # item's callback reads attributes an info provider set on the files.
+def _activate(dirs, path, name, targets):
+    loaded = _load(dirs)
+    target = None
+    for candidate, providers in loaded:
+        if os.path.abspath(candidate) == os.path.abspath(path):
+            target = (candidate, providers)
+            break
+    if target is None:
+        _add_extension_folder(path)
+        try:
+            target = (path, _providers(path))
+        except Exception as exc:
+            _warn(path, exc)
+            return 1
+        loaded.append(target)
+    # Nautilus runs every extension's info providers before the menu providers, including
+    # when a menu item's callback reads attributes another extension set on the files.
     deadline = time.monotonic() + ASYNC_WAIT
-    for provider in providers:
-        if isinstance(provider, InfoProvider):
-            _update(path, provider, targets, deadline)
+    for candidate, providers in loaded:
+        for provider in providers:
+            if isinstance(provider, InfoProvider):
+                _update(candidate, provider, targets, deadline)
+    path, providers = target
     folder = targets[0] if targets else None
     for provider in providers:
         if not isinstance(provider, MenuProvider):
@@ -299,7 +313,7 @@ def _activate(path, name, targets):
             ("get_background_items", folder),
         ):
             for item in _flatten(_items(path, provider, method, argument)):
-                if item.get_name() != name:
+                if _field(item.get_name()) != name:
                     continue
                 handlers = item._handlers.get("activate", [])
                 if not handlers:
@@ -339,7 +353,7 @@ def main(argv):
         split = argv.index("--")
         _attributes(dirs, argv[1:split], argv[split + 1 :])
     elif mode == "activate" and len(argv) >= 3:
-        return _activate(argv[1], argv[2], [FileInfo(path) for path in argv[3:]])
+        return _activate(dirs, argv[1], argv[2], [FileInfo(path) for path in argv[3:]])
     else:
         sys.stderr.write(
             "usage: host.py list-files|list-background|list-columns|serve|attributes|activate …\n"
