@@ -202,11 +202,14 @@ fn suggestions(
     };
     let base_folded = base.to_lowercase();
     let filter = filters.get(filter_at);
-    // Each name keeps whether it matched with the typed case; the final sort reads that beside
+    // Each name keeps whether it matched with the typed case; the sort reads that beside
     // the folder flag, so a folder that only matched without case still comes before a file
-    // that matched exactly.
-    let mut list: Vec<(bool, &CachedName, Suggestion)> = Vec::new();
-    for cached in listed {
+    // that matched exactly. The key borrows the cached names and builds no text: a folder
+    // can hold twenty thousand matches for a panel that shows eight, and only the winners
+    // pay for their `Suggestion`s. The listing position rides along so equal keys keep
+    // the order a full stable sort gave them.
+    let mut list: Vec<((bool, bool, &str, usize), &CachedName)> = Vec::new();
+    for (at, cached) in listed.iter().enumerate() {
         let name = &cached.name;
         if name.as_str() == base {
             continue;
@@ -224,19 +227,19 @@ fn suggestions(
         if !mode_takes(mode, filter, name, is_dir) {
             continue;
         }
-        let suggestion = Suggestion {
-            text: completed_text(dir_text, name, is_dir, sep),
-            name: name.clone(),
-            dir: is_dir,
-        };
-        list.push((starts, cached, suggestion));
+        list.push(((!is_dir, !starts, cached.lower.as_str(), at), cached));
     }
-    list.sort_by(|a, b| {
-        (!a.2.dir, !a.0, a.1.lower.as_str()).cmp(&(!b.2.dir, !b.0, b.1.lower.as_str()))
-    });
-    list.truncate(LIMIT);
+    if list.len() > LIMIT {
+        list.select_nth_unstable_by(LIMIT - 1, |a, b| a.0.cmp(&b.0));
+        list.truncate(LIMIT);
+    }
+    list.sort_by(|a, b| a.0.cmp(&b.0));
     list.into_iter()
-        .map(|(_, _, suggestion)| suggestion)
+        .map(|(key, cached)| Suggestion {
+            text: completed_text(dir_text, &cached.name, !key.0, sep),
+            name: cached.name.clone(),
+            dir: !key.0,
+        })
         .collect()
 }
 

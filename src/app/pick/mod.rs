@@ -29,26 +29,45 @@
 
 use rune::TextEdit;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::SystemTime;
 
 mod answer;
 mod args;
 mod cli;
+mod filter;
 mod glob;
 mod keys;
+mod memo;
 mod name;
+#[cfg(test)]
+mod request_tests;
 mod suggest;
 
 pub use args::{command_line, rune_args, unknown_flag};
 #[cfg(test)]
 pub(crate) use args::{split, unknown};
 pub use cli::{parse, save_name};
+pub use filter::Filter;
 pub use glob::glob_matches;
+#[cfg(test)]
+pub(crate) use memo::set_after_compute_hook;
 
-/// The picker request the command line asks for, when it asks for one.
+/// The picker request the command line asks for, worked out once: the launch reads it
+/// for the window, `requested` reads it for the failure report, and the app reads it to
+/// open — and working it out each time re-parsed the line and recompiled every glob.
+static REQUEST: OnceLock<Option<Request>> = OnceLock::new();
+
+/// The picker request the command line asks for, when it asks for one: the parse
+/// is cached, but its start is settled on each read, so a folder deleted between
+/// the launch's read and the app's read opens its surviving parent, not a scan
+/// error on a place that is gone.
 pub fn request() -> Option<Request> {
-    Some(settle_start(parse(command_line()).ok().flatten()?))
+    REQUEST
+        .get_or_init(|| parse(command_line()).ok().flatten())
+        .clone()
+        .map(settle_start)
 }
 
 /// A request's start must be a folder that exists now: a frontend can remember one that has
@@ -138,64 +157,6 @@ impl Mode {
             "save" => Some(Mode::Save),
             "folder" => Some(Mode::Folder),
             _ => None,
-        }
-    }
-}
-
-/// One entry of the filter dropdown: a label and the name globs it accepts.
-#[derive(Clone, Debug)]
-pub struct Filter {
-    pub label: String,
-    pub globs: Vec<String>,
-    /// Each glob compiled once, parallel to `globs`: matching a name must not re-tokenise the
-    /// patterns for every row of every view build.
-    pub(crate) compiled: Vec<glob::CompiledGlob>,
-}
-
-impl Filter {
-    /// A filter from its label and globs, compiling each glob for matching.
-    pub fn new(label: impl Into<String>, globs: Vec<String>) -> Self {
-        let compiled = globs
-            .iter()
-            .map(|pattern| glob::CompiledGlob::compile(pattern))
-            .collect();
-        Self {
-            label: label.into(),
-            globs,
-            compiled,
-        }
-    }
-
-    /// Whether a name passes any of this filter's globs, ignoring case. An empty glob list
-    /// accepts everything, as it always has. `globs` is public, so a caller that changes how
-    /// many globs it holds (which desyncs `compiled`) falls back to the strings as written.
-    pub(crate) fn matches_name(&self, name: &str) -> bool {
-        if self.globs.is_empty() {
-            return true;
-        }
-        if self.compiled.len() != self.globs.len() {
-            return self.globs.iter().any(|glob| glob_matches(glob, name));
-        }
-        if name.is_ascii() {
-            // An ASCII-compiled glob matches byte-wise with no allocation. A non-ASCII glob
-            // against an ASCII name goes through the string matcher, which lowers by char.
-            self.compiled
-                .iter()
-                .zip(&self.globs)
-                .any(|(glob, pattern)| {
-                    if glob.is_ascii() {
-                        glob.matches(name)
-                    } else {
-                        glob_matches(pattern, name)
-                    }
-                })
-        } else {
-            // Lower the name once for every glob, not once per glob: lowering can expand a
-            // char, and a non-ASCII char can lower to ASCII, so no glob is skipped here.
-            let lowered: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
-            self.compiled
-                .iter()
-                .any(|glob| glob.matches_lowered(&lowered))
         }
     }
 }
@@ -313,6 +274,10 @@ pub struct Pick {
     /// when the request carried a name, and a keystroke makes it true even when the text spells
     /// the mirror again; only adopting a row hands the field back.
     typed: bool,
+    /// The memoized answer, mirror and typed-folder reading for the state they were
+    /// computed in; see `memo::PickMemo`. Interior, because the footer reads the
+    /// answer through `&App` every frame.
+    memo: std::cell::RefCell<Option<memo::PickMemo>>,
     /// The exact bytes of `name`, when the request's name could not be spelled as UTF-8.
     name_bytes: Option<PathBuf>,
     pub ask: Option<Ask>,
@@ -417,6 +382,7 @@ impl Pick {
             name,
             mirror: request.name.clone(),
             typed: !request.name.is_empty(),
+            memo: std::cell::RefCell::new(None),
             name_bytes: request.name_bytes.clone(),
             ask: None,
             title: request.title.clone(),
