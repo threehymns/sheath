@@ -4,7 +4,7 @@ use crate::icons;
 use crate::keybinds::Action;
 use crate::settings::Setting;
 use chrome::{Corner, CornerControl};
-use rune::{El, Icon, ScrollSpec, Tx, col, icon, row, text};
+use rune::{DragAutoScroll, El, Icon, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Switch, glyphs, scrim,
 };
@@ -84,6 +84,7 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         SettingsTab::Keybinds => keybinds_settings(s, k),
     };
     let panel_radius = SETTINGS_RADIUS - SETTINGS_INSET;
+    let scroll = s.settings_scroll();
     let panel = col()
         .key("settings-panel")
         .grow(1.0)
@@ -108,6 +109,10 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                // Rule rows drag to reorder, and their preview and drop slot add the page's
+                // scroll displacement, so Rune's pointer-drag edge auto-scroll is safe here.
+                .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
+                .on_scroll_offset(move |at| scroll.set(at))
                 .child(
                     col()
                         .key("settings-content")

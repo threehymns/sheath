@@ -209,6 +209,9 @@ pub struct App {
     pub rows_view: [f32; 4],
     /// The file viewport's last reported scroll position, read by drag and marquee maths.
     files_scroll_at: Rc<Cell<ScrollPos>>,
+    /// The settings viewport's last reported scroll position, read by rule reordering so its
+    /// preview and drop slot include the page's scroll displacement.
+    settings_scroll_at: Rc<Cell<ScrollPos>>,
     /// The offset the poll last saw, so a drag or marquee whose viewport slid asks for a rebuild.
     files_scroll_seen: [f32; 2],
     /// The poll clock of the last edge-scroll step, for its speed times elapsed time.
@@ -489,6 +492,7 @@ impl App {
             store,
             rows_view: [0.0; 4],
             files_scroll_at: Rc::new(Cell::new(ScrollPos::default())),
+            settings_scroll_at: Rc::new(Cell::new(ScrollPos::default())),
             files_scroll_seen: [0.0; 2],
             drag_scroll_clock: None,
             places_at: BTreeMap::new(),
