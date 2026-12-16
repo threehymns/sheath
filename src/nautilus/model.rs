@@ -38,6 +38,7 @@ pub(super) enum Ask {
 impl Ask {
     /// What an extension's callback is given: the files, or the folder for a background item,
     /// the way nautilus-python passes them.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn targets(&self) -> &[PathBuf] {
         match self {
             Ask::Files { targets, .. } => targets,
@@ -46,6 +47,7 @@ impl Ask {
     }
 
     /// The selected files, which Scripts get as arguments. A folder menu has no selection.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn selected(&self) -> &[PathBuf] {
         match self {
             Ask::Files { targets, .. } => targets,
@@ -54,6 +56,7 @@ impl Ask {
     }
 
     /// The folder the menu is over: a Script's working directory and current URI.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn folder(&self) -> &Path {
         match self {
             Ask::Files { folder, .. } | Ask::Folder(folder) => folder.as_path(),
