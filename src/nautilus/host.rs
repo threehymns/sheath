@@ -37,6 +37,10 @@ const HOST: &str = concat!(
 /// hang GNOME Files too, but a file manager's menu should not wait on a buggy extension.
 const TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How often the frame poll rechecks whether the host needs starting, so an idle or
+/// extensionless setup does not scan the extension folders every frame.
+const START_INTERVAL: Duration = Duration::from_secs(1);
+
 /// The long-lived extension host. It loads the extensions once and answers every listing over
 /// stdin, staying alive between them so a timer or monitor can announce `items-updated` from
 /// the same provider instances that produced the items. A request that takes too long kills the
@@ -46,14 +50,37 @@ pub struct Host {
     process: Mutex<HostProcess>,
     /// One request at a time, so answers cannot interleave on stdout.
     requests: Mutex<()>,
-    lines: Mutex<Arc<HostLines>>,
     wake: Mutex<Option<Waker>>,
 }
 
-#[derive(Default)]
 struct HostProcess {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    lines: Arc<HostLines>,
+    checked: Option<Instant>,
+}
+
+impl Default for HostProcess {
+    fn default() -> HostProcess {
+        HostProcess {
+            child: None,
+            stdin: None,
+            lines: Arc::new(HostLines::new()),
+            checked: None,
+        }
+    }
+}
+
+impl HostProcess {
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.stdin = None;
+        self.checked = None;
+        self.lines.close();
+    }
 }
 
 /// What the reader thread has seen: answer lines for the request in flight, and whether an
@@ -113,7 +140,6 @@ impl Host {
             dirs,
             process: Mutex::new(HostProcess::default()),
             requests: Mutex::new(()),
-            lines: Mutex::new(Arc::new(HostLines::new())),
             wake: Mutex::new(None),
         }
     }
@@ -128,9 +154,10 @@ impl Host {
 
     /// Whether an extension announced new items since the last call.
     pub fn take_update(&self) -> bool {
-        self.lines
+        self.process
             .lock()
             .unwrap()
+            .lines
             .updated
             .swap(false, Ordering::Relaxed)
     }
@@ -138,12 +165,21 @@ impl Host {
     /// Starts the host when the setting is on. Best effort: the request that needs it reports
     /// the error, and poll also calls this when no menu is open.
     pub fn ensure_started(&self) {
+        let mut process = self.process.lock().unwrap();
+        if process
+            .checked
+            .is_some_and(|checked| checked.elapsed() < START_INTERVAL)
+        {
+            return;
+        }
+        process.checked = Some(Instant::now());
+        drop(process);
         let _ = self.start();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn start(&self) -> Result<(), String> {
-        if !supported() || python_extensions(&self.dirs).is_empty() {
+        if !supported() {
             return Ok(());
         }
         let mut process = self.process.lock().unwrap();
@@ -154,7 +190,12 @@ impl Host {
         {
             return Ok(());
         }
-        *process = HostProcess::default();
+        if python_extensions(&self.dirs).is_empty() {
+            return Ok(());
+        }
+        process.child = None;
+        process.stdin = None;
+        process.lines = Arc::new(HostLines::new());
         let Some(python) = python() else {
             return Err("Nautilus extensions need python3 on the PATH.".into());
         };
@@ -178,8 +219,7 @@ impl Host {
             let _ = child.kill();
             return Err("Couldn’t talk to python3.".into());
         };
-        let lines = Arc::new(HostLines::new());
-        *self.lines.lock().unwrap() = lines.clone();
+        let lines = process.lines.clone();
         let wake = self.wake.lock().unwrap().clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -196,10 +236,8 @@ impl Host {
             }
             lines.close();
         });
-        *process = HostProcess {
-            child: Some(child),
-            stdin: Some(stdin),
-        };
+        process.child = Some(child);
+        process.stdin = Some(stdin);
         Ok(())
     }
 
@@ -210,27 +248,16 @@ impl Host {
 
     pub fn stop(&self) {
         let mut process = self.process.lock().unwrap();
-        let lines = self.lines.lock().unwrap().clone();
-        Self::stop_process(&mut process, &lines);
+        process.stop();
     }
 
     /// Stops the process for one host generation, if it is still the current one. A stale
     /// request from an earlier generation must not kill the host that replaced it.
     fn stop_lines(&self, lines: &Arc<HostLines>) {
         let mut process = self.process.lock().unwrap();
-        if !Arc::ptr_eq(&self.lines.lock().unwrap(), lines) {
-            return;
+        if Arc::ptr_eq(&process.lines, lines) {
+            process.stop();
         }
-        Self::stop_process(&mut process, lines);
-    }
-
-    fn stop_process(process: &mut HostProcess, lines: &HostLines) {
-        if let Some(mut child) = process.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        process.stdin = None;
-        lines.close();
     }
 
     /// Sends one request and waits for the `end` line. The tokens are percent-encoded so a path
@@ -249,17 +276,16 @@ impl Host {
         line.push('\n');
         let lines = {
             let mut process = self.process.lock().unwrap();
-            let lines = self.lines.lock().unwrap().clone();
+            let lines = process.lines.clone();
             let Some(stdin) = process.stdin.as_mut() else {
                 return Err("The Nautilus extension host is not running.".into());
             };
-            if stdin
+            let failed = stdin
                 .write_all(line.as_bytes())
                 .and_then(|()| stdin.flush())
-                .is_err()
-            {
-                drop(process);
-                self.stop_lines(&lines);
+                .is_err();
+            if failed {
+                process.stop();
                 return Err("Couldn’t talk to the Nautilus extension host.".into());
             }
             lines
