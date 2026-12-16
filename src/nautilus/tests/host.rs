@@ -150,6 +150,62 @@ class InfoActivate(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvider
     dir
 }
 
+fn helper_activation() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("nautilus_helper.py"),
+        "VALUE = \"helper\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("nautilus-info-source.py"),
+        r#"
+from gi.repository import Nautilus, GObject
+
+class Source(GObject.GObject, Nautilus.InfoProvider):
+    def update_file_info(self, file):
+        file.add_string_attribute("state", "from-other")
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("nautilus-menu.py"),
+        r#"
+import os
+from gi.repository import Nautilus, GObject
+import nautilus_helper
+
+class Menu(GObject.GObject, Nautilus.MenuProvider):
+    def __init__(self):
+        self.files = []
+
+    def get_file_items(self, files):
+        self.files = files
+        item = Nautilus.MenuItem(
+            name="Helper::item",
+            label="State: "
+            + files[0].get_string_attribute("state")
+            + " "
+            + nautilus_helper.VALUE,
+        )
+        item.connect("activate", self.activate)
+        return [item]
+
+    def activate(self, item):
+        marker = os.path.join(os.path.dirname(__file__), "marker")
+        with open(marker, "w") as handle:
+            handle.write(
+                self.files[0].get_string_attribute("state")
+                + " "
+                + nautilus_helper.VALUE
+                + "\n"
+            )
+"#,
+    )
+    .unwrap();
+    dir
+}
+
 /// An info provider that answers from another thread and imports a helper module beside
 /// it, as nautilus-python lets an extension do.
 fn asynchronous() -> tempfile::TempDir {
@@ -327,6 +383,31 @@ fn activating_an_item_updates_info_providers_first() {
         std::fs::read_to_string(&marker).unwrap(),
         "activated\n",
         "the callback sees the attribute its InfoProvider set"
+    );
+}
+
+#[test]
+fn activating_an_item_imports_a_helper_and_runs_other_info_providers() {
+    if python().is_none() {
+        return;
+    }
+    let dir = helper_activation();
+    let target = dir.path().join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let marker = dir.path().join("marker");
+
+    let items = host(&[dir.path().to_path_buf()])
+        .files(std::slice::from_ref(&target))
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].label, "State: from-other helper");
+    let targets = [target];
+    let args = host_args(&items[0], &targets);
+    run(&[dir.path().to_path_buf()], &args).expect("the host activates the item");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "from-other helper\n",
+        "the callback reads another extension's attribute and its sibling module"
     );
 }
 
