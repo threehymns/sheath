@@ -244,6 +244,7 @@ impl App {
         redraw |= self.land_thumbs();
         self.request_thumbs();
         redraw |= self.land_folder_size(tx);
+        redraw |= self.poll_nautilus();
         let drive_poll = self.drives.poll();
         redraw |= drive_poll.changed;
         if drive_poll.cleared {

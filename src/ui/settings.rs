@@ -291,6 +291,7 @@ pub(super) fn setting_icon(setting: Setting, k: &Kit) -> &'static Icon {
         Setting::ZebraStripes => &icons::LIST,
         Setting::ShowThumbnails => &icons::PICTURES,
         Setting::SystemIcons => &glyphs::FOLDER,
+        Setting::Nautilus => &icons::EXTENSION,
         Setting::FoldersFirst => &icons::LIST,
         Setting::ConfirmTrash => &theme::icons::TRASH,
         Setting::ConfirmDelete => &theme::icons::WARNING,
