@@ -7,8 +7,8 @@
 # hand-writes (lockfiles, vendored trees, codegen output, binaries) are skipped
 # by the globs below.
 #
-# The remedy for each case, and the split procedure itself, live in
-# docs/splitting-files.md. Tune max_tokens if the limit changes.
+# The failure message below lists the three ways to fix a file. Tune max_tokens if the
+# limit changes.
 
 set -uo pipefail
 
@@ -118,9 +118,9 @@ count=$(printf '%s' "$rows" | grep -c .)
   Sizes come from the staged blobs, so staging the split result is part of the
   fix. Fix each file one of three ways:
 
-    Split it      Hand-written source, tests, or a page with behaviour: follow
-                  docs/splitting-files.md. Big files are hard to review, hard
-                  to hold in context, and merge badly.
+    Split it      Hand-written source, tests, or a page with behaviour: split
+                  it into modules. Big files are hard to review, hard to hold
+                  in context, and merge badly.
     Skip it       Generated, vendored, or a fixture nobody hand-writes: add a
                   narrow glob to skip_globs above, e.g. 'tests/fixtures/*.json'.
     Bypass once   A mechanical commit that cannot be split: git commit
