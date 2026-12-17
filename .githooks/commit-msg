@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+#
+# Enforce the commit rules a machine can read, so no agent has to remember them:
+# a conventional subject, no `Co-authored-by` trailer, and the line that names
+# what made the change.
+#
+# Installed by `scripts/install-hooks`, which points `core.hooksPath` here.
+
+set -uo pipefail
+
+msg_file=${1:?commit-msg needs the path to the message file}
+message=$(cat -- "$msg_file" 2>/dev/null) || exit 0
+subject=$(printf '%s\n' "$message" | sed -n '1p')
+
+fail() {
+  printf '\n✗ commit-msg: %s\n\n' "$1" >&2
+  exit 1
+}
+
+# A merge or a revert is written by git itself, not by the author.
+case $subject in
+  "Merge "*|"Revert \""*) exit 0 ;;
+esac
+
+types='feat|fix|docs|test|refactor|perf|chore|build|ci|style|revert'
+printf '%s' "$subject" |
+  grep -qE "^($types)(\([a-z0-9._/-]+\))?!?: .{3,}" ||
+  fail "subject must read '<type>(<scope>): <what changed>', with the type one of $types.
+    now: $subject"
+
+printf '%s' "$message" | grep -qiE '^co-authored-by:' &&
+  fail "remove the Co-authored-by trailer; this repository does not use one."
+
+printf '%s' "$message" | grep -qE '^Created with .+' ||
+  fail "end the description with a line naming the model and harness, e.g.
+    Created with <model> in <harness>"
+
+exit 0

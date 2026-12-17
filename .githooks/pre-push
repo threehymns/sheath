@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+#
+# Run the slow gate before a push. A push is when code leaves the machine, and
+# the hosted runners cannot build the native tree without Zig, so the checks run
+# here instead of in CI.
+#
+# Installed by `scripts/install-hooks`.
+
+set -uo pipefail
+
+cd "$(git rev-parse --show-toplevel)" || exit 0
+
+if ! command -v cargo >/dev/null 2>&1; then
+  printf 'pre-push: cargo is not on PATH; skipping scripts/gate.\n' >&2
+  exit 0
+fi
+
+# Git hands a pre-push hook the remote name and URL; `scripts/gate` takes a step name, so
+# none of that is passed on.
+exec scripts/gate
