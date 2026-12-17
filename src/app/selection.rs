@@ -537,40 +537,9 @@ impl App {
         self.open_id(id);
     }
 
-    /// Where Reveal points: inside an archive a row's path names nothing on disk, so the
-    /// archive file itself is revealed (the path Copy Path carries for the row) instead of
-    /// the fabricated path through it.
-    pub(crate) fn reveal_target(&self, path: &Path) -> PathBuf {
-        if self.in_archive() {
-            self.copied_path(path)
-        } else {
-            path.to_path_buf()
-        }
-    }
-
-    pub fn reveal_selected(&mut self) {
-        let Some(id) = self.listing.focused().map(str::to_owned) else {
-            return;
-        };
-        let Some((path, _, _)) = self.entry_snapshot(&id) else {
-            return;
-        };
-        if self.in_archive() {
-            let target = self.reveal_target(&path);
-            if let Err(err) = super::paths::reveal_external(&target) {
-                self.error = Some(err);
-            }
-            return;
-        }
-        if let Err(err) = super::paths::reveal_external(&path) {
-            self.error = Some(err);
-        }
-    }
-
     pub fn open_row_menu(&mut self, index: usize, at: PointerPress) {
         let Some(id) = self.listing.row_id(index).map(str::to_owned) else {
             self.menu = None;
-            self.menu_rules = false;
             return;
         };
         if !(self.listing.selection_len() > 1 && self.listing.is_selected(&id)) {
@@ -581,7 +550,6 @@ impl App {
         }
         self.sync_focus();
         self.menu = Some(at);
-        self.menu_rules = false;
     }
 
     pub fn row_menu_at(&mut self, at: PointerPress) {
@@ -598,12 +566,10 @@ impl App {
             // The space past the last row belongs to the folder, not to a row.
             None if inside => {
                 self.menu = None;
-                self.menu_rules = false;
                 self.empty_menu = Some(at);
             }
             None => {
                 self.menu = None;
-                self.menu_rules = false;
                 self.empty_menu = None;
             }
         }
@@ -611,11 +577,6 @@ impl App {
 
     pub fn close_menu(&mut self) {
         self.menu = None;
-        self.menu_rules = false;
-    }
-
-    pub fn toggle_menu_rules(&mut self) {
-        self.menu_rules = !self.menu_rules;
     }
 
     pub fn close_empty_menu(&mut self) {

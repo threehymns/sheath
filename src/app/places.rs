@@ -142,24 +142,33 @@ impl App {
     pub fn open_place_menu(&mut self, id: String, press: PointerPress) {
         self.commit_place_rename();
         self.drive_menu = None;
-        self.place_menu = Some(PlaceMenu { id, press });
+        // A picker only browses: its sidebar places offer no menu, since the items that
+        // would change the sidebar or close the dialog stay out of a dialog.
+        self.place_menu = if self.pick.is_some() {
+            None
+        } else {
+            Some(PlaceMenu { id, press })
+        };
     }
 
     pub fn open_drive_menu(&mut self, id: String, press: PointerPress) {
         self.commit_place_rename();
         self.place_menu = None;
-        self.drive_menu = Some(DriveMenu { id, press });
+        // A menu belongs to a mounted drive alone: pressing an unmounted drive row mounts
+        // it, and a picker offers no drive menu at all.
+        let mounted = self
+            .drives
+            .find(&id)
+            .is_some_and(|drive| drive.is_mounted());
+        self.drive_menu = if self.pick.is_none() && mounted {
+            Some(DriveMenu { id, press })
+        } else {
+            None
+        };
     }
 
     pub fn close_drive_menu(&mut self) {
         self.drive_menu = None;
-    }
-
-    pub fn open_menu_drive(&mut self) {
-        let Some(menu) = self.drive_menu.take() else {
-            return;
-        };
-        self.open_drive(&menu.id);
     }
 
     pub fn eject_menu_drive(&mut self) {
@@ -333,13 +342,6 @@ impl App {
         self.place_menu = None;
     }
 
-    pub fn open_menu_place(&mut self) {
-        let Some(menu) = self.place_menu.take() else {
-            return;
-        };
-        self.open_place_by_id(&menu.id);
-    }
-
     pub fn reveal_menu_place(&mut self) {
         let Some(menu) = self.place_menu.take() else {
             return;
@@ -348,15 +350,6 @@ impl App {
             return;
         };
         self.reveal_in_folder(path);
-    }
-
-    /// Mounts the menu place's volume, through its drive row's path (which opens it once
-    /// the mount lands).
-    pub fn mount_menu_place(&mut self) {
-        let Some(menu) = self.place_menu.take() else {
-            return;
-        };
-        self.open_drive(&menu.id);
     }
 
     pub fn eject_menu_place(&mut self) {

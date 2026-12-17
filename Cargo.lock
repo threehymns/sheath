@@ -4829,7 +4829,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "windows-sys 0.61.2",
- "zbus",
  "zip",
 ]
 

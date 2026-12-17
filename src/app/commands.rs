@@ -164,9 +164,9 @@ impl App {
     }
 
     pub fn action_enabled(&self, action: Action) -> bool {
-        // A browser tab has no filesystem aliases to make and no file manager to reveal
-        // in, so neither command is offered there however it is reached.
-        if cfg!(target_arch = "wasm32") && matches!(action, Action::MakeAlias | Action::Reveal) {
+        // A browser tab has no filesystem aliases to make, so that command is not offered
+        // there however it is reached.
+        if cfg!(target_arch = "wasm32") && matches!(action, Action::MakeAlias) {
             return false;
         }
         // A picker changes nothing on disk beyond its New Folder: the commands that would
@@ -216,7 +216,6 @@ impl App {
                     | Action::MakeAlias
                     | Action::NewFolder
                     | Action::NewFile
-                    | Action::Reveal
             )
         {
             return false;
@@ -226,7 +225,7 @@ impl App {
             Action::Forward => self.can_forward(),
             Action::EnclosingFolder => self.in_archive() || self.can_up(),
             Action::Rename => self.selection_len() > 0,
-            Action::CopyPath | Action::CopyName => self.selection_len() > 0,
+            Action::CopyPath => self.selection_len() > 0,
             Action::Move
             | Action::Trash
             | Action::Delete
@@ -241,7 +240,6 @@ impl App {
             Action::Extract => self.in_archive() && self.selection_len() > 0,
             Action::SelectAll => !self.listing.is_empty(),
             Action::OpenTerminal => !self.in_archive() && crate::vfs::is_dir(&self.cwd),
-            Action::Reveal => self.listing.focused().is_some(),
             Action::DeselectAll => self.selection_len() > 0,
             Action::InvertSelection => !self.listing.is_empty(),
             Action::SaveLayoutRule => !self.rules_read_only(),
@@ -279,7 +277,6 @@ impl App {
             Action::Delete => self.begin_delete(),
             Action::Copy => self.copy_selection(false, tx),
             Action::CopyPath => self.copy_paths(tx),
-            Action::CopyName => self.copy_names(tx),
             Action::AddPlace => self.add_current_place(),
             Action::MakeAlias => self.make_aliases(),
             Action::Extract => self.begin_extract(),
@@ -299,7 +296,6 @@ impl App {
             Action::HideEntry => self.pin_entry(true),
             Action::PickRule => self.open_rule_picker(),
             Action::OpenTerminal => self.toggle_terminal(),
-            Action::Reveal => self.reveal_selected(),
         }
     }
 }

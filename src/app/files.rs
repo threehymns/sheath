@@ -999,27 +999,9 @@ impl App {
         }
     }
 
-    pub fn copy_names(&mut self, tx: &mut Tx) {
-        let mut text = String::new();
-        let mut first = true;
-        for entry in self.listing.selected_rows() {
-            if !first {
-                text.push('\n');
-            }
-            first = false;
-            text.push_str(&entry.name);
-        }
-        if first {
-            return;
-        }
-        tx.copy(text);
-        self.clear_error();
-    }
-
     /// The path Copy Path carries for a row. Inside an archive a row's path runs through
     /// the archive file (`…/a.zip/inner`) and names nothing on disk, so the archive itself
-    /// stands in for every entry: the one real path an entry lives at. Copy Name is
-    /// untouched — an entry's name is its own whether or not it lives in an archive.
+    /// stands in for every entry: the one real path an entry lives at.
     pub(crate) fn copied_path(&self, path: &Path) -> PathBuf {
         #[cfg(not(target_arch = "wasm32"))]
         if self.in_archive()
