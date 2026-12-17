@@ -1,20 +1,72 @@
 #!/usr/bin/env bash
 #
-# Run the slow gate before a push. A push is when code leaves the machine, and
-# the hosted runners cannot build the native tree without Zig, so the checks run
-# here instead of in CI.
+# Run the slow gate against every revision a push sends. A push is when code leaves
+# the machine, and the hosted runners cannot build the native tree without Zig, so
+# the checks run here instead of in CI.
 #
-# Installed by `scripts/install-hooks`.
+# Git passes the outgoing refs on stdin. Each outgoing revision is checked out in
+# its own temporary worktree, so the gate validates exactly the tree that is sent,
+# not the current working tree.
+#
+# Installed by `scripts/install-hooks`. Run `scripts/gate` directly to check the
+# current checkout.
 
 set -uo pipefail
 
 cd "$(git rev-parse --show-toplevel)" || exit 0
 
+refs=()
+while read -r local_ref local_sha remote_ref remote_sha; do
+  # A deletion sends no objects; its local object name is all zeros.
+  case $local_sha in
+    *[!0]*) refs+=("$local_sha $local_ref") ;;
+  esac
+done
+# An up-to-date or deletion-only push sends no objects to gate.
+((${#refs[@]})) || exit 0
+
 if ! command -v cargo >/dev/null 2>&1; then
-  printf 'pre-push: cargo is not on PATH; skipping scripts/gate.\n' >&2
-  exit 0
+  printf 'pre-push: cargo is not on PATH; the native gate cannot run.\n' >&2
+  printf 'Install Rust (and Zig 0.17), or push with git push --no-verify to skip the gate.\n' >&2
+  exit 1
 fi
 
-# Git hands a pre-push hook the remote name and URL; `scripts/gate` takes a step name, so
-# none of that is passed on.
-exec scripts/gate
+tmp=$(mktemp -d)
+worktrees=()
+cleanup() {
+  local wt
+  if ((${#worktrees[@]})); then
+    for wt in "${worktrees[@]}"; do
+      git worktree remove --force "$wt" >/dev/null 2>&1 || true
+    done
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+seen=' '
+for entry in "${refs[@]}"; do
+  local_sha=${entry%% *}
+  local_ref=${entry#* }
+  case $seen in
+    *" $local_sha "*) continue ;;
+  esac
+  seen+="$local_sha "
+
+  wt="$tmp/$local_sha"
+  if ! git worktree add --detach --quiet "$wt" "$local_sha"; then
+    printf 'pre-push: could not check out %s for the gate.\n' "$local_sha" >&2
+    exit 1
+  fi
+  worktrees+=("$wt")
+
+  if [[ ! -x $wt/scripts/gate ]]; then
+    printf 'pre-push: %s (%s) has no scripts/gate; skipping the native gate there.\n' "$local_sha" "$local_ref" >&2
+    continue
+  fi
+  printf 'pre-push: gate %s (%s)\n' "$local_sha" "$local_ref" >&2
+  if ! (cd "$wt" && scripts/gate); then
+    printf 'pre-push: gate failed for %s (%s).\n' "$local_sha" "$local_ref" >&2
+    exit 1
+  fi
+done

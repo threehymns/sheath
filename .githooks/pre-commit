@@ -18,17 +18,25 @@ max_bytes=$((max_tokens * bytes_per_token))
 
 cd "$(git rev-parse --show-toplevel)" 2>/dev/null || exit 0
 
-# Formatting costs no build and no download, so it runs on every commit that
-# stages Rust. `pre-push` runs the slower gate: check, clippy and the tests.
-if command -v cargo >/dev/null 2>&1; then
-  if git diff --cached --name-only --diff-filter=ACMR -- '*.rs' | grep -q .; then
-    if ! cargo fmt --all -- --check >&2; then
-      printf '\n✗ pre-commit: staged Rust is not formatted. Run `cargo fmt`, then stage the result.\n' >&2
-      exit 1
-    fi
+# Formatting costs no build and no download, so it runs on every commit that stages Rust.
+# It checks the staged snapshot, not the working tree: an unstaged edit can neither hide a
+# formatting problem nor block the commit. `pre-push` runs the slower gate against the
+# outgoing revisions: check, clippy and the tests.
+if [[ -n $(git diff --cached --name-only --diff-filter=ACMR -- '*.rs') ]]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    printf '\n✗ pre-commit: cargo is not on PATH; staged Rust cannot be format-checked. Install Rust, or commit with git commit --no-verify.\n' >&2
+    exit 1
   fi
-else
-  printf 'pre-commit: cargo is not on PATH; the formatting check is skipped. `pre-push` runs it.\n' >&2
+  snapshot=$(mktemp -d)
+  trap 'rm -rf "$snapshot"' EXIT
+  if ! git checkout-index -a --prefix="$snapshot/"; then
+    printf '\n✗ pre-commit: could not export the staged snapshot for formatting.\n' >&2
+    exit 1
+  fi
+  if ! (cd "$snapshot" && cargo fmt --all -- --check) >&2; then
+    printf '\n✗ pre-commit: staged Rust is not formatted. Run `cargo fmt`, then stage the result.\n' >&2
+    exit 1
+  fi
 fi
 
 # Never worth splitting: generated, vendored or machine-maintained.

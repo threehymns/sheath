@@ -3,11 +3,56 @@
 # Point this clone at the repository's hooks. Run once per clone; the hooks are
 # not active until it runs, because `core.hooksPath` is local configuration.
 #
-#   scripts/install-hooks
+#   scripts/install-hooks           # install, refusing to replace an existing setup
+#   scripts/install-hooks --force   # replace it and print how to restore the old one
 
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
+
+force=0
+case "${1:-}" in
+  "") ;;
+  --force) force=1 ;;
+  *)
+    printf 'usage: scripts/install-hooks [--force]\n' >&2
+    exit 2
+    ;;
+esac
+
+current=$(git config --get core.hooksPath || true)
+
+if [[ $current == .githooks ]]; then
+  chmod +x .githooks/*
+  printf 'hooks already installed: core.hooksPath=%s\n' "$current"
+  exit 0
+fi
+
+if [[ -n $current ]]; then
+  if (( !force )); then
+    printf 'scripts/install-hooks: core.hooksPath is already set to %s.\n' "$current" >&2
+    printf 'Refusing to replace it. Re-run with --force to replace it; to restore: git config core.hooksPath %q\n' "$current" >&2
+    exit 1
+  fi
+  printf 'replacing core.hooksPath=%s (restore with: git config core.hooksPath %q)\n' "$current" "$current"
+else
+  hooks_dir=$(git rev-parse --git-path hooks)
+  existing=()
+  for path in "$hooks_dir"/*; do
+    [[ -f $path && -x $path ]] || continue
+    [[ ${path##*/} == *.sample ]] && continue
+    existing+=("${path##*/}")
+  done
+  if (( ${#existing[@]} > 0 )); then
+    if (( !force )); then
+      printf 'scripts/install-hooks: existing hooks in %s: %s\n' "$hooks_dir" "${existing[*]}" >&2
+      printf 'Refusing to replace them. Re-run with --force to use .githooks instead; to restore: git config --unset core.hooksPath\n' >&2
+      exit 1
+    fi
+    printf 'replacing existing hooks in %s: %s (restore with: git config --unset core.hooksPath)\n' "$hooks_dir" "${existing[*]}"
+  fi
+fi
+
 chmod +x .githooks/*
 git config core.hooksPath .githooks
 printf 'hooks installed: core.hooksPath=%s\n' "$(git config core.hooksPath)"

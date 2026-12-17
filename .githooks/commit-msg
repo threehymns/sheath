@@ -10,7 +10,7 @@ set -uo pipefail
 
 msg_file=${1:?commit-msg needs the path to the message file}
 message=$(cat -- "$msg_file" 2>/dev/null) || exit 0
-subject=$(printf '%s\n' "$message" | sed -n '1p')
+subject=${message%%$'\n'*}
 
 fail() {
   printf '\n✗ commit-msg: %s\n\n' "$1" >&2
@@ -23,15 +23,14 @@ case $subject in
 esac
 
 types='feat|fix|docs|test|refactor|perf|chore|build|ci|style|revert'
-printf '%s' "$subject" |
-  grep -qE "^($types)(\([a-z0-9._/-]+\))?!?: .{3,}" ||
+grep -qE "^($types)(\([a-z0-9._/-]+\))?!?: .{3,}" <<<"$subject" ||
   fail "subject must read '<type>(<scope>): <what changed>', with the type one of $types.
     now: $subject"
 
-printf '%s' "$message" | grep -qiE '^co-authored-by:' &&
+grep -qiE '^co-authored-by:' <<<"$message" &&
   fail "remove the Co-authored-by trailer; this repository does not use one."
 
-printf '%s' "$message" | grep -qE '^Created with .+' ||
+grep -qE '^Created with .+' <<<"$message" ||
   fail "end the description with a line naming the model and harness, e.g.
     Created with <model> in <harness>"
 
