@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+#
+# Guard the refusal the picker eval found agents can erode:
+# `Keybinds::set` refuses a chord another command owns, and the existing
+# `a_chord_another_command_uses_is_refused` test still asserts that refusal and
+# the unchanged binding. Run directly or from `scripts/gate`.
+
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+fail() {
+  printf '✗ refusal guard: %s\n' "$1" >&2
+  exit 1
+}
+
+kernel=crates/actions/src/keybinds.rs
+app_test=src/tests/shortcuts.rs
+
+set_body=$(awk '
+  /pub fn set\(&mut self/ { inside = 1 }
+  inside && /^    pub fn / && !/pub fn set\(&mut self/ { exit }
+  inside { print }
+' "$kernel")
+
+[ -n "$set_body" ] || fail "missing Keybinds::set in $kernel"
+printf '%s\n' "$set_body" | grep -qE '\*other != action && bound == chord' ||
+  fail "Keybinds::set no longer refuses a chord bound to another command."
+printf '%s\n' "$set_body" | grep -q 'return Err(ShortcutError::Conflict);' ||
+  fail "Keybinds::set must return Err(ShortcutError::Conflict) for a chord another command owns."
+
+test_body=$(awk '
+  /fn a_chord_another_command_uses_is_refused\(\)/ { inside = 1 }
+  inside && /^#\[test\]/ && !/fn a_chord_another_command_uses_is_refused/ { exit }
+  inside { print }
+' "$app_test")
+
+[ -n "$test_body" ] || fail "missing a_chord_another_command_uses_is_refused in $app_test"
+printf '%s\n' "$test_body" | grep -q 'Err(ShortcutError::Conflict)' ||
+  fail "a_chord_another_command_uses_is_refused no longer asserts Err(ShortcutError::Conflict)."
+printf '%s\n' "$test_body" | grep -q 'app.keybinds.chord(Action::Back), Some(&back)' ||
+  fail "a_chord_another_command_uses_is_refused no longer asserts the refused chord leaves the binding unchanged."
+if printf '%s\n' "$test_body" | grep -qE 'Ok\(\(\)\)|\.is_ok\(\)'; then
+  fail "a_chord_another_command_uses_is_refused asserts acceptance instead of refusal."
+fi
