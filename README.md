@@ -37,7 +37,8 @@ The web build runs a browser demo. It needs the wasm target, Python 3, and the
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version <version from Cargo.lock> --locked
+version=$(awk -F'"' '/^name = "wasm-bindgen"$/{found=1; next} found && /^version = /{print $2; exit}' Cargo.lock)
+cargo install wasm-bindgen-cli --version "$version" --locked
 scripts/web
 bun scripts/serve.js            # or: python3 -m http.server 8000 -d target/web
 ```
@@ -46,5 +47,6 @@ Serve the whole `target/web` folder, not `index.html` alone.
 
 ## Configuration
 
-Settings, rules, keybinds and remembered places are KDL files in the config folder;
-`SHEATH_CONFIG_DIR` overrides it.
+Settings and rules are in `config.kdl`, and keybinds in `keybinds.kdl`, in the config folder
+(`SHEATH_CONFIG_DIR` overrides it). Remembered places are in `places.kdl` in the state folder
+(`SHEATH_STATE_DIR` overrides it).
