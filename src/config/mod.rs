@@ -513,6 +513,12 @@ impl Store {
                     let Ok(event) = event else {
                         return;
                     };
+                    // Reading the files opens them, and inotify reports that open as an
+                    // access event. Only a write can change the config, so an access event
+                    // must not trigger the read that opens them again.
+                    if matches!(event.kind, notify::EventKind::Access(_)) {
+                        return;
+                    }
                     let ours = event.paths.iter().any(|path| {
                         path.file_name()
                             .is_some_and(|name| name == CONFIG || name == KEYBINDS)
@@ -702,6 +708,61 @@ mod tests {
         assert_eq!(
             store.write_error.as_deref(),
             Some("Couldn’t write somewhere: no")
+        );
+    }
+
+    /// The store's own read opens the config file. Inotify reports that open as an access
+    /// event, which must not count as a change, or every read asks for another read and the
+    /// window never goes idle.
+    #[test]
+    fn reading_the_config_is_not_a_change_to_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG);
+        std::fs::write(&path, "settings {\n    show-hidden #false\n}\n").unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = wakes.clone();
+        let wake: Waker = Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        store.watch(wake);
+
+        std::fs::write(&path, "settings {\n    show-hidden #true\n}\n").unwrap();
+        let mut changed = false;
+        for _ in 0..200 {
+            if store.poll() {
+                changed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(changed, "the write is read and lands");
+
+        // After the write's own events drain, the store must go quiet: a read of the
+        // changed config must not report another change and ask for another read. The
+        // streak allows an event from the write itself to land late, but a self-triggering
+        // read keeps counting up and never holds still.
+        let mut quiet = 0usize;
+        for _ in 0..100 {
+            let before = wakes.load(Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = store.poll();
+            if wakes.load(Ordering::Relaxed) == before {
+                quiet += 1;
+                if quiet >= 5 {
+                    break;
+                }
+            } else {
+                quiet = 0;
+            }
+        }
+        assert!(
+            quiet >= 5,
+            "the store kept waking itself after the change landed: {} wakes",
+            wakes.load(Ordering::Relaxed)
         );
     }
 
