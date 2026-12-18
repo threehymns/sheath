@@ -21,6 +21,24 @@ done
 # An up-to-date or deletion-only push sends no objects to gate.
 ((${#refs[@]})) || exit 0
 
+commits=()
+seen=' '
+for entry in "${refs[@]}"; do
+  object_sha=${entry%% *}
+  local_ref=${entry#* }
+  # A tag can point to a tree or blob; only commits have a tree to check out.
+  if ! commit_sha=$(git rev-parse --verify --quiet "${object_sha}^{commit}"); then
+    printf 'pre-push: %s (%s) does not point to a commit; skipping the native gate.\n' "$object_sha" "$local_ref" >&2
+    continue
+  fi
+  case $seen in
+    *" $commit_sha "*) continue ;;
+  esac
+  seen+="$commit_sha "
+  commits+=("$commit_sha $local_ref")
+done
+((${#commits[@]})) || exit 0
+
 if ! command -v cargo >/dev/null 2>&1; then
   printf 'pre-push: cargo is not on PATH; the native gate cannot run.\n' >&2
   printf 'Install Rust (and Zig 0.17), or push with git push --no-verify to skip the gate.\n' >&2
@@ -40,29 +58,32 @@ cleanup() {
 }
 trap cleanup EXIT
 
-seen=' '
-for entry in "${refs[@]}"; do
-  local_sha=${entry%% *}
+for entry in "${commits[@]}"; do
+  commit_sha=${entry%% *}
   local_ref=${entry#* }
-  case $seen in
-    *" $local_sha "*) continue ;;
-  esac
-  seen+="$local_sha "
 
-  wt="$tmp/$local_sha"
-  if ! git worktree add --detach --quiet "$wt" "$local_sha"; then
-    printf 'pre-push: could not check out %s for the gate.\n' "$local_sha" >&2
+  wt="$tmp/$commit_sha"
+  if ! git worktree add --detach --quiet "$wt" "$commit_sha"; then
+    printf 'pre-push: could not check out %s for the gate.\n' "$commit_sha" >&2
     exit 1
   fi
   worktrees+=("$wt")
 
   if [[ ! -x $wt/scripts/gate ]]; then
-    printf 'pre-push: %s (%s) has no scripts/gate; skipping the native gate there.\n' "$local_sha" "$local_ref" >&2
+    printf 'pre-push: %s (%s) has no scripts/gate; skipping the native gate there.\n' "$commit_sha" "$local_ref" >&2
     continue
   fi
-  printf 'pre-push: gate %s (%s)\n' "$local_sha" "$local_ref" >&2
-  if ! (cd "$wt" && scripts/gate); then
-    printf 'pre-push: gate failed for %s (%s).\n' "$local_sha" "$local_ref" >&2
+  printf 'pre-push: gate %s (%s)\n' "$commit_sha" "$local_ref" >&2
+  # The gate must see this detached worktree, not any GIT_DIR or GIT_WORK_TREE
+  # inherited from the invoking command.
+  if ! (
+    cd "$wt" || exit 1
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_PREFIX
+    unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+    unset GIT_CEILING_DIRECTORIES
+    scripts/gate
+  ); then
+    printf 'pre-push: gate failed for %s (%s).\n' "$commit_sha" "$local_ref" >&2
     exit 1
   fi
 done
