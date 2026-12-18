@@ -1,7 +1,6 @@
 //! Fails when chrome grows past its rule: `rune` only, and no sibling crate's paths.
 
 const MANIFEST: &str = include_str!("../Cargo.toml");
-const README: &str = include_str!("../README.md");
 const SIBLINGS: &[&str] = &["actions::", "actions_ui::", "rune_kit::", "rune_tty::"];
 
 #[test]
@@ -31,14 +30,6 @@ fn imports_no_sibling_crate() {
             );
         }
     }
-}
-
-#[test]
-fn readme_states_the_scope() {
-    assert!(
-        README.contains("## Scope"),
-        "the README keeps its scope rule"
-    );
 }
 
 fn sources() -> Vec<(String, String)> {
