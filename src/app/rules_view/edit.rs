@@ -135,6 +135,7 @@ impl App {
                 };
                 let text = |key: &str| read(key).filter(|value| !value.is_empty());
                 matcher.path = text("path");
+                matcher.prepare();
                 match kind {
                     Kind::Folder => {
                         matcher.min_items = match text("min-items") {

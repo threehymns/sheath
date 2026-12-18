@@ -7,6 +7,12 @@
 //! old matcher recursed on every way a `*` could split the text and re-scanned the text for a
 //! separator at every split point, so a multi-star pattern against a long non-matching name
 //! (or path) cost combinatorial time on the thread applying the rules.
+//!
+//! A path pattern is prepared as well as compiled: `~` is expanded once, at parse time,
+//! against the cached home, so matching a row stats nothing and (for a path with no `\`)
+//! allocates no folded copy of the row's path either.
+
+use std::borrow::Cow;
 
 pub fn quote(text: &str) -> String {
     kdl::KdlValue::String(text.to_owned()).to_string()
@@ -224,21 +230,36 @@ fn suffix_bytes(tokens: &[Token]) -> Vec<u8> {
 /// A path pattern compiled once: `~` expanded and `\` folded to `/` at compile time, plus the
 /// pattern without a trailing `/**` when it has one, because a trailing `/**` also covers the
 /// folder it hangs from (`/w/**` covers `/w` itself, where the glob alone asks for a `/`).
+/// A trailing `/**` over a literal base needs no second glob at all: it is one
+/// separator-aware prefix test, held here as the base text instead of a compiled glob.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompiledPathGlob {
     source: String,
     glob: CompiledGlob,
     base: Option<CompiledGlob>,
+    literal_base: Option<String>,
 }
 
 impl CompiledPathGlob {
     pub(crate) fn compile(pattern: &str) -> Self {
-        let expanded = expand_home(pattern).replace('\\', "/");
-        let base = expanded.strip_suffix("/**").map(CompiledGlob::compile);
+        // `~` expands against the cached home, so the home stat happens here, at parse
+        // time, never per row. The `\` fold copies only when a `\` is actually present.
+        let expanded = expand_home(pattern);
+        let folded: Cow<'_, str> = if expanded.contains('\\') {
+            Cow::Owned(expanded.replace('\\', "/"))
+        } else {
+            expanded
+        };
+        let (base, literal_base) = match folded.strip_suffix("/**") {
+            Some(base) if literal_base(base) => (None, Some(base.to_owned())),
+            Some(base) => (Some(CompiledGlob::compile(base)), None),
+            None => (None, None),
+        };
         Self {
             source: pattern.to_owned(),
-            glob: CompiledGlob::compile(&expanded),
+            glob: CompiledGlob::compile(&folded),
             base,
+            literal_base,
         }
     }
 
@@ -247,31 +268,62 @@ impl CompiledPathGlob {
     }
 
     pub(crate) fn matches(&self, path: &str) -> bool {
-        let path = path.replace('\\', "/");
-        let path = path.trim_end_matches('/');
-        let path = if path.is_empty() { "/" } else { path };
-        let hits = self.glob.matches(path.as_bytes());
+        if let Some(base) = &self.literal_base {
+            let trimmed = path.trim_end_matches(['/', '\\']);
+            let target = if trimmed.is_empty() { "/" } else { trimmed };
+            return literal_tree_matches(base, target);
+        }
+        // Folding the row's path copies only when it contains a `\`; the common path is
+        // matched as written, trailing separators aside.
+        let folded: Cow<'_, str> = if path.contains('\\') {
+            Cow::Owned(path.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(path)
+        };
+        let trimmed = folded.trim_end_matches('/');
+        let target = if trimmed.is_empty() { "/" } else { trimmed };
+        let hits = self.glob.matches(target.as_bytes());
         let base_hits = self
             .base
             .as_ref()
-            .is_some_and(|base| base.matches(path.as_bytes()));
+            .is_some_and(|base| base.matches(target.as_bytes()));
         hits || base_hits
     }
+}
+
+/// A tree base with no glob in it reads as one prefix test: the base itself, or anything
+/// below it. A trailing separator or an empty base keeps the two globs, whose edge cases
+/// (a doubled slash, a bare `/**`) the prefix test does not reproduce.
+fn literal_base(base: &str) -> bool {
+    !base.is_empty() && !base.ends_with(['/', '\\']) && !base.contains(['*', '?'])
+}
+
+fn literal_tree_matches(base: &str, target: &str) -> bool {
+    let (base, target) = (base.as_bytes(), target.as_bytes());
+    target.len() >= base.len()
+        && base
+            .iter()
+            .zip(target)
+            .all(|(&b, &t)| b == t || (is_separator(b) && is_separator(t)))
+        && (target.len() == base.len() || is_separator(target[base.len()]))
 }
 
 pub fn path_match(pattern: &str, path: &str) -> bool {
     CompiledPathGlob::compile(pattern).matches(path)
 }
 
-pub fn expand_home(pattern: &str) -> String {
+/// `~` expands against the cached home (recomputed only when `HOME` changes), so a pattern
+/// stat of the home folder happens at parse time, never per row. Without a leading `~` the
+/// pattern is borrowed as written.
+pub fn expand_home(pattern: &str) -> Cow<'_, str> {
     let Some(rest) = pattern.strip_prefix('~') else {
-        return pattern.to_owned();
+        return Cow::Borrowed(pattern);
     };
-    let Some(home) = crate::app::home_dir() else {
-        return pattern.to_owned();
+    let Some(home) = crate::app::paths::cached_home_path() else {
+        return Cow::Borrowed(pattern);
     };
-    format!(
+    Cow::Owned(format!(
         "{}{rest}",
         home.to_string_lossy().trim_end_matches(['/', '\\'])
-    )
+    ))
 }

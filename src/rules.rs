@@ -142,28 +142,33 @@ impl EntryRef<'_> {
 
 impl Matcher {
     fn matches_folder(&self, path: &str, count: usize) -> bool {
-        self.path
-            .as_ref()
-            .is_none_or(|pattern| self.path_matches(pattern, path))
-            && self.min_items.is_none_or(|min| count >= min)
+        // The counts are the cheap checks and the path glob the dearest, so they go first;
+        // every key in one matcher ANDs, so the order changes only the short-circuit.
+        self.min_items.is_none_or(|min| count >= min)
             && self.max_items.is_none_or(|max| count <= max)
+            && self
+                .path
+                .as_ref()
+                .is_none_or(|pattern| self.path_matches(pattern, path))
     }
 
     fn matches_entry(&self, entry: &EntryRef<'_>) -> bool {
-        self.path
-            .as_ref()
-            .is_none_or(|pattern| self.path_matches(pattern, entry.path))
-            && self
-                .name
-                .as_ref()
-                .is_none_or(|pattern| self.name_matches(pattern, entry.name))
+        // Kind, extension and name read a row's own fields; the path glob reads its whole
+        // path, so it runs last and only for rows the cheap keys let through.
+        self.kind
+            .is_none_or(|kind| (kind == EntryKind::Folder) == entry.is_dir)
             && self
                 .extension
                 .as_ref()
                 .is_none_or(|pattern| self.extension_matches(pattern, entry.extension()))
             && self
-                .kind
-                .is_none_or(|kind| (kind == EntryKind::Folder) == entry.is_dir)
+                .name
+                .as_ref()
+                .is_none_or(|pattern| self.name_matches(pattern, entry.name))
+            && self
+                .path
+                .as_ref()
+                .is_none_or(|pattern| self.path_matches(pattern, entry.path))
     }
 
     // The compiled form of the pattern as parsed, unless the text has since been edited (or
@@ -190,8 +195,16 @@ impl Matcher {
         }
     }
 
-    fn compile(&mut self) {
+    /// Refresh the prepared path glob from `path`: after a parse (via `compile`), and after
+    /// an editor draft rewrites its path, so neither matching nor the written form reads a
+    /// stale home expansion. Compiling it expands `~` against the cached home instead of
+    /// stat-ing it per row.
+    pub(crate) fn prepare(&mut self) {
         self.path_glob = self.path.as_deref().map(CompiledPathGlob::compile);
+    }
+
+    fn compile(&mut self) {
+        self.prepare();
         self.name_glob = self.name.as_deref().map(CompiledGlob::compile);
         self.extension_glob = self.extension.as_deref().map(CompiledGlob::compile);
     }
