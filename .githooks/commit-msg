@@ -6,7 +6,18 @@
 set -uo pipefail
 
 msg_file=${1:?commit-msg needs the path to the message file}
-message=$(cat -- "$msg_file" 2>/dev/null) || exit 0
+raw=$(cat -- "$msg_file" 2>/dev/null) || exit 0
+
+# Git cleans the message after this hook runs: it drops comments, leading and
+# trailing blank lines, and anything from the scissors line down (git commit -v
+# and --cleanup=scissors). Check what Git will store, not the raw editor buffer.
+comment_char=$(git config --get core.commentChar 2>/dev/null || true)
+case $comment_char in
+  ''|auto) comment_char='#' ;;
+esac
+scissors="$comment_char ------------------------ >8 ------------------------"
+message=$(CUT_LINE="$scissors" awk '$0 == ENVIRON["CUT_LINE"] { exit } { print }' <<<"$raw")
+message=$(git stripspace -s <<<"$message")
 subject=${message%%$'\n'*}
 
 fail() {

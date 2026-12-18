@@ -21,7 +21,7 @@ if [[ -n $(git diff --cached --name-only --diff-filter=ACMR -- '*.rs') ]]; then
   fi
   snapshot=$(mktemp -d)
   trap 'rm -rf "$snapshot"' EXIT
-  if ! git checkout-index -a --prefix="$snapshot/"; then
+  if ! git checkout-index -a --ignore-skip-worktree-bits --prefix="$snapshot/"; then
     printf '\n✗ pre-commit: could not export the staged snapshot for formatting.\n' >&2
     exit 1
   fi
