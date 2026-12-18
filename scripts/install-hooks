@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Point this clone at the repository's hooks. `core.hooksPath` is local configuration,
-# so each clone runs this once; `--force` replaces an existing setup and prints how to
-# restore it.
+# Point this clone at the repository's hooks. `core.hooksPath` is clone-local
+# configuration, so each clone runs this once; `--force` replaces an existing
+# setup and prints how to restore it.
 
 set -euo pipefail
 
@@ -18,39 +18,83 @@ case "${1:-}" in
     ;;
 esac
 
-current=$(git config --get core.hooksPath || true)
+local_value=$(git config --local --get core.hooksPath 2>/dev/null || true)
+worktree_value=''
+if [[ $(git config --bool --get extensions.worktreeConfig 2>/dev/null || true) == true ]]; then
+  worktree_value=$(git config --worktree --get core.hooksPath 2>/dev/null || true)
+fi
 
-if [[ $current == .githooks ]]; then
+conflicting_worktree=0
+if [[ -n $worktree_value && $worktree_value != .githooks ]]; then
+  conflicting_worktree=1
+fi
+
+if [[ $local_value == .githooks && $conflicting_worktree == 0 ]]; then
   chmod +x .githooks/*
-  printf 'hooks already installed: core.hooksPath=%s\n' "$current"
+  printf 'hooks already installed: core.hooksPath=%s\n' "$local_value"
   exit 0
 fi
 
-if [[ -n $current ]]; then
-  if (( !force )); then
-    printf 'scripts/install-hooks: core.hooksPath is already set to %s.\n' "$current" >&2
-    printf 'Refusing to replace it. Re-run with --force to replace it; to restore: git config core.hooksPath %q\n' "$current" >&2
-    exit 1
-  fi
-  printf 'replacing core.hooksPath=%s (restore with: git config core.hooksPath %q)\n' "$current" "$current"
-else
+# `.githooks` from worktree config alone leaves sibling worktrees without hooks;
+# write the clone-local value so all worktrees share it.
+if [[ -z $local_value && $worktree_value == .githooks ]]; then
+  chmod +x .githooks/*
+  git config --local core.hooksPath .githooks
+  printf 'hooks installed: core.hooksPath=%s\n' "$(git config --local --get core.hooksPath)"
+  exit 0
+fi
+
+existing_hooks=()
+if [[ -z $local_value && -z $worktree_value ]]; then
   hooks_dir=$(git rev-parse --git-path hooks)
-  existing=()
   for path in "$hooks_dir"/*; do
     [[ -f $path && -x $path ]] || continue
     [[ ${path##*/} == *.sample ]] && continue
-    existing+=("${path##*/}")
+    existing_hooks+=("${path##*/}")
   done
-  if (( ${#existing[@]} > 0 )); then
-    if (( !force )); then
-      printf 'scripts/install-hooks: existing hooks in %s: %s\n' "$hooks_dir" "${existing[*]}" >&2
-      printf 'Refusing to replace them. Re-run with --force to use .githooks instead; to restore: git config --unset core.hooksPath\n' >&2
-      exit 1
-    fi
-    printf 'replacing existing hooks in %s: %s (restore with: git config --unset core.hooksPath)\n' "$hooks_dir" "${existing[*]}"
-  fi
 fi
 
+has_existing=0
+if [[ -n $local_value && $local_value != .githooks ]]; then has_existing=1; fi
+if (( conflicting_worktree )); then has_existing=1; fi
+if (( ${#existing_hooks[@]} )); then has_existing=1; fi
+
+if (( has_existing )); then
+  restore=()
+  if [[ $local_value != .githooks ]]; then
+    if [[ -n $local_value ]]; then
+      printf -v old_local 'git config --local core.hooksPath %q' "$local_value"
+      restore+=("$old_local")
+    else
+      restore+=('git config --local --unset core.hooksPath')
+    fi
+  fi
+  if (( conflicting_worktree )); then
+    printf -v old_worktree 'git config --worktree core.hooksPath %q' "$worktree_value"
+    restore+=("$old_worktree")
+  fi
+
+  if (( !force )); then
+    printf 'scripts/install-hooks: refusing to replace the existing hooks setup:\n' >&2
+    [[ -n $local_value ]] && printf '  clone-local core.hooksPath=%s\n' "$local_value" >&2
+    (( conflicting_worktree )) && printf '  worktree core.hooksPath=%s\n' "$worktree_value" >&2
+    (( ${#existing_hooks[@]} )) && printf '  hooks in %s: %s\n' "$hooks_dir" "${existing_hooks[*]}" >&2
+    printf 'Re-run with --force to replace it; to restore afterwards:\n' >&2
+    for line in "${restore[@]}"; do printf '  %s\n' "$line" >&2; done
+    exit 1
+  fi
+
+  printf 'replacing the existing hooks setup:\n' >&2
+  [[ -n $local_value ]] && printf '  clone-local core.hooksPath=%s\n' "$local_value" >&2
+  (( conflicting_worktree )) && printf '  worktree core.hooksPath=%s\n' "$worktree_value" >&2
+  (( ${#existing_hooks[@]} )) && printf '  hooks in %s: %s\n' "$hooks_dir" "${existing_hooks[*]}" >&2
+  printf 'to restore afterwards:\n' >&2
+  for line in "${restore[@]}"; do printf '  %s\n' "$line" >&2; done
+fi
+
+if (( conflicting_worktree )); then
+  git config --worktree --unset core.hooksPath
+fi
 chmod +x .githooks/*
-git config core.hooksPath .githooks
-printf 'hooks installed: core.hooksPath=%s\n' "$(git config core.hooksPath)"
+git config --local core.hooksPath .githooks
+printf 'hooks installed: core.hooksPath=%s\n' "$(git config --get core.hooksPath)"
