@@ -376,6 +376,76 @@ fn right_clicking_a_mounted_drive_offers_show_eject_and_a_terminal() {
 }
 
 #[test]
+fn a_drive_menu_closes_when_its_drive_loses_its_mountpoint() {
+    let dir = fixture();
+    let alpha = dir.path().join("alpha");
+    let mut app = app(&dir);
+    app.drives = Drives::fixed(vec![mounted_drive("stick", alpha)]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    right_click(&mut rt, "drive-volume:stick");
+    assert!(rt.state.drive_menu.is_some(), "the drive menu opens");
+    assert!(
+        rt.find("drive-menu-item2").is_some(),
+        "Eject is offered while the drive is mounted"
+    );
+    assert!(
+        rt.find("drive-menu-item3").is_some(),
+        "Open Terminal Here is offered while the drive is mounted"
+    );
+
+    // The probe now finds the drive unmounted: Eject and Open Terminal Here no longer have a
+    // mountpoint to act on, so the menu closes instead of keeping them up.
+    rt.state.drives = Drives::fixed(vec![unmounted_drive("stick")]);
+    rt.frame(0.1);
+    assert!(
+        rt.state.drive_menu.is_none(),
+        "the drive menu closes when the drive loses its mountpoint"
+    );
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.path.contains("drive-menu") && !e.exiting),
+        "and no stale drive menu is drawn"
+    );
+
+    // Remounted at another folder: the drive is still mounted, so its menu stays open with
+    // both actions available.
+    rt.state.drives = Drives::fixed(vec![mounted_drive("stick", dir.path().join("second"))]);
+    right_click(&mut rt, "drive-volume:stick");
+    assert!(rt.state.drive_menu.is_some(), "the drive menu reopens");
+    rt.state.drives = Drives::fixed(vec![mounted_drive("stick", dir.path().join("alpha"))]);
+    rt.frame(0.1);
+    assert!(
+        rt.state.drive_menu.is_some(),
+        "a mounted drive keeps its menu when its mountpoint moves"
+    );
+    assert!(
+        !menu_item_disabled(&rt, "drive-menu-item2"),
+        "a mounted drive's Eject stays enabled"
+    );
+    assert!(
+        !menu_item_disabled(&rt, "drive-menu-item3"),
+        "a mounted drive's terminal stays enabled"
+    );
+
+    // The drive disappears from the list altogether: its menu closes too.
+    rt.state.drives = Drives::fixed(Vec::new());
+    rt.frame(0.1);
+    assert!(
+        rt.state.drive_menu.is_none(),
+        "the drive menu closes when the drive is gone"
+    );
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.path.contains("drive-menu") && !e.exiting),
+        "and no stale drive menu is drawn after the drive is gone"
+    );
+}
+
+#[test]
 fn right_clicking_an_unmounted_drive_opens_no_menu() {
     let dir = fixture();
     let mut app = app(&dir);

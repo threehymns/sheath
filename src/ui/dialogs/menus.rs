@@ -84,6 +84,12 @@ pub(crate) fn drive_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let Some(drive) = s.drives.find(&open.id) else {
         return;
     };
+    // A drive that lost its mountpoint has no menu to offer: `close_stale_drive_menu` drops
+    // the open menu once the probe sees the change, and this guard keeps a stale one from
+    // drawing in between. Both Eject and Open Terminal Here need a live mountpoint.
+    if !drive.is_mounted() {
+        return;
+    }
     let name = drive.name.clone();
     let busy = s.drives.busy(&drive.id).is_some();
     let can_reveal = drive

@@ -260,6 +260,7 @@ impl App {
             self.finish_drive(finished);
             redraw = true;
         }
+        redraw |= self.close_stale_drive_menu();
         // A window resting between probes draws nothing, so the next refresh has to be asked
         // for here or a drive plugged in later waits for whatever wakes the window next.
         // Keyed: every poll re-asks with a slightly shorter wait, and the key replaces

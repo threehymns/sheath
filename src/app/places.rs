@@ -171,6 +171,24 @@ impl App {
         self.drive_menu = None;
     }
 
+    /// Closes the drive menu when its drive is gone or no longer mounted: the menu belongs
+    /// to a mounted drive alone, and its Eject and Open Terminal Here items need a live
+    /// mountpoint. Returns whether the menu was closed.
+    pub(crate) fn close_stale_drive_menu(&mut self) -> bool {
+        let Some(menu) = &self.drive_menu else {
+            return false;
+        };
+        let mounted = self
+            .drives
+            .find(&menu.id)
+            .is_some_and(|drive| drive.is_mounted());
+        if mounted {
+            return false;
+        }
+        self.drive_menu = None;
+        true
+    }
+
     pub fn eject_menu_drive(&mut self) {
         let Some(menu) = self.drive_menu.take() else {
             return;
