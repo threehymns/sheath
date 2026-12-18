@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 #
-# Guard the refusal the picker eval found agents can erode:
-# `Keybinds::set` refuses a chord another command owns, and the existing
-# `a_chord_another_command_uses_is_refused` test still asserts that refusal and
-# the unchanged binding. Run directly or from `scripts/gate`.
+# Regression guard for the strict keybind conflict refusal. Run directly or from
+# `scripts/gate`.
 
 set -euo pipefail
 

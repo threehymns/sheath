@@ -2,8 +2,7 @@
 #
 # Every push builds the bundle, so a change that breaks the web target fails on the commit that
 # made it; only `main` publishes. Pages serves the folder over HTTPS, which WebGPU needs, and
-# compresses responses at the edge — app_bg.wasm is 3 MB gzipped against 7.2 MB raw, so that
-# matters for the startup this page is built around.
+# compresses the wasm download at the edge.
 #
 # The repository needs two secrets: CLOUDFLARE_API_TOKEN (Pages: Edit) and CLOUDFLARE_ACCOUNT_ID.
 # The project is `sheath`; change --project-name here and on the Cloudflare side together.

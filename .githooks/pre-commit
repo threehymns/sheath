@@ -1,14 +1,8 @@
 #!/usr/bin/env bash
 #
-# Reject a commit that stages a file too big to hold in context at once.
-#
-# Size is estimated as bytes / 4 tokens and measured on the staged blob -- the
-# content actually going into the commit, not the working tree. Files nobody
-# hand-writes (lockfiles, vendored trees, codegen output, binaries) are skipped
-# by the globs below.
-#
-# The failure message below lists the three ways to fix a file. Tune max_tokens if the
-# limit changes.
+# Reject a commit that stages a file too big to hold in context at once. Sizes are
+# measured on the staged blob, not the working tree. Tune max_tokens if the limit
+# changes.
 
 set -uo pipefail
 
@@ -18,10 +12,8 @@ max_bytes=$((max_tokens * bytes_per_token))
 
 cd "$(git rev-parse --show-toplevel)" 2>/dev/null || exit 0
 
-# Formatting costs no build and no download, so it runs on every commit that stages Rust.
-# It checks the staged snapshot, not the working tree: an unstaged edit can neither hide a
-# formatting problem nor block the commit. `pre-push` runs the slower gate against the
-# outgoing revisions: check, clippy and the tests.
+# Formatting runs on the staged snapshot, so unstaged edits neither hide nor cause a
+# failure; `pre-push` gates outgoing revisions with the slower checks.
 if [[ -n $(git diff --cached --name-only --diff-filter=ACMR -- '*.rs') ]]; then
   if ! command -v cargo >/dev/null 2>&1; then
     printf '\n✗ pre-commit: cargo is not on PATH; staged Rust cannot be format-checked. Install Rust, or commit with git commit --no-verify.\n' >&2
@@ -134,8 +126,7 @@ count=$(printf '%s' "$rows" | grep -c .)
     Bypass once   A mechanical commit that cannot be split: git commit
                   --no-verify, then split it in the next commit.
 
-  Done means every file above is under $max_tokens tokens and staged, with
-  cargo check and the touched crates' tests green.
+  Done means every file above is under $max_tokens tokens and staged.
 EOF
 } >&2
 

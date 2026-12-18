@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
 #
-# Enforce the commit rules a machine can read, so no agent has to remember them:
-# a conventional subject, no `Co-authored-by` trailer, and the line that names
-# what made the change.
-#
-# Installed by `scripts/install-hooks`, which points `core.hooksPath` here.
+# Commit rules a machine can read, so no agent has to remember them; activated by
+# `scripts/install-hooks`.
 
 set -uo pipefail
 

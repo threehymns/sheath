@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 #
-# Point this clone at the repository's hooks. Run once per clone; the hooks are
-# not active until it runs, because `core.hooksPath` is local configuration.
-#
-#   scripts/install-hooks           # install, refusing to replace an existing setup
-#   scripts/install-hooks --force   # replace it and print how to restore the old one
+# Point this clone at the repository's hooks. `core.hooksPath` is local configuration,
+# so each clone runs this once; `--force` replaces an existing setup and prints how to
+# restore it.
 
 set -euo pipefail
 

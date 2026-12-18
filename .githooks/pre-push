@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
 #
-# Run the slow gate against every revision a push sends. A push is when code leaves
-# the machine, and the hosted runners cannot build the native tree without Zig, so
-# the checks run here instead of in CI.
-#
-# Git passes the outgoing refs on stdin. Each outgoing revision is checked out in
-# its own temporary worktree, so the gate validates exactly the tree that is sent,
-# not the current working tree.
+# Run the slow gate against every revision a push sends. Git passes the outgoing refs
+# on stdin; each revision is checked out in its own temporary worktree, so the gate
+# validates exactly the tree that is sent, not the current checkout.
 #
 # Installed by `scripts/install-hooks`. Run `scripts/gate` directly to check the
 # current checkout.

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# The slow gate: formatting, compilation, lints, the keybind refusal guard and
-# the tests. `pre-commit` runs the cheap parts on every commit; `.githooks/pre-push`
-# runs this script before code leaves the machine, because a native build of the
-# terminal crate needs Zig and the hosted runners do not have it.
+# The slow gate: formatting, compilation, lints, the keybind refusal guard and the
+# tests. `pre-commit` runs formatting on staged Rust; `.githooks/pre-push` runs this
+# script for every outgoing revision. CI checks formatting only, because the native
+# build needs Zig 0.17 (see `.github/workflows/checks.yml`).
 #
 #   scripts/gate            # everything
 #   scripts/gate fmt        # one step, by name: refusal, fmt, check, clippy, test
@@ -34,8 +34,6 @@ for step in $(steps "${1:-all}"); do
     refusal) scripts/check-keybind-refusal ;;
     fmt) cargo fmt --all -- --check ;;
     check) cargo check --workspace --all-targets ;;
-    # The tree is warning free on all targets now (test-target lints were cleared on main),
-    # so lint everything and deny warnings.
     clippy) cargo clippy --workspace --all-targets -- -D warnings ;;
     test) cargo test --workspace ;;
   esac

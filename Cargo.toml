@@ -40,8 +40,7 @@ overflow-checks = false
 # a member only ever names features (`avar` names `ghostty`), never overrides an inherited
 # `default-features`, which older Cargo releases reject for edition-2024 workspaces.
 rune-tty = { path = "crates/rune-tty", version = "0.1.0", default-features = false }
-# The app's shared UI and keymap crates. Each crate's `tests/scope.rs` fails when it grows past
-# its scope.
+# The app's shared UI and keymap crates.
 actions = { path = "crates/actions", version = "0.1.0" }
 actions-kdl = { path = "crates/actions-kdl", version = "0.1.0" }
 actions-ui = { path = "crates/actions-ui", version = "0.1.0" }
@@ -125,7 +124,7 @@ chrome.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 kdl.workspace = true
 # Rune's defaults bundle Inter and IBM Plex Mono as fallback faces; the app passes the theme's
-# own fonts, so those bytes would only sit in the module unused (1.4 MB on the web build).
+# own fonts, so those bytes would only sit in the module unused.
 # `svg` (resvg rasterizing) is a native-only feature: the web build previews pictures by URL
 # through the browser's own codecs, and its demo tree has no SVG, so resvg would only sit in the
 # wasm unused.
