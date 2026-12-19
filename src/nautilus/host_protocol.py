@@ -1,4 +1,4 @@
-# Loaded as part of the host script concatenated in src/nautilus/host.rs.
+# Loaded as part of the host script concatenated in src/nautilus/host/mod.rs.
 
 # How long one listing or attributes request waits for asynchronous info updates before it
 # cancels them. Sheath stops a host that takes longer than three seconds, so the host gives
@@ -146,11 +146,14 @@ def _menu_list(loaded, method, argument):
     # Nautilus runs the info providers before the menu providers, so an item can read the
     # attributes they set on the files it is given.
     _updates(loaded, files, time.monotonic() + ASYNC_WAIT)
+    _LISTING[0] += 1
+    listing = _LISTING[0]
     for path, providers in loaded:
         for provider_index, provider in enumerate(providers):
             if not isinstance(provider, MenuProvider):
                 continue
-            _emit_tree(path, _items(path, provider, method, argument), provider_index)
+            found = _items(path, provider, method, argument)
+            _emit_tree(path, found, provider_index, 0, files, listing)
 
 
 def _list(dirs, method, argument):
@@ -194,13 +197,16 @@ def _serve(dirs):
     the window stops the process. Staying alive is what lets timers and monitors announce
     items-updated from the same provider instances that answered the listing."""
     loaded = _load(dirs)
+    # The window kills an abandoned host that never reached this line, since it cannot tell a
+    # host still loading from one with accepted callbacks to finish.
+    _out("ready\n")
     requests = queue.Queue()
 
     def read():
         for line in sys.stdin:
             requests.put(line)
-        requests.put(None)
         _stdin_ended()
+        requests.put(None)
 
     threading.Thread(target=read, daemon=True).start()
 
@@ -218,25 +224,32 @@ def _serve(dirs):
         loop = GLib.MainLoop()
 
         busy = [False]
+        ended = [False]
 
         def check():
             # Waiting for an asynchronous info provider runs the main context, which can
             # come back here; finish the request in flight before taking another one.
             if busy[0]:
                 return True
-            try:
-                line = requests.get_nowait()
-            except queue.Empty:
+            if not ended[0]:
+                try:
+                    line = requests.get_nowait()
+                except queue.Empty:
+                    return True
+                if line is not None:
+                    busy[0] = True
+                    try:
+                        handle(line)
+                    finally:
+                        busy[0] = False
+                    return True
+                ended[0] = True
+            # EOF stops new requests, but a callback already admitted keeps running: the loop
+            # stays up so the GLib events it waits on still arrive.
+            if _callbacks_active():
                 return True
-            if line is None:
-                loop.quit()
-                return False
-            busy[0] = True
-            try:
-                handle(line)
-            finally:
-                busy[0] = False
-            return True
+            loop.quit()
+            return False
 
         GLib.timeout_add(10, check)
         loop.run()
@@ -246,8 +259,11 @@ def _serve(dirs):
     while True:
         line = requests.get()
         if line is None:
-            return 0
+            break
         handle(line)
+    while _callbacks_active():
+        time.sleep(0.01)
+    return 0
 
 
 def _reply(line, loaded):
@@ -266,9 +282,13 @@ def _reply(line, loaded):
         count = int(args[0]) if args else 0
         _attributes_in(loaded, args[1 : 1 + count], args[1 + count :])
     elif mode == "activate" and len(args) >= 6:
-        error = _activate_in(
-            loaded, args[0], args[1], args[2], args[3], args[4], args[5], args[6:]
-        )
+        try:
+            error = _activate_in(
+                loaded, args[0], args[1], args[2], args[3], args[4], args[5], args[6:]
+            )
+        except Exception as exc:
+            _warn("<host>", "activate failed: %s" % exc)
+            error = "Couldn’t start the extension action: %s" % exc
         if error:
             _out("fail\t%s\n" % _encode(_field(error)))
     else:
@@ -298,7 +318,7 @@ def _run_handlers(path, label, item, handlers):
         for callback, extra in handlers:
             try:
                 callback(item, *extra)
-            except Exception as exc:
+            except BaseException as exc:
                 _warn(path, "activate %s: %s" % (label, exc))
                 _out("notice\t%s\n" % _encode(_field("Couldn’t run %s: %s" % (label, exc))))
                 return
@@ -320,7 +340,7 @@ def _activate_in(loaded, mode, path, provider_index, position, name, token, targ
     action = _ACTIONS.get(token)
     if action is None:
         return "The extension no longer offers this action."
-    action_path, action_provider, action_position, item = action
+    action_path, action_provider, action_position, item, offered_files, _listing = action
     if (
         action_provider != wanted_provider
         or action_position != wanted_position
@@ -328,9 +348,11 @@ def _activate_in(loaded, mode, path, provider_index, position, name, token, targ
         or os.path.abspath(action_path) != os.path.abspath(path)
     ):
         return "The extension no longer offers this action."
-    files = [FileInfo(target_path) for target_path in targets]
     # Nautilus runs every extension's info providers before the menu providers, including
-    # when a menu item's callback reads attributes another extension set on the files.
+    # when a menu item's callback reads attributes another extension set on the files. Refresh
+    # the exact FileInfo objects the provider was handed at listing time: its callback may
+    # still hold them.
+    files = offered_files or [FileInfo(target_path) for target_path in targets]
     info_files = files[:1] if mode == "background" else files
     _updates(loaded, info_files, time.monotonic() + ASYNC_WAIT)
     if not item.get_sensitive():
@@ -340,7 +362,8 @@ def _activate_in(loaded, mode, path, provider_index, position, name, token, targ
         _warn(path, "item %s has no activate callback" % _field(name))
         return "This action has no callback."
     label = _field(item.get_label()) or _field(name)
-    _callback_start()
+    if not _callback_start():
+        return "The extension host stopped before this action could run."
     try:
         threading.Thread(
             target=_run_handlers, args=(path, label, item, handlers), daemon=True

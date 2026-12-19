@@ -2,6 +2,8 @@ use super::*;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+mod timeout;
+
 fn wait_for_text(path: &Path, want: &str, what: &str) {
     let started = Instant::now();
     loop {
@@ -443,6 +445,46 @@ class Slow(GObject.GObject, Nautilus.MenuProvider):
         std::thread::sleep(Duration::from_millis(10));
     };
     assert!(notice.contains("late failure"), "{notice}");
+}
+
+#[test]
+fn a_request_from_a_stopped_generation_does_not_start_a_host() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    std::fs::write(
+        dir.path().join("nautilus-import.py"),
+        r#"
+import os
+from gi.repository import Nautilus, GObject
+
+open(os.path.join(os.path.dirname(__file__), "started"), "w").close()
+
+class Imported(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, *args):
+        return [Nautilus.MenuItem(name="Imported::item", label="Imported")]
+"#,
+    )
+    .unwrap();
+    let target = dir.path().join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let host = Host::new(vec![dir.path().to_path_buf()]);
+    let generation = host.generation();
+    let items = host.files(std::slice::from_ref(&target)).unwrap();
+    assert_eq!(items.len(), 1);
+    std::fs::remove_file(&started).unwrap();
+    host.stop();
+    let error = host
+        .files_at(std::slice::from_ref(&target), generation)
+        .unwrap_err();
+    assert!(error.contains("stopped"), "{error}");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !started.exists(),
+        "a queued request started Python after the host stopped"
+    );
 }
 
 #[test]

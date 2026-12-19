@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod lifecycle;
+
 /// A host over an extension folder, as the window builds one from the standard folders.
 fn host(dirs: &[PathBuf]) -> Host {
     Host::new(dirs.to_vec())
@@ -142,9 +144,11 @@ from gi.repository import Nautilus, GObject
 class InfoActivate(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvider):
     def __init__(self):
         self.files = []
+        self.updates = 0
 
     def update_file_info(self, file):
-        file.add_string_attribute("state", "activated")
+        self.updates += 1
+        file.add_string_attribute("state", "activated" if self.updates > 1 else "listed")
 
     def get_file_items(self, files):
         self.files = files

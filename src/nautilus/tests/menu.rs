@@ -133,7 +133,7 @@ fn a_newer_host_snapshot_outranks_an_older_scripts_rescan() {
     let mut menu = Menu::at(Vec::new());
     menu.show_for_test(ask.clone());
     menu.seed_fresh_scripts(ask.clone(), older, older_at);
-    let answer = Answer::new(ask, Ok(Vec::new()), newer, newer_at);
+    let answer = Answer::new(ask, Ok(Vec::new()), newer, newer_at, 0);
     menu.accept_answer(answer).expect("the host answer lands");
     let labels: Vec<&str> = menu
         .items()

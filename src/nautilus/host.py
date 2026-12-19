@@ -21,17 +21,20 @@ fails while loading or while listing its items, is reported on stderr, and is sk
 taking the other extensions down.
 """
 
+import os
 import sys
 
-# `-c` puts the launch directory first on sys.path; drop it before anything else is imported,
-# so files there cannot stand in for the host's modules.
-if sys.path and sys.path[0] == "":
-    sys.path.pop(0)
+# `-c` puts the launch directory on sys.path, and an inherited PYTHONPATH can add it again;
+# drop every copy before anything else is imported, so files there cannot stand in for the
+# host's modules.
+_LAUNCH_DIR = os.path.realpath(os.getcwd())
+sys.path[:] = [
+    entry for entry in sys.path if entry and os.path.realpath(entry) != _LAUNCH_DIR
+]
 
 import importlib.util
 import inspect
 import mimetypes
-import os
 import queue
 import stat
 import threading
@@ -45,6 +48,7 @@ _HOST_SESSION = os.urandom(8).hex()
 _ACTION_SEQ = 0
 _ACTIONS = {}
 _ACTIONS_LIMIT = 1024
+_LISTING = [0]
 _CALLBACK_LOCK = threading.Lock()
 _ACTIVE_CALLBACKS = [0]
 _STDIN_CLOSED = threading.Event()
@@ -73,20 +77,39 @@ def _uri(path):
     return "file://" + urllib.parse.quote(path, errors="surrogateescape")
 
 
-def _offer(path, provider, position, item):
-    """Keeps the offered item and returns the opaque token activation sends back."""
+def _offer(path, provider, position, item, files, listing):
+    """Keeps the offered item and returns the opaque token activation sends back.
+
+    Tokens from earlier listings are dropped first when the table is full. None means the
+    limit is reached, so the caller stops emitting rows and the menu never offers an action
+    whose token is already gone.
+    """
     global _ACTION_SEQ
+    while len(_ACTIONS) >= _ACTIONS_LIMIT:
+        stale = next(
+            (token for token, action in _ACTIONS.items() if action[-1] != listing), None
+        )
+        if stale is None:
+            return None
+        del _ACTIONS[stale]
     _ACTION_SEQ += 1
     token = "%s-%d" % (_HOST_SESSION, _ACTION_SEQ)
-    _ACTIONS[token] = (path, provider, position, item)
-    if len(_ACTIONS) > _ACTIONS_LIMIT:
-        del _ACTIONS[next(iter(_ACTIONS))]
+    _ACTIONS[token] = (path, provider, position, item, files, listing)
     return token
 
 
-def _callback_start():
+def _callbacks_active():
     with _CALLBACK_LOCK:
+        return _ACTIVE_CALLBACKS[0] > 0
+
+
+def _callback_start():
+    """Admits a callback unless stdin already reached EOF, under the same lock."""
+    with _CALLBACK_LOCK:
+        if _STDIN_CLOSED.is_set():
+            return False
         _ACTIVE_CALLBACKS[0] += 1
+        return True
 
 
 def _callback_end():
@@ -106,7 +129,8 @@ def _exit_if_idle():
 
 def _stdin_ended():
     """Lets an abandoned host exit once any callback it already started is done."""
-    _STDIN_CLOSED.set()
+    with _CALLBACK_LOCK:
+        _STDIN_CLOSED.set()
     timer = threading.Timer(3.0, _exit_if_idle)
     timer.daemon = True
     timer.start()
@@ -448,6 +472,6 @@ def _isolate_output():
     """Keeps extension output off the protocol stream the window reads."""
     global _PROTOCOL
     sys.stdout.flush()
-    _PROTOCOL = os.fdopen(os.dup(1), "w", buffering=1)
+    _PROTOCOL = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
     os.dup2(2, 1)
     sys.stdout = sys.stderr
