@@ -19,6 +19,7 @@ pub(super) const WATCH_WAKE: WakeKey = WakeKey::new(2);
 pub(super) const TOAST_WAKE: WakeKey = WakeKey::new(3);
 pub(super) const DRAG_EDGE_WAKE: WakeKey = WakeKey::new(4);
 pub(super) const SETTLE_WAKE: WakeKey = WakeKey::new(6);
+pub(super) const SEARCH_WAKE: WakeKey = WakeKey::new(7);
 
 pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
     let redraw = s.poll(t, tx);
@@ -421,6 +422,7 @@ impl App {
                 redraw = true;
             }
         }
+        redraw |= self.poll_settings_search(t, tx);
         redraw |= self.drag_edge_scroll(t, tx);
         // A file drag or a marquee in flight tracks the rows it sits over, and its badge, its
         // insert line and the box all read the list's position, so a frame that slid the rows

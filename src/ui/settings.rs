@@ -3,6 +3,9 @@ use crate::config;
 use crate::icons;
 use crate::keybinds::Action;
 use crate::settings::Setting;
+use crate::settings_search::{
+    FileRow, SettingsGroup, SettingsTarget, available, setting_help, setting_label,
+};
 use chrome::{Corner, CornerControl};
 use rune::{DragAutoScroll, El, Icon, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{
@@ -15,60 +18,29 @@ use std::path::PathBuf;
 use super::dialogs::error_text;
 
 mod metrics;
+pub(crate) mod search;
 
 pub(super) use actions_ui::settings::{settings_row, settings_section, settings_section_action};
 pub(super) use metrics::*;
+use search::{search_field, search_results};
 
 pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let Some(tab) = s.settings else {
         return;
     };
-    let mut nav = col().key("settings-nav").w_full().gap(4.0);
-    for category in SettingsTab::ALL {
-        let selected = category == tab;
-        let mut item = row()
-            .key(format!("settings-tab-{}", category.id()))
-            .role("button")
-            .label(category.label())
-            .focusable(true)
-            .press_on_return()
-            .checked(selected)
-            .w_full()
-            .h(28.0)
-            .px(6.0)
-            .gap(8.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .child(icon(tab_icon(category), 16.0).color(if selected {
-                k.c.icon_base
-            } else {
-                k.c.icon_muted
-            }))
-            .child(
-                text(category.label())
-                    .font(k.ty.ui)
-                    .color(if selected {
-                        k.c.text_base
-                    } else {
-                        k.c.text_muted
-                    })
-                    .grow(1.0)
-                    .truncate(),
-            )
-            .hover(k.c.hover)
-            .on_press(move |s: &mut App| s.open_tab(category));
-        if selected {
-            item = item.fill(k.c.layer_02);
-        }
-        nav = nav.child(item);
-    }
     let version = row().h(20.0).px(6.0).center_y().child(
         text(format!("Version {}", env!("CARGO_PKG_VERSION")))
             .key("settings-version")
             .font(k.ty.small)
             .color(k.c.text_faint),
     );
-    let sidebar = col()
+    let searching = s.settings_search.has_query();
+    let hits = if searching {
+        s.settings_search_hits()
+    } else {
+        Vec::new()
+    };
+    let mut sidebar = col()
         .key("settings-sidebar")
         .w(SETTINGS_RAIL)
         .h_full()
@@ -76,8 +48,53 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         .pb(16.0)
         .pl(10.0)
         .pr(6.0)
-        .child(nav.grow(1.0))
-        .child(version);
+        .gap(8.0)
+        .child(search_field(s, k, &hits));
+    if searching {
+        sidebar = sidebar.child(search_results(s, k, &hits));
+    } else {
+        let mut nav = col().key("settings-nav").w_full().gap(4.0);
+        for category in SettingsTab::ALL {
+            let selected = category == tab;
+            let mut item = row()
+                .key(format!("settings-tab-{}", category.id()))
+                .role("button")
+                .label(category.label())
+                .focusable(true)
+                .press_on_return()
+                .checked(selected)
+                .w_full()
+                .h(28.0)
+                .px(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .child(icon(tab_icon(category), 16.0).color(if selected {
+                    k.c.icon_base
+                } else {
+                    k.c.icon_muted
+                }))
+                .child(
+                    text(category.label())
+                        .font(k.ty.ui)
+                        .color(if selected {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .hover(k.c.hover)
+                .on_press(move |s: &mut App| s.open_tab(category));
+            if selected {
+                item = item.fill(k.c.layer_02);
+            }
+            nav = nav.child(item);
+        }
+        sidebar = sidebar.child(nav.grow(1.0));
+    }
+    let sidebar = sidebar.child(version);
     let body = match tab {
         SettingsTab::General => general_settings(s, k),
         SettingsTab::Rules => super::rules::rules_settings(s, k),
@@ -160,7 +177,7 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .fill(k.c.bg_deep)
             .border(1.0, k.c.border_muted)
             .clip_rounded(SETTINGS_RADIUS)
-            .modal(true, |s: &mut App| s.dismiss_settings())
+            .modal(true, |s: &mut App| s.escape_settings())
             .on_press(|_: &mut App| {})
             .child(sidebar)
             .child(panel)
@@ -240,52 +257,6 @@ fn general_settings(s: &App, k: &Kit) -> El {
     page
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsGroup {
-    Browser,
-    Behavior,
-    Columns,
-}
-
-impl SettingsGroup {
-    const ALL: [SettingsGroup; 3] = [
-        SettingsGroup::Browser,
-        SettingsGroup::Behavior,
-        SettingsGroup::Columns,
-    ];
-
-    fn of(setting: Setting) -> SettingsGroup {
-        match setting {
-            Setting::ShowHidden
-            | Setting::Inspector
-            | Setting::GridLayout
-            | Setting::ZebraStripes
-            | Setting::ShowThumbnails
-            | Setting::SystemIcons => SettingsGroup::Browser,
-            Setting::FoldersFirst | Setting::ConfirmTrash | Setting::ConfirmDelete => {
-                SettingsGroup::Behavior
-            }
-            Setting::ShowKind | Setting::ShowSize | Setting::ShowModified => SettingsGroup::Columns,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            SettingsGroup::Browser => "Browser",
-            SettingsGroup::Behavior => "Behavior",
-            SettingsGroup::Columns => "Columns",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            SettingsGroup::Browser => "settings-browser",
-            SettingsGroup::Behavior => "settings-behavior",
-            SettingsGroup::Columns => "settings-columns",
-        }
-    }
-}
-
 fn setting_row_for(s: &App, k: &Kit, setting: Setting) -> El {
     let switch = Switch::new(setting.value(&s.config))
         .label(setting_label(setting))
@@ -293,58 +264,25 @@ fn setting_row_for(s: &App, k: &Kit, setting: Setting) -> El {
         .on_toggle(move |s: &mut App| s.toggle_setting(setting))
         .build(k)
         .key(format!("setting-{}", setting.id()));
-    settings_row(
+    let target = SettingsTarget::Setting(setting);
+    let mut row = settings_row(
         k,
         setting_icon(setting, k),
         setting_label(setting),
         setting_help(setting),
         setting_control(s, k, setting, switch),
     )
-}
-
-fn setting_label(setting: Setting) -> &'static str {
-    match setting {
-        Setting::ShowHidden => "Show hidden files",
-        Setting::Inspector => "Show inspector",
-        Setting::GridLayout => "Grid layout",
-        Setting::ZebraStripes => "Zebra stripes",
-        Setting::ShowThumbnails => "Show thumbnails",
-        Setting::SystemIcons => "System icons",
-        Setting::FoldersFirst => "Folders first",
-        Setting::ConfirmTrash => "Confirm before trashing",
-        Setting::ConfirmDelete => "Confirm before deleting",
-        Setting::ShowKind => "Kind column",
-        Setting::ShowSize => "Size column",
-        Setting::ShowModified => "Date Modified column",
+    .key(target.dom_key(&s.rules));
+    if let Some(strength) = s.settings_search.pulse(target) {
+        row = row
+            .radius(k.radius.md)
+            .fill(k.c.bg_base.mix(k.c.border_focus, 0.10 * strength))
+            .border(1.0, k.alpha(k.c.border_focus, 0.65 * strength));
     }
+    row
 }
 
-fn setting_help(setting: Setting) -> Option<&'static str> {
-    match setting {
-        Setting::ShowHidden => {
-            Some("Also list names that start with a dot, unless a folder rule says otherwise.")
-        }
-        Setting::Inspector => Some("The details and preview pane beside the table."),
-        Setting::GridLayout => Some(
-            "Show folders as tiles instead of a table of rows, unless a folder rule says otherwise.",
-        ),
-        Setting::ZebraStripes => Some("Alternate row backgrounds in the list layout."),
-        Setting::ShowThumbnails => {
-            Some("Show a small picture for each image, in the list and the grid.")
-        }
-        Setting::SystemIcons => Some("Use your desktop’s icons for folders and files."),
-        Setting::FoldersFirst => Some("Keep folders above files in the list and the grid."),
-        Setting::ConfirmTrash => Some("Ask before moving items to the Trash."),
-        Setting::ConfirmDelete => {
-            Some("Ask before deleting items for good, since the Trash cannot bring them back.")
-        }
-        Setting::ShowKind => Some("Show what each row is beside its name."),
-        Setting::ShowSize => Some("Show each file's size in the list."),
-        Setting::ShowModified => Some("Show when each row last changed."),
-    }
-}
-
-fn setting_icon(setting: Setting, k: &Kit) -> &'static Icon {
+pub(super) fn setting_icon(setting: Setting, k: &Kit) -> &'static Icon {
     match setting {
         Setting::ShowHidden => k.glyph.eye,
         Setting::Inspector => &icons::INSPECTOR,
@@ -361,11 +299,6 @@ fn setting_icon(setting: Setting, k: &Kit) -> &'static Icon {
     }
 }
 
-/// A browser tab has no desktop icon theme, so that switch stays out of the web build.
-fn available(setting: Setting) -> bool {
-    !(cfg!(target_arch = "wasm32") && setting == Setting::SystemIcons)
-}
-
 fn files_settings(s: &App, k: &Kit) -> El {
     settings_section(
         k,
@@ -373,18 +306,20 @@ fn files_settings(s: &App, k: &Kit) -> El {
         "Files",
         vec![
             file_path_row(
+                s,
                 k,
+                FileRow::Keybinds,
                 &glyphs::KEYBOARD,
                 "Keybinds",
                 s.store.path(config::KEYBINDS),
-                "copy-keybinds-path",
             ),
             file_path_row(
+                s,
                 k,
+                FileRow::Settings,
                 &theme::icons::SETTINGS_GEAR,
                 "Settings",
                 s.store.path(config::CONFIG),
-                "copy-settings-path",
             ),
         ],
     )
@@ -412,29 +347,48 @@ fn setting_control(s: &App, k: &Kit, setting: Setting, control: El) -> El {
 }
 
 fn file_path_row(
+    s: &App,
     k: &Kit,
+    file: FileRow,
     glyph: &'static Icon,
     label: &str,
     path: Option<PathBuf>,
-    key: &str,
 ) -> El {
+    let copy_key = match file {
+        FileRow::Keybinds => "copy-keybinds-path",
+        FileRow::Settings => "copy-settings-path",
+    };
     let shown = path
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "Unavailable".into());
-    let Some(_) = path else {
-        return settings_row(k, glyph, label, Some(&shown), text("").font(k.ty.caption()));
+    let row = match path {
+        None => settings_row(k, glyph, label, Some(&shown), text("").font(k.ty.caption())),
+        Some(_) => settings_row(
+            k,
+            glyph,
+            label,
+            Some(&format!("Saved in {shown}")),
+            Button::new("Copy Path")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |_: &mut App, tx: &mut Tx| tx.copy(shown.clone()))
+                .build(k)
+                .key(copy_key),
+        ),
     };
-    settings_row(
-        k,
-        glyph,
-        label,
-        Some(&format!("Saved in {shown}")),
-        Button::new("Copy Path")
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |_: &mut App, tx: &mut Tx| tx.copy(shown.clone()))
-            .build(k)
-            .key(key),
-    )
+    let target = SettingsTarget::File(file);
+    let mut row = row
+        .key(target.dom_key(&s.rules))
+        .role("group")
+        .label(format!("{label} file"))
+        .focusable(true)
+        .tab_index(-1);
+    if let Some(strength) = s.settings_search.pulse(target) {
+        row = row
+            .radius(k.radius.md)
+            .fill(k.c.bg_base.mix(k.c.border_focus, 0.10 * strength))
+            .border(1.0, k.alpha(k.c.border_focus, 0.65 * strength));
+    }
+    row
 }
