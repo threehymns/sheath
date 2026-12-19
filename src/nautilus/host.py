@@ -24,9 +24,9 @@ taking the other extensions down.
 import os
 import sys
 
-# `-c` puts the launch directory on sys.path, and an inherited PYTHONPATH can add it again;
-# drop every copy before anything else is imported, so files there cannot stand in for the
-# host's modules.
+# The host starts Python in isolated mode, so the launch directory and PYTHONPATH are not on
+# sys.path when site customization runs. Drop any copy of the launch directory added later,
+# before the host's own modules load, so files there cannot stand in for them.
 _LAUNCH_DIR = os.path.realpath(os.getcwd())
 sys.path[:] = [
     entry for entry in sys.path if entry and os.path.realpath(entry) != _LAUNCH_DIR
@@ -136,6 +136,13 @@ def _stdin_ended():
     timer.start()
 
 
+def _parent_path(path):
+    """The parent path, or None at a root or when the computed parent is the path itself."""
+    path = os.path.normpath(path)
+    parent = os.path.dirname(path)
+    return parent if parent and parent != path else None
+
+
 class File:
     """The Gio.File a FileInfo hands out, with the calls extensions make on it."""
 
@@ -155,8 +162,8 @@ class File:
         return True
 
     def get_parent(self):
-        parent = os.path.dirname(self._path)
-        return File(parent) if parent else None
+        parent = _parent_path(self._path)
+        return File(parent) if parent is not None else None
 
 
 class FileInfo:
@@ -211,16 +218,16 @@ class FileInfo:
         return mimetypes.guess_type(self._path)[0] or "application/octet-stream"
 
     def get_parent_info(self):
-        parent = os.path.dirname(self._path)
-        return FileInfo(parent) if parent else None
+        parent = _parent_path(self._path)
+        return FileInfo(parent) if parent is not None else None
 
     def get_parent_location(self):
-        parent = os.path.dirname(self._path)
-        return File(parent) if parent else None
+        parent = _parent_path(self._path)
+        return File(parent) if parent is not None else None
 
     def get_parent_uri(self):
-        parent = os.path.dirname(self._path)
-        return File(parent).get_uri() if parent else None
+        parent = _parent_path(self._path)
+        return File(parent).get_uri() if parent is not None else None
 
     def is_mime_type(self, mime_type):
         return self.get_mime_type() == mime_type

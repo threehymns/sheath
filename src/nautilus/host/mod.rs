@@ -1,7 +1,6 @@
-use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,20 +9,18 @@ use std::time::{Duration, Instant};
 
 use rune::Waker;
 
-use super::model::{Ask, Column, Item};
 #[cfg(not(target_arch = "wasm32"))]
 use super::parse::decode_text;
-use super::parse::{encode, parse, parse_attributes, parse_columns};
+use super::parse::encode;
 #[cfg(not(target_arch = "wasm32"))]
 use super::paths::python;
 use super::paths::{dirs, python_extensions, supported};
-#[cfg(not(target_arch = "wasm32"))]
-use super::scripts;
 
 mod process;
+mod requests;
 #[cfg(not(target_arch = "wasm32"))]
 use process::joined;
-use process::{HostLines, HostProcess, HostShared, RetiredChild, path_bytes, send};
+use process::{HostLines, HostProcess, HostShared, RetiredChild, send};
 
 /// The extension host. It is Python because the extensions it loads are Python: it has to
 /// import their modules and hand them the Nautilus objects their menu providers expect.
@@ -43,6 +40,14 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 /// How often the frame poll rechecks whether the host needs starting, so an idle or
 /// extensionless setup does not scan the extension folders every frame.
 const START_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How many timed-out hosts may keep unfinished callbacks before a new host is refused.
+/// One successor still restores service after a timeout; repeated hangs stop piling up.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RETIRED: usize = 2;
+
+/// The error a request reports when timed-out hosts still hold unfinished work.
+pub(super) const RETIRED_BUSY: &str = "A Nautilus extension action that timed out is still running. Wait for it to finish, or turn the setting off and on to stop it.";
 
 /// The long-lived extension host. It loads the extensions once and answers every listing over
 /// stdin, staying alive between them so a timer or monitor can announce `items-updated` from
@@ -81,7 +86,6 @@ impl Host {
     }
 
     /// Wakes the window when a worker has an activation outcome or notice to land.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn wake(&self) {
         if let Some(wake) = self.wake.lock().unwrap().as_ref() {
             wake();
@@ -122,76 +126,94 @@ impl Host {
         if expected.is_some_and(|generation| self.generation.load(Ordering::SeqCst) != generation) {
             return Err("The Nautilus extension host stopped.".into());
         }
-        if process
-            .child
-            .as_mut()
-            .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()))
-        {
-            return Ok(());
+        let exited = match process.child.as_mut() {
+            None => false,
+            Some(child) => match child.try_wait() {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) | Err(_) => true,
+            },
+        };
+        if exited {
+            process.child = None;
+            process.stdin = None;
+            self.generation.fetch_add(1, Ordering::SeqCst);
         }
-        if python_extensions(&self.dirs).is_empty() {
-            return Ok(());
-        }
-        process.child = None;
-        process.stdin = None;
-        process.lines = Arc::new(HostLines::new());
-        let Some(python) = python() else {
-            return Err("Nautilus extensions need python3 on the PATH.".into());
-        };
-        let mut command = Command::new(python);
-        command
-            .arg("-c")
-            .arg(HOST)
-            .arg("serve")
-            .env("SHEATH_NAUTILUS_DIRS", joined(&self.dirs))
-            // The protocol and the embedded script are UTF-8; do not let a non-UTF-8 locale
-            // or an inherited PYTHONUTF8=0 stop Python from reading them.
-            .env("PYTHONUTF8", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = command
-            .spawn()
-            .map_err(|err| format!("Couldn’t start python3: {err}"))?;
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            return Err("Couldn’t read python3’s answer.".into());
-        };
-        let Some(stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            return Err("Couldn’t talk to python3.".into());
-        };
-        let lines = process.lines.clone();
-        let shared = self.shared.clone();
-        let wake = self.wake.lock().unwrap().clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if line.trim() == "ready" {
-                    lines.mark_loaded();
-                } else if line.trim() == "updated" {
-                    shared.updated.store(true, Ordering::Relaxed);
-                    if let Some(wake) = &wake {
-                        wake();
-                    }
-                } else if let Some(notice) = line.strip_prefix("notice\t") {
-                    shared
-                        .notices
-                        .lock()
-                        .unwrap()
-                        .push_back(decode_text(notice));
-                    if let Some(wake) = &wake {
-                        wake();
-                    }
-                } else {
-                    lines.push(line);
-                }
+        let result: Result<(), String> = (|| {
+            if python_extensions(&self.dirs).is_empty() {
+                return Ok(());
             }
-            lines.close();
-        });
-        process.child = Some(child);
-        process.stdin = Some(stdin);
-        Ok(())
+            if self.retired.lock().unwrap().len() >= MAX_RETIRED {
+                return Err(RETIRED_BUSY.into());
+            }
+            let dirs = joined(&self.dirs)?;
+            let Some(python) = python() else {
+                return Err("Nautilus extensions need python3 on the PATH.".into());
+            };
+            process.lines = Arc::new(HostLines::new());
+            let mut command = Command::new(python);
+            command
+                // Isolated mode keeps the launch folder and PYTHONPATH off startup's import
+                // path; -X utf8 forces UTF-8 mode after -I ignores PYTHON* variables.
+                .arg("-I")
+                .arg("-X")
+                .arg("utf8")
+                .arg("-c")
+                .arg(HOST)
+                .arg("serve")
+                .env("SHEATH_NAUTILUS_DIRS", dirs)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut child = command
+                .spawn()
+                .map_err(|err| format!("Couldn’t start python3: {err}"))?;
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Couldn’t read python3’s answer.".into());
+            };
+            let Some(stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Couldn’t talk to python3.".into());
+            };
+            let lines = process.lines.clone();
+            let shared = self.shared.clone();
+            let wake = self.wake.lock().unwrap().clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if line.trim() == "ready" {
+                        lines.mark_loaded();
+                    } else if line.trim() == "updated" {
+                        shared.updated.store(true, Ordering::Relaxed);
+                        if let Some(wake) = &wake {
+                            wake();
+                        }
+                    } else if let Some(notice) = line.strip_prefix("notice\t") {
+                        shared
+                            .notices
+                            .lock()
+                            .unwrap()
+                            .push_back(decode_text(notice));
+                        if let Some(wake) = &wake {
+                            wake();
+                        }
+                    } else {
+                        lines.push(line);
+                    }
+                }
+                lines.close();
+            });
+            process.child = Some(child);
+            process.stdin = Some(stdin);
+            Ok(())
+        })();
+        drop(process);
+        if exited {
+            self.wake();
+        }
+        result
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -259,12 +281,29 @@ impl Host {
         }
     }
 
-    /// Abandons the process for one host generation, if it is still the current one. A stale
-    /// request from an earlier generation must not disturb the host that replaced it.
-    fn abandon_lines(&self, lines: &Arc<HostLines>) {
-        let mut process = self.process.lock().unwrap();
-        if Arc::ptr_eq(&process.lines, lines) {
-            self.abandon_process(&mut process);
+    /// Abandons the process for one host generation, if the request's generation is current,
+    /// the lines are still this host's, and a live child remains. Cleanup after stop must not
+    /// advance the generation or disturb newly scheduled work.
+    fn abandon_lines(&self, lines: &Arc<HostLines>, generation: u64) {
+        let mut wake = false;
+        {
+            let mut process = self.process.lock().unwrap();
+            if self.generation() == generation && Arc::ptr_eq(&process.lines, lines) {
+                let live = process
+                    .child
+                    .as_mut()
+                    .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()));
+                if live {
+                    self.abandon_process(&mut process);
+                } else if process.child.is_some() {
+                    process.stop();
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                    wake = true;
+                }
+            }
+        }
+        if wake {
+            self.wake();
         }
     }
 
@@ -317,10 +356,21 @@ impl Host {
                 Ok(()) => process.stdin = Some(stdin),
                 Err(err) => {
                     let timed_out = err.kind() == std::io::ErrorKind::TimedOut;
+                    let live = process
+                        .child
+                        .as_mut()
+                        .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()));
                     if timed_out {
-                        self.abandon_process(&mut process);
+                        if self.generation() == generation && live {
+                            self.abandon_process(&mut process);
+                        }
                     } else {
                         process.stop();
+                        if self.generation() == generation {
+                            self.generation.fetch_add(1, Ordering::SeqCst);
+                            drop(process);
+                            self.wake();
+                        }
                     }
                     return Err(if timed_out {
                         "A Nautilus extension took too long to answer, so it was stopped.".into()
@@ -339,146 +389,11 @@ impl Host {
                     out.push('\n');
                 }
                 Err(err) => {
-                    self.abandon_lines(&lines);
+                    self.abandon_lines(&lines, generation);
                     return Err(err);
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    pub fn files(&self, paths: &[PathBuf]) -> Result<Vec<Item>, String> {
-        self.files_at(paths, self.generation())
-    }
-
-    pub(super) fn files_at(&self, paths: &[PathBuf], generation: u64) -> Result<Vec<Item>, String> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        let args = paths
-            .iter()
-            .map(|path| path_bytes(path))
-            .collect::<Vec<_>>();
-        Ok(parse(&self.request_at("files", &args, generation)?))
-    }
-
-    #[cfg(test)]
-    pub fn background(&self, folder: &Path) -> Result<Vec<Item>, String> {
-        self.background_at(folder, self.generation())
-    }
-
-    pub(super) fn background_at(
-        &self,
-        folder: &Path,
-        generation: u64,
-    ) -> Result<Vec<Item>, String> {
-        Ok(parse(&self.request_at(
-            "background",
-            &[path_bytes(folder)],
-            generation,
-        )?))
-    }
-
-    #[cfg(test)]
-    pub fn columns(&self) -> Result<Vec<Column>, String> {
-        self.columns_at(self.generation())
-    }
-
-    pub(super) fn columns_at(&self, generation: u64) -> Result<Vec<Column>, String> {
-        Ok(parse_columns(&self.request_at(
-            "columns",
-            &[],
-            generation,
-        )?))
-    }
-
-    #[cfg(test)]
-    pub fn attributes(
-        &self,
-        attributes: &[String],
-        paths: &[PathBuf],
-    ) -> Result<HashMap<PathBuf, HashMap<String, String>>, String> {
-        self.attributes_at(attributes, paths, self.generation())
-    }
-
-    pub(super) fn attributes_at(
-        &self,
-        attributes: &[String],
-        paths: &[PathBuf],
-        generation: u64,
-    ) -> Result<HashMap<PathBuf, HashMap<String, String>>, String> {
-        if attributes.is_empty() || paths.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut args = vec![attributes.len().to_string().into_bytes()];
-        args.extend(
-            attributes
-                .iter()
-                .map(|attribute| attribute.as_bytes().to_vec()),
-        );
-        args.extend(paths.iter().map(|path| path_bytes(path)));
-        Ok(parse_attributes(&self.request_at(
-            "attributes",
-            &args,
-            generation,
-        )?))
-    }
-
-    /// Runs an extension item's callback in the long-lived host, on the provider instance that
-    /// offered it, and reports whether the host accepted the action. Scripts start directly.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn activate(&self, item: &Item, ask: &Ask) -> Result<(), String> {
-        let generation = self.generation();
-        self.activate_at(item, ask, generation)
-    }
-
-    /// Runs a click only while the host generation that offered its item is still current.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn activate_at(
-        &self,
-        item: &Item,
-        ask: &Ask,
-        generation: u64,
-    ) -> Result<(), String> {
-        if !item.children.is_empty() {
-            return Ok(());
-        }
-        if let Some(script) = &item.script {
-            return scripts::run(item, script, ask.selected(), ask.folder());
-        }
-        if !supported() {
-            return Err("Nautilus extensions are only available on Linux.".into());
-        }
-        let mode: &[u8] = match ask {
-            Ask::Files { .. } => b"files",
-            Ask::Folder(_) => b"background",
-        };
-        let mut args = vec![
-            mode.to_vec(),
-            path_bytes(&item.extension),
-            item.provider.to_string().into_bytes(),
-            item.position.to_string().into_bytes(),
-            item.name_bytes.clone(),
-            item.token.as_bytes().to_vec(),
-        ];
-        args.extend(ask.targets().iter().map(|path| path_bytes(path)));
-        let out = match self.send_request("activate", &args, generation) {
-            Ok(out) => out,
-            Err(err) if err.contains("took too long") => {
-                return Err("A Nautilus extension took too long to answer. The action may still be running."
-                    .into());
-            }
-            Err(err) => return Err(err),
-        };
-        if let Some(rest) = out.strip_prefix("fail\t") {
-            return Err(decode_text(rest.trim_end_matches('\n')));
-        }
-        Ok(())
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub(super) fn activate(&self, _item: &Item, _ask: &Ask) -> Result<(), String> {
-        Err("A browser tab has no Nautilus extensions.".into())
     }
 }
 

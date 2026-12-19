@@ -175,3 +175,45 @@ class Many(GObject.GObject, Nautilus.MenuProvider):
         "the last item's callback did not run",
     );
 }
+
+#[test]
+fn a_submenu_does_not_take_the_last_slot_from_an_ordinary_leaf() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("nautilus-submenu-limit.py"),
+        r#"
+from gi.repository import Nautilus, GObject
+
+class Limit(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, *args):
+        items = [
+            Nautilus.MenuItem(name="Limit::item%d" % number, label="Item %d" % number)
+            for number in range(1023)
+        ]
+        submenu = Nautilus.Menu(name="Limit::more", label="More")
+        submenu.append_item(Nautilus.MenuItem(name="Limit::child", label="Child"))
+        parent = Nautilus.MenuItem(name="Limit::parent", label="Submenu")
+        parent.set_submenu(submenu)
+        items.extend([parent, Nautilus.MenuItem(name="Limit::last", label="Last")])
+        return items
+"#,
+    )
+    .unwrap();
+    let target = dir.path().join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let host = Host::new(vec![dir.path().to_path_buf()]);
+    let items = host.files(std::slice::from_ref(&target)).unwrap();
+    assert_eq!(items.len(), 1024);
+    assert_eq!(
+        items.last().map(|item| item.label.as_str()),
+        Some("Last"),
+        "the ordinary leaf uses the final slot"
+    );
+    assert!(
+        items.iter().all(|item| item.label != "Submenu"),
+        "a submenu that cannot fit its first leaf is omitted"
+    );
+}

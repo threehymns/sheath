@@ -148,12 +148,13 @@ def _menu_list(loaded, method, argument):
     _updates(loaded, files, time.monotonic() + ASYNC_WAIT)
     _LISTING[0] += 1
     listing = _LISTING[0]
+    free = _free_slots(listing)
     for path, providers in loaded:
         for provider_index, provider in enumerate(providers):
             if not isinstance(provider, MenuProvider):
                 continue
             found = _items(path, provider, method, argument)
-            _emit_tree(path, found, provider_index, 0, files, listing)
+            _, free = _emit_tree(path, found, provider_index, 0, files, listing, free)
 
 
 def _list(dirs, method, argument):
@@ -172,24 +173,25 @@ def _columns_in(loaded):
                 continue
             try:
                 columns = provider.get_columns() or []
+                for column in columns:
+                    name = str(column.get_name() or "")
+                    attribute = str(column.get_attribute() or "")
+                    if not attribute or attribute in seen:
+                        continue
+                    label = _field(column.get_label()) or _field(name)
+                    seen.add(attribute)
+                    _out(
+                        "%s\t%s\t%s\t%s\n"
+                        % (
+                            _encode(path),
+                            _encode(name),
+                            label,
+                            _encode(attribute),
+                        )
+                    )
             except Exception as exc:
                 _warn(path, "get_columns: %s" % exc)
                 continue
-            for column in columns:
-                name = str(column.get_name() or "")
-                attribute = str(column.get_attribute() or "")
-                if not attribute or attribute in seen:
-                    continue
-                seen.add(attribute)
-                _out(
-                    "%s\t%s\t%s\t%s\n"
-                    % (
-                        _encode(path),
-                        _encode(name),
-                        _field(column.get_label()) or _field(name),
-                        _encode(attribute),
-                    )
-                )
 
 
 def _serve(dirs):
@@ -204,7 +206,8 @@ def _serve(dirs):
 
     def read():
         for line in sys.stdin:
-            requests.put(line)
+            if line.endswith("\n"):
+                requests.put(line)
         _stdin_ended()
         requests.put(None)
 
@@ -374,16 +377,20 @@ def _activate_in(loaded, mode, path, provider_index, position, name, token, targ
     return None
 
 
+def _extension_dirs():
+    dirs = []
+    for encoded in os.environ.get("SHEATH_NAUTILUS_DIRS", "").split(os.pathsep):
+        if encoded:
+            dirs.append(urllib.parse.unquote(encoded, errors="surrogateescape"))
+    return dirs
+
+
 def main(argv):
     if not argv:
         return 2
     _isolate_output()
     _install_gi()
-    dirs = [
-        directory
-        for directory in os.environ.get("SHEATH_NAUTILUS_DIRS", "").split(os.pathsep)
-        if directory
-    ]
+    dirs = _extension_dirs()
     mode = argv[0]
     if mode == "list-files":
         _list(dirs, "get_file_items", [FileInfo(path) for path in argv[1:]])
