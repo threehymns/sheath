@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,14 +43,17 @@ const START_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The long-lived extension host. It loads the extensions once and answers every listing over
 /// stdin, staying alive between them so a timer or monitor can announce `items-updated` from
-/// the same provider instances that produced the items. A request that takes too long kills the
-/// host; the next request starts it again.
+/// the same provider instances that produced the items. A request that takes too long abandons
+/// that host so a callback it already started can finish; the next request starts a new host.
 pub struct Host {
     dirs: Vec<PathBuf>,
     process: Mutex<HostProcess>,
     /// One request at a time, so answers cannot interleave on stdout.
     requests: Mutex<()>,
     wake: Mutex<Option<Waker>>,
+    generation: AtomicU64,
+    shared: Arc<HostShared>,
+    retired: Arc<Mutex<Vec<u32>>>,
 }
 
 struct HostProcess {
@@ -81,26 +84,36 @@ impl HostProcess {
         self.checked = None;
         self.lines.close();
     }
+
+    /// Lets the process exit after callbacks it already started finish, instead of killing it.
+    fn abandon(&mut self) -> Option<Child> {
+        let child = self.child.take();
+        self.stdin = None;
+        self.checked = None;
+        self.lines.close();
+        child
+    }
 }
 
-/// What the reader thread has seen: answer lines for the request in flight, whether an
-/// extension announced new items while nothing was being listed, and any delayed failure.
+/// Notices and item updates outlive a host restart and an abandoned host's running callback.
+struct HostShared {
+    notices: Mutex<VecDeque<String>>,
+    updated: AtomicBool,
+}
+
+/// What the reader thread has seen: answer lines for the request in flight.
 struct HostLines {
     queue: Mutex<VecDeque<String>>,
-    notices: Mutex<VecDeque<String>>,
     ready: Condvar,
     closed: AtomicBool,
-    updated: AtomicBool,
 }
 
 impl HostLines {
     fn new() -> HostLines {
         HostLines {
             queue: Mutex::new(VecDeque::new()),
-            notices: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
             closed: AtomicBool::new(false),
-            updated: AtomicBool::new(false),
         }
     }
 
@@ -143,6 +156,12 @@ impl Host {
             process: Mutex::new(HostProcess::default()),
             requests: Mutex::new(()),
             wake: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            shared: Arc::new(HostShared {
+                notices: Mutex::new(VecDeque::new()),
+                updated: AtomicBool::new(false),
+            }),
+            retired: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -164,24 +183,12 @@ impl Host {
 
     /// Whether an extension announced new items since the last call.
     pub fn take_update(&self) -> bool {
-        self.process
-            .lock()
-            .unwrap()
-            .lines
-            .updated
-            .swap(false, Ordering::Relaxed)
+        self.shared.updated.swap(false, Ordering::Relaxed)
     }
 
     /// A failed extension action announced after its request answered, if any.
     pub fn take_notice(&self) -> Option<String> {
-        self.process
-            .lock()
-            .unwrap()
-            .lines
-            .notices
-            .lock()
-            .unwrap()
-            .pop_front()
+        self.shared.notices.lock().unwrap().pop_front()
     }
 
     /// Starts the host when the setting is on. Best effort: the request that needs it reports
@@ -196,15 +203,18 @@ impl Host {
         }
         process.checked = Some(Instant::now());
         drop(process);
-        let _ = self.start();
+        let _ = self.start(None);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn start(&self) -> Result<(), String> {
+    fn start(&self, expected: Option<u64>) -> Result<(), String> {
         if !supported() {
             return Ok(());
         }
         let mut process = self.process.lock().unwrap();
+        if expected.is_some_and(|generation| self.generation.load(Ordering::SeqCst) != generation) {
+            return Err("The Nautilus extension host stopped.".into());
+        }
         if process
             .child
             .as_mut()
@@ -242,17 +252,22 @@ impl Host {
             return Err("Couldn’t talk to python3.".into());
         };
         let lines = process.lines.clone();
+        let shared = self.shared.clone();
         let wake = self.wake.lock().unwrap().clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 if line.trim() == "updated" {
-                    lines.updated.store(true, Ordering::Relaxed);
+                    shared.updated.store(true, Ordering::Relaxed);
                     if let Some(wake) = &wake {
                         wake();
                     }
                 } else if let Some(notice) = line.strip_prefix("notice\t") {
-                    lines.notices.lock().unwrap().push_back(decode_text(notice));
+                    shared
+                        .notices
+                        .lock()
+                        .unwrap()
+                        .push_back(decode_text(notice));
                     if let Some(wake) = &wake {
                         wake();
                     }
@@ -269,21 +284,50 @@ impl Host {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn start(&self) -> Result<(), String> {
+    fn start(&self, _expected: Option<u64>) -> Result<(), String> {
         Ok(())
     }
 
     pub fn stop(&self) {
         let mut process = self.process.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::SeqCst);
         process.stop();
+        let retired: Vec<u32> = self.retired.lock().unwrap().drain(..).collect();
+        #[cfg(unix)]
+        for pid in retired {
+            // SAFETY: pid belongs to an abandoned child of this host that is still unreaped.
+            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        #[cfg(not(unix))]
+        let _ = retired;
     }
 
-    /// Stops the process for one host generation, if it is still the current one. A stale
-    /// request from an earlier generation must not kill the host that replaced it.
-    fn stop_lines(&self, lines: &Arc<HostLines>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Abandons the running host without killing a callback it already started. Closing stdin
+    /// lets the Python host exit once that callback finishes.
+    fn abandon_process(&self, process: &mut HostProcess) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(mut child) = process.abandon() {
+            let pid = child.id();
+            self.retired.lock().unwrap().push(pid);
+            let retired = self.retired.clone();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                retired.lock().unwrap().retain(|other| *other != pid);
+            });
+        }
+    }
+
+    /// Abandons the process for one host generation, if it is still the current one. A stale
+    /// request from an earlier generation must not disturb the host that replaced it.
+    fn abandon_lines(&self, lines: &Arc<HostLines>) {
         let mut process = self.process.lock().unwrap();
         if Arc::ptr_eq(&process.lines, lines) {
-            process.stop();
+            self.abandon_process(&mut process);
         }
     }
 
@@ -293,8 +337,17 @@ impl Host {
         if !supported() || python_extensions(&self.dirs).is_empty() {
             return Ok(String::new());
         }
+        self.send_request(mode, args, None)
+    }
+
+    fn send_request(
+        &self,
+        mode: &str,
+        args: &[Vec<u8>],
+        expected: Option<u64>,
+    ) -> Result<String, String> {
         let _serial = self.requests.lock().unwrap();
-        self.start()?;
+        self.start(expected)?;
         let mut line = String::from(mode);
         for arg in args {
             line.push('\t');
@@ -319,8 +372,13 @@ impl Host {
             match sent {
                 Ok(()) => process.stdin = Some(stdin),
                 Err(err) => {
-                    process.stop();
-                    return Err(if err.kind() == std::io::ErrorKind::TimedOut {
+                    let timed_out = err.kind() == std::io::ErrorKind::TimedOut;
+                    if timed_out {
+                        self.abandon_process(&mut process);
+                    } else {
+                        process.stop();
+                    }
+                    return Err(if timed_out {
                         "A Nautilus extension took too long to answer, so it was stopped.".into()
                     } else {
                         "Couldn’t talk to the Nautilus extension host.".into()
@@ -337,7 +395,7 @@ impl Host {
                     out.push('\n');
                 }
                 Err(err) => {
-                    self.stop_lines(&lines);
+                    self.abandon_lines(&lines);
                     return Err(err);
                 }
             }
@@ -385,11 +443,26 @@ impl Host {
     /// offered it, and reports whether the host accepted the action. Scripts start directly.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn activate(&self, item: &Item, ask: &Ask) -> Result<(), String> {
+        let generation = self.generation();
+        self.activate_at(item, ask, generation)
+    }
+
+    /// Runs a click only while the host generation that offered its item is still current.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn activate_at(
+        &self,
+        item: &Item,
+        ask: &Ask,
+        generation: u64,
+    ) -> Result<(), String> {
         if !item.children.is_empty() {
             return Ok(());
         }
         if let Some(script) = &item.script {
             return scripts::run(item, script, ask.selected(), ask.folder());
+        }
+        if !supported() {
+            return Err("Nautilus extensions are only available on Linux.".into());
         }
         let mode: &[u8] = match ask {
             Ask::Files { .. } => b"files",
@@ -400,10 +473,11 @@ impl Host {
             path_bytes(&item.extension),
             item.provider.to_string().into_bytes(),
             item.position.to_string().into_bytes(),
-            item.name.as_bytes().to_vec(),
+            item.name_bytes.clone(),
+            item.token.as_bytes().to_vec(),
         ];
         args.extend(ask.targets().iter().map(|path| path_bytes(path)));
-        let out = self.request("activate", &args)?;
+        let out = self.send_request("activate", &args, Some(generation))?;
         if let Some(rest) = out.strip_prefix("fail\t") {
             return Err(decode_text(rest.trim_end_matches('\n')));
         }

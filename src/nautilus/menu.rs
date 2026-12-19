@@ -87,9 +87,9 @@ pub struct Menu {
     /// A Scripts rescan started when the current menu opened.
     #[cfg(not(target_arch = "wasm32"))]
     scan: Option<ScriptScan>,
-    /// An extension activation sent to the host, whose outcome the poll reports.
+    /// Extension activations sent to the host, whose outcomes the poll reports.
     #[cfg(not(target_arch = "wasm32"))]
-    activation: Option<Receiver<Result<(), String>>>,
+    activations: Vec<Receiver<Result<(), String>>>,
     /// What `items` are for.
     loaded: Option<Ask>,
     /// The menu on screen, when one is; items show only while this matches `loaded`.
@@ -116,7 +116,7 @@ impl Menu {
             #[cfg(not(target_arch = "wasm32"))]
             scan: None,
             #[cfg(not(target_arch = "wasm32"))]
-            activation: None,
+            activations: Vec::new(),
             loaded: None,
             shown: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
@@ -198,7 +198,7 @@ impl Menu {
             && !self.jobs.is_pending()
             && self.fresh_scripts.is_none();
         #[cfg(not(target_arch = "wasm32"))]
-        let idle = idle && self.scan.is_none() && self.activation.is_none();
+        let idle = idle && self.scan.is_none() && self.activations.is_empty();
         if idle {
             return;
         }
@@ -211,7 +211,7 @@ impl Menu {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.scan = None;
-            self.activation = None;
+            self.activations.clear();
         }
         self.loaded = None;
         self.shown = None;
@@ -241,6 +241,10 @@ impl Menu {
     /// the Scripts it answered with in place, so the menu is not empty because Python broke.
     pub fn land(&mut self) -> Option<Result<(), String>> {
         let answer = self.jobs.take()?;
+        Some(self.land_answer(answer))
+    }
+
+    fn land_answer(&mut self, answer: Answer) -> Result<(), String> {
         let mut scripts = answer.scripts;
         let mut scripts_at = answer.scripts_at;
         if let Some((ask, fresh, at)) = self.fresh_scripts.take() {
@@ -258,10 +262,30 @@ impl Menu {
         self.script_items = scripts;
         self.loaded_scripts_at = scripts_at;
         self.items = combine(self.base.clone(), self.script_items.clone());
-        Some(match answer.error {
+        match answer.error {
             Some(error) => Err(error),
             None => Ok(()),
-        })
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn show_for_test(&mut self, ask: Ask) {
+        self.shown = Some(ask);
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn seed_fresh_scripts(&mut self, ask: Ask, scripts: Vec<Item>, at: u64) {
+        self.fresh_scripts = Some((ask, scripts, at));
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn accept_answer(&mut self, answer: Answer) -> Result<(), String> {
+        self.land_answer(answer)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn push_activation_for_test(&mut self, result: Receiver<Result<(), String>>) {
+        self.activations.push(result);
     }
 
     /// Applies a Scripts rescan. A menu that is open updates in place; a closed one keeps the
@@ -311,13 +335,22 @@ impl Menu {
     /// The outcome of an extension activation started by `activate`, once the host answers.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn land_activation(&mut self) -> Option<Result<(), String>> {
-        let result = match self.activation.as_ref()?.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("The Nautilus extension host stopped.".into()),
-        };
-        self.activation = None;
-        Some(result)
+        let mut index = 0;
+        while index < self.activations.len() {
+            let result = match self.activations[index].try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Disconnected) => {
+                    Err("The Nautilus extension host stopped.".into())
+                }
+                Err(TryRecvError::Empty) => {
+                    index += 1;
+                    continue;
+                }
+            };
+            self.activations.remove(index);
+            return Some(result);
+        }
+        None
     }
 
     /// Extension activation runs on a worker request; the browser's poll lands its outcome.
@@ -374,13 +407,14 @@ impl Menu {
             let host = self.host.clone();
             let item = item.clone();
             let ask = ask.clone();
+            let generation = host.generation();
             let (send, result) = mpsc::channel();
             std::thread::spawn(move || {
-                let result = host.activate(&item, &ask);
+                let result = host.activate_at(&item, &ask, generation);
                 let _ = send.send(result);
                 host.wake();
             });
-            self.activation = Some(result);
+            self.activations.push(result);
             Ok(())
         }
         #[cfg(target_arch = "wasm32")]

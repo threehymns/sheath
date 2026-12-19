@@ -45,7 +45,6 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn decode_text(text: &str) -> String {
     String::from_utf8_lossy(&decode_bytes(text)).into_owned()
 }
@@ -66,15 +65,16 @@ pub(super) fn decode_path(text: &str) -> PathBuf {
 }
 
 /// One line per item, in preorder: `extension TAB depth TAB name TAB label TAB sensitive TAB
-/// provider TAB position`. The sensitive field is `0` for an item the extension disabled; an
-/// older host leaves it out, and those items are enabled. The last two fields identify the
-/// provider and item inside that provider; an older host leaves them out. Deeper lines belong
-/// to the item before them.
+/// provider TAB position TAB action`. The sensitive field is `0` for an item the extension
+/// disabled; an older host leaves it out, and those items are enabled. The next two fields
+/// identify the provider and item inside that provider; an older host leaves them out. The
+/// action is the host's opaque identity for the exact offered item. Deeper lines belong to the
+/// item before them.
 pub(super) fn parse(text: &str) -> Vec<Item> {
     let mut flat = Vec::new();
     let mut index = 0;
     for line in text.lines() {
-        let mut fields = line.splitn(7, '\t');
+        let mut fields = line.splitn(8, '\t');
         let (Some(extension), Some(depth), Some(name), Some(label)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
@@ -84,9 +84,10 @@ pub(super) fn parse(text: &str) -> Vec<Item> {
             continue;
         };
         let extension = decode_path(extension);
-        let name = name.trim();
+        let name_bytes = decode_bytes(name);
+        let name = String::from_utf8_lossy(&name_bytes).into_owned();
         let label = label.trim();
-        if extension.as_os_str().is_empty() || name.is_empty() || label.is_empty() {
+        if extension.as_os_str().is_empty() || name_bytes.is_empty() || label.is_empty() {
             continue;
         }
         let sensitive = fields.next().is_none_or(|field| field.trim() != "0");
@@ -98,17 +99,20 @@ pub(super) fn parse(text: &str) -> Vec<Item> {
             .next()
             .and_then(|field| field.trim().parse().ok())
             .unwrap_or(0);
+        let token = fields.next().map(decode_text).unwrap_or_default();
         flat.push((
             depth,
             Item {
                 extension,
-                name: name.to_owned(),
+                name,
+                name_bytes,
                 label: label.to_owned(),
                 sensitive,
                 script: None,
                 index,
                 provider,
                 position,
+                token,
                 children: Vec::new(),
             },
         ));
@@ -137,20 +141,20 @@ pub(super) fn parse_columns(text: &str) -> Vec<Column> {
         .filter_map(|line| {
             let mut fields = line.splitn(4, '\t');
             let _extension = decode_path(fields.next()?);
-            let name = fields.next()?.trim();
+            let name = decode_text(fields.next()?);
             let label = fields.next()?.trim();
-            let attribute = fields.next()?.trim();
+            let attribute = decode_text(fields.next()?);
             if attribute.is_empty() {
                 return None;
             }
             Some(Column {
-                name: name.to_owned(),
                 label: if label.is_empty() {
-                    name.to_owned()
+                    name.clone()
                 } else {
                     label.to_owned()
                 },
-                attribute: attribute.to_owned(),
+                name,
+                attribute,
             })
         })
         .collect()
@@ -167,7 +171,7 @@ pub(super) fn parse_attributes(text: &str) -> HashMap<PathBuf, HashMap<String, S
             continue;
         };
         let path = decode_path(path);
-        let attribute = attribute.trim();
+        let attribute = decode_text(attribute);
         let value = value.trim();
         if path.as_os_str().is_empty() || attribute.is_empty() {
             continue;

@@ -173,14 +173,19 @@ def _columns_in(loaded):
                 _warn(path, "get_columns: %s" % exc)
                 continue
             for column in columns:
-                name = _field(column.get_name())
-                attribute = _field(column.get_attribute())
+                name = str(column.get_name() or "")
+                attribute = str(column.get_attribute() or "")
                 if not attribute or attribute in seen:
                     continue
                 seen.add(attribute)
                 _out(
                     "%s\t%s\t%s\t%s\n"
-                    % (_encode(path), name, _field(column.get_label()) or name, attribute)
+                    % (
+                        _encode(path),
+                        _encode(name),
+                        _field(column.get_label()) or _field(name),
+                        _encode(attribute),
+                    )
                 )
 
 
@@ -195,6 +200,7 @@ def _serve(dirs):
         for line in sys.stdin:
             requests.put(line)
         requests.put(None)
+        _stdin_ended()
 
     threading.Thread(target=read, daemon=True).start()
 
@@ -259,8 +265,10 @@ def _reply(line, loaded):
     elif mode == "attributes":
         count = int(args[0]) if args else 0
         _attributes_in(loaded, args[1 : 1 + count], args[1 + count :])
-    elif mode == "activate" and len(args) >= 5:
-        error = _activate_in(loaded, args[0], args[1], args[2], args[3], args[4], args[5:])
+    elif mode == "activate" and len(args) >= 6:
+        error = _activate_in(
+            loaded, args[0], args[1], args[2], args[3], args[4], args[5], args[6:]
+        )
         if error:
             _out("fail\t%s\n" % _encode(_field(error)))
     else:
@@ -281,28 +289,25 @@ def _attributes_in(loaded, names, paths):
         for name in names:
             value = file.get_string_attribute(name)
             if value:
-                _out("%s\t%s\t%s\n" % (_encode(original), name, _field(value)))
-
-
-def _flatten(found):
-    for item, _depth, _label, _sensitive, children in found:
-        yield item
-        yield from _flatten(children)
+                _out("%s\t%s\t%s\n" % (_encode(original), _encode(name), _field(value)))
 
 
 def _run_handlers(path, label, item, handlers):
     """Runs an item's activate callbacks off the protocol thread and reports any failure."""
-    for callback, extra in handlers:
-        try:
-            callback(item, *extra)
-        except Exception as exc:
-            _warn(path, "activate %s: %s" % (label, exc))
-            _out("notice\t%s\n" % _encode(_field("Couldn’t run %s: %s" % (label, exc))))
-            return
+    try:
+        for callback, extra in handlers:
+            try:
+                callback(item, *extra)
+            except Exception as exc:
+                _warn(path, "activate %s: %s" % (label, exc))
+                _out("notice\t%s\n" % _encode(_field("Couldn’t run %s: %s" % (label, exc))))
+                return
+    finally:
+        _callback_end()
 
 
-def _activate_in(loaded, mode, path, provider_index, position, name, targets):
-    """Finds the item on its original provider instance and starts its callback.
+def _activate_in(loaded, mode, path, provider_index, position, name, token, targets):
+    """Runs the callback of the exact item the menu offered under `token`.
 
     Returns an error message when the click cannot be honored, or None once the callback
     thread has started; a callback that throws is reported later as a notice.
@@ -312,63 +317,37 @@ def _activate_in(loaded, mode, path, provider_index, position, name, targets):
         wanted_position = int(position)
     except (TypeError, ValueError):
         return "The extension no longer offers this action."
-    target = None
-    for candidate, providers in loaded:
-        if os.path.abspath(candidate) == os.path.abspath(path):
-            target = (candidate, providers)
-            break
-    if target is None:
-        _add_extension_folder(path)
-        try:
-            target = (path, _providers(path))
-        except Exception as exc:
-            _warn(path, exc)
-            return "Couldn’t load the extension."
-        loaded.append(target)
-    path, providers = target
+    action = _ACTIONS.get(token)
+    if action is None:
+        return "The extension no longer offers this action."
+    action_path, action_provider, action_position, item = action
+    if (
+        action_provider != wanted_provider
+        or action_position != wanted_position
+        or str(item.get_name()) != name
+        or os.path.abspath(action_path) != os.path.abspath(path)
+    ):
+        return "The extension no longer offers this action."
     files = [FileInfo(target_path) for target_path in targets]
-    if mode == "background":
-        method = "get_background_items"
-        argument = files[0] if files else None
-        info_files = files[:1]
-    else:
-        method = "get_file_items"
-        argument = files
-        info_files = files
     # Nautilus runs every extension's info providers before the menu providers, including
     # when a menu item's callback reads attributes another extension set on the files.
+    info_files = files[:1] if mode == "background" else files
     _updates(loaded, info_files, time.monotonic() + ASYNC_WAIT)
-    if not (0 <= wanted_provider < len(providers)):
-        return "The extension no longer offers this action."
-    provider = providers[wanted_provider]
-    if not isinstance(provider, MenuProvider):
-        return "The extension no longer offers this action."
-    items = list(_flatten(_items(path, provider, method, argument)))
-    item = None
-    if 0 <= wanted_position < len(items):
-        candidate = items[wanted_position]
-        if _field(candidate.get_name()) == name:
-            item = candidate
-    if item is None:
-        # The menu may have reordered dynamically since it was listed; fall back within the same
-        # provider so a repeated name in another provider can still never be picked.
-        item = next(
-            (candidate for candidate in items if _field(candidate.get_name()) == name),
-            None,
-        )
-    if item is None:
-        _warn(path, "no item named %s" % name)
-        return "The extension no longer offers this action."
     if not item.get_sensitive():
         return "This action is disabled."
     handlers = item._handlers.get("activate", [])
     if not handlers:
-        _warn(path, "item %s has no activate callback" % name)
+        _warn(path, "item %s has no activate callback" % _field(name))
         return "This action has no callback."
-    label = _field(item.get_label()) or name
-    threading.Thread(
-        target=_run_handlers, args=(path, label, item, handlers), daemon=True
-    ).start()
+    label = _field(item.get_label()) or _field(name)
+    _callback_start()
+    try:
+        threading.Thread(
+            target=_run_handlers, args=(path, label, item, handlers), daemon=True
+        ).start()
+    except Exception:
+        _callback_end()
+        raise
     return None
 
 

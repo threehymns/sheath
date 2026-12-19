@@ -109,6 +109,8 @@ fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> 
                     index: 0,
                     provider: 0,
                     position: 0,
+                    token: String::new(),
+                    name_bytes: Vec::new(),
                     children: Vec::new(),
                 });
             }
@@ -125,6 +127,8 @@ fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> 
                 index: 0,
                 provider: 0,
                 position: 0,
+                token: String::new(),
+                name_bytes: Vec::new(),
                 children,
             })
         })
@@ -168,6 +172,8 @@ pub(super) fn append(items: &mut Vec<Item>, scripts: Vec<Item>) {
         index,
         provider: 0,
         position: 0,
+        token: String::new(),
+        name_bytes: Vec::new(),
         children,
     });
 }
@@ -337,6 +343,8 @@ mod tests {
             index: 0,
             provider: 0,
             position: 0,
+            token: String::new(),
+            name_bytes: Vec::new(),
             children: Vec::new(),
         };
         let script = Item {
@@ -348,6 +356,8 @@ mod tests {
             index: 0,
             provider: 0,
             position: 0,
+            token: String::new(),
+            name_bytes: Vec::new(),
             children: Vec::new(),
         };
         let mut items = vec![extension];
@@ -371,6 +381,8 @@ mod tests {
                 index: 0,
                 provider: 0,
                 position: 0,
+                token: String::new(),
+                name_bytes: Vec::new(),
                 children: Vec::new(),
             }
         };
@@ -383,6 +395,8 @@ mod tests {
             index: 0,
             provider: 0,
             position: 0,
+            token: String::new(),
+            name_bytes: Vec::new(),
             children: vec![leaf("inner"), leaf("other")],
         };
         let mut items = Vec::new();
