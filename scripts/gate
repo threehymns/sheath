@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 #
 # The slow gate: formatting, compilation, lints, the keybind refusal guard and the
-# tests. `pre-commit` runs formatting on staged Rust; `.githooks/pre-push` runs this
-# script for the tip of each pushed ref. CI checks formatting only, because the
+# tests. Run it yourself for a full check. CI checks formatting only, because the
 # native build needs Zig 0.17 (see `.github/workflows/checks.yml`).
 #
 #   scripts/gate            # everything

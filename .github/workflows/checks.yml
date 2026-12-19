@@ -1,6 +1,6 @@
 # Runs the cheap formatting check on every push. Native check, clippy and test steps stay in
-# `scripts/gate` (run by `.githooks/pre-push`): the workspace's `avar` crate builds rune-tty with
-# its Ghostty engine, which needs Zig 0.17 on PATH, and hosted runners do not provide it.
+# `scripts/gate`: the workspace's `avar` crate builds rune-tty with its Ghostty engine, which
+# needs Zig 0.17 on PATH, and hosted runners do not provide it.
 name: Checks
 
 on:

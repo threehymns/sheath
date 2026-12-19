@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # Reject a commit that stages a file too big to hold in context at once. Sizes are
-# measured on the staged blob, not the working tree. Tune max_tokens if the limit
-# changes.
+# measured on the staged blob, not the working tree. The remedy is in
+# docs/splitting-files.md; tune max_tokens if the limit changes.
 
 set -uo pipefail
 
@@ -11,25 +11,6 @@ bytes_per_token=4
 max_bytes=$((max_tokens * bytes_per_token))
 
 cd "$(git rev-parse --show-toplevel)" 2>/dev/null || exit 0
-
-# Formatting runs on the staged snapshot, so unstaged edits neither hide nor cause a
-# failure; `pre-push` gates the tip of each pushed ref with the slower checks.
-if [[ -n $(git diff --cached --name-only --diff-filter=ACMR -- '*.rs') ]]; then
-  if ! command -v cargo >/dev/null 2>&1; then
-    printf '\n✗ pre-commit: cargo is not on PATH; staged Rust cannot be format-checked. Install Rust, or commit with git commit --no-verify.\n' >&2
-    exit 1
-  fi
-  snapshot=$(mktemp -d)
-  trap 'rm -rf "$snapshot"' EXIT
-  if ! git checkout-index -a --ignore-skip-worktree-bits --prefix="$snapshot/"; then
-    printf '\n✗ pre-commit: could not export the staged snapshot for formatting.\n' >&2
-    exit 1
-  fi
-  if ! (cd "$snapshot" && cargo fmt --all -- --check) >&2; then
-    printf '\n✗ pre-commit: staged Rust is not formatted. Run `cargo fmt`, then stage the result.\n' >&2
-    exit 1
-  fi
-fi
 
 # Never worth splitting: generated, vendored or machine-maintained.
 # Globs match the whole path; add project-specific entries here.
