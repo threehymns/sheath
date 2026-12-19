@@ -285,6 +285,8 @@ pub fn on_visibility(s: &mut App, visible: bool, _: &mut Tx) {
 /// not decided is cancelled.
 pub fn on_close(s: &mut App, _: &mut Tx) {
     s.pick_closed();
+    // Rune's fast exit skips destructors, so stop the long-lived Python host here.
+    s.nautilus_host.stop();
 }
 
 impl App {
