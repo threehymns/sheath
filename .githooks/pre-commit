@@ -13,7 +13,7 @@ max_bytes=$((max_tokens * bytes_per_token))
 cd "$(git rev-parse --show-toplevel)" 2>/dev/null || exit 0
 
 # Formatting runs on the staged snapshot, so unstaged edits neither hide nor cause a
-# failure; `pre-push` gates outgoing revisions with the slower checks.
+# failure; `pre-push` gates the tip of each pushed ref with the slower checks.
 if [[ -n $(git diff --cached --name-only --diff-filter=ACMR -- '*.rs') ]]; then
   if ! command -v cargo >/dev/null 2>&1; then
     printf '\n✗ pre-commit: cargo is not on PATH; staged Rust cannot be format-checked. Install Rust, or commit with git commit --no-verify.\n' >&2

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 #
-# Run the slow gate against every revision a push sends. Git passes the outgoing refs
-# on stdin; each revision is checked out in its own temporary worktree, so the gate
-# validates exactly the tree that is sent, not the current checkout.
+# Run the slow gate against the tip of every ref a push sends. Git passes the
+# outgoing refs on stdin; each ref's tip commit is checked out in its own temporary
+# worktree, so the gate validates exactly the tree that is sent, not the current
+# checkout. Earlier commits in a pushed range are ancestors of that tip and are
+# gated through it.
 #
 # Installed by `scripts/install-hooks`. Run `scripts/gate` directly to check the
 # current checkout.

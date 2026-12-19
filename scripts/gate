@@ -2,8 +2,8 @@
 #
 # The slow gate: formatting, compilation, lints, the keybind refusal guard and the
 # tests. `pre-commit` runs formatting on staged Rust; `.githooks/pre-push` runs this
-# script for every outgoing revision. CI checks formatting only, because the native
-# build needs Zig 0.17 (see `.github/workflows/checks.yml`).
+# script for the tip of each pushed ref. CI checks formatting only, because the
+# native build needs Zig 0.17 (see `.github/workflows/checks.yml`).
 #
 #   scripts/gate            # everything
 #   scripts/gate fmt        # one step, by name: refusal, fmt, check, clippy, test
