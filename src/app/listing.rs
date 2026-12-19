@@ -561,11 +561,6 @@ impl Listing {
         }
     }
 
-    pub(crate) fn hidden(entry: &Entry, rules: &Rules, show_hidden: bool) -> bool {
-        let (has_entries, needs_path) = rules.entry_flags();
-        Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path)
-    }
-
     // `has_entries`/`needs_path` are the caller's once-per-pass `entry_flags`: asking per row
     // would rescan every rule for every row. With no entry rules a row hides nothing by rule,
     // and with no path pattern no matcher reads the path, so the empty path stands in for it

@@ -206,7 +206,6 @@ impl App {
         self.ext_drop_crumb = None;
         self.crumbs_at.clear();
         self.menu = None;
-        self.menu_rules = false;
         self.empty_menu = None;
         self.header_menu = None;
         self.place_menu = None;

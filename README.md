@@ -302,16 +302,14 @@ Its height is remembered in `session.kdl`. The web build, and a desktop build ma
 | New folder | Shift+Cmd/Ctrl+N, the toolbar button, an empty folder's button, or a chosen folder's row menu |
 | New file | Cmd/Ctrl+Alt+N |
 | Copy, cut, paste, duplicate | Cmd/Ctrl+C, X, V, D; copy and cut also reach the system clipboard, and paste reads it |
-| Make an alias | The row menu, or the command bar: `Make Alias` |
+| Make an alias | The command bar: `Make Alias` |
 | Extract from an archive | The row menu inside an archive, or the command bar: `Extract…` |
 | Copy path | Shift+Cmd/Ctrl+C, or the row menu; paths under your home folder start with `~` |
-| Copy name | The row menu, or the command bar: `Copy Name` |
 | Command bar | Cmd/Ctrl+P |
 | Show or hide the terminal | Ctrl+Shift+T (Cmd+Shift+T on macOS), the row menu, or the command bar: `Open Terminal Here` |
 | Copy the terminal selection | Ctrl+Shift+C (Cmd+Shift+C on macOS) |
 | Paste into the terminal | Ctrl+Shift+V (Cmd+Shift+V on macOS) |
 | Open a link in the terminal | Cmd/Ctrl+click |
-| Reveal in the system file manager | The row menu, or the command bar: `Reveal in File Manager` |
 | Reorder places | Drag a place in the sidebar |
 | Add to the sidebar | Drag a folder or file from the list between sidebar places, or the row/folder menu's `Add This Folder to the Sidebar` |
 | Place menu | Right-click a place in the sidebar |

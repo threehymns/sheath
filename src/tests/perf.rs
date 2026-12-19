@@ -154,8 +154,8 @@ fn perf_forced_commit() {
     print(&reports);
 }
 
-// Where the filter's milliseconds go: the rules check on every row, the visible list, the set of
-// ids the selection is pruned against, and the name match a query and typeahead both do.
+// Where the filter's milliseconds go: the visible list, the set of ids the selection is pruned
+// against, and the name match a query and typeahead both do.
 #[test]
 #[ignore]
 fn perf_filter_parts() {
@@ -174,17 +174,6 @@ fn perf_filter_parts() {
             at.elapsed().as_secs_f64() * 1e3 / 20.0
         );
     };
-    time(
-        "rules check per row",
-        Box::new(|| {
-            black_box(
-                (0..shown)
-                    .filter_map(|i| app.listing.row(i))
-                    .filter(|entry| app.entry_hidden(entry))
-                    .count(),
-            );
-        }),
-    );
     time(
         "visible list",
         Box::new(|| {
@@ -2069,15 +2058,14 @@ fn perf_is_cut_large() {
     println!("perf_is_cut_large miss all rows x2 asks: {miss_ms:.3} ms per pass (median of 9)");
 }
 
-// Copy Names and Copy Path with every row selected: cloning every selected id
-// and resolving each one with a linear find over the listing made both
-// quadratic in the row count.
+// Copy Path with every row selected: cloning every selected id and resolving each
+// one with a linear find over the listing made it quadratic in the row count.
 //
 // Run with:
-// cargo test --release perf_copy_names -- --ignored --nocapture --test-threads=1
+// cargo test --release perf_copy_paths -- --ignored --nocapture --test-threads=1
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
-fn perf_copy_names() {
+fn perf_copy_paths() {
     let (_dir, mut rt) = list_runtime(20_000);
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
@@ -2085,14 +2073,7 @@ fn perf_copy_names() {
     assert_eq!(rt.state.listing.len(), 20_000);
     assert_eq!(rt.state.listing.selection_len(), 20_000);
     // The old semantics, spelled out: selected ids in view order, each resolved
-    // back to its row, names and paths joined with "\n".
-    let expected_names = rt
-        .state
-        .selected_ids()
-        .iter()
-        .filter_map(|id| rt.state.entry_name(id).map(str::to_owned))
-        .collect::<Vec<_>>()
-        .join("\n");
+    // back to its row, paths joined with "\n".
     let expected_paths = rt
         .state
         .selected_ids()
@@ -2108,17 +2089,7 @@ fn perf_copy_names() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(expected_names.lines().count(), 20_000);
     assert_eq!(expected_paths.lines().count(), 20_000);
-    rt.update(|app, tx| app.copy_names(tx));
-    for _ in 0..4 {
-        rt.frame(0.05);
-    }
-    assert_eq!(
-        clipboard.text().map(|t| t.to_string()),
-        Some(expected_names),
-        "copy-names carries every selected name in view order"
-    );
     rt.update(|app, tx| app.copy_paths(tx));
     for _ in 0..4 {
         rt.frame(0.05);
@@ -2130,21 +2101,8 @@ fn perf_copy_names() {
     );
     let mut tx = rune::Tx::default();
     for _ in 0..2 {
-        rt.state.copy_names(&mut tx);
         rt.state.copy_paths(&mut tx);
     }
-    let mut samples = Vec::with_capacity(9);
-    for _ in 0..9 {
-        let at = Instant::now();
-        rt.state.copy_names(&mut tx);
-        black_box(&tx);
-        samples.push(at.elapsed().as_secs_f64() * 1e3);
-    }
-    samples.sort_by(f64::total_cmp);
-    println!(
-        "perf_copy_names copy_names 20000 selected: {:.3} ms (median of 9)",
-        samples[samples.len() / 2]
-    );
     let mut samples = Vec::with_capacity(9);
     for _ in 0..9 {
         let at = Instant::now();
@@ -2154,7 +2112,7 @@ fn perf_copy_names() {
     }
     samples.sort_by(f64::total_cmp);
     println!(
-        "perf_copy_names copy_paths 20000 selected: {:.3} ms (median of 9)",
+        "perf_copy_paths copy_paths 20000 selected: {:.3} ms (median of 9)",
         samples[samples.len() / 2]
     );
 }
