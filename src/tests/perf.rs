@@ -576,9 +576,15 @@ fn perf_closed_panes() {
 // External-drag feedback on every pointer move: `ext_drop_feedback` runs per target under the
 // pointer and, for a Move, re-checks every carried source against the destination (same-folder,
 // into-itself, readability/volume in `move_preflight`). Each sample is one Shift drag (a Move)
-// over an alternating destination folder row plus the frame that evaluates it; the sources live
-// outside the folder on screen so the app's own rows stay out of the timing. Fixtures are built
-// before the clock starts; reports only, no threshold asserted.
+// over a destination folder row plus the frame that evaluates it; the sources live outside the
+// folder on screen so the app's own rows stay out of the timing. Fixtures are built before the
+// clock starts; reports only, no threshold asserted.
+//
+// Three shapes per count: alternating destinations (every evaluation is a first look at its
+// target), repeated moves over one hovered destination (what a pointer travelling within one
+// row pays per move), and the sibling shape — the carried paths published by another window's
+// `begin_external_drag`, so this window recognises the drag only through the published record,
+// repeated over one destination.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_ext_drop_feedback_move() {
@@ -609,6 +615,15 @@ fn perf_ext_drop_feedback_move() {
                 ..Mods::default()
             };
             let ops = rune::DragOperations::COPY | rune::DragOperations::MOVE;
+            let report = |label: String, samples: &mut Vec<f64>| {
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "{label}: median {:.3} ms, p95 {:.3} ms",
+                    samples[samples.len() / 2],
+                    samples[(samples.len() as f64 * 0.95) as usize]
+                );
+            };
+            // Alternating destinations: no two consecutive evaluations aim at the same folder.
             for i in 0..5 {
                 rt.drag_files_with(paths.clone(), Some(dests[i % 2]), shift, ops);
                 rt.frame(1.0 / 60.0);
@@ -621,13 +636,64 @@ fn perf_ext_drop_feedback_move() {
                 rt.frame(1.0 / 60.0);
                 samples.push(at.elapsed().as_secs_f64() * 1e3);
             }
-            black_box(&paths);
-            samples.sort_by(f64::total_cmp);
-            println!(
-                "ext_drop_feedback move {kind} {count}: median {:.3} ms, p95 {:.3} ms",
-                samples[samples.len() / 2],
-                samples[(samples.len() as f64 * 0.95) as usize]
+            report(
+                format!("ext_drop_feedback move {kind} {count} alternating"),
+                &mut samples,
             );
+            // Repeated moves over one hovered destination: each evaluation's inputs are the
+            // previous one's, as they are while the pointer travels within a row.
+            for _ in 0..5 {
+                rt.drag_files_with(paths.clone(), Some(dests[0]), shift, ops);
+                rt.frame(1.0 / 60.0);
+            }
+            let mut samples = Vec::with_capacity(50);
+            for _ in 0..50 {
+                let carried = paths.clone();
+                let at = Instant::now();
+                rt.drag_files_with(carried, Some(dests[0]), shift, ops);
+                rt.frame(1.0 / 60.0);
+                samples.push(at.elapsed().as_secs_f64() * 1e3);
+            }
+            report(
+                format!("ext_drop_feedback move {kind} {count} repeated"),
+                &mut samples,
+            );
+            // Sibling shape: another window publishes these paths as its own drag-out, so
+            // recognising the drag here is matching against the published record, never this
+            // window's own session flags.
+            let mut source_app = app(&outside);
+            source_app.select_all();
+            assert_eq!(
+                source_app
+                    .drag_out_paths("f:item0000")
+                    .expect("the pressed row carries the selection")
+                    .len(),
+                count,
+                "the source window publishes every carried path"
+            );
+            source_app.begin_external_drag("f:item0000");
+            assert!(
+                !rt.state.own_session() && rt.state.own_session_for(&paths),
+                "this window recognises the drag only through the published record"
+            );
+            for _ in 0..5 {
+                rt.drag_files_with(paths.clone(), Some(dests[0]), shift, ops);
+                rt.frame(1.0 / 60.0);
+            }
+            let mut samples = Vec::with_capacity(50);
+            for _ in 0..50 {
+                let carried = paths.clone();
+                let at = Instant::now();
+                rt.drag_files_with(carried, Some(dests[0]), shift, ops);
+                rt.frame(1.0 / 60.0);
+                samples.push(at.elapsed().as_secs_f64() * 1e3);
+            }
+            source_app.finish_external_drag("f:item0000", rune::DragOutcome::Copied);
+            report(
+                format!("ext_drop_feedback sibling {kind} {count} repeated"),
+                &mut samples,
+            );
+            black_box(&paths);
         }
     }
 }

@@ -7,6 +7,7 @@ use rune::{
     DropInfo, Icon, Tx,
 };
 use rune_kit::glyphs;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -51,33 +52,70 @@ fn take_left_global() -> Vec<PathBuf> {
 // window: the clearing hooks run in every window (a press or a navigation in a sibling
 // window must not end a drag it never started), so only the source window clears it.
 thread_local! {
-    static OWN_DRAG: std::cell::RefCell<(usize, Vec<PathBuf>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
+    static OWN_DRAG: std::cell::RefCell<(usize, HashSet<PathBuf>)> =
+        std::cell::RefCell::new((0, HashSet::new()));
+}
+
+// Monotonic version of the published record above: bumped whenever it is published or
+// cleared by its owner, so a memo keyed on the version knows the record changed under it
+// without re-matching (see the feedback memo in `drop_feedback`).
+thread_local! {
+    static OWN_DRAG_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn own_drag_generation() -> u64 {
+    OWN_DRAG_GEN.with(|cell| cell.get())
+}
+
+fn bump_own_drag_generation() {
+    OWN_DRAG_GEN.with(|cell| cell.set(cell.get().wrapping_add(1)));
 }
 
 fn record_own_drag_global(owner: usize, paths: &[PathBuf]) {
-    OWN_DRAG.with(|own| *own.borrow_mut() = (owner, paths.to_vec()));
+    // Canonicalized once, here at publish (drag start), never per pointer move: the set
+    // carries each path in its published spelling and its canonical one, so matching an
+    // incoming path spelled either way is a hash probe, not a pairwise canonicalize of
+    // both sides — at 1,000 carried paths that pairing cost up to a million
+    // canonicalizations per move.
+    let mut carried = HashSet::with_capacity(paths.len() * 2);
+    for path in paths {
+        carried.insert(path.clone());
+        if let Ok(canon) = crate::vfs::canonicalize(path) {
+            carried.insert(canon);
+        }
+    }
+    OWN_DRAG.with(|own| *own.borrow_mut() = (owner, carried));
+    bump_own_drag_generation();
 }
 
 fn clear_own_drag_global(owner: usize) {
-    OWN_DRAG.with(|own| {
+    let cleared = OWN_DRAG.with(|own| {
         let mut own = own.borrow_mut();
         if own.0 == owner {
             own.1.clear();
+            true
+        } else {
+            false
         }
     });
+    if cleared {
+        bump_own_drag_generation();
+    }
 }
 
 /// Whether `paths` is the drag this process's own drag-out is carrying: every path in it
-/// is one the source window published, spelled however the platform carried it.
+/// is one the source window published, spelled however the platform carried it — the
+/// published spellings and their canonical forms sit in one hash set, so an incoming path
+/// is a probe (canonicalizing it once only when its own spelling misses).
 fn own_drag_global_matches(paths: &[PathBuf]) -> bool {
     !paths.is_empty()
         && OWN_DRAG.with(|own| {
             let own = own.borrow();
             !own.1.is_empty()
-                && paths
-                    .iter()
-                    .all(|path| own.1.iter().any(|own| super::files::same_folder(own, path)))
+                && paths.iter().all(|path| {
+                    own.1.contains(path)
+                        || crate::vfs::canonicalize(path).is_ok_and(|canon| own.1.contains(&canon))
+                })
         })
 }
 
@@ -123,93 +161,6 @@ fn crumb_name(path: &Path) -> String {
 
 fn inside(rect: [f32; 4], x: f32, y: f32) -> bool {
     x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
-}
-
-/// The metadata of the entry at `path` itself: `symlink_metadata` natively, `metadata` in the
-/// browser tree (which holds no links, so the two spellings answer alike there).
-fn link_metadata(path: &Path) -> std::io::Result<crate::vfs::Metadata> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        crate::vfs::symlink_metadata(path)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        crate::vfs::metadata(path)
-    }
-}
-
-/// [`crate::vfs::same_volume_from_link`] over metadata the caller already holds, for the
-/// preflight that has asked after both sides: on Unix the volume is the device pair, which the
-/// link and destination metadata already carry.
-#[cfg(unix)]
-fn same_volume_preflight(
-    link_meta: &crate::vfs::Metadata,
-    dest_meta: &crate::vfs::Metadata,
-    _source: &Path,
-    _destination: &Path,
-) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    link_meta.dev() == dest_meta.dev()
-}
-
-#[cfg(not(unix))]
-fn same_volume_preflight(
-    _link_meta: &crate::vfs::Metadata,
-    _dest_meta: &crate::vfs::Metadata,
-    source: &Path,
-    destination: &Path,
-) -> bool {
-    crate::vfs::same_volume_from_link(source, destination)
-}
-
-/// Whether every carried item can land in `destination`, checked before a Move is offered
-/// for it: the folder stands and is writable, every source is there, readable, and not
-/// headed into itself or already home. Deep folder contents are the transfer's to meet.
-/// `canon_destination` is the destination canonicalized once by the caller (feedback runs this
-/// per pointer move), and each source is stat'ed once here for every check below.
-fn move_preflight(
-    sources: &[PathBuf],
-    destination: &Path,
-    canon_destination: Option<&Path>,
-) -> bool {
-    let dest_meta = match crate::vfs::metadata(destination) {
-        Ok(meta) if meta.is_dir() && !meta.permissions().readonly() => meta,
-        _ => return false,
-    };
-    sources.iter().all(|source| {
-        let Ok(link_meta) = link_metadata(source) else {
-            return false;
-        };
-        !source
-            .parent()
-            .is_some_and(|dir| super::files::same_folder_canon(dir, destination, canon_destination))
-            && !super::files::into_itself_canon(
-                source,
-                destination,
-                canon_destination,
-                &link_meta,
-                // A same-volume rename never reads the file, so an unreadable one still
-                // moves; readability only gates the cross-volume copy that must open it.
-            )
-            && (same_volume_preflight(&link_meta, &dest_meta, source, destination)
-                || source_readable(source, &link_meta))
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn source_readable(source: &Path, meta: &crate::vfs::Metadata) -> bool {
-    // Only a regular file is opened: a folder, link, or anything else must not block
-    // (a fifo) or fail the check for the transfer's own sake.
-    if meta.file_type().is_file() {
-        std::fs::File::open(source).is_ok()
-    } else {
-        true
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn source_readable(_source: &Path, _meta: &crate::vfs::Metadata) -> bool {
-    true
 }
 
 /// The identity of the entry at `path` itself (a link's own, not its target's), for
@@ -911,6 +862,15 @@ impl App {
     /// drag-out resolves as its internal drag does — the copy key copies, otherwise the
     /// volumes decide. The destination is named the way the platform names it under the
     /// drag image.
+    ///
+    /// Runs per pointer move, so the verdict is memoized (`ext_drop_memo`) on every input
+    /// it reads: drag session, destination and its name, carried paths, mods and allowed
+    /// operations, the drive flag, this window's own-session flag, and the published
+    /// own-drag record's generation. A hit costs comparisons alone; a miss computes the
+    /// verdict from the live disk (`ext_drop_feedback_fresh`) and stores it. The verdict
+    /// describes the disk at first hover over a target — the drop itself revalidates in
+    /// `transfer_paths`, so a hit can misdescribe a disk that changed mid-hover but can
+    /// never land past a refusal.
     pub fn ext_drop_feedback(
         &self,
         info: &DropInfo<'_>,
@@ -921,6 +881,43 @@ impl App {
         if !self.ext_drag_ok() {
             return DropFeedback::none();
         }
+        let own_session = self.own_session();
+        let own_generation = own_drag_generation();
+        let hit = match &*self.ext_drop_memo.borrow() {
+            Some(memo) => memo.verdict_for(
+                info,
+                destination,
+                destination_name,
+                via_drive,
+                own_session,
+                own_generation,
+            ),
+            None => None,
+        };
+        if let Some(verdict) = hit {
+            return verdict;
+        }
+        let verdict = self.ext_drop_feedback_fresh(info, destination, destination_name, via_drive);
+        *self.ext_drop_memo.borrow_mut() = Some(super::drop_feedback::ExtDropMemo::new(
+            info,
+            destination,
+            destination_name,
+            via_drive,
+            own_session,
+            own_generation,
+            verdict.clone(),
+        ));
+        verdict
+    }
+
+    /// Computes the feedback verdict from the live disk; `ext_drop_feedback` memoizes it.
+    fn ext_drop_feedback_fresh(
+        &self,
+        info: &DropInfo<'_>,
+        destination: &Path,
+        destination_name: &str,
+        via_drive: bool,
+    ) -> DropFeedback {
         let operation = if self.own_session_for(info.paths()) {
             #[cfg(target_os = "macos")]
             let (copy_key, move_key) = (info.mods().alt, info.mods().cmd);
@@ -953,14 +950,20 @@ impl App {
         // Every carried item already sits in this folder: a move there lands nothing, and
         // offering one would negotiate a transfer that then no-ops, so it is refused —
         // but a copy there still lands, as a numbered duplicate, its arrivals numbering
-        // downstream in `transfer_paths` as a paste in place does.
-        if operation == Some(DragOperation::Move)
-            && !info.paths().is_empty()
-            && info.paths().iter().all(|p| {
-                p.parent().is_some_and(|dir| {
-                    super::files::same_folder_canon(dir, destination, canon_destination.as_deref())
-                })
-            })
+        // downstream in `transfer_paths` as a paste in place does. Computed once here and
+        // threaded into the preflight below, which used to re-ask it (and re-canonicalize
+        // every parent) per source a second time in the same evaluation.
+        let parents_home = (operation == Some(DragOperation::Move) && !info.paths().is_empty())
+            .then(|| {
+                super::drop_feedback::parents_home(
+                    info.paths(),
+                    destination,
+                    canon_destination.as_deref(),
+                )
+            });
+        if parents_home
+            .as_deref()
+            .is_some_and(|home| home.iter().all(|&already| already))
         {
             return DropFeedback::none();
         }
@@ -970,8 +973,12 @@ impl App {
         // would take the unlanded originals with it. What cannot be promised as a move is
         // offered as a copy instead, which keeps every source standing.
         let operation = if operation == Some(DragOperation::Move)
-            && !move_preflight(info.paths(), destination, canon_destination.as_deref())
-        {
+            && !super::drop_feedback::move_preflight(
+                info.paths(),
+                destination,
+                canon_destination.as_deref(),
+                parents_home.as_deref().unwrap_or(&[]),
+            ) {
             info.allowed()
                 .contains(DragOperation::Copy)
                 .then_some(DragOperation::Copy)
