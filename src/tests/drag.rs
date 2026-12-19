@@ -1874,6 +1874,43 @@ fn copying_a_search_hit_onto_its_own_folder_numbers_the_copy() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn copying_a_listed_file_that_became_a_folder_into_itself_is_refused() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    assert!(
+        !app.listing
+            .find("f:file2.txt")
+            .expect("the file is listed")
+            .is_dir,
+        "the listing remembers a file"
+    );
+    let source = dir.path().join("file2.txt");
+    fs::remove_file(&source).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(source.join("sub")).unwrap();
+    let destination = dir.path().join("alias");
+    std::os::unix::fs::symlink(source.join("sub"), &destination).unwrap();
+
+    assert!(
+        !app.copy_selection_into(&destination),
+        "the stale file flag must not skip the containment check"
+    );
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("can’t copy into itself")),
+        "the refusal is reported: {:?}",
+        app.error
+    );
+    assert!(
+        !source.join("sub").join("file2.txt").exists(),
+        "nothing was copied inside the source"
+    );
+}
+
 #[test]
 fn copying_a_folder_and_a_match_inside_it_copies_once_under_the_folder() {
     let dir = fixture();
