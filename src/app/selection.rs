@@ -608,12 +608,17 @@ impl App {
 
     /// Keeps the extension and Scripts menu's items and columns ready for what is on screen,
     /// and lands the host's answers.
-    pub(super) fn poll_nautilus(&mut self) -> bool {
+    pub(super) fn poll_nautilus(&mut self, tx: &mut Tx) -> bool {
         let mut redraw = false;
         if self.config.nautilus_extensions && !self.in_archive() {
             self.nautilus_host.ensure_started();
+            if let Some(notice) = self.nautilus_host.take_notice() {
+                self.report_nautilus(notice);
+                redraw = true;
+            }
             if self.nautilus_host.take_update() {
                 self.nautilus.refresh();
+                self.nautilus_attributes.stop();
                 redraw = true;
             }
             let targets: Vec<PathBuf> = self
@@ -633,6 +638,12 @@ impl App {
         if self.nautilus.land_scripts() {
             redraw = true;
         }
+        if let Some(result) = self.nautilus.land_activation() {
+            redraw = true;
+            if let Err(err) = result {
+                self.report_nautilus(err);
+            }
+        }
         if let Some(result) = self.nautilus.land() {
             redraw = true;
             if let Err(err) = result {
@@ -650,6 +661,18 @@ impl App {
             if let Err(err) = result {
                 self.report_nautilus(err);
             }
+        }
+        let retry = [
+            self.nautilus_columns.retry_in(),
+            self.nautilus_attributes.retry_in(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(wait) = retry {
+            tx.wake_after_key(super::scrolling::NAUTILUS_RETRY_WAKE, wait);
+        } else {
+            tx.cancel_wake(super::scrolling::NAUTILUS_RETRY_WAKE);
         }
         redraw
     }
@@ -670,7 +693,9 @@ impl App {
             .filter_map(|index| self.listing.row(index))
             .map(|entry| entry.path.clone())
             .collect();
-        self.nautilus_attributes.preload(&attributes, &paths);
+        let listing = self.listing.version();
+        self.nautilus_attributes
+            .preload(&attributes, &paths, listing);
     }
 
     /// How much of a row the extension columns take, so the name cell ends before them.

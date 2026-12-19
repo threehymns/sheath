@@ -16,12 +16,13 @@ pub(crate) fn run(
     rune_tty::spawn_detached(command(script, targets, folder), &item.label)
 }
 
-/// The command Nautilus would start: the selected paths as arguments, the view folder as the
+/// The command Nautilus would start: the selected files as arguments, the view folder as the
 /// working directory, and the environment its Scripts receive.
 #[cfg(not(target_arch = "wasm32"))]
 fn command(script: &Path, targets: &[PathBuf], folder: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(script);
-    command.args(targets).current_dir(folder);
+    command.args(targets.iter().map(|path| argument(path, folder)));
+    command.current_dir(folder);
     command.env(
         "NAUTILUS_SCRIPT_SELECTED_FILE_PATHS",
         selected_paths(targets),
@@ -29,6 +30,13 @@ fn command(script: &Path, targets: &[PathBuf], folder: &Path) -> std::process::C
     command.env("NAUTILUS_SCRIPT_SELECTED_URIS", selected_uris(targets));
     command.env("NAUTILUS_SCRIPT_CURRENT_URI", uri(folder));
     command
+}
+
+/// Files inside the view folder go by their relative name, as Nautilus passes them; files
+/// outside it keep their absolute path.
+#[cfg(not(target_arch = "wasm32"))]
+fn argument<'a>(path: &'a Path, folder: &Path) -> &'a Path {
+    path.strip_prefix(folder).unwrap_or(path)
 }
 
 /// The selected paths, one per line, the way Nautilus exports them.
@@ -144,26 +152,28 @@ mod tests {
         let script = Path::new("/scripts/Archive.sh");
         let folder = Path::new("/home/me/folder with space");
         let targets = [
-            PathBuf::from("/home/me/a b.txt"),
+            PathBuf::from("/home/me/folder with space/a b.txt"),
             PathBuf::from("/home/me/é.txt"),
+            PathBuf::from("/other/out.txt"),
         ];
         let command = command(script, &targets, folder);
         assert_eq!(command.get_program(), script.as_os_str());
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
-            targets
-                .iter()
-                .map(|path| path.as_os_str())
-                .collect::<Vec<_>>()
+            ["a b.txt", "/home/me/é.txt", "/other/out.txt"].map(std::ffi::OsStr::new)
         );
         assert_eq!(command.get_current_dir(), Some(folder));
         assert_eq!(
             env(&command, "NAUTILUS_SCRIPT_SELECTED_FILE_PATHS").as_deref(),
-            Some("/home/me/a b.txt\n/home/me/é.txt\n")
+            Some("/home/me/folder with space/a b.txt\n/home/me/é.txt\n/other/out.txt\n")
         );
         assert_eq!(
             env(&command, "NAUTILUS_SCRIPT_SELECTED_URIS").as_deref(),
-            Some("file:///home/me/a%20b.txt\nfile:///home/me/%C3%A9.txt\n")
+            Some(
+                "file:///home/me/folder%20with%20space/a%20b.txt\n\
+                 file:///home/me/%C3%A9.txt\n\
+                 file:///other/out.txt\n"
+            )
         );
         assert_eq!(
             env(&command, "NAUTILUS_SCRIPT_CURRENT_URI").as_deref(),
@@ -258,7 +268,8 @@ mod tests {
   printf 'paths=%s\n' "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"
   printf 'current=%s\n' "$NAUTILUS_SCRIPT_CURRENT_URI"
   for arg in "$@"; do printf 'arg=%s\n' "$arg"; done
-} > "${0%/*}/marker"
+} > "${0%/*}/marker.tmp"
+mv "${0%/*}/marker.tmp" "${0%/*}/marker"
 "#,
         )
         .unwrap();
@@ -360,7 +371,8 @@ mod tests {
   printf 'uris=%s\n' "$NAUTILUS_SCRIPT_SELECTED_URIS"
   printf 'current=%s\n' "$NAUTILUS_SCRIPT_CURRENT_URI"
   for arg in "$@"; do printf 'arg=%s\n' "$arg"; done
-} > "${0%/*}/marker"
+} > "${0%/*}/marker.tmp"
+mv "${0%/*}/marker.tmp" "${0%/*}/marker"
 "#,
         )
         .unwrap();
@@ -409,8 +421,8 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains(&format!("arg={}\n", target.display())),
-            "{text}"
+            text.contains("arg=notes with space.txt\n"),
+            "arguments are relative to the view folder: {text}"
         );
         assert!(
             text.contains(&format!("paths={}\n\n", target.display())),

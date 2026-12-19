@@ -8,6 +8,14 @@
 
 use super::Item;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Orders Scripts snapshots by when their folder listing started.
+static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn snapshot_stamp() -> u64 {
+    SNAPSHOTS.fetch_add(1, Ordering::Relaxed)
+}
 
 /// The folder Nautilus reads Scripts from, when this user has one.
 pub(super) fn dir() -> Option<PathBuf> {
@@ -99,6 +107,8 @@ fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> 
                     sensitive: true,
                     script: Some(path),
                     index: 0,
+                    provider: 0,
+                    position: 0,
                     children: Vec::new(),
                 });
             }
@@ -113,6 +123,8 @@ fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> 
                 sensitive: true,
                 script: None,
                 index: 0,
+                provider: 0,
+                position: 0,
                 children,
             })
         })
@@ -154,6 +166,8 @@ pub(super) fn append(items: &mut Vec<Item>, scripts: Vec<Item>) {
         sensitive: true,
         script: None,
         index,
+        provider: 0,
+        position: 0,
         children,
     });
 }
@@ -321,6 +335,8 @@ mod tests {
             sensitive: true,
             script: None,
             index: 0,
+            provider: 0,
+            position: 0,
             children: Vec::new(),
         };
         let script = Item {
@@ -330,6 +346,8 @@ mod tests {
             sensitive: true,
             script: Some(PathBuf::from("/scripts/run")),
             index: 0,
+            provider: 0,
+            position: 0,
             children: Vec::new(),
         };
         let mut items = vec![extension];
@@ -351,6 +369,8 @@ mod tests {
                 sensitive: true,
                 script: Some(path),
                 index: 0,
+                provider: 0,
+                position: 0,
                 children: Vec::new(),
             }
         };
@@ -361,6 +381,8 @@ mod tests {
             sensitive: true,
             script: None,
             index: 0,
+            provider: 0,
+            position: 0,
             children: vec![leaf("inner"), leaf("other")],
         };
         let mut items = Vec::new();
