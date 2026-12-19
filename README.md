@@ -293,6 +293,7 @@ Its height is remembered in `session.kdl`. The web build, and a desktop build ma
 | Back / forward | Cmd/Ctrl+[ and Cmd/Ctrl+] |
 | Go to a folder by path | Cmd/Ctrl+L |
 | Search this folder and below | The search field, or / to focus it; Escape clears it |
+| Search settings | The field at the top of the settings sidebar, or / or Cmd/Ctrl+F while Settings is open; Up and Down choose a result, Return opens it, and Escape clears the query |
 | Sort or resize | Click a column header, or a sort button above the tiles; drag a header edge |
 | Keep or drop a column, or sort folders first | Right-click a column header or the grid's sort toolbar |
 | List or grid | The layout button in the toolbar, or the command bar |

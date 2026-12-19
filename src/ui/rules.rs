@@ -2,6 +2,7 @@ use crate::app::{App, RULE_ROW_HEIGHT, RuleDrag, rule_key};
 use crate::config;
 use crate::icons;
 use crate::rules::Kind;
+use crate::settings_search::SettingsTarget;
 use rune::{Anim, Drag, El, Key, Phase, Tx, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode as theme;
@@ -117,11 +118,30 @@ fn rule_section(s: &App, k: &Kit, kind: Kind, read_only: bool) -> El {
             Some(edit) => rule_editor(k, edit),
             None => rule_row(s, k, index, slot, kind, read_only, &key),
         };
-        rows.push(col().w_full().child(row));
+        let mut cell = col().w_full().child(row);
+        if editing.is_some()
+            && let Some(strength) = s.settings_search.pulse(SettingsTarget::Rule(index))
+        {
+            cell = cell
+                .radius(k.radius.lg)
+                .fill(k.c.bg_base.mix(k.c.border_focus, 0.08 * strength))
+                .border(1.0, k.alpha(k.c.border_focus, 0.65 * strength));
+        }
+        rows.push(cell);
     }
     if let Some(edit) = adding {
         rows.push(col().w_full().child(rule_editor(k, edit)));
     }
+    let target = match kind {
+        Kind::Folder => SettingsTarget::FolderRules,
+        Kind::Entry => SettingsTarget::EntryRules,
+    };
+    let highlight = s.settings_search.pulse(target).map(|strength| {
+        (
+            k.c.bg_base.mix(k.c.border_focus, 0.08 * strength),
+            k.alpha(k.c.border_focus, 0.65 * strength),
+        )
+    });
     settings_section_action(
         k,
         section_key,
@@ -129,7 +149,12 @@ fn rule_section(s: &App, k: &Kit, kind: Kind, read_only: bool) -> El {
         add_rule_button(k, kind, read_only),
         rows,
         s.rule_drag.dragging().is_none(),
+        highlight,
     )
+    .role("group")
+    .label(title)
+    .focusable(true)
+    .tab_index(-1)
 }
 
 fn add_rule_button(k: &Kit, kind: Kind, read_only: bool) -> Option<El> {
@@ -224,6 +249,11 @@ fn rule_row(
                         .truncate(),
                 ),
         );
+    if let Some(strength) = s.settings_search.pulse(SettingsTarget::Rule(index)) {
+        line = line
+            .fill(k.c.bg_base.mix(k.c.border_focus, 0.10 * strength))
+            .border(1.0, k.alpha(k.c.border_focus, 0.65 * strength));
+    }
     if !read_only && s.rule_delete_ask == Some(index) {
         line = line
             .child(

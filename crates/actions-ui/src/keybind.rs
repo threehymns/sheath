@@ -18,6 +18,11 @@ pub trait KeybindHost<A: Action>: Sized {
     /// Where the bindings are saved, for the line under the list.
     fn keybinds_saved_in(&self) -> Option<String>;
     fn keybinds_error(&self) -> Option<String>;
+    /// Wraps one shortcut row, so a host can mark it as a search target or style it after
+    /// a jump. Hosts without a settings search keep the plain row.
+    fn decorate_keybind_row(&self, _action: A, row: El, _k: &Kit) -> El {
+        row
+    }
 }
 
 /// The Shortcuts card: one row per action, each with a recorder field.
@@ -32,13 +37,14 @@ pub fn page<A: Action, H: KeybindHost<A> + 'static>(
         if s.recorder(action).is_none() {
             continue;
         }
-        rows.push(settings_row(
+        let row = settings_row(
             k,
             icon_of(action, k),
             action.label(),
             None,
             binding_control(s, k, action, recorder_field(s, k, action), undo),
-        ));
+        );
+        rows.push(s.decorate_keybind_row(action, row, k));
     }
     let saved = match s.keybinds_saved_in() {
         Some(path) => format!(

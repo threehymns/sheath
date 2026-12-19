@@ -33,6 +33,8 @@ mod rules_tab;
 mod scroll;
 mod selection;
 mod settings;
+mod settings_search;
+mod settings_search_ui;
 mod sheets;
 mod shortcuts;
 mod sidebar;
