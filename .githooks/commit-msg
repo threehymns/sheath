@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 #
-# Commit rules a machine can read, so no agent has to remember them; activated by
-# `scripts/install-hooks`.
+# Commit rules a machine can check; activated by `scripts/install-hooks`.
 
 set -uo pipefail
 
@@ -79,11 +78,38 @@ grep -qE "^($types)(\([a-z0-9._/-]+\))?!?: .{3,}" <<<"$subject" ||
   fail "subject must read '<type>(<scope>): <what changed>', with the type one of $types.
     now: $subject"
 
-grep -qiE '^co-authored-by:' <<<"$message" &&
-  fail "remove the Co-authored-by trailer; this repository does not use one."
+attribution=''
+while IFS= read -r line; do
+  if [[ $line == 'Created with '* ]]; then
+    attribution=$line
+    break
+  fi
+done <<<"$message"
 
-grep -qE '^Created with .+' <<<"$message" ||
-  fail "end the description with a line naming the model and harness, e.g.
-    Created with <model> in <harness>"
+if [[ -z $attribution ]]; then
+  fail "end the description with a line naming the public model and harness, e.g.
+    Created with <model> in <harness>
+  Include subagent models that wrote part of the change. Use the model name the harness
+  reports. If model identity is unavailable, name only the harness."
+fi
+if [[ $attribution == *'<'* || $attribution == *'>'* ]]; then
+  fail "replace the placeholders with the real model and harness:
+    $attribution"
+fi
+rest=${attribution#Created with }
+rest=${rest#"${rest%%[![:space:]]*}"}
+rest=${rest%"${rest##*[![:space:]]}"}
+if [[ -z $rest || $rest == in || $rest == 'in '* || $rest == *' in' ]]; then
+  fail "name the model and harness, or only the harness when the model is unknown:
+    $attribution"
+fi
+if [[ $rest == *' in '* ]]; then
+  model=${rest%% in *}
+  harness=${rest#* in }
+  if [[ -z ${model//[[:space:]]/} || -z ${harness//[[:space:]]/} ]]; then
+    fail "name both the model and the harness around 'in':
+    $attribution"
+  fi
+fi
 
 exit 0
