@@ -70,6 +70,12 @@ const PARSE_BUDGET: Duration = Duration::from_millis(6);
 /// hold and never ends it would otherwise freeze the pane for good.
 const HOLD_LIMIT: Duration = Duration::from_secs(1);
 
+/// How often an idle drain re-checks a child that has not reported EOF. The reader's EOF is the
+/// usual exit signal and is checked at once; this is the backstop for a shell that exited while
+/// something it spawned still holds the PTY open, so the pane notices within this long instead
+/// of paying a `waitpid` on every animation frame forever.
+const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 pub struct Engine {
     /// The shell family running behind the pane, for the commands the pane types itself.
     kind: ShellKind,
@@ -101,6 +107,9 @@ pub struct Engine {
     title: String,
     /// The shell has exited; its status is read once, so the drain stops asking for it.
     exited: bool,
+    /// When the child's exit was last asked after, for the idle backstop in
+    /// [`EXIT_CHECK_INTERVAL`]: the EOF path asks at once and ignores this.
+    exit_check: Option<Instant>,
     /// The cell the current selection started at, in viewport coordinates.
     anchor: Option<(u16, u16)>,
     /// How many presses in a row started the selection: a double click selects a word, a
@@ -272,6 +281,7 @@ impl Engine {
             },
             title: String::new(),
             exited: false,
+            exit_check: None,
             anchor: None,
             clicks: 0,
             block: false,
@@ -310,9 +320,40 @@ impl Engine {
         })
     }
 
+    /// Whether a drain would find nothing to do: no wake outstanding, nothing queued, no search
+    /// step or expired hold waiting, no unasked-for EOF, and the idle exit backstop not due.
+    /// The pane polls on animation frames that carry no output (a blink, a spring), so an idle
+    /// pane used to pay a queue lock, a flush, a title re-read and a `waitpid` per poll, twice
+    /// over when a handler polls twice. Bytes the reader has queued but not yet swapped
+    /// `pending` for are not lost to the check: the swap follows the push under its lock and
+    /// wakes the window, so the next poll sees them.
+    pub(crate) fn drain_idle(&self) -> bool {
+        !self.pending.load(Ordering::Acquire)
+            && self.incoming.queued() == 0
+            && !self.search_pending
+            && !self.hold_due()
+            && !(self.incoming.eof() && !self.exited)
+            && !self.exit_check_due()
+    }
+
+    fn hold_due(&self) -> bool {
+        self.hold
+            .is_some_and(|started| started.elapsed() >= HOLD_LIMIT)
+    }
+
+    fn exit_check_due(&self) -> bool {
+        !self.exited
+            && self
+                .exit_check
+                .is_none_or(|at| at.elapsed() >= EXIT_CHECK_INTERVAL)
+    }
+
     /// Parses what the reader brought, sends the replies the program asked for, and says whether
     /// anything the pane draws changed.
     pub fn drain(&mut self) -> bool {
+        if self.drain_idle() {
+            return false;
+        }
         self.pending.store(false, Ordering::Release);
         let mut changed = false;
         // A search that is still walking the scrollback takes another bounded step, and the
@@ -334,26 +375,37 @@ impl Engine {
         let at = Instant::now();
         let mut replies = std::mem::take(&mut self.buffers.replies);
         replies.clear();
+        let parsed_before = self.parsed;
         changed |= self.parse(&mut replies, at + PARSE_BUDGET);
-        if let Some(writer) = self.writer.as_mut() {
-            if !replies.is_empty() {
-                let _ = writer.write_all(&replies);
-            }
+        // A flush only follows replies actually written: with none, there is nothing buffered
+        // to push, and the PTY write side is not asked to prove it on every idle poll.
+        if !replies.is_empty()
+            && let Some(writer) = self.writer.as_mut()
+        {
+            let _ = writer.write_all(&replies);
             let _ = writer.flush();
         }
         self.buffers.replies = replies;
-        if let Ok(title) = self.vt.title()
+        // The title is re-read only when bytes were parsed this drain: with none, the core's
+        // title cannot have moved, and `absorb` already took the `TitleChanged` events the
+        // parsed bytes raised.
+        if self.parsed != parsed_before
+            && let Ok(title) = self.vt.title()
             && title != self.title
         {
             self.title = title.to_owned();
             changed = true;
         }
-        if !self.exited
-            && let Some(child) = self.child.as_mut()
-            && let Ok(Some(_)) = child.try_wait()
-        {
-            self.exited = true;
-            changed = true;
+        // The child is asked on the reader's EOF — which set `pending` and woke this drain —
+        // and otherwise at most once per `EXIT_CHECK_INTERVAL`, never per idle poll.
+        if !self.exited && (self.incoming.eof() || self.exit_check_due()) {
+            self.exit_check = Some(Instant::now());
+            if let Some(child) = self.child.as_mut()
+                && let Ok(Some(_)) = child.try_wait()
+            {
+                self.exited = true;
+                changed = true;
+            }
         }
         if changed {
             // The modes and the page list only move when bytes did.
@@ -369,13 +421,13 @@ impl Engine {
         // is left: a push that landed during this drain was already consumed above, so the queue
         // reads empty here and a clear tied to bytes remaining would never run, leaving its
         // false->true swap set to swallow the next push's wake. The ordering is safe either way
-        // round: a push completed before the store is visible to the len() lock below, so its
-        // bytes either still queue (and we wake) or were consumed (and the store clears their
-        // swap); a push after the store swaps false->true and wakes itself. The wake is not
-        // recorded as pending: leaving the flag set for it would swallow every reader wake
-        // after it.
+        // round: a push completed before the store set the queued counter under the queue lock,
+        // so it is visible below, and its bytes either still queue (and we wake) or were
+        // consumed (and the store clears their swap); a push after the store swaps
+        // false->true and wakes itself. The wake is not recorded as pending: leaving the flag
+        // set for it would swallow every reader wake after it.
         self.pending.store(false, Ordering::Release);
-        if self.incoming.len() > 0 {
+        if self.incoming.queued() > 0 {
             (self.wake)();
         }
 

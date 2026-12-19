@@ -10,6 +10,8 @@
 mod box_drawing;
 #[cfg(feature = "terminal")]
 mod capabilities;
+#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
+mod idle_perf;
 #[cfg(feature = "terminal")]
 mod images;
 #[cfg(feature = "terminal")]
