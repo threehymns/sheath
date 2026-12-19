@@ -538,3 +538,22 @@ fn the_version_changes_with_the_rows_not_the_selection() {
     listing.toggle("f:bravo");
     assert_eq!(listing.version(), after, "selection alone redraws no rows");
 }
+
+#[test]
+fn the_selection_snapshot_names_the_first_five_and_counts_the_rest() {
+    let mut listing = listing(&["a", "b", "c", "d", "e", "f", "g"]);
+    assert_eq!(
+        listing.selected_names_snapshot(),
+        "",
+        "nothing selected lists nothing"
+    );
+
+    listing.select_all();
+    assert_eq!(
+        listing.selected_names_snapshot(),
+        "a\nb\nc\nd\ne\nand 2 more"
+    );
+
+    listing.select_only("f:d");
+    assert_eq!(listing.selected_names_snapshot(), "d");
+}
