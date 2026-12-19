@@ -11,12 +11,56 @@ raw=$(cat -- "$msg_file" 2>/dev/null) || exit 0
 # Git cleans the message after this hook runs: it drops comments, leading and
 # trailing blank lines, and anything from the scissors line down (git commit -v
 # and --cleanup=scissors). Check what Git will store, not the raw editor buffer.
-comment_char=$(git config --get core.commentChar 2>/dev/null || true)
-case $comment_char in
-  ''|auto) comment_char='#' ;;
+#
+# core.commentChar and core.commentString are aliases: the last one set wins, and
+# Git before 2.45 ignores core.commentString. `auto` picks one character for the
+# message, so read it from the scissors line Git or the author wrote.
+cut_line='------------------------ >8 ------------------------'
+comment='#'
+have_char=0
+last_char=''
+last_key=''
+last_value=''
+while IFS= read -r -d '' entry; do
+  key=${entry%%$'\n'*}
+  value=${entry#*$'\n'}
+  if [[ $key == core.commentchar ]]; then
+    have_char=1
+    last_char=$value
+  fi
+  last_key=$key
+  last_value=$value
+done < <(git config -z --get-regexp '^core\.comment(char|string)$' 2>/dev/null || true)
+if [[ $last_key == core.commentchar ]]; then
+  comment=$last_value
+elif [[ $last_key == core.commentstring ]]; then
+  if [[ $(git -c core.commentString=// stripspace -c <<<'x' 2>/dev/null || true) == '// x' ]]; then
+    comment=$last_value
+  elif ((have_char)); then
+    comment=$last_char
+  fi
+fi
+[[ -n $comment ]] || comment='#'
+
+scissors=''
+case $comment in
+  [aA][uU][tT][oO])
+    while IFS= read -r line; do
+      case $line in
+        "# $cut_line"*|"; $cut_line"*|"@ $cut_line"*|"! $cut_line"*|"\$ $cut_line"*|"% $cut_line"*|"^ $cut_line"*|"& $cut_line"*|"| $cut_line"*|": $cut_line"*)
+          scissors="${line%% *} $cut_line" ;;
+      esac
+    done <<<"$raw"
+    ;;
+  *)
+    scissors="$comment $cut_line"
+    ;;
 esac
-scissors="$comment_char ------------------------ >8 ------------------------"
-message=$(CUT_LINE="$scissors" awk '$0 == ENVIRON["CUT_LINE"] { exit } { print }' <<<"$raw")
+if [[ -n $scissors ]]; then
+  message=$(CUT_PREFIX="$scissors" awk 'index($0, ENVIRON["CUT_PREFIX"]) == 1 { exit } { print }' <<<"$raw")
+else
+  message=$raw
+fi
 message=$(git stripspace -s <<<"$message")
 subject=${message%%$'\n'*}
 
