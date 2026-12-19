@@ -274,6 +274,19 @@ fn the_prompt_gate_opens_on_a_mark_and_closes_on_typed_input() {
         !engine.at_prompt(),
         "input written to the PTY closes the gate before its echo arrives"
     );
+
+    engine.feed(b"y");
+    assert!(
+        !engine.at_prompt(),
+        "the echo of input written at the marked prompt keeps the gate closed"
+    );
+
+    engine.feed(b"\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+    engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert!(
+        engine.at_prompt(),
+        "the prompt returns once the command finishes"
+    );
 }
 
 /// Navigating the window to a folder takes a shell at its empty prompt there with it: the

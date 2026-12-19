@@ -97,14 +97,26 @@ impl Engine {
     /// a mark missed because a whole command cycle arrived in one chunk keeps its input
     /// marked, which declines a follow-up rather than typing into the wrong line.
     ///
-    /// Honest cost: while marked, this pays one render update and one row walk to the cursor
-    /// on every drain that changed (and every [`feed`](Engine::feed)) — the cursor row's
-    /// echo is the record of typed input, so `line_has_input` cannot simply go stale. It
-    /// cell-checks only that row, though, and skips the scan entirely when unmarked, so the
-    /// range walk [`prompt_has_input`](Engine::prompt_has_input) needs stays out of it.
+    /// Honest cost: while marked and nothing was typed through the pane, this pays one render
+    /// update and one row walk to the cursor on every drain that changed (and every
+    /// [`feed`](Engine::feed)) — the cursor row's echo is the record of input the pane did
+    /// not send itself, so `line_has_input` cannot simply go stale. Once input was written
+    /// (`input_since_prompt`), the scan is skipped and the line reports typed: `at_prompt`
+    /// already declines on the flag alone, `line_has_input` has no other reader, and
+    /// [`prompt_probe`](Engine::prompt_probe) does its own scan, so the walk could only
+    /// re-derive that the prompt is no longer empty — per keystroke echo, at O(cursor row)
+    /// FFI steps apiece, on top of the render update the pane's fill then pays again. A mark
+    /// newly seen clears the flag in `refresh_marked` before this gate, so the next prompt
+    /// cycle is scanned again.
     pub fn sync_prompt(&mut self) {
         let marked = self.refresh_marked();
-        self.line_has_input = marked && self.scan_prompt(false).1;
+        if !marked {
+            self.line_has_input = false;
+        } else if self.input_since_prompt {
+            self.line_has_input = true;
+        } else {
+            self.line_has_input = self.scan_prompt(false).1;
+        }
     }
 
     /// Reads the prompt mark, starting a prompt cycle (clearing `input_since_prompt`) when a
@@ -298,4 +310,48 @@ fn prompt_scan_in(snapshot: &Snapshot<'_>, want_range: bool) -> (bool, bool) {
     let cursor_input = cursor_unknown || !cursor_found || cursor_input;
     let prompt_input = unknown || (want_range && start.is_none()) || range_input;
     (prompt_input, cursor_input)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::Arc;
+
+    use rune::Waker;
+
+    use super::Engine;
+
+    /// Input written at a marked prompt closes the gate before its echo — and without the
+    /// scan that used to re-derive it from the still-empty cursor row. The echo arriving
+    /// changes nothing, and the next prompt cycle scans again.
+    #[test]
+    fn sync_prompt_skips_the_scan_once_input_is_typed() {
+        let dir = std::env::temp_dir();
+        let wake: Waker = Arc::new(|| {});
+        let mut engine = Engine::spawn(&dir, 40, 10, (8.0, 16.0), 2.0, crate::theme(true), wake)
+            .expect("a shell on a pty");
+        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(engine.at_prompt(), "an empty marked prompt is followable");
+
+        engine.write(b"x");
+        engine.sync_prompt();
+        assert!(
+            engine.line_has_input,
+            "typed input reports typed with no echo on the cursor row to scan"
+        );
+        assert!(!engine.at_prompt(), "typed input is not an empty prompt");
+
+        engine.feed(b"x");
+        assert!(
+            !engine.at_prompt(),
+            "the echo of typed input is not an empty prompt either"
+        );
+
+        engine.feed(b"\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(
+            engine.at_prompt(),
+            "the next empty prompt is scanned and followable again"
+        );
+        engine.kill();
+    }
 }
