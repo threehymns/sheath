@@ -35,7 +35,10 @@ use rune::color::srgb_encode;
 
 use crate::grid::{Frame, Line, Placement};
 
-use compose::{Geometry, Pass, Raster, band_rects, placement_bands};
+use compose::{
+    Geometry, Pass, Raster, band_rects, changed_columns, columns_px, placement_band_spans,
+    union_span,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
@@ -184,6 +187,11 @@ impl Cache {
         let bands_total = usize::from(frame.rows) + 2;
         let row_bytes = width as usize * line_px as usize * 4;
         let mut bands: Vec<usize> = Vec::new();
+        // The columns each band repaints: the upload copies no more than these.
+        let mut spans: Vec<Option<(u32, u32)>> = vec![None; bands_total];
+        let span_of = |old: Option<&Line>, new: Option<&Line>| {
+            columns_px(changed_columns(old, new, frame.cols), cell_px, width)
+        };
         let mut shifted = false;
         if full {
             cache.reset(width, height);
@@ -192,22 +200,26 @@ impl Cache {
             for (index, line) in frame.lines.iter().enumerate() {
                 if cache.rows.get(index) != Some(line) {
                     bands.push(index + 1);
+                    let span = span_of(cache.rows.get(index), Some(line));
+                    union_span(&mut spans, index + 1, span);
                 }
             }
             if cache.lead.as_ref() != frame.lead.as_ref() {
                 bands.push(0);
+                let span = span_of(cache.lead.as_ref(), frame.lead.as_ref());
+                union_span(&mut spans, 0, span);
             }
             if cache.trail.as_ref() != frame.trail.as_ref() {
                 bands.push(bands_total - 1);
+                let span = span_of(cache.trail.as_ref(), frame.trail.as_ref());
+                union_span(&mut spans, bands_total - 1, span);
             }
-            // A viewport that stepped by whole rows is still showing the rows it was showing,
-            // one band over: a wheel notch, or a line of a program's output scrolling the
-            // screen. The pixels move with it and only the bands that have no source are
-            // painted, which is what a scroll costs instead of the whole grid. A placement is
-            // anchored to the viewport, so moving the text's pixels would move the image with
-            // it: a frame carrying one is diffed band by band instead. The retained buffer is
-            // restored from the streamed image first when a whole compose handed its buffer
-            // over, or the shift would move the previous image's bands.
+            // A viewport that stepped by whole rows still shows the rows it was showing, one
+            // band over: the pixels move with it and only sourceless bands are painted, which
+            // is what a scroll costs instead of the whole grid. A placement is anchored to
+            // the viewport, so a frame carrying one is diffed band by band instead. The
+            // retained buffer is restored from the streamed image first when a whole compose
+            // handed its buffer over, or the shift would move the previous image's bands.
             if !has_images
                 && bands.len() * 2 > bands_total
                 && let Some((step, paints)) = stepped(cache, frame, bands_total)
@@ -220,11 +232,16 @@ impl Cache {
             }
         }
         if !full && !placements_same {
-            // A changed placement (a sprite move, one video frame) repaints the bands its old
-            // and new boxes cover, on top of any text bands above; offscreen boxes cover none.
-            // `has_images` kept a stepped scroll out above, so these bands never shift.
-            placement_bands(&cache.placements, scale, width, height, line_px, &mut bands);
-            placement_bands(&frame.images, scale, width, height, line_px, &mut bands);
+            // A changed placement repaints the bands its old and new boxes cover, widened to
+            // their union; offscreen boxes cover none, and these bands never shift.
+            for placements in [&cache.placements, &frame.images] {
+                for (band, x0, x1) in
+                    placement_band_spans(placements, scale, width, height, line_px)
+                {
+                    bands.push(band);
+                    union_span(&mut spans, band, (x0, x1));
+                }
+            }
             bands.sort_unstable();
             bands.dedup();
         }
@@ -300,11 +317,14 @@ impl Cache {
             cache.rgba_current = false;
         } else {
             // Only the bands painted again are copied into the streamed image: the retained
-            // buffer is the source, and the bands it did not touch keep the pixels the image
-            // already holds. A stepped scroll shifted every band of the retained buffer, but
-            // paints only the bands that entered at an edge, so the whole image is copied.
+            // buffer is the source. A stepped scroll shifted every band, so it copies all.
             bands.sort_unstable();
-            let rects = band_rects(&bands, shifted, width, height, line_px);
+            bands.dedup();
+            let band_spans: Vec<(u32, u32)> = bands
+                .iter()
+                .map(|&band| spans.get(band).copied().flatten().unwrap_or((0, width)))
+                .collect();
+            let rects = band_rects(&bands, &band_spans, shifted, width, height, line_px);
             cache
                 .pixels
                 .update_rects(width, height, &cache.rgba, &rects);
