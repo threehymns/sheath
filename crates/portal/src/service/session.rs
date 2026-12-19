@@ -1,8 +1,10 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
+
+use async_process::{Child, Command};
 
 pub(super) fn spawn(
     exe: &Path,

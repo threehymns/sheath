@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use zbus::Connection;
 use zbus::zvariant::Structure;
 
@@ -143,6 +143,30 @@ fn call(
     ))
     .unwrap();
     reply.body().deserialize().unwrap()
+}
+
+#[test]
+fn closing_a_waiting_picker_kills_it() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let picker = script(dir.path(), "sleep.sh", "#!/bin/sh\nexec sleep 5\n");
+    let mut child = super::session::spawn(&picker, &[], &DisplayCache::default()).unwrap();
+    let close = Arc::new(CloseSignal::default());
+    let signal = close.clone();
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        signal.close();
+    });
+    let at = Instant::now();
+    let status = async_io::block_on(wait_for_exit(&mut child, &close));
+    closer.join().unwrap();
+    assert_eq!(status, None, "the killed picker carries no exit code");
+    assert!(close.is_closed());
+    assert!(
+        at.elapsed() < Duration::from_secs(2),
+        "Close stops the wait promptly"
+    );
 }
 
 #[test]
