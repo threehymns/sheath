@@ -15,12 +15,13 @@
 //! never in it, and is the one write the read-only rule allows.
 
 use super::entry::preview_bytes;
+use super::preview::ZipSeek;
 use super::{App, Entry, Location, PREVIEW_LIMIT, Preview};
 use crate::vfs as fs;
 use rune::Image;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -167,6 +168,14 @@ struct Item {
     // the archive (and re-parsing the whole directory) per member. None for a tar
     // entry or a synthesized folder.
     zip_index: Option<usize>,
+    // Where this ZIP entry's compressed bytes sit in the archive file, captured
+    // from the same central-directory parse: a preview fetch seeks straight to
+    // that span (the local header there still names the entry) instead of
+    // re-parsing the whole directory per selection, the way the folder
+    // extraction above already seeks by position. None for a tar entry or a
+    // synthesized folder, and none once `mark_stale` drops the captures of a
+    // parse the archive on disk has moved past.
+    zip_seek: Option<ZipSeek>,
 }
 
 impl Archive {
@@ -207,6 +216,18 @@ impl Archive {
     /// explicit Refresh and a watcher change to the archive file ask for.
     pub(super) fn mark_stale(&mut self) {
         self.fresh = false;
+        // The captured ZIP spans describe the parse that produced these
+        // items, and an archive rewritten since can leave a span pointing
+        // at a local entry that still validates — an appended update keeps
+        // the old header and payload at the captured offset while the
+        // central directory names a newer entry elsewhere. Dropping the
+        // spans here makes every preview requested until the next parse
+        // (Refresh, a watcher reload) read by name, which sees the archive
+        // as it stands. The clear runs once per stale marking, never per
+        // preview, so an unchanged archive keeps its direct span reads.
+        for item in &mut self.items {
+            item.zip_seek = None;
+        }
     }
 
     /// The read `show` runs after opening, answered from the items `open` just read —
@@ -704,12 +725,21 @@ impl App {
     }
 
     /// Where an archived text entry's bytes are read from, for the reader worker: the
-    /// archive file, the entry's name as the archive itself stored it, and the size the
-    /// listing carries. Looking them up touches only the entries already in memory.
-    pub(super) fn archived_text_source(&self, inner: &str) -> Option<(PathBuf, String, u64)> {
+    /// archive file, the entry's name as the archive itself stored it, its ZIP seek
+    /// span when the archive is a ZIP, and the size the listing carries. Looking them
+    /// up touches only the entries already in memory.
+    pub(super) fn archived_text_source(
+        &self,
+        inner: &str,
+    ) -> Option<(PathBuf, String, Option<ZipSeek>, u64)> {
         let archive = self.archive.as_ref()?;
         let item = archive.file_item(inner)?;
-        Some((archive.file.clone(), item.source.clone(), item.size))
+        Some((
+            archive.file.clone(),
+            item.source.clone(),
+            item.zip_seek,
+            item.size,
+        ))
     }
 
     /// Asks the preview worker for an archived picture: the key names the archive file and
@@ -724,13 +754,15 @@ impl App {
         size: u64,
     ) -> Result<Option<Image>, String> {
         let archive = self.archive.as_ref().ok_or("No archive is open.")?;
-        let Some(source) = archive.source_of(inner) else {
+        let Some(item) = archive.file_item(inner) else {
             return Err(format!("“{inner}” is no longer in the archive."));
         };
         let file = archive.file.clone();
+        let source = item.source.clone();
+        let seek = item.zip_seek;
         Ok(self
             .previews
-            .request_archive(path, modified, size, &file, source))
+            .request_archive(path, modified, size, &file, source, seek))
     }
 
     /// Extracts one entry to the cache folder and hands it to the desktop, the way a file
@@ -868,6 +900,15 @@ fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
         let modified = entry.last_modified().and_then(zip_time);
         let mode = entry.unix_mode();
         let size = entry.size();
+        // The entry's span in the file, from the directory parse already running:
+        // previews seek to it rather than parsing this directory again per fetch.
+        let seek = ZipSeek {
+            header: entry.header_start(),
+            compressed: entry.compressed_size(),
+            size,
+            crc32: entry.crc32(),
+            method: entry.compression().to_u16(),
+        };
         let dir_named = entry.is_dir();
         // A symlink's unix file-type bits mark it, and its target is its content.
         let symlink_target = if mode.is_some_and(|mode| mode & 0o170000 == 0o120000) {
@@ -901,6 +942,7 @@ fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
                 symlink: symlink_target,
                 hardlink: None,
                 zip_index: Some(index),
+                zip_seek: Some(seek),
             },
         )?;
     }
@@ -958,6 +1000,7 @@ fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
                 symlink: symlink_target,
                 hardlink: hardlink_target,
                 zip_index: None,
+                zip_seek: None,
             },
         )?;
     }
@@ -966,11 +1009,13 @@ fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
 
 /// Where a link entry points, as its format stored it: a symlink's target verbatim, a
 /// hardlink's target normalized inside the archive. A ZIP entry also carries its
-/// position in the central directory, for a folder extraction's single open.
+/// position in the central directory, for a folder extraction's single open, and
+/// the span its bytes sit at, for a preview's direct seek.
 struct Links {
     symlink: Option<String>,
     hardlink: Option<String>,
     zip_index: Option<usize>,
+    zip_seek: Option<ZipSeek>,
 }
 
 /// Files an entry under its normalized name, adding the folders its path passes through. Two
@@ -993,6 +1038,7 @@ fn add(
         symlink: symlink_target,
         hardlink: hardlink_target,
         zip_index,
+        zip_seek,
     } = links;
     let inner = normalize(name);
     if inner.is_empty() {
@@ -1022,6 +1068,7 @@ fn add(
             symlink_target: None,
             hardlink_target: None,
             zip_index: None,
+            zip_seek: None,
         });
     }
     let entry = Item {
@@ -1041,6 +1088,7 @@ fn add(
         symlink_target,
         hardlink_target,
         zip_index,
+        zip_seek,
     };
     match items.entry(inner.clone()) {
         std::collections::btree_map::Entry::Vacant(slot) => {
@@ -1099,12 +1147,20 @@ fn open_reader(file: &Path, gz: bool) -> Result<Box<dyn Read>, String> {
 
 /// One entry's bytes by the name the archive stored it under, read up to `limit` bytes: the
 /// header's own size refuses an oversized entry before its data is touched, and the read stops
-/// one byte past the limit so an entry that lies about its size still cannot fill memory. For
-/// a tar this still scans from the archive's start to reach the entry — on the preview worker
-/// that is time off the frame thread, which is where previews fetch.
-pub(super) fn read_entry_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+/// one byte past the limit so an entry that lies about its size still cannot fill memory. A ZIP
+/// entry carrying `seek` (captured when the archive opened) is read straight from its span;
+/// without one the central directory is parsed to find it by name, as before. A tar still scans
+/// from the archive's start to reach the entry — a tar.gz must inflate everything before it,
+/// format-inherent, so only the per-entry name work is saved — on the preview worker, which is
+/// where previews fetch.
+pub(super) fn read_entry_bounded(
+    file: &Path,
+    name: &str,
+    seek: Option<ZipSeek>,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
     match kind(file) {
-        Some(Format::Zip) => read_zip_bounded(file, name, limit),
+        Some(Format::Zip) => read_zip_bounded(file, name, seek, limit),
         Some(Format::Tar(gz)) => read_tar_bounded(file, gz, name, limit),
         None => Err("That file is not an archive.".into()),
     }
@@ -1113,11 +1169,16 @@ pub(super) fn read_entry_bounded(file: &Path, name: &str, limit: u64) -> Result<
 /// The text preview of one archived entry, read on a worker. Its listed size refuses an
 /// oversized entry as a file on disk is refused from its metadata, and the bounded read
 /// stops at the same limit, so an entry that grew past it previews nothing.
-pub(super) fn archived_preview_bytes(file: &Path, source: &str, size: u64) -> Option<Preview> {
+pub(super) fn archived_preview_bytes(
+    file: &Path,
+    source: &str,
+    seek: Option<ZipSeek>,
+    size: u64,
+) -> Option<Preview> {
     if size > PREVIEW_LIMIT {
         return Some(Preview::TooLarge);
     }
-    let bytes = read_entry_bounded(file, source, PREVIEW_LIMIT).ok()?;
+    let bytes = read_entry_bounded(file, source, seek, PREVIEW_LIMIT).ok()?;
     Some(preview_bytes(&bytes))
 }
 
@@ -1128,7 +1189,23 @@ fn too_large(limit: u64) -> String {
     )
 }
 
-fn read_zip_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+fn read_zip_bounded(
+    file: &Path,
+    name: &str,
+    seek: Option<ZipSeek>,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    // A span answer is taken only when it validates whole. `None` (the
+    // header there is not this entry's) and a validation error alike fall
+    // through to the by-name read below, under the same limit: the archive
+    // may have been rewritten since it opened at the same name and offset,
+    // leaving the captured sizes or CRC describing bytes that are no
+    // longer there, and the by-name read reports the entry as it stands.
+    if let Some(seek) = seek
+        && let Some(Ok(bytes)) = read_zip_at(file, name, seek, limit)
+    {
+        return Ok(bytes);
+    }
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
     let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
@@ -1148,17 +1225,161 @@ fn read_zip_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, Stri
     Ok(bytes)
 }
 
+/// Reads the ZIP entry at `seek`'s span directly: seeks to its local header, checks the
+/// header still names this entry (the archive may have changed since it opened, or the
+/// stored name may not round-trip through the reader's decoding), then inflates the
+/// compressed span the central directory declared, bounded like the by-name read and
+/// checked against its declared size and CRC, as that read checks them. The decoder
+/// is the central directory's method (`seek.method`), as a by-name read's is: the
+/// captured sizes and CRC describe decoding that way, and the local header's method
+/// need not agree with it. `None` hands the fetch back to the by-name read: a header
+/// that is not this entry's, an encrypted entry, or a compression this direct span
+/// does not inflate (stored and deflate are the spans read here; anything else the
+/// by-name read refuses or handles as before). A validation mismatch is reported
+/// as `Some(Err(..))` for the caller to retry by name.
+fn read_zip_at(
+    file: &Path,
+    name: &str,
+    seek: ZipSeek,
+    limit: u64,
+) -> Option<Result<Vec<u8>, String>> {
+    if seek.size > limit {
+        return Some(Err(too_large(limit)));
+    }
+    let mut handle = File::open(file).ok()?;
+    handle.seek(SeekFrom::Start(seek.header)).ok()?;
+    let mut header = [0u8; 30];
+    handle.read_exact(&mut header).ok()?;
+    // Local file header: signature, flags, method, then the name and extra lengths
+    // that say where its data starts. Anything unexpected gives up to the by-name
+    // read, which reports the archive as it stands now.
+    if header[..4] != [0x50, 0x4b, 0x03, 0x04] {
+        return None;
+    }
+    let flags = u16::from_le_bytes([header[6], header[7]]);
+    // The local header's method field (bytes 8..10) deliberately plays no
+    // part here: the decoder is chosen by the central directory's method
+    // captured in `seek`, matching the by-name read.
+    if flags & 1 != 0 || !matches!(seek.method, 0 | 8) {
+        return None;
+    }
+    let name_len = u16::from_le_bytes([header[26], header[27]]) as usize;
+    let extra_len = u16::from_le_bytes([header[28], header[29]]) as u64;
+    let mut stored = vec![0u8; name_len];
+    handle.read_exact(&mut stored).ok()?;
+    if stored.as_slice() != name.as_bytes() {
+        return None;
+    }
+    handle.seek(SeekFrom::Current(extra_len as i64)).ok()?;
+    let mut bytes = Vec::with_capacity(seek.size.min(8 * 1024 * 1024) as usize);
+    let read = if seek.method == 0 {
+        match handle
+            .take(seek.compressed)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+        {
+            Ok(_) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    } else {
+        match flate2::read::DeflateDecoder::new(handle.take(seek.compressed))
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+        {
+            Ok(_) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    };
+    match read {
+        Err(error) => Some(Err(error)),
+        Ok(()) if bytes.len() as u64 > limit => Some(Err(too_large(limit))),
+        Ok(()) if bytes.len() as u64 != seek.size => {
+            Some(Err(format!("“{name}” is truncated in the archive.")))
+        }
+        Ok(()) if crc32_ieee(&bytes) != seek.crc32 => Some(Err(format!(
+            "“{name}” failed its CRC check in the archive."
+        ))),
+        Ok(()) => Some(Ok(bytes)),
+    }
+}
+
+/// CRC-32 (IEEE) of `bytes`, the checksum a ZIP entry carries: table-driven, the
+/// table built once at compile time.
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut index = 0;
+        while index < 256 {
+            let mut value = index as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                value = if value & 1 != 0 {
+                    0xedb8_8320 ^ (value >> 1)
+                } else {
+                    value >> 1
+                };
+                bit += 1;
+            }
+            table[index] = value;
+            index += 1;
+        }
+        table
+    };
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc = TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// Whether a tar entry's stored path `raw` names the entry asked for: `source` is
+/// that name as the archive stored it and `target` is its normalized form, hoisted
+/// by the caller out of the scan. An exact stored-name match decides at once. A
+/// clean stored path (no backslash, no empty, `.` or `..` part, no drive prefix)
+/// is its own normalized form, so comparing it directly decides the match with no
+/// allocation; a dirty one is normalized before comparing — never compared
+/// directly with `target`, because `normalize` is not always a fixed point:
+/// `normalize("C:C:foo.txt")` is `"C:foo.txt"`, but normalizing that gives
+/// `"foo.txt"`, so an unclean path string-equal to `target` need not name the
+/// target entry at all.
+fn tar_entry_matches(raw: &str, source: &str, target: &str) -> bool {
+    if raw == source {
+        return true;
+    }
+    if is_clean_path(raw) {
+        raw == target
+    } else {
+        normalize(raw) == target
+    }
+}
+
+/// Whether `raw` is already in normalized form: normalizing it would hand it back
+/// unchanged. Mirrors [`normalize`]'s rules without building the string.
+fn is_clean_path(raw: &str) -> bool {
+    !raw.contains('\\')
+        && raw.split('/').enumerate().all(|(index, part)| {
+            !(part.is_empty() || part == "." || part == "..")
+                && !(index == 0
+                    && part.len() >= 2
+                    && part.as_bytes()[0].is_ascii_alphabetic()
+                    && part.as_bytes()[1] == b':')
+        })
+}
+
 fn read_tar_bounded(file: &Path, gz: bool, name: &str, limit: u64) -> Result<Vec<u8>, String> {
     let reader = open_reader(file, gz)?;
     let mut archive = tar::Archive::new(reader);
     let entries = archive.entries().map_err(|err| err.to_string())?;
+    // Normalized once, before the scan: every skipped entry used to re-normalize
+    // this constant (and allocate for itself) on its way past.
+    let target = normalize(name);
     for entry in entries {
         let mut entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path().map_err(|err| err.to_string())?;
-        let display = normalize(&path.to_string_lossy());
-        if display != normalize(name) {
+        if !tar_entry_matches(&path.to_string_lossy(), name, &target) {
             continue;
         }
+        let display = &target;
         let declared = entry.header().size().unwrap_or(0);
         if declared > limit {
             return Err(too_large(limit));
@@ -1361,10 +1582,11 @@ fn stream_tar_entry(
     let reader = open_reader(file, gz)?;
     let mut archive = tar::Archive::new(reader);
     let entries = archive.entries().map_err(|err| err.to_string())?;
+    let target = normalize(name);
     for entry in entries {
         let mut entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path().map_err(|err| err.to_string())?;
-        if normalize(&path.to_string_lossy()) != normalize(name) {
+        if !tar_entry_matches(&path.to_string_lossy(), name, &target) {
             continue;
         }
         let declared = entry.header().size().unwrap_or(0);
@@ -1420,11 +1642,13 @@ mod tests {
             writer.write_all(&[7u8; 100]).unwrap();
             writer.finish().unwrap();
         }
-        let refused = read_entry_bounded(&zip_path, "big.bin", 10)
+        let refused = read_entry_bounded(&zip_path, "big.bin", None, 10)
             .expect_err("a 100-byte entry does not fit a 10-byte limit");
         assert!(refused.contains("larger"), "{refused}");
         assert_eq!(
-            read_entry_bounded(&zip_path, "big.bin", 100).unwrap().len(),
+            read_entry_bounded(&zip_path, "big.bin", None, 100)
+                .unwrap()
+                .len(),
             100,
             "at the limit it reads whole"
         );
@@ -1442,7 +1666,7 @@ mod tests {
                 .unwrap();
             builder.finish().unwrap();
         }
-        let refused = read_entry_bounded(&tar_path, "big.bin", 10)
+        let refused = read_entry_bounded(&tar_path, "big.bin", None, 10)
             .expect_err("a 100-byte tar entry does not fit a 10-byte limit");
         assert!(refused.contains("larger"), "{refused}");
         std::fs::remove_file(&tar_path).ok();
@@ -1461,21 +1685,283 @@ mod tests {
         }
         assert!(
             matches!(
-                archived_preview_bytes(&zip_path, "notes.txt", PREVIEW_LIMIT + 1),
+                archived_preview_bytes(&zip_path, "notes.txt", None, PREVIEW_LIMIT + 1),
                 Some(Preview::TooLarge)
             ),
             "past the preview limit the listed size alone refuses the entry"
         );
         assert!(
             matches!(
-                archived_preview_bytes(&zip_path, "notes.txt", 6),
+                archived_preview_bytes(&zip_path, "notes.txt", None, 6),
                 Some(Preview::Text(text)) if text == "hello\n"
             ),
             "within the limit the entry previews as its bytes"
         );
         assert!(
-            archived_preview_bytes(&zip_path, "gone.txt", 6).is_none(),
+            archived_preview_bytes(&zip_path, "gone.txt", None, 6).is_none(),
             "an entry that is no longer there previews nothing"
+        );
+        std::fs::remove_file(&zip_path).ok();
+    }
+
+    #[test]
+    fn a_seeked_zip_read_matches_the_by_name_read() {
+        let zip_path = temp("seeked.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("stored.bin", stored).unwrap();
+            writer.write_all(b"stored bytes").unwrap();
+            let deflated = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("deflated.bin", deflated).unwrap();
+            writer.write_all(b"deflated bytes, deflated bytes").unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(zip_path.clone(), String::new()).unwrap();
+        let seek_of = |name: &str| {
+            archive
+                .item(name)
+                .and_then(|item| item.zip_seek)
+                .expect("a zip entry carries its span")
+        };
+        for name in ["stored.bin", "deflated.bin"] {
+            let seek = seek_of(name);
+            let by_name = read_entry_bounded(&zip_path, name, None, 1024).unwrap();
+            assert_eq!(
+                read_entry_bounded(&zip_path, name, Some(seek), 1024).unwrap(),
+                by_name,
+                "the seeked read of {name} is the by-name read"
+            );
+            let refused = read_entry_bounded(&zip_path, name, Some(seek), 1)
+                .expect_err("past the limit the seeked read refuses the entry");
+            assert!(refused.contains("larger"), "{refused}");
+        }
+        // Another entry's span names a different entry at its local header, so the
+        // seeked read gives up to the by-name read rather than returning its bytes.
+        let crossed =
+            read_entry_bounded(&zip_path, "deflated.bin", Some(seek_of("stored.bin")), 1024)
+                .unwrap();
+        assert_eq!(crossed, b"deflated bytes, deflated bytes".to_vec());
+        std::fs::remove_file(&zip_path).ok();
+    }
+
+    #[test]
+    fn a_rewritten_zip_entry_is_read_by_name_when_its_span_goes_stale() {
+        let zip_path = temp("rewritten-span.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("notes.txt", stored).unwrap();
+            writer.write_all(b"old\n").unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(zip_path.clone(), String::new()).unwrap();
+        let seek = archive
+            .item("notes.txt")
+            .and_then(|item| item.zip_seek)
+            .expect("a zip entry carries its span");
+        // Rewrite the archive in place: same entry name, same offset, same
+        // length, new bytes (and so a new CRC in the new central directory).
+        // The captured span's local header still names the entry, but its
+        // declared CRC no longer validates the bytes now there.
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("notes.txt", stored).unwrap();
+            writer.write_all(b"new\n").unwrap();
+            writer.finish().unwrap();
+        }
+        assert_eq!(
+            read_entry_bounded(&zip_path, "notes.txt", Some(seek), 1024).unwrap(),
+            b"new\n".to_vec(),
+            "a span that fails validation retries by name and serves the new entry"
+        );
+        std::fs::remove_file(&zip_path).ok();
+    }
+
+    #[test]
+    fn a_zip_span_decodes_by_its_central_directory_method() {
+        let zip_path = temp("cd-method.zip");
+        let payload = b"deflated bytes, deflated bytes, deflated bytes, deflated bytes";
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let deflated = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("data.bin", deflated).unwrap();
+            writer.write_all(payload).unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(zip_path.clone(), String::new()).unwrap();
+        let seek = archive
+            .item("data.bin")
+            .and_then(|item| item.zip_seek)
+            .expect("a zip entry carries its span");
+        // Patch only the local header's compression method to Stored (0):
+        // the central directory still declares Deflated (8), its sizes and
+        // CRC still describe the deflated span, and a by-name read decodes
+        // by that central method.
+        let mut bytes = std::fs::read(&zip_path).unwrap();
+        let method_at = seek.header as usize + 8;
+        assert_eq!(
+            u16::from_le_bytes([bytes[method_at], bytes[method_at + 1]]),
+            8,
+            "the fixture's local method starts out deflated"
+        );
+        bytes[method_at] = 0;
+        bytes[method_at + 1] = 0;
+        std::fs::write(&zip_path, &bytes).unwrap();
+        assert_eq!(
+            read_zip_at(&zip_path, "data.bin", seek, 1024),
+            Some(Ok(payload.to_vec())),
+            "the span decoder follows the central-directory method, not the local header's"
+        );
+        assert_eq!(
+            read_entry_bounded(&zip_path, "data.bin", Some(seek), 1024).unwrap(),
+            payload.to_vec()
+        );
+        std::fs::remove_file(&zip_path).ok();
+    }
+
+    #[test]
+    fn a_tar_match_does_not_accept_an_unclean_path_equal_to_the_target() {
+        // normalize is not a fixed point here: "C:C:foo.txt" normalizes to
+        // "C:foo.txt", which itself normalizes to "foo.txt". So the first
+        // member's stored path equals the second member's normalized target
+        // as a string, without naming that member.
+        assert_eq!(normalize("C:C:foo.txt"), "C:foo.txt");
+        assert_eq!(normalize("C:foo.txt"), "foo.txt");
+        let tar_path = temp("unclean-target.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            for (name, payload) in [
+                ("C:foo.txt", b"WRONG".as_slice()),
+                ("C:C:foo.txt", b"RIGHT"),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                // Store the name as raw header bytes: `append_data` routes it
+                // through path validation, which rejects a Windows drive
+                // prefix before either assertion below can run.
+                header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append(&header, payload).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        {
+            // The fixture must store the exact dirty names, on every
+            // platform, or the comparison below stops exercising the
+            // unclean-path matcher.
+            let mut archive = tar::Archive::new(File::open(&tar_path).unwrap());
+            let stored: Vec<Vec<u8>> = archive
+                .entries()
+                .unwrap()
+                .map(|entry| entry.unwrap().path_bytes().into_owned())
+                .collect();
+            assert_eq!(
+                stored,
+                vec![b"C:foo.txt".to_vec(), b"C:C:foo.txt".to_vec()],
+                "the fixture stores the exact unclean names"
+            );
+        }
+        assert_eq!(
+            read_entry_bounded(&tar_path, "C:C:foo.txt", None, 1024).unwrap(),
+            b"RIGHT".to_vec(),
+            "the bounded read reaches the member actually stored under the source name"
+        );
+        let out_path = temp("unclean-target-out.txt");
+        std::fs::remove_file(&out_path).ok();
+        stream_tar_entry(&tar_path, false, "C:C:foo.txt", &out_path, false).unwrap();
+        assert_eq!(
+            std::fs::read(&out_path).unwrap(),
+            b"RIGHT".to_vec(),
+            "the streaming read shares the matcher and reaches the same member"
+        );
+        std::fs::remove_file(&tar_path).ok();
+        std::fs::remove_file(&out_path).ok();
+    }
+
+    #[test]
+    fn an_appended_zip_update_is_not_previewed_through_its_stale_span() {
+        // An update that appends a new entry under the same name leaves the
+        // old local header and payload where the captured span points, so
+        // the span still validates against the old CRC: validation alone
+        // cannot tell it is stale. `mark_stale` (a watcher change or
+        // Refresh) is what knows the archive moved on, so it must drop the
+        // captured spans and let the preview read by name.
+        fn zip_with_payload(payload: &[u8]) -> Vec<u8> {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("notes.txt", stored).unwrap();
+            writer.write_all(payload).unwrap();
+            writer.finish().unwrap().into_inner()
+        }
+        fn central_layout(bytes: &[u8]) -> (usize, usize) {
+            let eocd = bytes.len() - 22;
+            assert_eq!(&bytes[eocd..eocd + 4], b"PK\x05\x06");
+            let size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().unwrap());
+            let offset = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap());
+            (offset as usize, size as usize)
+        }
+        let old_zip = zip_with_payload(b"old\n");
+        let new_zip = zip_with_payload(b"new\n");
+        let (old_central, _) = central_layout(&old_zip);
+        let (new_central, new_central_size) = central_layout(&new_zip);
+        assert_eq!(&new_zip[new_central..new_central + 4], b"PK\x01\x02");
+        // Splice: the old local entry, the new local entry appended behind
+        // it, the new entry's central record repointed at the appended
+        // header, and its end-of-central-directory record.
+        let mut appended = old_zip[..old_central].to_vec();
+        appended.extend_from_slice(&new_zip[..new_central]);
+        let mut central = new_zip[new_central..new_central + new_central_size].to_vec();
+        central[42..46].copy_from_slice(&(old_central as u32).to_le_bytes());
+        appended.extend_from_slice(&central);
+        let mut directory = new_zip[new_zip.len() - 22..].to_vec();
+        directory[16..20].copy_from_slice(&((old_central + new_central) as u32).to_le_bytes());
+        appended.extend_from_slice(&directory);
+
+        let zip_path = temp("appended-span.zip");
+        std::fs::write(&zip_path, &old_zip).unwrap();
+        let mut archive = Archive::open(zip_path.clone(), String::new()).unwrap();
+        let seek = archive
+            .item("notes.txt")
+            .and_then(|item| item.zip_seek)
+            .expect("a zip entry carries its span");
+        std::fs::write(&zip_path, &appended).unwrap();
+        assert_eq!(
+            read_entry_bounded(&zip_path, "notes.txt", Some(seek), 1024).unwrap(),
+            b"old\n".to_vec(),
+            "the captured span still validates against the pre-update payload"
+        );
+        assert_eq!(
+            read_entry_bounded(&zip_path, "notes.txt", None, 1024).unwrap(),
+            b"new\n".to_vec(),
+            "a by-name read sees the appended entry"
+        );
+        archive.mark_stale();
+        let item = archive
+            .item("notes.txt")
+            .expect("the entry is still listed");
+        assert_eq!(item.zip_seek, None, "marking stale drops the captured span");
+        assert_eq!(
+            read_entry_bounded(&zip_path, "notes.txt", item.zip_seek, 1024).unwrap(),
+            b"new\n".to_vec(),
+            "after stale marking the preview reads the new entry, not the span"
+        );
+        let Some(Preview::Text(text)) =
+            archived_preview_bytes(&zip_path, "notes.txt", item.zip_seek, item.size)
+        else {
+            panic!("the appended entry previews as the new text");
+        };
+        assert!(
+            text.contains("new"),
+            "the text preview shows the appended payload, got: {text:?}"
         );
         std::fs::remove_file(&zip_path).ok();
     }
@@ -1485,6 +1971,7 @@ mod tests {
     //
     // cargo test --release perf_archive_children_20k \
     //   perf_archive_search_nomatch_100k perf_archive_lookup_tail_100k \
+    //   perf_archive_preview_tail \
     //   -- --ignored --nocapture --test-threads=1
 
     fn bench_zip(name: &str, names: impl Iterator<Item = String>) -> PathBuf {
@@ -1564,6 +2051,80 @@ mod tests {
                 + archive.size_of(tail).map_or(0, |size| size as usize)
         });
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Manual benchmark: fetching one entry's bytes for a preview, first versus
+    /// last, in a 100k-entry ZIP and a 20k-entry tar.gz. A ZIP fetch that
+    /// re-parses the central directory pays for every entry on every
+    /// selection; a tar fetch scans (and for .gz, inflates) from the start to
+    /// the entry it wants.
+    ///
+    /// ```sh
+    /// cargo test --release perf_archive_preview_tail -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore]
+    fn perf_archive_preview_tail() {
+        let zip_path = bench_zip(
+            "bench-preview-tail.zip",
+            (0..100_000).map(|index| format!("f{index:06}.txt")),
+        );
+        let archive = Archive::open(zip_path.clone(), String::new()).unwrap();
+        let first_seek = archive.item("f000000.txt").and_then(|item| item.zip_seek);
+        let tail_seek = archive.item("f099999.txt").and_then(|item| item.zip_seek);
+        assert!(first_seek.is_some() && tail_seek.is_some());
+        assert_eq!(
+            read_entry_bounded(&zip_path, "f000000.txt", first_seek, 16).unwrap(),
+            vec![b'x']
+        );
+        assert_eq!(
+            read_entry_bounded(&zip_path, "f099999.txt", tail_seek, 16).unwrap(),
+            vec![b'x']
+        );
+        bench_median("preview first of 100k zip", 20, 7, || {
+            read_entry_bounded(&zip_path, "f000000.txt", first_seek, 16)
+                .map_or(0, |bytes| bytes.len())
+        });
+        bench_median("preview tail of 100k zip", 20, 7, || {
+            read_entry_bounded(&zip_path, "f099999.txt", tail_seek, 16)
+                .map_or(0, |bytes| bytes.len())
+        });
+        std::fs::remove_file(&zip_path).ok();
+
+        let tar_path = temp("bench-preview-tail.tar.gz");
+        {
+            let encoder = flate2::write::GzEncoder::new(
+                File::create(&tar_path).unwrap(),
+                flate2::Compression::default(),
+            );
+            let mut builder = tar::Builder::new(encoder);
+            for i in 0..20_000 {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(1);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("f{i:05}.txt"), &b"x"[..])
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(
+            read_entry_bounded(&tar_path, "f00000.txt", None, 16).unwrap(),
+            vec![b'x']
+        );
+        assert_eq!(
+            read_entry_bounded(&tar_path, "f19999.txt", None, 16).unwrap(),
+            vec![b'x']
+        );
+        bench_median("preview first of 20k tar.gz", 5, 7, || {
+            read_entry_bounded(&tar_path, "f00000.txt", None, 16).map_or(0, |bytes| bytes.len())
+        });
+        bench_median("preview tail of 20k tar.gz", 5, 7, || {
+            read_entry_bounded(&tar_path, "f19999.txt", None, 16).map_or(0, |bytes| bytes.len())
+        });
+        std::fs::remove_file(&tar_path).ok();
     }
 
     /// Times `write_entry` for one folder of 20,000 tiny entries in the archive

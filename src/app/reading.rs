@@ -8,6 +8,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::archive::archived_preview_bytes;
 use super::entry::{Preview, read_preview};
+#[cfg(not(target_arch = "wasm32"))]
+use super::preview::ZipSeek;
 use crate::vfs as fs;
 use rune::{Latest, Waker};
 use std::path::PathBuf;
@@ -52,10 +54,17 @@ impl Reader {
     /// before the archive is opened, and the bytes are fetched bounded by the preview
     /// limit where the read runs, off the frame thread.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn read_archived(&mut self, id: &str, file: PathBuf, source: String, size: u64) {
+    pub(super) fn read_archived(
+        &mut self,
+        id: &str,
+        file: PathBuf,
+        source: String,
+        seek: Option<ZipSeek>,
+        size: u64,
+    ) {
         self.jobs.request(id.to_owned(), move |id| Read {
             id,
-            preview: archived_preview_bytes(&file, &source, size),
+            preview: archived_preview_bytes(&file, &source, seek, size),
         });
     }
 

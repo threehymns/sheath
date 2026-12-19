@@ -182,8 +182,8 @@ impl App {
                 return self.archived_preview(&inner, is_dir, is_image, is_apk);
             }
             return match self.archived_text_source(&inner) {
-                Some((file, source, size)) => {
-                    self.reads.read_archived(id, file, source, size);
+                Some((file, source, seek, size)) => {
+                    self.reads.read_archived(id, file, source, seek, size);
                     Some(Preview::Reading)
                 }
                 None => None,
