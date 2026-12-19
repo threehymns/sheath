@@ -737,12 +737,21 @@ impl App {
         let mut plan: Vec<(PathBuf, String, String)> = Vec::new();
         let mut existing: Option<std::collections::HashSet<String>> = None;
         // The destination is canonicalized once, and each source folder once, instead of
-        // paying two canonicalize calls per selected row.
+        // paying two canonicalize calls per selected row. Each source's link metadata is
+        // read fresh so a stale listing flag cannot skip the containment check when a
+        // file became a folder.
         let canon_destination = crate::vfs::canonicalize(destination).ok();
         let mut parent_canon: std::collections::HashMap<PathBuf, Option<PathBuf>> =
             std::collections::HashMap::new();
         for (path, name, is_dir) in &items {
-            if *is_dir && super::files::into_itself(path, destination) {
+            if let Ok(meta) = crate::vfs::symlink_metadata(path)
+                && super::files::into_itself_canon(
+                    path,
+                    destination,
+                    canon_destination.as_deref(),
+                    &meta,
+                )
+            {
                 self.error = Some(if many {
                     format!("The folder “{name}” can’t copy into itself or one of its folders.")
                 } else {
