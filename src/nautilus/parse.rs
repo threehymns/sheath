@@ -3,14 +3,78 @@ use std::path::PathBuf;
 
 use super::model::{Column, Item};
 
-/// One line per item, in preorder: `extension TAB depth TAB name TAB label TAB sensitive`.
-/// The last field is `0` for an item the extension disabled; an older host leaves it out, and
-/// those items are enabled. Deeper lines belong to the item before them.
+/// Percent-encodes one protocol token from raw bytes, so a tab or newline cannot forge a field.
+pub(super) fn encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'/' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Reverses `encode` into the bytes it carried.
+pub(super) fn decode_bytes(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push(high << 4 | low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    out
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn decode_text(text: &str) -> String {
+    String::from_utf8_lossy(&decode_bytes(text)).into_owned()
+}
+
+pub(super) fn decode_path(text: &str) -> PathBuf {
+    let bytes = decode_bytes(text);
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        PathBuf::from(OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// One line per item, in preorder: `extension TAB depth TAB name TAB label TAB sensitive TAB
+/// provider TAB position`. The sensitive field is `0` for an item the extension disabled; an
+/// older host leaves it out, and those items are enabled. The last two fields identify the
+/// provider and item inside that provider; an older host leaves them out. Deeper lines belong
+/// to the item before them.
 pub(super) fn parse(text: &str) -> Vec<Item> {
     let mut flat = Vec::new();
     let mut index = 0;
     for line in text.lines() {
-        let mut fields = line.splitn(5, '\t');
+        let mut fields = line.splitn(7, '\t');
         let (Some(extension), Some(depth), Some(name), Some(label)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
@@ -19,20 +83,32 @@ pub(super) fn parse(text: &str) -> Vec<Item> {
         let Ok(depth) = depth.trim().parse::<usize>() else {
             continue;
         };
-        let (extension, name, label) = (extension.trim(), name.trim(), label.trim());
-        if extension.is_empty() || name.is_empty() || label.is_empty() {
+        let extension = decode_path(extension);
+        let name = name.trim();
+        let label = label.trim();
+        if extension.as_os_str().is_empty() || name.is_empty() || label.is_empty() {
             continue;
         }
         let sensitive = fields.next().is_none_or(|field| field.trim() != "0");
+        let provider = fields
+            .next()
+            .and_then(|field| field.trim().parse().ok())
+            .unwrap_or(0);
+        let position = fields
+            .next()
+            .and_then(|field| field.trim().parse().ok())
+            .unwrap_or(0);
         flat.push((
             depth,
             Item {
-                extension: PathBuf::from(extension),
+                extension,
                 name: name.to_owned(),
                 label: label.to_owned(),
                 sensitive,
                 script: None,
                 index,
+                provider,
+                position,
                 children: Vec::new(),
             },
         ));
@@ -60,7 +136,7 @@ pub(super) fn parse_columns(text: &str) -> Vec<Column> {
     text.lines()
         .filter_map(|line| {
             let mut fields = line.splitn(4, '\t');
-            let _extension = fields.next()?;
+            let _extension = decode_path(fields.next()?);
             let name = fields.next()?.trim();
             let label = fields.next()?.trim();
             let attribute = fields.next()?.trim();
@@ -90,12 +166,14 @@ pub(super) fn parse_attributes(text: &str) -> HashMap<PathBuf, HashMap<String, S
         else {
             continue;
         };
-        let (path, attribute, value) = (path.trim(), attribute.trim(), value.trim());
-        if path.is_empty() || attribute.is_empty() {
+        let path = decode_path(path);
+        let attribute = attribute.trim();
+        let value = value.trim();
+        if path.as_os_str().is_empty() || attribute.is_empty() {
             continue;
         }
         values
-            .entry(PathBuf::from(path))
+            .entry(path)
             .or_default()
             .insert(attribute.to_owned(), value.to_owned());
     }

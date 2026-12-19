@@ -17,7 +17,8 @@
 //! for the selection the window is on. A menu that opens then reads what has already landed;
 //! it never waits on Python. The host itself is long-lived: extensions load once, so their
 //! timers and monitors keep running and an `items-updated` signal comes from the same provider
-//! instances that answered the listing.
+//! instances that answered the listing. An extension action is sent to that host, so its
+//! callback also runs on the provider instance that offered it.
 
 mod columns;
 mod host;
@@ -36,12 +37,10 @@ pub use model::{Column, Item};
 pub use paths::{installed, installed_scripts, python, supported};
 
 #[cfg(test)]
-use host::{host_args, run};
-#[cfg(test)]
 use menu::{Answer, combine};
 #[cfg(test)]
 use model::Ask;
 #[cfg(test)]
 use parse::parse;
 #[cfg(test)]
-use paths::{dirs_in, python_extensions};
+use paths::{dirs_in, python_extensions, python_in};

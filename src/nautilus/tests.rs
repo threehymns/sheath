@@ -10,12 +10,15 @@ fn scripts_survive_a_failed_extension_host() {
         sensitive: true,
         script: Some(PathBuf::from("/scripts/run")),
         index: 0,
+        provider: 0,
+        position: 0,
         children: Vec::new(),
     };
     let answer = Answer::new(
         Ask::Folder(PathBuf::from("/view")),
         Err("python3 is missing".into()),
         vec![script],
+        0,
     );
     assert_eq!(answer.error.as_deref(), Some("python3 is missing"));
     assert!(
@@ -58,6 +61,46 @@ fn the_data_folders_follow_the_xdg_order_and_only_keep_absolute_system_paths() {
 }
 
 #[test]
+fn an_empty_xdg_data_dirs_uses_the_default_roots() {
+    let dirs = dirs_in(Some(Path::new("/home/me")), None, "");
+    assert_eq!(
+        dirs,
+        vec![
+            PathBuf::from("/home/me/.local/share/nautilus-python/extensions"),
+            PathBuf::from("/usr/local/share/nautilus-python/extensions"),
+            PathBuf::from("/usr/share/nautilus-python/extensions"),
+        ],
+        "an empty XDG_DATA_DIRS means the specification's defaults"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn python_lookup_skips_regular_files_without_execute_access() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let blocked = first.join("python3");
+    let usable = second.join("python3");
+    std::fs::write(&blocked, "").unwrap();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&usable, "").unwrap();
+    std::fs::set_permissions(&usable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths([first.as_path(), second.as_path()]).unwrap();
+    assert_eq!(python_in(OsStr::new(&path)), Some(usable));
+    assert_eq!(
+        python_in(OsStr::new(&OsString::from(""))),
+        None,
+        "an empty PATH finds nothing"
+    );
+}
+
+#[test]
 fn a_user_extension_shadows_the_system_one_of_the_same_name() {
     let root = tempfile::tempdir().unwrap();
     let user = root.path().join("user/nautilus/extensions-4");
@@ -95,3 +138,12 @@ fn items_default_to_enabled_when_the_host_leaves_the_field_out() {
 
 #[cfg(target_os = "linux")]
 mod host;
+
+#[cfg(target_os = "linux")]
+mod activation;
+
+#[cfg(target_os = "linux")]
+mod menu;
+
+#[cfg(target_os = "linux")]
+mod protocol;

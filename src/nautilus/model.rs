@@ -20,6 +20,10 @@ pub struct Item {
     pub script: Option<PathBuf>,
     /// The item's place in the menu's preorder, which is what `activate` is given.
     pub index: usize,
+    /// The provider's place in its extension and the item's place in that provider's flattened
+    /// menu, so activation finds the same item even when names repeat.
+    pub provider: usize,
+    pub position: usize,
     /// The items of its submenu, empty for a leaf.
     pub children: Vec<Item>,
 }
@@ -67,12 +71,13 @@ impl Ask {
     /// so a later Scripts scan can replace its own half without asking the host again. A host
     /// failure comes back with the Scripts, so one broken extension does not hide them.
     pub(super) fn run(&self, host: &Host, scripts_dir: Option<&Path>) -> Answer {
+        let scripts_at = scripts::snapshot_stamp();
         let scripts = scripts_dir.map(scripts::discover).unwrap_or_default();
         let result = match self {
             Ask::Files { targets, .. } => host.files(targets),
             Ask::Folder(folder) => host.background(folder),
         };
-        Answer::new(self.clone(), result, scripts)
+        Answer::new(self.clone(), result, scripts, scripts_at)
     }
 }
 

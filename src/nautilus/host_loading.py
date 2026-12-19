@@ -298,14 +298,25 @@ def _walk(item, depth, found):
     found.append((item, depth, label, item.get_sensitive(), children))
 
 
-def _emit(path, item, depth, label, sensitive):
-    sys.stdout.write(
-        "%s\t%d\t%s\t%s\t%s\n"
-        % (path, depth, _field(item.get_name()), label, "1" if sensitive else "0")
+def _emit(path, item, depth, label, sensitive, provider, position):
+    _out(
+        "%s\t%d\t%s\t%s\t%s\t%d\t%d\n"
+        % (
+            _encode(path),
+            depth,
+            _field(item.get_name()),
+            label,
+            "1" if sensitive else "0",
+            provider,
+            position,
+        )
     )
 
 
-def _emit_tree(path, found):
+def _emit_tree(path, found, provider, start=0):
+    position = start
     for item, depth, label, sensitive, children in found:
-        _emit(path, item, depth, label, sensitive)
-        _emit_tree(path, children)
+        _emit(path, item, depth, label, sensitive, provider, position)
+        position += 1
+        position = _emit_tree(path, children, provider, position)
+    return position

@@ -8,6 +8,21 @@ fn host(dirs: &[PathBuf]) -> Host {
     Host::new(dirs.to_vec())
 }
 
+/// Waits for an activation callback's marker to hold the whole expected text.
+fn await_marker(path: &std::path::Path, want: &str) {
+    let started = std::time::Instant::now();
+    loop {
+        if std::fs::read_to_string(path).is_ok_and(|text| text == want) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the marker did not say {want:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn extension() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -373,17 +388,15 @@ fn activating_an_item_updates_info_providers_first() {
     std::fs::write(&target, "").unwrap();
     let marker = dir.path().join("marker");
 
-    let items = host(&[dir.path().to_path_buf()])
-        .files(std::slice::from_ref(&target))
-        .unwrap();
-    let targets = [target];
-    let args = host_args(&items[0], &targets);
-    run(&[dir.path().to_path_buf()], &args).expect("the host activates the item");
-    assert_eq!(
-        std::fs::read_to_string(&marker).unwrap(),
-        "activated\n",
-        "the callback sees the attribute its InfoProvider set"
-    );
+    let host = host(&[dir.path().to_path_buf()]);
+    let items = host.files(std::slice::from_ref(&target)).unwrap();
+    let ask = Ask::Files {
+        targets: vec![target],
+        folder: dir.path().to_path_buf(),
+    };
+    host.activate(&items[0], &ask)
+        .expect("the host activates the item");
+    await_marker(&marker, "activated\n");
 }
 
 #[test]
@@ -396,19 +409,17 @@ fn activating_an_item_imports_a_helper_and_runs_other_info_providers() {
     std::fs::write(&target, "").unwrap();
     let marker = dir.path().join("marker");
 
-    let items = host(&[dir.path().to_path_buf()])
-        .files(std::slice::from_ref(&target))
-        .unwrap();
+    let host = host(&[dir.path().to_path_buf()]);
+    let items = host.files(std::slice::from_ref(&target)).unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].label, "State: from-other helper");
-    let targets = [target];
-    let args = host_args(&items[0], &targets);
-    run(&[dir.path().to_path_buf()], &args).expect("the host activates the item");
-    assert_eq!(
-        std::fs::read_to_string(&marker).unwrap(),
-        "from-other helper\n",
-        "the callback reads another extension's attribute and its sibling module"
-    );
+    let ask = Ask::Files {
+        targets: vec![target],
+        folder: dir.path().to_path_buf(),
+    };
+    host.activate(&items[0], &ask)
+        .expect("the host activates the item");
+    await_marker(&marker, "from-other helper\n");
 }
 
 #[test]
@@ -506,17 +517,15 @@ fn activating_an_item_runs_the_callback_its_extension_connected() {
     std::fs::write(&target, "").unwrap();
     let marker = dir.path().join("marker");
 
-    let items = host(&[dir.path().to_path_buf()])
-        .files(std::slice::from_ref(&target))
-        .unwrap();
-    let targets = [target];
-    let args = host_args(&items[0], &targets);
-    run(&[dir.path().to_path_buf()], &args).expect("the host activates the item");
-    assert_eq!(
-        std::fs::read_to_string(&marker).unwrap(),
-        "Test::hello\n",
-        "the extension's own callback wrote its marker"
-    );
+    let host = host(&[dir.path().to_path_buf()]);
+    let items = host.files(std::slice::from_ref(&target)).unwrap();
+    let ask = Ask::Files {
+        targets: vec![target],
+        folder: dir.path().to_path_buf(),
+    };
+    host.activate(&items[0], &ask)
+        .expect("the host activates the item");
+    await_marker(&marker, "Test::hello\n");
 }
 
 /// Waits for the background request to land, as the window's poll would.
