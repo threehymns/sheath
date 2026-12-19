@@ -323,6 +323,34 @@ pub struct Store {
     pub write_error: Option<String>,
 }
 
+/// Whether a watcher event is a read of a file, not a change to it.
+///
+/// Inotify reports the store's own opens and read-closes as access events; they must not
+/// trigger the read that opens the files again. A close after a write is also an access
+/// event (`IN_CLOSE_WRITE`), and a mapped overwrite can change a file with that event and
+/// no modify event, so write-closes still count as a change.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_access(kind: &notify::EventKind) -> bool {
+    use notify::EventKind;
+    use notify::event::{AccessKind, AccessMode};
+    matches!(
+        kind,
+        EventKind::Access(AccessKind::Open(_))
+            | EventKind::Access(AccessKind::Read)
+            | EventKind::Access(AccessKind::Close(AccessMode::Read))
+    )
+}
+
+/// Whether a watcher event reports a change to one of the store's files.
+#[cfg(not(target_arch = "wasm32"))]
+fn reports_change(event: &notify::Event) -> bool {
+    !read_access(&event.kind)
+        && event.paths.iter().any(|path| {
+            path.file_name()
+                .is_some_and(|name| name == CONFIG || name == KEYBINDS)
+        })
+}
+
 impl Store {
     pub fn open() -> Store {
         match dir() {
@@ -513,17 +541,7 @@ impl Store {
                     let Ok(event) = event else {
                         return;
                     };
-                    // Reading the files opens them, and inotify reports that open as an
-                    // access event. Only a write can change the config, so an access event
-                    // must not trigger the read that opens them again.
-                    if matches!(event.kind, notify::EventKind::Access(_)) {
-                        return;
-                    }
-                    let ours = event.paths.iter().any(|path| {
-                        path.file_name()
-                            .is_some_and(|name| name == CONFIG || name == KEYBINDS)
-                    });
-                    if ours && tx.send(()).is_ok() {
+                    if reports_change(&event) && tx.send(()).is_ok() {
                         wake();
                     }
                 });
@@ -764,6 +782,89 @@ mod tests {
             "the store kept waking itself after the change landed: {} wakes",
             wakes.load(Ordering::Relaxed)
         );
+    }
+
+    /// Linux inotify maps `IN_CLOSE_WRITE` to `Access(Close(Write))`. A mapped overwrite
+    /// can change the config with that event and no modify event, so a write-close must
+    /// still reach the read for both config files, while read-side access events stay out.
+    #[test]
+    fn a_write_close_still_counts_as_a_config_change() {
+        use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
+        use notify::{Event, EventKind};
+
+        let event = |kind, name: &str| Event::new(kind).add_path(PathBuf::from(name));
+        let close_write = || EventKind::Access(AccessKind::Close(AccessMode::Write));
+
+        for name in [CONFIG, KEYBINDS] {
+            assert!(
+                reports_change(&event(close_write(), name)),
+                "closing a write to {name} is a change"
+            );
+            assert!(
+                reports_change(&event(
+                    EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+                    name
+                )),
+                "a data change to {name} is a change"
+            );
+            assert!(
+                !reports_change(&event(
+                    EventKind::Access(AccessKind::Open(AccessMode::Any)),
+                    name
+                )),
+                "opening {name} to read it is not a change"
+            );
+            assert!(
+                !reports_change(&event(
+                    EventKind::Access(AccessKind::Close(AccessMode::Read)),
+                    name
+                )),
+                "closing a read of {name} is not a change"
+            );
+            assert!(
+                !reports_change(&event(EventKind::Access(AccessKind::Read), name)),
+                "a read of {name} is not a change"
+            );
+        }
+        assert!(
+            !reports_change(&event(close_write(), "other.kdl")),
+            "another file's write is not a config change"
+        );
+    }
+
+    /// Linux reports a close after opening the config for writing as
+    /// `Access(Close(Write))`, with no modify event when nothing was written. Opening
+    /// it for write and closing it again must still wake the store.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_a_config_write_wakes_the_store() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG);
+        std::fs::write(&path, "settings {\n    show-hidden #false\n}\n").unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = wakes.clone();
+        let wake: Waker = Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        store.watch(wake);
+
+        let before = wakes.load(Ordering::Relaxed);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        drop(file);
+
+        let mut woke = false;
+        for _ in 0..200 {
+            if wakes.load(Ordering::Relaxed) > before {
+                woke = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(woke, "closing a write to the config must wake the store");
     }
 
     /// Size and mtime can both survive a same-length rewrite inside one mtime tick; the
