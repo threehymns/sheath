@@ -10,6 +10,48 @@ use super::Item;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The resolved file a Script pointed at when listed, with enough identity to refuse a click
+/// after the link or its target changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ScriptStamp {
+    #[cfg(unix)]
+    resolved: PathBuf,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    length: u64,
+    #[cfg(unix)]
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl ScriptStamp {
+    #[cfg(unix)]
+    fn capture(path: &Path) -> Option<ScriptStamp> {
+        use std::os::unix::fs::MetadataExt;
+
+        let resolved = std::fs::canonicalize(path).ok()?;
+        let metadata = std::fs::metadata(&resolved).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        Some(ScriptStamp {
+            resolved,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            mode: metadata.mode(),
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
 /// Orders Scripts snapshots by when their folder listing started.
 static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
 
@@ -72,7 +114,7 @@ fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> 
     let Ok(read) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
-    let mut found: Vec<(String, PathBuf, bool)> = read
+    let mut found: Vec<(String, PathBuf, bool, Option<ScriptStamp>)> = read
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -85,10 +127,13 @@ fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> 
                 if !executable(&path) {
                     return None;
                 }
-            } else if !metadata.is_dir() {
-                return None;
+                let stamp = ScriptStamp::capture(&path)?;
+                Some((name, path, false, Some(stamp)))
+            } else if metadata.is_dir() {
+                Some((name, path, true, None))
+            } else {
+                None
             }
-            Some((name, path, metadata.is_dir()))
         })
         .collect();
     found.sort_by(|a, b| {
@@ -98,7 +143,7 @@ fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> 
     });
     found
         .into_iter()
-        .filter_map(|(name, path, is_folder)| {
+        .filter_map(|(name, path, is_folder, stamp)| {
             if !is_folder {
                 return Some(Item {
                     extension: path.clone(),
@@ -106,6 +151,7 @@ fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> 
                     label: name,
                     sensitive: true,
                     script: Some(path),
+                    script_stamp: stamp,
                     index: 0,
                     provider: 0,
                     position: 0,
@@ -124,6 +170,7 @@ fn discover_in(folder: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> 
                 label: name,
                 sensitive: true,
                 script: None,
+                script_stamp: None,
                 index: 0,
                 provider: 0,
                 position: 0,
@@ -169,6 +216,7 @@ pub(super) fn append(items: &mut Vec<Item>, scripts: Vec<Item>) {
         label: "Scripts".to_owned(),
         sensitive: true,
         script: None,
+        script_stamp: None,
         index,
         provider: 0,
         position: 0,
@@ -340,6 +388,7 @@ mod tests {
             label: "A".to_owned(),
             sensitive: true,
             script: None,
+            script_stamp: None,
             index: 0,
             provider: 0,
             position: 0,
@@ -353,6 +402,7 @@ mod tests {
             label: "run".to_owned(),
             sensitive: true,
             script: Some(PathBuf::from("/scripts/run")),
+            script_stamp: None,
             index: 0,
             provider: 0,
             position: 0,
@@ -368,6 +418,36 @@ mod tests {
         assert_eq!(items[1].children[0].index, 2);
     }
 
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn a_script_whose_target_changed_is_not_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let scripts = root.path().join("scripts");
+        let shared = root.path().join("shared");
+        let view = root.path().join("view");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&view).unwrap();
+        let target = shared.join("run");
+        std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&target, scripts.join("run")).unwrap();
+
+        let found = discover(&scripts);
+        assert_eq!(found.len(), 1);
+        let item = &found[0];
+        assert!(item.script_stamp.is_some(), "discovery records the target");
+        let script = item.script.as_deref().unwrap();
+
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, "#!/bin/sh\necho changed\nexit 1\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = run(item, script, &[], &view).unwrap_err();
+        assert!(error.contains("changed"), "{error}");
+    }
+
     #[test]
     fn nested_scripts_are_numbered_in_preorder() {
         let leaf = |name: &str| {
@@ -378,6 +458,7 @@ mod tests {
                 label: name.to_owned(),
                 sensitive: true,
                 script: Some(path),
+                script_stamp: None,
                 index: 0,
                 provider: 0,
                 position: 0,
@@ -392,6 +473,7 @@ mod tests {
             label: "tools".to_owned(),
             sensitive: true,
             script: None,
+            script_stamp: None,
             index: 0,
             provider: 0,
             position: 0,

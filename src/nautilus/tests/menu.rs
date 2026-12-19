@@ -175,3 +175,47 @@ fn all_outstanding_activation_results_are_kept_until_polled() {
     let second = menu.land_activation().expect("the dropped result lands");
     assert!(second.unwrap_err().contains("stopped"));
 }
+
+#[test]
+fn a_busy_host_error_is_retried_after_the_retired_work_finishes() {
+    let folder = std::path::PathBuf::from("/view");
+    let ask = Ask::Folder(folder.clone());
+    let mut menu = Menu::at(Vec::new());
+    menu.scripts = None;
+    menu.show_for_test(ask.clone());
+    let answer = Answer::new(
+        ask.clone(),
+        Err(crate::nautilus::host::RETIRED_BUSY.into()),
+        Vec::new(),
+        0,
+        0,
+    );
+    assert_eq!(
+        menu.accept_answer(answer).unwrap_err(),
+        crate::nautilus::host::RETIRED_BUSY
+    );
+    let wait = menu
+        .retry_in()
+        .expect("a busy host schedules a retry after retired work finishes");
+    assert!(wait <= Duration::from_secs(1));
+    menu.preload(&[], &folder);
+    assert!(
+        menu.land().is_none(),
+        "the menu waits before it asks the busy host again"
+    );
+    std::thread::sleep(wait + Duration::from_millis(20));
+    menu.preload(&[], &folder);
+    let started = Instant::now();
+    loop {
+        if let Some(result) = menu.land() {
+            result.expect("the retried request lists the menu");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the retried request did not answer"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(menu.retry_in().is_none());
+}

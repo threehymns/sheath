@@ -44,3 +44,9 @@ use model::Ask;
 use parse::parse;
 #[cfg(test)]
 use paths::{dirs_in, python_extensions, python_in};
+
+/// A host over the given extension folders, for tests that must not scan the user's own.
+#[cfg(test)]
+pub(crate) fn test_host(dirs: Vec<std::path::PathBuf>) -> std::sync::Arc<Host> {
+    std::sync::Arc::new(host::Host::new(dirs))
+}
