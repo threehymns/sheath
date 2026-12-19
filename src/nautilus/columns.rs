@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rune::{Latest, Waker};
 
@@ -9,11 +10,15 @@ use super::menu::PRELOAD_DELAY;
 use super::model::Column;
 use super::paths::supported;
 
+/// How long a failed columns or attributes request waits before asking a fresh host again.
+const REQUEST_RETRY: Duration = Duration::from_secs(1);
+
 /// The columns the extensions offer, loaded once with the rest of a session.
 pub struct Columns {
     host: Arc<Host>,
     columns: Vec<Column>,
     loaded: bool,
+    retry_at: Option<Instant>,
     jobs: Latest<Result<Vec<Column>, String>>,
 }
 
@@ -29,6 +34,7 @@ impl Columns {
             host,
             columns: Vec::new(),
             loaded: false,
+            retry_at: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
     }
@@ -43,43 +49,60 @@ impl Columns {
 
     /// Asks the host once for every column the installed extensions add.
     pub fn preload(&mut self) {
-        if !supported() || self.loaded {
+        if !supported() || self.loaded || self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
+        self.retry_at = None;
         let host = self.host.clone();
         self.jobs.request_if_changed(&(), move |()| host.columns());
     }
 
+    /// How long until a failed request may be retried, when one is waiting.
+    pub fn retry_in(&self) -> Option<Duration> {
+        self.retry_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
     pub fn land(&mut self) -> Option<Result<(), String>> {
         let result = self.jobs.take()?;
-        self.loaded = true;
         match result {
             Ok(columns) => {
                 self.columns = columns;
+                self.loaded = true;
+                self.retry_at = None;
                 Some(Ok(()))
             }
             Err(err) => {
+                self.jobs.cancel();
                 self.columns.clear();
+                self.retry_at = Some(Instant::now() + REQUEST_RETRY);
                 Some(Err(err))
             }
         }
     }
 
     pub fn stop(&mut self) {
-        if !self.loaded && self.columns.is_empty() && !self.jobs.is_pending() {
+        if !self.loaded
+            && self.columns.is_empty()
+            && self.retry_at.is_none()
+            && !self.jobs.is_pending()
+        {
             return;
         }
         self.jobs.cancel();
         self.columns.clear();
         self.loaded = false;
+        self.retry_at = None;
     }
 }
 
-/// What `Attributes` was asked for: the columns' attributes and the rows that need them.
+/// What `Attributes` was asked for: the columns' attributes, the rows that need them, and the
+/// listing revision they came from so a reload at the same paths asks again.
 #[derive(Clone, PartialEq, Eq)]
 struct AttributeAsk {
     attributes: Vec<String>,
     paths: Vec<PathBuf>,
+    listing: u64,
 }
 
 struct AttributeAnswer {
@@ -93,6 +116,7 @@ struct AttributeAnswer {
 pub struct Attributes {
     host: Arc<Host>,
     values: HashMap<PathBuf, HashMap<String, String>>,
+    retry_at: Option<Instant>,
     jobs: Latest<AttributeAnswer>,
 }
 
@@ -107,6 +131,7 @@ impl Attributes {
         Attributes {
             host,
             values: HashMap::new(),
+            retry_at: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
     }
@@ -124,14 +149,19 @@ impl Attributes {
             .unwrap_or("")
     }
 
-    pub fn preload(&mut self, attributes: &[String], paths: &[PathBuf]) {
+    pub fn preload(&mut self, attributes: &[String], paths: &[PathBuf], listing: u64) {
         if !supported() || attributes.is_empty() || paths.is_empty() {
             self.stop();
             return;
         }
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        self.retry_at = None;
         let ask = AttributeAsk {
             attributes: attributes.to_vec(),
             paths: paths.to_vec(),
+            listing,
         };
         let host = self.host.clone();
         self.jobs
@@ -145,21 +175,28 @@ impl Attributes {
         match answer.result {
             Ok(values) => {
                 self.values = values;
+                self.retry_at = None;
                 Some(Ok(()))
             }
             Err(err) => {
+                self.jobs.cancel();
                 self.values.clear();
+                self.retry_at = Some(Instant::now() + REQUEST_RETRY);
                 Some(Err(err))
             }
         }
     }
 
+    /// How long until a failed request may be retried, when one is waiting.
+    pub fn retry_in(&self) -> Option<Duration> {
+        self.retry_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
     pub fn stop(&mut self) {
-        if self.values.is_empty() && !self.jobs.is_pending() {
-            return;
-        }
         self.jobs.cancel();
         self.values.clear();
+        self.retry_at = None;
     }
 }
 

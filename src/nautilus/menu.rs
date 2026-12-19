@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rune::{Latest, Waker};
 
-use super::host::{Host, activate_item};
+use super::host::Host;
 use super::model::{Ask, Item};
 use super::paths::supported;
 use super::scripts;
@@ -24,13 +24,20 @@ pub(super) struct Answer {
     pub(super) base: Vec<Item>,
     /// The Scripts the answer discovered.
     pub(super) scripts: Vec<Item>,
+    /// When that Scripts snapshot started, to order it against a rescan.
+    pub(super) scripts_at: u64,
     /// A host failure to report while still showing the Scripts, which do not need Python.
     pub(super) error: Option<String>,
 }
 
 impl Answer {
     /// Keeps the Scripts when the host fails: they do not need Python.
-    pub(super) fn new(ask: Ask, result: Result<Vec<Item>, String>, scripts: Vec<Item>) -> Answer {
+    pub(super) fn new(
+        ask: Ask,
+        result: Result<Vec<Item>, String>,
+        scripts: Vec<Item>,
+        scripts_at: u64,
+    ) -> Answer {
         let (base, error) = match result {
             Ok(items) => (items, None),
             Err(err) => (Vec::new(), Some(err)),
@@ -39,6 +46,7 @@ impl Answer {
             ask,
             base,
             scripts,
+            scripts_at,
             error,
         }
     }
@@ -48,7 +56,7 @@ impl Answer {
 #[cfg(not(target_arch = "wasm32"))]
 struct ScriptScan {
     ask: Ask,
-    result: Receiver<Vec<Item>>,
+    result: Receiver<(Vec<Item>, u64)>,
 }
 
 /// How long a selection has to hold still before the host is started for it. Arrow-keying down
@@ -72,9 +80,16 @@ pub struct Menu {
     base: Vec<Item>,
     /// The Scripts currently in `items`, which a rescan can replace on its own.
     script_items: Vec<Item>,
+    /// A rescan that finished before its menu's host answer arrived.
+    fresh_scripts: Option<(Ask, Vec<Item>, u64)>,
+    /// When the Scripts snapshot in `items` started.
+    loaded_scripts_at: u64,
     /// A Scripts rescan started when the current menu opened.
     #[cfg(not(target_arch = "wasm32"))]
     scan: Option<ScriptScan>,
+    /// An extension activation sent to the host, whose outcome the poll reports.
+    #[cfg(not(target_arch = "wasm32"))]
+    activation: Option<Receiver<Result<(), String>>>,
     /// What `items` are for.
     loaded: Option<Ask>,
     /// The menu on screen, when one is; items show only while this matches `loaded`.
@@ -96,8 +111,12 @@ impl Menu {
             scripts: scripts::dir(),
             base: Vec::new(),
             script_items: Vec::new(),
+            fresh_scripts: None,
+            loaded_scripts_at: 0,
             #[cfg(not(target_arch = "wasm32"))]
             scan: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            activation: None,
             loaded: None,
             shown: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
@@ -168,24 +187,31 @@ impl Menu {
         self.items.clear();
         self.base.clear();
         self.script_items.clear();
+        self.loaded_scripts_at = 0;
     }
 
     /// The setting went off, or the folder is an archive: nothing to offer and nothing to ask.
     pub fn stop(&mut self) {
-        if self.items.is_empty()
+        let idle = self.items.is_empty()
             && self.loaded.is_none()
             && self.shown.is_none()
             && !self.jobs.is_pending()
-        {
+            && self.fresh_scripts.is_none();
+        #[cfg(not(target_arch = "wasm32"))]
+        let idle = idle && self.scan.is_none() && self.activation.is_none();
+        if idle {
             return;
         }
         self.jobs.cancel();
         self.items.clear();
         self.base.clear();
         self.script_items.clear();
+        self.fresh_scripts = None;
+        self.loaded_scripts_at = 0;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.scan = None;
+            self.activation = None;
         }
         self.loaded = None;
         self.shown = None;
@@ -215,9 +241,22 @@ impl Menu {
     /// the Scripts it answered with in place, so the menu is not empty because Python broke.
     pub fn land(&mut self) -> Option<Result<(), String>> {
         let answer = self.jobs.take()?;
+        let mut scripts = answer.scripts;
+        let mut scripts_at = answer.scripts_at;
+        if let Some((ask, fresh, at)) = self.fresh_scripts.take() {
+            if ask == answer.ask {
+                if at >= scripts_at {
+                    scripts = fresh;
+                    scripts_at = at;
+                }
+            } else {
+                self.fresh_scripts = Some((ask, fresh, at));
+            }
+        }
         self.loaded = Some(answer.ask.clone());
         self.base = answer.base;
-        self.script_items = answer.scripts;
+        self.script_items = scripts;
+        self.loaded_scripts_at = scripts_at;
         self.items = combine(self.base.clone(), self.script_items.clone());
         Some(match answer.error {
             Some(error) => Err(error),
@@ -234,15 +273,26 @@ impl Menu {
             return false;
         };
         match scan.result.try_recv() {
-            Ok(scripts) => {
-                // A menu that changed selection while this ran has its own answer on the way;
-                // the extension items in hand belong to the selection that asked for them.
-                if self.loaded.as_ref() != Some(&scan.ask) {
-                    return false;
+            Ok((scripts, at)) => {
+                if self.loaded.as_ref() == Some(&scan.ask) {
+                    if at < self.loaded_scripts_at {
+                        return false;
+                    }
+                    self.script_items = scripts;
+                    self.loaded_scripts_at = at;
+                    self.items = combine(self.base.clone(), self.script_items.clone());
+                    return true;
                 }
-                self.script_items = scripts;
-                self.items = combine(self.base.clone(), self.script_items.clone());
-                true
+                // The host answer is still on its way: keep this fresh list so `land`
+                // applies it instead of an older Scripts snapshot in that answer.
+                if self
+                    .fresh_scripts
+                    .as_ref()
+                    .is_none_or(|(_, _, existing)| *existing < at)
+                {
+                    self.fresh_scripts = Some((scan.ask, scripts, at));
+                }
+                false
             }
             Err(TryRecvError::Empty) => {
                 self.scan = Some(scan);
@@ -250,6 +300,30 @@ impl Menu {
             }
             Err(TryRecvError::Disconnected) => false,
         }
+    }
+
+    /// Whether a Scripts rescan is still running; only tests need to ask.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn scanning_scripts(&self) -> bool {
+        self.scan.is_some()
+    }
+
+    /// The outcome of an extension activation started by `activate`, once the host answers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn land_activation(&mut self) -> Option<Result<(), String>> {
+        let result = match self.activation.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("The Nautilus extension host stopped.".into()),
+        };
+        self.activation = None;
+        Some(result)
+    }
+
+    /// Extension activation runs on a worker request; the browser's poll lands its outcome.
+    #[cfg(target_arch = "wasm32")]
+    pub fn land_activation(&mut self) -> Option<Result<(), String>> {
+        None
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -264,9 +338,13 @@ impl Menu {
         let Some(dir) = self.scripts.clone() else {
             return;
         };
+        let host = self.host.clone();
         let (send, result) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = send.send(scripts::discover(&dir));
+            let at = scripts::snapshot_stamp();
+            let scripts = scripts::discover(&dir);
+            let _ = send.send((scripts, at));
+            host.wake();
         });
         self.scan = Some(ScriptScan { ask, result });
     }
@@ -274,11 +352,11 @@ impl Menu {
     #[cfg(target_arch = "wasm32")]
     fn scan_scripts(&mut self, _ask: Ask) {}
 
-    /// Runs one of the items — a Script directly, or an extension's callback — on the files the
-    /// menu was opened for. A callback that has already closed its menu still runs the loaded
-    /// item; the loaded items and ask identify what the index belongs to. While another menu is
-    /// shown and still loading, do nothing.
-    pub fn activate(&self, index: usize) -> Result<(), String> {
+    /// Runs one of the items — a Script directly, or an extension's callback through the
+    /// running host — on the files the menu was opened for. A callback that has already closed
+    /// its menu still runs the loaded item; the loaded items and ask identify what the index
+    /// belongs to. While another menu is shown and still loading, do nothing.
+    pub fn activate(&mut self, index: usize) -> Result<(), String> {
         if self.shown.is_some() && self.shown != self.loaded {
             return Ok(());
         }
@@ -288,7 +366,27 @@ impl Menu {
         let Some(ask) = self.loaded.as_ref() else {
             return Ok(());
         };
-        activate_item(item, ask)
+        if item.script.is_some() {
+            return self.host.activate(item, ask);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let host = self.host.clone();
+            let item = item.clone();
+            let ask = ask.clone();
+            let (send, result) = mpsc::channel();
+            std::thread::spawn(move || {
+                let result = host.activate(&item, &ask);
+                let _ = send.send(result);
+                host.wake();
+            });
+            self.activation = Some(result);
+            Ok(())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err("A browser tab has no Nautilus extensions.".into())
+        }
     }
 }
 
