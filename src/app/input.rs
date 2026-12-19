@@ -40,9 +40,11 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         || s.header_menu.is_some()
         || s.place_menu.is_some()
         || s.drive_menu.is_some()
-        || s.settings.is_some()
     {
         return false;
+    }
+    if s.settings.is_some() {
+        return s.settings_window_key(event, tx);
     }
     if s.place_rename.is_some() {
         return false;

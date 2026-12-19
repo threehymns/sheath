@@ -2,9 +2,11 @@ use crate::app::App;
 use crate::config;
 use crate::keybinds::{Action, Keybinds};
 use crate::settings::Setting;
+use crate::settings_search::SettingsTarget;
 use actions::{Outcome, Recorder, default_shortcut};
 use actions_ui::{KeybindHost, Palette, PaletteHost};
-use rune::{PhysicalInput, Shortcut, ShortcutError, Tx};
+use rune::{El, PhysicalInput, Shortcut, ShortcutError, Tx};
+use rune_kit::Kit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -60,6 +62,7 @@ impl App {
 
     pub fn open_settings(&mut self) {
         if self.settings.is_none() {
+            self.reset_settings_search();
             self.settings = Some(SettingsTab::General);
         }
     }
@@ -87,6 +90,16 @@ impl App {
         self.close_settings();
     }
 
+    /// Escape from inside the dialog clears an active search first; with the query empty it
+    /// dismisses the dialog (or a rule form) as before.
+    pub fn escape_settings(&mut self) {
+        if !self.settings_search.query_text().is_empty() {
+            self.clear_settings_query();
+            return;
+        }
+        self.dismiss_settings();
+    }
+
     pub fn close_settings(&mut self) {
         self.settings = None;
         self.rule_edit = None;
@@ -94,6 +107,7 @@ impl App {
         self.rule_drag = Default::default();
         self.rule_query = None;
         self.rule_reveal = None;
+        self.reset_settings_search();
     }
 
     pub fn open_config_in_editor(&mut self) {
@@ -366,5 +380,17 @@ impl KeybindHost<Action> for App {
             .write_error
             .clone()
             .or_else(|| self.store.error(config::KEYBINDS).map(str::to_owned))
+    }
+
+    fn decorate_keybind_row(&self, action: Action, row: El, k: &Kit) -> El {
+        let target = SettingsTarget::Keybind(action);
+        let mut row = row.key(target.dom_key(&self.rules));
+        if let Some(strength) = self.settings_search.pulse(target) {
+            row = row
+                .radius(k.radius.md)
+                .fill(k.c.bg_base.mix(k.c.border_focus, 0.10 * strength))
+                .border(1.0, k.alpha(k.c.border_focus, 0.65 * strength));
+        }
+        row
     }
 }

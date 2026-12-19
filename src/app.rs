@@ -22,6 +22,7 @@ mod rules_view;
 mod scan;
 mod scrolling;
 mod selection;
+mod settings_search;
 mod sheets;
 mod size;
 mod sort;
@@ -53,6 +54,7 @@ pub use paths::{home_dir, is_home_path, root_dir};
 pub use places::{DriveMenu, PlaceMenu, PlaceRename, place_rename_edit};
 pub use rules_view::{RULE_ROW_HEIGHT, RuleDrag, RuleEdit, RuleMenu, RuleProp, rule_key};
 pub use scrolling::{FILES, poll};
+pub use settings_search::SettingsSearch;
 pub use sheets::{Sheet, SheetKind};
 
 use rune::time::Instant;
@@ -160,6 +162,7 @@ pub struct App {
     pub drive_menu: Option<DriveMenu>,
     pub place_rename: Option<PlaceRename>,
     pub settings: Option<SettingsTab>,
+    pub settings_search: SettingsSearch,
     pub palette: Option<Palette>,
     pub config: Settings,
     pub rules: Rules,
@@ -457,6 +460,7 @@ impl App {
             drive_menu: None,
             place_rename: None,
             settings: None,
+            settings_search: SettingsSearch::new(),
             palette: None,
             config,
             rules: Rules::default(),

@@ -1,0 +1,295 @@
+//! The settings sidebar's search state and shortcuts.
+//!
+//! The query field lives at the top of the settings rail. While it holds non-whitespace
+//! text, the tab list gives way to results and the field keeps the keyboard. Choosing a
+//! result switches tabs without clearing the query, then scrolls, focuses and briefly
+//! highlights the target. A dirty rule draft still refuses a jump to another tab.
+
+use std::time::Duration;
+
+use rune::{Key, KeyEvent, TextEdit, Tx};
+
+use super::scrolling::SEARCH_WAKE;
+use super::{App, SettingsTab};
+use crate::settings_search::{self, SettingsSearchHit, SettingsTarget};
+
+/// Two 650 ms pulses, as a quick locate cue on the page element a result opened.
+const FLASH_SECONDS: f64 = 1.3;
+const FLASH_PULSE_SECONDS: f64 = 0.65;
+
+#[derive(Default)]
+pub struct SettingsSearch {
+    pub query: TextEdit,
+    pub selected: usize,
+    target: Option<SettingsTarget>,
+    reveal: Option<(SettingsTarget, u8)>,
+    flash_started: Option<f64>,
+    now: f64,
+}
+
+impl SettingsSearch {
+    pub fn new() -> SettingsSearch {
+        SettingsSearch::default()
+    }
+
+    pub fn query_text(&self) -> &str {
+        &self.query.text
+    }
+
+    pub fn has_query(&self) -> bool {
+        !self.query.text.trim().is_empty()
+    }
+
+    pub fn pulse(&self, target: SettingsTarget) -> Option<f32> {
+        if self.target != Some(target) {
+            return None;
+        }
+        let started = self.flash_started?;
+        let elapsed = self.now - started;
+        if !(0.0..FLASH_SECONDS).contains(&elapsed) {
+            return None;
+        }
+        let phase = (elapsed % FLASH_PULSE_SECONDS) / FLASH_PULSE_SECONDS;
+        let strength = (std::f32::consts::PI * phase as f32).sin();
+        (strength > 0.01).then_some(strength)
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.query.clear();
+        self.query.focused = false;
+        self.selected = 0;
+        self.target = None;
+        self.reveal = None;
+        self.flash_started = None;
+    }
+}
+
+impl App {
+    pub fn settings_search_hits(&self) -> Vec<SettingsSearchHit> {
+        settings_search::search(
+            self.settings_search.query_text(),
+            &self.keybinds,
+            &self.rules,
+        )
+    }
+
+    pub fn settings_search_selected(&self, len: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            self.settings_search.selected.min(len - 1)
+        }
+    }
+
+    pub fn reset_settings_search(&mut self) {
+        self.settings_search.reset();
+    }
+
+    pub fn settings_search_changed(&mut self, tx: &mut Tx) {
+        self.settings_search.selected = 0;
+        tx.scroll_to_y("settings-search-scroll", 0.0);
+    }
+
+    pub fn clear_settings_query(&mut self) {
+        self.settings_search.query.clear();
+        self.settings_search.query.focused = true;
+        self.settings_search.selected = 0;
+    }
+
+    pub fn clear_settings_search(&mut self, tx: &mut Tx) {
+        self.clear_settings_query();
+        self.focus_settings_search(tx);
+        tx.scroll_to_y("settings-search-scroll", 0.0);
+    }
+
+    pub fn focus_settings_search(&mut self, tx: &mut Tx) {
+        let edit = &mut self.settings_search.query;
+        edit.focused = true;
+        if !edit.text.is_empty() {
+            edit.anchor = 0;
+            edit.focus = edit.text.len();
+        }
+        tx.focus("settings-search", true);
+    }
+
+    fn move_settings_search_selection(&mut self, delta: isize, tx: &mut Tx) {
+        let hits = self.settings_search_hits();
+        if hits.is_empty() {
+            return;
+        }
+        let len = hits.len();
+        let current = self.settings_search_selected(len) as isize;
+        let next = (current + delta).rem_euclid(len as isize) as usize;
+        self.settings_search.selected = next;
+        tx.scroll_into_view_in("settings-search-scroll", hits[next].target.row_key());
+    }
+
+    /// Opens a result's page and target. Returns false when a dirty rule draft guards
+    /// another tab, or the target is gone; the query stays as it was either way.
+    pub fn open_settings_result(&mut self, target: SettingsTarget) -> bool {
+        if self.settings.is_none() {
+            return false;
+        }
+        if let SettingsTarget::Rule(index) = target
+            && index >= self.rules.rules.len()
+        {
+            return false;
+        }
+        // A dirty rule draft is not dropped by a search jump to another tab, just as a tab
+        // press refuses it: the results stay up so another target can be tried.
+        if target.tab() != SettingsTab::Rules && self.rule_edit_dirty() {
+            return false;
+        }
+        // A clean rule form closes for the jump, so a rule target is a row again.
+        if self.rule_edit.as_ref().is_some_and(|edit| !edit.dirty()) {
+            self.close_rule_edit();
+        }
+        self.open_tab(target.tab());
+        self.settings_search.target = None;
+        self.settings_search.flash_started = None;
+        self.settings_search.reveal = Some((target, 1));
+        true
+    }
+
+    /// The query field's own key handler: navigation, activation and clearing.
+    pub fn settings_search_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if event.key == Key::Escape {
+            if !self.settings_search.query.text.is_empty() {
+                self.clear_settings_search(tx);
+                return true;
+            }
+            // Let a held Escape's repeats die here rather than closing the settings after
+            // the press that cleared the query.
+            return tx.key_repeat();
+        }
+        if !self.settings_search.has_query() {
+            return false;
+        }
+        match event.key {
+            Key::Down => {
+                self.move_settings_search_selection(1, tx);
+                true
+            }
+            Key::Up => {
+                self.move_settings_search_selection(-1, tx);
+                true
+            }
+            Key::Enter => {
+                if !tx.key_repeat() {
+                    let hits = self.settings_search_hits();
+                    if !hits.is_empty() {
+                        let index = self.settings_search_selected(hits.len());
+                        self.settings_search.selected = index;
+                        let target = hits[index].target;
+                        self.open_settings_result(target);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Window-level keys while the settings dialog is open: Cmd/Ctrl+F and `/` focus the
+    /// field, and Escape clears a query (or closes the dialog when it is empty).
+    pub fn settings_window_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if is_find_shortcut(event) {
+            self.focus_settings_search(tx);
+            return true;
+        }
+        if is_slash(event) && !tx.text_focused() {
+            self.focus_settings_search(tx);
+            return true;
+        }
+        if event.key == Key::Escape {
+            if !self.settings_search.query.text.is_empty() {
+                self.clear_settings_search(tx);
+                return true;
+            }
+            if tx.key_repeat() {
+                return true;
+            }
+            if self.rule_edit.is_none() {
+                self.dismiss_settings();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn poll_settings_search(&mut self, t: f64, tx: &mut Tx) -> bool {
+        self.settings_search.now = t;
+        if self.settings.is_none() {
+            tx.cancel_wake(SEARCH_WAKE);
+            return false;
+        }
+        let mut redraw = false;
+        if let Some((target, wait)) = self.settings_search.reveal {
+            if wait == 0 {
+                self.settings_search.reveal = None;
+                // A rule open in its editor replaces the row; land on the editor instead.
+                let editor_index = match target {
+                    SettingsTarget::Rule(index)
+                        if self
+                            .rule_edit
+                            .as_ref()
+                            .is_some_and(|edit| !edit.new && edit.index == index) =>
+                    {
+                        Some(index)
+                    }
+                    _ => None,
+                };
+                let key = editor_index
+                    .map(|index| format!("rule-editor-{index}"))
+                    .unwrap_or_else(|| target.dom_key(&self.rules));
+                if !key.is_empty() {
+                    match target {
+                        SettingsTarget::FolderRules | SettingsTarget::EntryRules => {
+                            tx.scroll_key_to(key, 12.0);
+                        }
+                        _ => {
+                            tx.scroll_center_unless_visible_in("settings-scroll", key);
+                        }
+                    }
+                }
+                let focus = editor_index
+                    .map(|_| "rule-field-name".to_owned())
+                    .unwrap_or_else(|| target.focus_key(&self.rules));
+                if !focus.is_empty() {
+                    tx.focus(focus, true);
+                }
+                self.settings_search.target = Some(target);
+                self.settings_search.flash_started = Some(t);
+                redraw = true;
+            } else {
+                self.settings_search.reveal = Some((target, wait - 1));
+                redraw = true;
+            }
+        }
+        if let Some(started) = self.settings_search.flash_started {
+            if t - started >= FLASH_SECONDS {
+                self.settings_search.flash_started = None;
+                self.settings_search.target = None;
+                tx.cancel_wake(SEARCH_WAKE);
+                redraw = true;
+            } else {
+                tx.wake_after_key(SEARCH_WAKE, Duration::from_millis(16));
+                redraw = true;
+            }
+        }
+        redraw
+    }
+}
+
+fn is_find_shortcut(event: &KeyEvent) -> bool {
+    let mods = event.mods;
+    if mods.alt || mods.shift || !(mods.cmd || mods.ctrl) {
+        return false;
+    }
+    event.is_command('f') || matches!(&event.key, Key::Text(text) if text.eq_ignore_ascii_case("f"))
+}
+
+fn is_slash(event: &KeyEvent) -> bool {
+    let mods = event.mods;
+    !mods.cmd && !mods.ctrl && !mods.alt && matches!(&event.key, Key::Text(text) if text == "/")
+}
