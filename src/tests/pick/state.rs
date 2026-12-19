@@ -110,3 +110,25 @@ fn a_picker_toggles_its_own_view_without_writing_the_config() {
         "and the config file is not written from a dialog"
     );
 }
+
+#[test]
+fn a_picker_chooses_a_material_without_writing_the_config() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.store = crate::config::Store::at(dir.path().to_path_buf());
+    app.pick = Some(Pick::new(&request(Mode::Open, false)));
+
+    app.set_material(crate::material::Material::Acrylic);
+    assert_eq!(app.config.material, crate::material::Material::Acrylic);
+    assert!(
+        !dir.path().join("config.kdl").exists(),
+        "a dialog's material choice is not written to config.kdl"
+    );
+
+    app.reset_material();
+    assert_eq!(app.config.material, crate::material::Material::Off);
+    assert!(
+        !dir.path().join("config.kdl").exists(),
+        "resetting it does not create config.kdl either"
+    );
+}
