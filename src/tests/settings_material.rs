@@ -65,6 +65,64 @@ fn resetting_the_material_clears_it_from_every_settings_block() {
     assert!(!saved.inspector);
 }
 
+#[test]
+fn a_known_material_raises_no_config_notice() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "settings {\n    show-hidden #true\n    window-material \"mica\"\n}\n",
+    )
+    .unwrap();
+    let (app, _path) = app_in_config_dir(&dir);
+    let details: Vec<&str> = app
+        .notices
+        .entries()
+        .iter()
+        .map(|entry| entry.options.detail.as_str())
+        .collect();
+    assert!(
+        details.is_empty(),
+        "window-material is a setting the codec knows: {details:?}"
+    );
+    assert_eq!(app.config.material, Material::Mica);
+}
+
+#[test]
+fn a_bad_material_is_reported_and_off_stands_in() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "settings {\n    window-material \"smoke\"\n}\n",
+    )
+    .unwrap();
+    let (app, _path) = app_in_config_dir(&dir);
+    assert_eq!(app.config.material, Material::Off);
+    assert!(!app.config.material_set);
+    assert_eq!(
+        app.notices.entries().len(),
+        1,
+        "one toast names the bad value"
+    );
+    let detail = &app.notices.entries()[0].options.detail;
+    assert!(
+        detail.contains("window-material") && detail.contains("smoke"),
+        "the setting and the unknown name are named: {detail}"
+    );
+
+    fs::write(
+        dir.path().join("config.kdl"),
+        "settings {\n    window-material #true\n}\n",
+    )
+    .unwrap();
+    let (app, _path) = app_in_config_dir(&dir);
+    assert_eq!(app.config.material, Material::Off);
+    let detail = &app.notices.entries()[0].options.detail;
+    assert!(
+        detail.contains("window-material") && detail.contains("needs"),
+        "a switch does not name a material: {detail}"
+    );
+}
+
 /// A Wayland compositor has one blur where Windows and macOS name two materials, so the panel
 /// offers it alone, reads a hand-written Windows or macOS value as that one blur, and asks Rune
 /// for the blur either way. The shell only tints itself where the desktop drew that blur.
@@ -87,5 +145,114 @@ fn linux_offers_a_single_blur_for_the_window_material() {
     assert_eq!(
         Material::active(Material::Acrylic, WindowBackdrop::None),
         Material::Off
+    );
+    assert_eq!(
+        Material::Acrylic.tint_alpha(),
+        Some(0.75),
+        "untinted blur keeps most of the shell's own colour behind text"
+    );
+    assert_eq!(Material::Mica.tint_alpha(), Some(0.75));
+}
+
+#[test]
+fn the_window_section_appears_only_where_the_desktop_supports_a_material() {
+    let dir = fixture();
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    click(&mut rt, "open-settings");
+
+    if cfg!(target_os = "macos") {
+        assert!(
+            rt.find("settings-window").is_some(),
+            "macOS always has a system material to offer"
+        );
+        assert!(rt.find("window-material").is_some());
+        return;
+    }
+
+    if cfg!(any(target_os = "windows", target_os = "linux")) {
+        // Headless runs start with no backdrop support, so the section is not there yet.
+        assert!(rt.find("settings-window").is_none());
+        assert!(rt.find("window-material").is_none());
+
+        use rune::WindowBackdrop;
+        let probe = if cfg!(target_os = "windows") {
+            WindowBackdrop::Mica
+        } else {
+            WindowBackdrop::Blur
+        };
+        rt.set_window_backdrop_supported(probe, true);
+        rt.frame(0.0);
+        assert!(
+            rt.find("settings-window").is_some(),
+            "the Window section appears once the desktop supports a material"
+        );
+        assert!(
+            rt.find("window-material").is_some(),
+            "the material choice is on screen"
+        );
+    } else {
+        assert!(
+            rt.find("settings-window").is_none(),
+            "a platform without a material offers no choice"
+        );
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[test]
+fn the_material_control_writes_the_choice_and_reset_takes_it_out() {
+    let dir = fixture();
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    if cfg!(any(target_os = "windows", target_os = "linux")) {
+        use rune::WindowBackdrop;
+        let probe = if cfg!(target_os = "windows") {
+            WindowBackdrop::Mica
+        } else {
+            WindowBackdrop::Blur
+        };
+        rt.set_window_backdrop_supported(probe, true);
+        rt.frame(0.0);
+    }
+    click(&mut rt, "open-settings");
+    scroll_settings_into_view(&mut rt, "window-material");
+    assert!(
+        rt.find("reset-window-material").is_none(),
+        "the default has no key to reset"
+    );
+
+    // Pick the last segment: the control writes the material the desktop names.
+    let choices = Material::choices();
+    let last = choices.len() - 1;
+    let (rect, _) = rt
+        .presented("window-material")
+        .expect("the choice is drawn");
+    let x = rect[0] + rect[2] * (last as f32 + 0.5) / choices.len() as f32;
+    let y = rect[1] + rect[3] * 0.5;
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+
+    let chosen = choices[last];
+    assert_eq!(rt.state.config.material, chosen);
+    let config = fs::read_to_string(dir.path().join("config.kdl")).unwrap();
+    assert!(
+        config.contains(&format!("window-material \"{}\"", chosen.name())),
+        "{config}"
+    );
+    assert!(rt.find("reset-window-material").is_some());
+
+    scroll_settings_into_view(&mut rt, "reset-window-material");
+    click(&mut rt, "reset-window-material");
+    assert_eq!(rt.state.config.material, Material::Off);
+    assert!(!rt.state.config.material_set);
+    let config = fs::read_to_string(dir.path().join("config.kdl")).unwrap();
+    assert!(!config.contains("window-material"), "{config}");
+    assert!(
+        rt.find("reset-window-material").is_none(),
+        "the reset button leaves with the key"
     );
 }
