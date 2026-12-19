@@ -24,10 +24,11 @@ pub(super) use actions_ui::settings::{settings_row, settings_section, settings_s
 pub(super) use metrics::*;
 use search::{search_field, search_results};
 
-pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
+pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>, window_width: f32) {
     let Some(tab) = s.settings else {
         return;
     };
+    let layout = SettingsLayout::for_window(window_width);
     let version = row().h(20.0).px(6.0).center_y().child(
         text(format!("Version {}", env!("CARGO_PKG_VERSION")))
             .key("settings-version")
@@ -42,7 +43,7 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     };
     let mut sidebar = col()
         .key("settings-sidebar")
-        .w(SETTINGS_RAIL)
+        .w(layout.rail)
         .h_full()
         .pt(16.0)
         .pb(16.0)
@@ -97,7 +98,7 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let sidebar = sidebar.child(version);
     let body = match tab {
         SettingsTab::General => general_settings(s, k),
-        SettingsTab::Rules => super::rules::rules_settings(s, k),
+        SettingsTab::Rules => super::rules::rules_settings(s, k, layout.card),
         SettingsTab::Keybinds => keybinds_settings(s, k),
     };
     let panel_radius = SETTINGS_RADIUS - SETTINGS_INSET;
@@ -115,7 +116,7 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         .border(0.5, k.c.border_weak)
         .padding(0.5)
         .clip_rounded(panel_radius)
-        .child(settings_header(k, tab))
+        .child(settings_header(k, tab, layout.gutter))
         .child(
             col()
                 .key("settings-scroll")
@@ -134,7 +135,7 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
                     col()
                         .key("settings-content")
                         .w_full()
-                        .px(SETTINGS_GUTTER - SETTINGS_ROW_INSET)
+                        .px((layout.gutter - SETTINGS_ROW_INSET).max(0.0))
                         .pt(4.0)
                         .pb(24.0)
                         .gap(24.0)
@@ -142,7 +143,7 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 ),
         );
     let done = CornerControl {
-        panel: [0.0, 0.0, SETTINGS_DIALOG_WIDTH, 0.0],
+        panel: [0.0, 0.0, layout.dialog, 0.0],
         corner: Corner::TopRight,
         radius: SETTINGS_RADIUS,
         inset: SETTINGS_INSET,
@@ -170,7 +171,7 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .key("settings-dialog")
             .role("dialog")
             .label("Settings")
-            .w(SETTINGS_DIALOG_WIDTH)
+            .w(layout.dialog)
             .h_full()
             .max_h(600.0)
             .radius(SETTINGS_RADIUS)
@@ -196,7 +197,7 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .padding(32.0)
+            .padding(layout.margin)
             .justify_center()
             .items_center()
             .child(dialog),
@@ -206,12 +207,12 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     }
 }
 
-fn settings_header(k: &Kit, tab: SettingsTab) -> El {
+fn settings_header(k: &Kit, tab: SettingsTab, gutter: f32) -> El {
     row()
         .key("settings-header")
         .w_full()
         .h(52.0)
-        .px(SETTINGS_GUTTER)
+        .px(gutter)
         .gap(8.0)
         .center_y()
         .child(
@@ -383,10 +384,13 @@ fn file_path_row(
         .role("group")
         .label(format!("{label} file"))
         .focusable(true)
-        .tab_index(-1);
+        .tab_index(-1)
+        .radius(k.radius.md)
+        // The card clips its rows, so a ring outside this row would lose its sides and
+        // bottom; draw it inside the row instead.
+        .focus_ring(2.0, -2.0, k.c.border_focus);
     if let Some(strength) = s.settings_search.pulse(target) {
         row = row
-            .radius(k.radius.md)
             .fill(k.c.bg_base.mix(k.c.border_focus, 0.10 * strength))
             .border(1.0, k.alpha(k.c.border_focus, 0.65 * strength));
     }

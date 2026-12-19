@@ -54,6 +54,18 @@ impl SettingsSearch {
         (strength > 0.01).then_some(strength)
     }
 
+    /// Whether the target's landing pulse is running, including the brief troughs
+    /// between its two beats.
+    pub fn flashing(&self, target: SettingsTarget) -> bool {
+        if self.target != Some(target) {
+            return false;
+        }
+        self.flash_started.is_some_and(|started| {
+            let elapsed = self.now - started;
+            (0.0..FLASH_SECONDS).contains(&elapsed)
+        })
+    }
+
     pub(super) fn reset(&mut self) {
         self.query.clear();
         self.query.focused = false;
