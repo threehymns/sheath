@@ -270,6 +270,26 @@ fn the_material_control_writes_the_choice_and_reset_takes_it_out() {
     );
 }
 
+#[cfg(feature = "hot")]
+#[test]
+fn hot_builds_paint_no_material_whatever_the_config_saves() {
+    let mut config = crate::settings::Settings::default();
+    config.set_material(Material::Acrylic);
+
+    assert_eq!(
+        config.material,
+        Material::Acrylic,
+        "the saved choice stays unchanged"
+    );
+    assert_eq!(
+        config.material.shell(),
+        Material::Off,
+        "the hot shell paints no material"
+    );
+    assert_eq!(Material::Mica.shell(), Material::Off);
+    assert_eq!(Material::Off.shell(), Material::Off);
+}
+
 #[test]
 fn choosing_a_material_clears_its_config_notice() {
     let dir = fixture();
