@@ -34,3 +34,55 @@ pub fn write<S: Setting>(doc: &mut KdlDocument, setting: S, on: bool) {
 pub fn remove<S: Setting>(doc: &mut KdlDocument, setting: S) {
     remove_child(doc, "settings", setting.name());
 }
+
+/// The value of a setting that names a choice rather than flipping a switch, such as
+/// `window-material "mica"`. The host decides what the names mean.
+pub fn read_string(doc: &KdlDocument, name: &str) -> Option<String> {
+    doc.nodes()
+        .iter()
+        .filter(|node| node.name().value() == "settings")
+        .filter_map(|node| node.children())
+        .flat_map(|kids| kids.nodes())
+        .find(|child| child.name().value() == name)
+        .and_then(|child| child.get(0))
+        .and_then(|entry| entry.as_string())
+        .map(str::to_owned)
+}
+
+/// Writes a string setting, quoted and escaped as KDL so any value round-trips.
+pub fn write_string(doc: &mut KdlDocument, name: &str, value: &str) {
+    let body = format!("{name} {}", quoted(value));
+    write_child(doc, "settings", name, &body);
+}
+
+fn quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            // Control and bidi characters KDL refuses to read literally take a unicode escape.
+            '\u{0000}'..='\u{001F}'
+            | '\u{007F}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}' => out.push_str(&format!("\\u{{{:X}}}", ch as u32)),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn remove_string(doc: &mut KdlDocument, name: &str) {
+    remove_child(doc, "settings", name);
+}

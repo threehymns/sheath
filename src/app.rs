@@ -667,7 +667,17 @@ impl App {
                     if crate::settings::OBSOLETE.contains(&entry) {
                         continue;
                     }
-                    if !crate::settings::Setting::ALL
+                    if entry == crate::material::Material::FILE_NAME {
+                        match child.get(0).and_then(|value| value.as_string()) {
+                            None => {
+                                problems.push(format!("`{entry}` needs a quoted material name"))
+                            }
+                            Some(raw) if crate::material::Material::from_name(raw).is_none() => {
+                                problems.push(format!("`{entry}` names unknown material `{raw}`"))
+                            }
+                            Some(_) => {}
+                        }
+                    } else if !crate::settings::Setting::ALL
                         .iter()
                         .any(|setting| setting.name() == entry)
                     {
@@ -954,6 +964,7 @@ impl App {
         }
         self.rule_delete_ask = None;
         self.config = Settings::from_doc(self.store.doc(config::CONFIG));
+        crate::material::apply(self.config.material);
         self.keybinds = actions_kdl::keybinds::read(self.store.doc(config::KEYBINDS));
         self.recorders = Keybinds::recorders();
         self.inspector.set_open(self.config.inspector);
@@ -1138,4 +1149,5 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.drives.set_waker(wake.clone());
     s.store.watch(wake.clone());
     s.watch(wake);
+    crate::material::apply(s.config.material);
 }
