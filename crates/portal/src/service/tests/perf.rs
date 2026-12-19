@@ -7,9 +7,9 @@ use zbus::zvariant::OwnedValue;
 
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
-fn perf_portal_exit_poll() {
+fn perf_portal_exit_wait() {
     let bus = TestBus::start()
-        .expect("perf_portal_exit_poll requires dbus-daemon (set SHEATH_DBUS_DAEMON to one)");
+        .expect("perf_portal_exit_wait requires dbus-daemon (set SHEATH_DBUS_DAEMON to one)");
     let dir = tempfile::tempdir().unwrap();
     let sleep_file = dir.path().join("sleep");
     let picker = script(
@@ -63,7 +63,7 @@ fn perf_portal_exit_poll() {
     excess.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let median = excess[excess.len() / 2];
     eprintln!(
-        "perf_portal_exit_poll: median excess {median:.2} ms over {} trials, samples {excess:?}",
+        "perf_portal_exit_wait: median excess {median:.2} ms over {} trials, samples {excess:?}",
         excess.len()
     );
 }
