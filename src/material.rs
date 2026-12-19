@@ -172,9 +172,12 @@ impl Material {
     /// the sidebar and the frame around the content card are made of, so the tint stays light
     /// enough to show it; the card itself is not tinted, so rows and text keep the background
     /// they were designed against.
-    fn tint_alpha(self) -> Option<f32> {
+    pub(crate) fn tint_alpha(self) -> Option<f32> {
         match self {
             Material::Off => None,
+            // Wayland blur is untinted, so the shell keeps most of its own colour behind
+            // text; DWM supplies a tint for Windows' Mica and Acrylic.
+            Material::Mica | Material::Acrylic if cfg!(target_os = "linux") => Some(0.75),
             Material::Mica => Some(0.35),
             Material::Acrylic => Some(0.25),
         }
