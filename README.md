@@ -32,7 +32,7 @@ opts in; `sheath portal uninstall` removes them.
 
 ## Web build
 
-The web build runs a browser demo. It needs the wasm target, Python 3, and a
+The web build runs a browser demo. It needs the wasm target, Python 3.11+, and a
 `wasm-bindgen-cli` matching the `wasm-bindgen` version in `Cargo.lock`.
 
 ```sh
