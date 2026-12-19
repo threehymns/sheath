@@ -18,12 +18,11 @@ use rune::Waker;
 use rune::Latest;
 
 #[cfg(not(target_arch = "wasm32"))]
-use fff_search::{
-    FilePicker, FilePickerOptions, FileSearchConfig, FuzzySearchOptions, GitRecencyConfig,
-    MixedItemRef, PaginationArgs, QueryParser,
-};
-
+mod index;
 mod supplement;
+
+#[cfg(not(target_arch = "wasm32"))]
+use self::index::Index;
 
 use self::supplement::Supplement;
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,6 +55,14 @@ pub(super) struct Finder {
     // again. Cleared with its index generation (see `resolve_hit`).
     #[cfg(not(target_arch = "wasm32"))]
     hits: HashMap<PathBuf, Entry>,
+    // The last search's rows, served again while its key still matches: one
+    // poll can ask for the same query several times (a scan landing, a sort
+    // landing and the find landing each re-filter), so a repeat answers by
+    // cloning the memoized rows instead of re-running the ranked search, the
+    // supplement scan and the merge. Cleared when the generations it was
+    // computed over are replaced and on `invalidate`/`clear_hits`.
+    #[cfg(not(target_arch = "wasm32"))]
+    memo: Option<Memo>,
     // Landed beside its index build, held until that index lands (generation-checked).
     #[cfg(not(target_arch = "wasm32"))]
     pending_supplement: Option<TaggedSupplement>,
@@ -68,6 +75,20 @@ pub(super) struct Finder {
     generation: u64,
 }
 
+/// One memoized search: the key it was computed for and the rows it returned.
+/// Rules are not part of the key: they filter the returned rows downstream on
+/// every `apply_filter`, so a rules change needs no recompute here.
+#[cfg(not(target_arch = "wasm32"))]
+struct Memo {
+    root: PathBuf,
+    query: String,
+    show_hidden: bool,
+    limit: usize,
+    generation: u64,
+    supplement_generation: u64,
+    found: Found,
+}
+
 impl Default for Finder {
     fn default() -> Self {
         Finder {
@@ -77,8 +98,11 @@ impl Default for Finder {
             // searches cannot push the wait back and starve the rebuild.
             #[cfg(not(target_arch = "wasm32"))]
             jobs: Latest::default().debounce(std::time::Duration::from_millis(200)),
+            // The supplement beside the index waits out the same quiet period,
+            // so the pair starts together instead of the supplement walking
+            // for a folder the debounce then rebuilds anyway.
             #[cfg(not(target_arch = "wasm32"))]
-            supplement_jobs: Latest::default(),
+            supplement_jobs: Latest::default().debounce(std::time::Duration::from_millis(200)),
             #[cfg(not(target_arch = "wasm32"))]
             building: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -86,6 +110,8 @@ impl Default for Finder {
             supplement: None,
             #[cfg(not(target_arch = "wasm32"))]
             hits: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            memo: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_supplement: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -107,13 +133,17 @@ impl Finder {
         let _ = waker;
     }
 
-    /// Drops the cached hit rows without touching the served index or
-    /// supplement: a watcher that opened after the folder was listed owes a
-    /// reconcile read, deferred while a search shows, so rows cached across
-    /// the opening gap are dropped here and the next find re-stats them.
+    /// Drops the cached hit rows and the memoized search without touching the
+    /// served index or supplement: a watcher that opened after the folder was
+    /// listed owes a reconcile read, deferred while a search shows, so rows
+    /// cached across the opening gap are dropped here and the next find
+    /// re-stats them.
     pub(super) fn clear_hits(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.hits.clear();
+        {
+            self.hits.clear();
+            self.memo = None;
+        }
     }
 
     /// Marks the index for `root` stale, so the next search rebuilds it in the
@@ -132,28 +162,32 @@ impl Finder {
                 self.supplement_generation = 0;
                 self.pending_supplement = None;
                 self.hits.clear();
+                self.memo = None;
                 self.jobs.cancel();
                 self.supplement_jobs.cancel();
                 return;
             }
             // The supplement is kept beside its index and cleared when the
-            // rebuild lands clean; cached hit rows belong to the generation
-            // being replaced, so they drop with the invalidation. Cancelling
-            // both jobs forgets the root key `build` asked with
+            // rebuild lands clean, and so are the cached hit rows: they freeze
+            // within a generation and drop once, when the rebuild lands, so a
+            // reload cycle does not re-stat every surviving hit on the next
+            // keystroke while the stale index keeps serving (the rows are as
+            // stale as the index beside them until then). The memoized search
+            // drops here, so the next find recomputes once over that index.
+            // Cancelling both jobs forgets the root key `build` asked with
             // (`request_if_changed`), so the next search legitimately re-asks
             // for this folder instead of being deduped against the stale
             // generation; an answer still in flight is stale for the same
-            // reason and is dropped with it.
+            // reason and is dropped with it. Clearing `building` with the
+            // cancelled jobs is what lets the next `find` rebuild at once:
+            // `find` starts a walk only when `building` is clear, and the poll
+            // that lands this reload searches before `land` runs — leaving
+            // `building` set here would strand the folder on the stale
+            // generation until the next keystroke.
             self.stale = true;
-            self.hits.clear();
+            self.memo = None;
             self.jobs.cancel();
             self.supplement_jobs.cancel();
-            // Clearing `building` with the cancelled jobs is what lets the
-            // next `find` rebuild at once: `find` starts a walk only when
-            // `building` is clear, and the poll that lands this reload
-            // searches before `land` runs — leaving `building` set here
-            // would strand the folder on the stale generation until the
-            // next keystroke.
             if self.building.as_deref() == Some(root) {
                 self.building = None;
             }
@@ -213,6 +247,7 @@ impl Finder {
             let generation = index.generation;
             self.index = Some(index);
             self.hits.clear();
+            self.memo = None;
             self.stale = false;
             // The supplement enumerated beside this index promotes with it; a
             // pending one from another generation is dropped.
@@ -254,6 +289,7 @@ impl Finder {
             let root = supplement.root.clone();
             self.supplement = Some(supplement);
             self.supplement_generation = generation;
+            self.memo = None;
             return Some(root);
         }
         if self.building.as_deref() == Some(supplement.root.as_path()) {
@@ -328,6 +364,7 @@ impl Finder {
                 self.supplement = None;
                 self.supplement_generation = 0;
                 self.hits.clear();
+                self.memo = None;
                 if self.building.as_deref() != Some(root) {
                     // Abandoning the pending supplement's generation with its
                     // root; a build for `root` keeps its pending supplement.
@@ -345,6 +382,22 @@ impl Finder {
             let Some(index) = &self.index else {
                 return Found::default();
             };
+            let generation = index.generation;
+            // The same search over the same generations answers from the memo:
+            // identical rows, cloned. A rebuild in flight does not change the
+            // served generations, so it does not miss here either.
+            if let Some(memo) = &self.memo
+                && memo.root == root
+                && memo.query == query
+                && memo.limit == limit
+                && memo.show_hidden == show_hidden
+                && memo.generation == generation
+                && memo.supplement_generation == self.supplement_generation
+            {
+                let entries = memo.found.entries.clone();
+                let truncated = memo.found.truncated;
+                return Found { entries, truncated };
+            }
             let (primary, primary_truncated) = index.search(query, fetch);
             // fff's walker skips hidden and ignored names, so the supplement
             // adds the ones it never visited. Both sides yield paths first:
@@ -366,6 +419,18 @@ impl Finder {
                     entries.push(entry);
                 }
             }
+            self.memo = Some(Memo {
+                root: root.to_path_buf(),
+                query: query.to_owned(),
+                show_hidden,
+                limit,
+                generation,
+                supplement_generation: self.supplement_generation,
+                found: Found {
+                    entries: entries.clone(),
+                    truncated,
+                },
+            });
             Found { entries, truncated }
         }
     }
@@ -415,97 +480,22 @@ impl Finder {
     }
 
     /// The row for a surviving hit: cached clone, else statted once and
-    /// cached. Rows freeze within a generation until invalidation drops the
-    /// cache; re-validating per keystroke would defeat the saving.
+    /// cached. Rows freeze within a generation and drop when the rebuild
+    /// lands; re-validating per keystroke would defeat the saving. The cache
+    /// is bounded at four search pools (`SUPPLEMENT_LIMIT`): past it the whole
+    /// cache clears instead of growing for the life of the generation, and
+    /// the hits that follow re-stat into the fresh cache.
     #[cfg(not(target_arch = "wasm32"))]
     fn resolve_hit(&mut self, hit: Hit) -> Option<Entry> {
         if let Some(entry) = self.hits.get(&hit.path) {
             return Some(entry.clone());
         }
         let entry = Entry::at(hit.path.clone(), hit.relative)?;
+        if self.hits.len() >= super::scan::SUPPLEMENT_LIMIT {
+            self.hits.clear();
+        }
         self.hits.insert(hit.path, entry.clone());
         Some(entry)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct Index {
-    root: PathBuf,
-    // None when fff could not open the folder: nothing below it can be searched.
-    picker: Option<FilePicker>,
-    // The build generation that produced it; pairs its supplement (see `Finder`).
-    generation: u64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Index {
-    /// Walks `root` and keeps the index, on the worker and not in the frame
-    /// that typed the query.
-    fn read(root: PathBuf, generation: u64) -> Index {
-        let picker = FilePicker::new(FilePickerOptions {
-            base_path: root.to_string_lossy().into_owned(),
-            // The app watches itself; reloads rebuild.
-            watch: false,
-            // Search anywhere, home folder and root included.
-            enable_home_dir_scanning: true,
-            enable_fs_root_scanning: true,
-            // Symlinked subfolders are searchable, as on the web walk.
-            follow_symlinks: true,
-            // No recent-commit boost per rebuild (fff diffs ten commits); status stays, no off switch.
-            git_recency: GitRecencyConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .ok()
-        .and_then(|mut picker| picker.collect_files().ok().map(|_| picker));
-        Index {
-            root,
-            picker,
-            generation,
-        }
-    }
-
-    fn search(&self, query: &str, limit: usize) -> (Vec<Hit>, bool) {
-        let Some(picker) = &self.picker else {
-            return (Vec::new(), false);
-        };
-        let parsed = QueryParser::new(FileSearchConfig).parse(query);
-        let found = picker.fuzzy_search_mixed(
-            &parsed,
-            None,
-            FuzzySearchOptions {
-                max_threads: 0,
-                pagination: PaginationArgs { offset: 0, limit },
-                ..Default::default()
-            },
-        );
-        let truncated = found.total_matched > found.items.len();
-        let mut hits = Vec::with_capacity(found.items.len());
-        for item in found.items {
-            let relative = match item {
-                MixedItemRef::File(file) => file.relative_path(picker),
-                MixedItemRef::Dir(dir) => dir.relative_path(picker),
-            };
-            // A folder comes with the separator that marks a search for folders only.
-            let relative = relative.trim_end_matches(['/', '\\']).to_owned();
-            let name = relative
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(&relative)
-                .to_owned();
-            let folder = Path::new(&relative)
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map(|parent| parent.to_string_lossy().into_owned());
-            hits.push(Hit {
-                path: self.root.join(&relative),
-                name,
-                relative: folder,
-            });
-        }
-        (hits, truncated)
     }
 }
 
@@ -513,24 +503,4 @@ impl Index {
 mod tests;
 
 #[cfg(all(test, target_arch = "wasm32"))]
-mod wasm_tests {
-    use super::{Finder, Supplement};
-    use std::path::PathBuf;
-
-    /// The web cache is the whole search, so a reload's `invalidate` drops
-    /// it outright and the next find re-enumerates the folder.
-    #[test]
-    fn web_invalidate_clears_the_cached_enumeration() {
-        let root = PathBuf::from("/home/you");
-        let mut finder = Finder {
-            supplement: Some(Supplement {
-                root: root.clone(),
-                candidates: Vec::new(),
-                truncated: false,
-            }),
-            ..Finder::default()
-        };
-        finder.invalidate(&root);
-        assert!(finder.supplement.is_none(), "the reload dropped the cache");
-    }
-}
+mod wasm_tests;
