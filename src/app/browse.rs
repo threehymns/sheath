@@ -4,7 +4,6 @@ use crate::settings::Setting;
 use rune_kit::SortDir;
 use std::path::{Path, PathBuf};
 
-use super::listing::Listing;
 use super::scan::{SEARCH_LIMIT, Scan};
 
 use super::*;
@@ -318,10 +317,6 @@ impl App {
     pub fn open_terminal_here(&mut self) {
         let path = self.cwd.clone();
         self.open_terminal_at(path);
-    }
-
-    pub fn entry_hidden(&self, entry: &Entry) -> bool {
-        Listing::hidden(entry, &self.rules, self.show_hidden)
     }
 
     /// Drops the search-carrying ids from the selection a read still owes, keeping plain

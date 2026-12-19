@@ -18,6 +18,7 @@ pub(super) const DRIVES_WAKE: WakeKey = WakeKey::new(1);
 pub(super) const WATCH_WAKE: WakeKey = WakeKey::new(2);
 pub(super) const TOAST_WAKE: WakeKey = WakeKey::new(3);
 pub(super) const DRAG_EDGE_WAKE: WakeKey = WakeKey::new(4);
+pub(super) const SETTLE_WAKE: WakeKey = WakeKey::new(6);
 
 pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
     let redraw = s.poll(t, tx);
@@ -190,8 +191,12 @@ impl App {
             let error = self.session.error().map(str::to_owned);
             self.report_state(crate::session::FILE, error);
         }
+        // Keyed, as for the other repeating timers: a poll can run several times while a
+        // session change settles, and each re-ask replaces the one pending entry.
         if let Some(wait) = self.session.settle_wait() {
-            tx.wake_after(wait);
+            tx.wake_after_key(SETTLE_WAKE, wait);
+        } else {
+            tx.cancel_wake(SETTLE_WAKE);
         }
     }
 
@@ -260,6 +265,7 @@ impl App {
             self.finish_drive(finished);
             redraw = true;
         }
+        redraw |= self.close_stale_drive_menu();
         // A window resting between probes draws nothing, so the next refresh has to be asked
         // for here or a drive plugged in later waits for whatever wakes the window next.
         // Keyed: every poll re-asks with a slightly shorter wait, and the key replaces
