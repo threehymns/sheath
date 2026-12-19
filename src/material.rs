@@ -143,6 +143,17 @@ impl Material {
         }
     }
 
+    /// The material the shell should paint for this build: `Off` in the hot build, whose
+    /// launcher builds its own window and never applies a material, and the stored choice
+    /// elsewhere.
+    pub fn shell(self) -> Material {
+        if cfg!(feature = "hot") {
+            Material::Off
+        } else {
+            self
+        }
+    }
+
     /// Whether this window can draw a material at all, as Rune reports it for the surface on
     /// screen: a supported Windows backdrop (which rules out Windows 10 and the CPU painter),
     /// or a Wayland compositor whose blur protocol is present and currently capable.
