@@ -89,11 +89,9 @@ pub fn launch() {
                 .window_options(
                     // Transparent, as `material::configure` asked for the main window: the
                     // picker is a window of its own, so the material needs it too.
-                    rune::WindowOptions {
-                        transparent: true,
-                        ..Default::default()
-                    }
-                    .transient_for(parent)
+                    rune::WindowOptions::default()
+                        .transparent(true)
+                        .transient_for(parent)
                         // A frontend can ask for a dialog that keeps its place beside the window
                         // that asked without taking that window's input.
                         .modal(request.modal),
