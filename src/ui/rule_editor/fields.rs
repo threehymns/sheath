@@ -12,6 +12,9 @@ pub(super) fn rule_name_field(k: &Kit, fields: &BTreeMap<String, TextEdit>) -> E
         "name",
         TextInput::new(fields.get("name").expect("the editor seeds every field"))
             .placeholder("Rule name")
+            // Accessibility-only: the field keeps its contents, so the placeholder
+            // alone cannot name it once a rule is loaded.
+            .label("Rule name")
             .width(None)
             .text_style(NAME_TYPE.lh(24.0))
             .plain(),
@@ -23,6 +26,7 @@ pub(super) fn rule_field(
     k: &Kit,
     fields: &BTreeMap<String, TextEdit>,
     key: &str,
+    label: &str,
     placeholder: &str,
     width: f32,
 ) -> El {
@@ -31,6 +35,9 @@ pub(super) fn rule_field(
         key,
         TextInput::new(fields.get(key).expect("the editor seeds every field"))
             .placeholder(placeholder)
+            // Accessibility-only, as in `rule_name_field`: several fields share a row,
+            // so each names its own purpose and which matcher it belongs to.
+            .label(label)
             .width(Some(width)),
     )
 }

@@ -231,7 +231,7 @@ impl App {
             .iter()
             .map(|entry| entry.id)
             .collect();
-        let mut redraw = self.land_scan();
+        let mut redraw = self.land_scan(tx);
         redraw |= self.land_sort();
         redraw |= self.land_pick(tx);
         redraw |= self.sync_pick_name();
@@ -241,7 +241,7 @@ impl App {
         redraw |= self.land_read();
         redraw |= self.land_thumbs();
         self.request_thumbs();
-        redraw |= self.land_folder_size();
+        redraw |= self.land_folder_size(tx);
         let drive_poll = self.drives.poll();
         redraw |= drive_poll.changed;
         if drive_poll.cleared {

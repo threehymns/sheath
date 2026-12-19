@@ -250,6 +250,12 @@ impl App {
             self.term.follow(path);
         }
         self.visit = Default::default();
+        // A shown location is a departure and arrival: forget which folder
+        // was last announced, so returning (including out of an archive back
+        // to its holding folder, whose reload bypasses `land_scan` while
+        // open) speaks its readiness again. Watcher reloads never reach
+        // `show`, so same-folder silence is preserved.
+        self.announced_folder = None;
         self.pending_select = select.map(|name| (vec![super::entry::row_id(None, &name)], false));
         self.apply_rules();
         self.reload();
