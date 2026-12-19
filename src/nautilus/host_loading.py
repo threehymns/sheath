@@ -191,7 +191,7 @@ def _install_gi():
 
 
 def _warn(path, message):
-    sys.stderr.write("%s: %s\n" % (os.path.basename(path), message))
+    sys.stderr.write("%s: %s\n" % (_field(os.path.basename(path)), _field(message)))
 
 
 def _extensions(dirs):
@@ -289,7 +289,7 @@ def _walk(item, depth, found):
     """One menu entry and its submenu, with the depth the tree is rebuilt from."""
     if not item.get_visible():
         return
-    label = _field(item.get_label() or item.get_name())
+    label = _field(item.get_label()) or _field(item.get_name())
     children = []
     submenu = item.get_submenu()
     if submenu is not None:
@@ -298,17 +298,18 @@ def _walk(item, depth, found):
     found.append((item, depth, label, item.get_sensitive(), children))
 
 
-def _emit(path, item, depth, label, sensitive, provider, position):
+def _emit(path, item, depth, label, sensitive, provider, position, token):
     _out(
-        "%s\t%d\t%s\t%s\t%s\t%d\t%d\n"
+        "%s\t%d\t%s\t%s\t%s\t%d\t%d\t%s\n"
         % (
             _encode(path),
             depth,
-            _field(item.get_name()),
+            _encode(item.get_name()),
             label,
             "1" if sensitive else "0",
             provider,
             position,
+            _encode(token),
         )
     )
 
@@ -316,7 +317,8 @@ def _emit(path, item, depth, label, sensitive, provider, position):
 def _emit_tree(path, found, provider, start=0):
     position = start
     for item, depth, label, sensitive, children in found:
-        _emit(path, item, depth, label, sensitive, provider, position)
+        token = _offer(path, provider, position, item)
+        _emit(path, item, depth, label, sensitive, provider, position, token)
         position += 1
         position = _emit_tree(path, children, provider, position)
     return position

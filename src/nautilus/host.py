@@ -5,10 +5,12 @@ nautilus-python and are normally imported by it inside GNOME Files. This script 
 that loader. It imports each extension from the nautilus-python extension folders, asks it for
 its items, and prints them one per line as
 
-    <extension path> TAB <depth> TAB <item name> TAB <label> TAB <sensitive>
+    <extension path> TAB <depth> TAB <item name> TAB <label> TAB <sensitive> TAB
+    <provider> TAB <position> TAB <action>
 
 Submenus follow their parent with a larger depth; columns, attributes and activation failures
-use their own lines. Paths are percent-encoded so a name with a tab or newline stays one field.
+use their own lines. Paths and identifiers are percent-encoded so a name with a tab or newline
+stays one field.
 With ``serve`` it loads the extensions once and answers requests from stdin, keeping provider
 instances alive so timers and monitors keep working and activation reaches the state that
 listed the item. Extension output goes to stderr, never to the protocol lines on stdout.
@@ -39,6 +41,13 @@ import urllib.parse
 
 _PROTOCOL = sys.stdout
 _OUT_LOCK = threading.Lock()
+_HOST_SESSION = os.urandom(8).hex()
+_ACTION_SEQ = 0
+_ACTIONS = {}
+_ACTIONS_LIMIT = 1024
+_CALLBACK_LOCK = threading.Lock()
+_ACTIVE_CALLBACKS = [0]
+_STDIN_CLOSED = threading.Event()
 
 
 def _out(text):
@@ -54,8 +63,53 @@ def _encode(text):
 
 
 def _field(text):
-    """One display field: no tabs or line breaks, so a label cannot forge a column."""
-    return " ".join(str(text or "").split())
+    """One display field: valid UTF-8, with no tabs or line breaks to forge a column."""
+    text = str(text or "").encode("utf-8", "replace").decode("utf-8")
+    return " ".join(text.split())
+
+
+def _uri(path):
+    """A file URI for a path whose undecodable bytes are surrogate escapes."""
+    return "file://" + urllib.parse.quote(path, errors="surrogateescape")
+
+
+def _offer(path, provider, position, item):
+    """Keeps the offered item and returns the opaque token activation sends back."""
+    global _ACTION_SEQ
+    _ACTION_SEQ += 1
+    token = "%s-%d" % (_HOST_SESSION, _ACTION_SEQ)
+    _ACTIONS[token] = (path, provider, position, item)
+    if len(_ACTIONS) > _ACTIONS_LIMIT:
+        del _ACTIONS[next(iter(_ACTIONS))]
+    return token
+
+
+def _callback_start():
+    with _CALLBACK_LOCK:
+        _ACTIVE_CALLBACKS[0] += 1
+
+
+def _callback_end():
+    with _CALLBACK_LOCK:
+        _ACTIVE_CALLBACKS[0] -= 1
+        exit_now = _STDIN_CLOSED.is_set() and _ACTIVE_CALLBACKS[0] == 0
+    if exit_now:
+        os._exit(0)
+
+
+def _exit_if_idle():
+    with _CALLBACK_LOCK:
+        idle = _ACTIVE_CALLBACKS[0] == 0
+    if idle:
+        os._exit(0)
+
+
+def _stdin_ended():
+    """Lets an abandoned host exit once any callback it already started is done."""
+    _STDIN_CLOSED.set()
+    timer = threading.Timer(3.0, _exit_if_idle)
+    timer.daemon = True
+    timer.start()
 
 
 class File:
@@ -68,7 +122,7 @@ class File:
         return self._path
 
     def get_uri(self):
-        return "file://" + urllib.parse.quote(self._path)
+        return _uri(self._path)
 
     def get_basename(self):
         return os.path.basename(self._path)
@@ -98,7 +152,7 @@ class FileInfo:
         return File(self._path)
 
     def get_uri(self):
-        return "file://" + urllib.parse.quote(self._path)
+        return _uri(self._path)
 
     def get_name(self):
         return os.path.basename(self._path.rstrip(os.sep)) or os.sep

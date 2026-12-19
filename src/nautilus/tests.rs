@@ -12,6 +12,8 @@ fn scripts_survive_a_failed_extension_host() {
         index: 0,
         provider: 0,
         position: 0,
+        token: String::new(),
+        name_bytes: Vec::new(),
         children: Vec::new(),
     };
     let answer = Answer::new(

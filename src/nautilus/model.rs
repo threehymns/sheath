@@ -12,6 +12,8 @@ pub struct Item {
     pub extension: PathBuf,
     /// The name the extension gave the item; a Script's name is its file name.
     pub name: String,
+    /// The original bytes of that name, so activation compares it without loss.
+    pub name_bytes: Vec<u8>,
     pub label: String,
     /// Whether the extension left the item enabled. A disabled item is shown but cannot run.
     pub sensitive: bool,
@@ -24,6 +26,8 @@ pub struct Item {
     /// menu, so activation finds the same item even when names repeat.
     pub provider: usize,
     pub position: usize,
+    /// The host's opaque identity for the exact item it offered.
+    pub token: String,
     /// The items of its submenu, empty for a leaf.
     pub children: Vec<Item>,
 }
