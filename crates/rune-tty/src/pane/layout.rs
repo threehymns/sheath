@@ -272,19 +272,20 @@ impl Terminal {
 
     /// Starts a drag gesture: nothing has been shown yet, so releasing it while the pane is
     /// collapsed is a click. A drag that opens the pane marks itself with [`did_open`]. It
-    /// also starts the resize throttle (see `resize.rs`): from here the poll applies a new
-    /// grid size to the engine at most once per interval until [`end_drag`](Terminal::end_drag),
-    /// instead of once per pointer move.
+    /// also restarts the resize throttle (see `resize.rs`): clearing the last application
+    /// lets the drag's first move apply at once, and from there the poll applies a new
+    /// grid size to the engine at most once per interval until
+    /// [`end_drag`](Terminal::end_drag), instead of once per pointer move.
     pub fn begin_drag(&mut self) {
         self.opened = false;
-        self.resizing = true;
         self.last_resize = None;
     }
 
-    /// Ends the drag gesture on release (cancelled or not): the next poll applies the size
-    /// the pointer let go at, whatever the resize throttle's clock says.
+    /// Ends the drag gesture on release (cancelled or not): clearing the last application
+    /// makes the next poll apply the size the pointer let go at, whatever the resize
+    /// throttle's clock says.
     pub fn end_drag(&mut self) {
-        self.resizing = false;
+        self.last_resize = None;
     }
 
     /// Whether the drag in flight has shown the pane at least once.
