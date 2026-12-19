@@ -21,6 +21,7 @@ fn scripts_survive_a_failed_extension_host() {
         Err("python3 is missing".into()),
         vec![script],
         0,
+        0,
     );
     assert_eq!(answer.error.as_deref(), Some("python3 is missing"));
     assert!(

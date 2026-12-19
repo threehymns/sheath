@@ -18,8 +18,14 @@ pub struct Columns {
     host: Arc<Host>,
     columns: Vec<Column>,
     loaded: bool,
+    generation: u64,
     retry_at: Option<Instant>,
-    jobs: Latest<Result<Vec<Column>, String>>,
+    jobs: Latest<ColumnsAnswer>,
+}
+
+struct ColumnsAnswer {
+    generation: u64,
+    result: Result<Vec<Column>, String>,
 }
 
 impl Default for Columns {
@@ -34,6 +40,7 @@ impl Columns {
             host,
             columns: Vec::new(),
             loaded: false,
+            generation: 0,
             retry_at: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
@@ -49,12 +56,26 @@ impl Columns {
 
     /// Asks the host once for every column the installed extensions add.
     pub fn preload(&mut self) {
-        if !supported() || self.loaded || self.retry_at.is_some_and(|at| Instant::now() < at) {
+        if !supported() {
+            return;
+        }
+        let generation = self.host.generation();
+        if self.generation != generation {
+            self.jobs.cancel();
+            self.columns.clear();
+            self.loaded = false;
+            self.retry_at = None;
+            self.generation = generation;
+        }
+        if self.loaded || self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
         self.retry_at = None;
         let host = self.host.clone();
-        self.jobs.request_if_changed(&(), move |()| host.columns());
+        self.jobs.request_if_changed(&(), move |()| ColumnsAnswer {
+            generation,
+            result: host.columns_at(generation),
+        });
     }
 
     /// How long until a failed request may be retried, when one is waiting.
@@ -64,8 +85,26 @@ impl Columns {
     }
 
     pub fn land(&mut self) -> Option<Result<(), String>> {
-        let result = self.jobs.take()?;
-        match result {
+        let answer = self.jobs.take()?;
+        if answer.generation != self.host.generation() {
+            // The host was replaced while this answer was on its way; do not show columns
+            // from the old host.
+            self.jobs.cancel();
+            self.columns.clear();
+            self.loaded = false;
+            self.generation = self.host.generation();
+            return match answer.result {
+                Ok(_) => {
+                    self.retry_at = None;
+                    None
+                }
+                Err(err) => {
+                    self.retry_at = Some(Instant::now() + REQUEST_RETRY);
+                    Some(Err(err))
+                }
+            };
+        }
+        match answer.result {
             Ok(columns) => {
                 self.columns = columns;
                 self.loaded = true;
@@ -106,6 +145,7 @@ struct AttributeAsk {
 }
 
 struct AttributeAnswer {
+    generation: u64,
     result: Result<HashMap<PathBuf, HashMap<String, String>>, String>,
 }
 
@@ -116,6 +156,7 @@ struct AttributeAnswer {
 pub struct Attributes {
     host: Arc<Host>,
     values: HashMap<PathBuf, HashMap<String, String>>,
+    generation: u64,
     retry_at: Option<Instant>,
     jobs: Latest<AttributeAnswer>,
 }
@@ -131,6 +172,7 @@ impl Attributes {
         Attributes {
             host,
             values: HashMap::new(),
+            generation: 0,
             retry_at: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
@@ -154,6 +196,13 @@ impl Attributes {
             self.stop();
             return;
         }
+        let generation = self.host.generation();
+        if self.generation != generation {
+            self.jobs.cancel();
+            self.values.clear();
+            self.retry_at = None;
+            self.generation = generation;
+        }
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
@@ -166,12 +215,30 @@ impl Attributes {
         let host = self.host.clone();
         self.jobs
             .request_if_changed(&ask, move |ask| AttributeAnswer {
-                result: host.attributes(&ask.attributes, &ask.paths),
+                generation,
+                result: host.attributes_at(&ask.attributes, &ask.paths, generation),
             });
     }
 
     pub fn land(&mut self) -> Option<Result<(), String>> {
         let answer = self.jobs.take()?;
+        if answer.generation != self.host.generation() {
+            // The host was replaced while this answer was on its way; do not cache attributes
+            // from the old host.
+            self.jobs.cancel();
+            self.values.clear();
+            self.generation = self.host.generation();
+            return match answer.result {
+                Ok(_) => {
+                    self.retry_at = None;
+                    None
+                }
+                Err(err) => {
+                    self.retry_at = Some(Instant::now() + REQUEST_RETRY);
+                    Some(Err(err))
+                }
+            };
+        }
         match answer.result {
             Ok(values) => {
                 self.values = values;

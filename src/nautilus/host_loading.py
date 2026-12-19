@@ -1,4 +1,4 @@
-# Loaded as part of the host script concatenated in src/nautilus/host.rs.
+# Loaded as part of the host script concatenated in src/nautilus/host/mod.rs.
 
 class Column:
     """A list view column an extension adds: a name and the attribute it displays."""
@@ -314,11 +314,13 @@ def _emit(path, item, depth, label, sensitive, provider, position, token):
     )
 
 
-def _emit_tree(path, found, provider, start=0):
+def _emit_tree(path, found, provider, start, files, listing):
     position = start
     for item, depth, label, sensitive, children in found:
-        token = _offer(path, provider, position, item)
+        token = _offer(path, provider, position, item, files, listing)
+        if token is None:
+            return position
         _emit(path, item, depth, label, sensitive, provider, position, token)
         position += 1
-        position = _emit_tree(path, children, provider, position)
+        position = _emit_tree(path, children, provider, position, files, listing)
     return position

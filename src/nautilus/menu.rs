@@ -26,6 +26,8 @@ pub(super) struct Answer {
     pub(super) scripts: Vec<Item>,
     /// When that Scripts snapshot started, to order it against a rescan.
     pub(super) scripts_at: u64,
+    /// The host generation the extension items were listed under.
+    pub(super) generation: u64,
     /// A host failure to report while still showing the Scripts, which do not need Python.
     pub(super) error: Option<String>,
 }
@@ -37,6 +39,7 @@ impl Answer {
         result: Result<Vec<Item>, String>,
         scripts: Vec<Item>,
         scripts_at: u64,
+        generation: u64,
     ) -> Answer {
         let (base, error) = match result {
             Ok(items) => (items, None),
@@ -47,6 +50,7 @@ impl Answer {
             base,
             scripts,
             scripts_at,
+            generation,
             error,
         }
     }
@@ -92,6 +96,8 @@ pub struct Menu {
     activations: Vec<Receiver<Result<(), String>>>,
     /// What `items` are for.
     loaded: Option<Ask>,
+    /// The host generation that listed the extension items in `base`.
+    loaded_generation: u64,
     /// The menu on screen, when one is; items show only while this matches `loaded`.
     shown: Option<Ask>,
     jobs: Latest<Answer>,
@@ -118,6 +124,7 @@ impl Menu {
             #[cfg(not(target_arch = "wasm32"))]
             activations: Vec::new(),
             loaded: None,
+            loaded_generation: 0,
             shown: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
@@ -143,6 +150,7 @@ impl Menu {
             self.stop();
             return;
         }
+        self.drop_stale_extensions();
         let ask = match &self.shown {
             Some(shown) => shown.clone(),
             None if targets.is_empty() => Ask::Folder(folder.to_path_buf()),
@@ -157,6 +165,7 @@ impl Menu {
     /// Shows the items for these files, and the Scripts of the folder they are in, in the row
     /// menu that is opening.
     pub fn open_files(&mut self, targets: &[PathBuf], folder: &Path) {
+        self.drop_stale_extensions();
         let ask = Ask::Files {
             targets: targets.to_vec(),
             folder: folder.to_path_buf(),
@@ -168,6 +177,7 @@ impl Menu {
 
     /// Shows the items that act on this folder in the folder menu that is opening.
     pub fn open_folder(&mut self, folder: &Path) {
+        self.drop_stale_extensions();
         let ask = Ask::Folder(folder.to_path_buf());
         self.shown = Some(ask.clone());
         self.request(ask.clone());
@@ -184,6 +194,7 @@ impl Menu {
     pub fn refresh(&mut self) {
         self.jobs.cancel();
         self.loaded = None;
+        self.loaded_generation = 0;
         self.items.clear();
         self.base.clear();
         self.script_items.clear();
@@ -214,17 +225,33 @@ impl Menu {
             self.activations.clear();
         }
         self.loaded = None;
+        self.loaded_generation = 0;
         self.shown = None;
+    }
+
+    /// Drops extension items listed by a host generation that is gone, keeping the Scripts.
+    fn drop_stale_extensions(&mut self) {
+        if self.loaded.is_some() && self.loaded_generation != self.host.generation() {
+            self.base.clear();
+            self.items = combine(self.base.clone(), self.script_items.clone());
+        }
     }
 
     fn request(&self, ask: Ask) {
         if self.loaded.as_ref() == Some(&ask) {
-            return;
+            if self.loaded_generation == self.host.generation() {
+                return;
+            }
+            // The ask was listed by a host generation that is gone. Clear the retained key so
+            // the same ask is listed again by the current host.
+            self.jobs.cancel();
         }
+        let generation = self.host.generation();
         let host = self.host.clone();
         let scripts = self.scripts.clone();
-        self.jobs
-            .request_if_changed(&ask, move |ask| ask.run(&host, scripts.as_deref()));
+        self.jobs.request_if_changed(&ask, move |ask| {
+            ask.run(&host, scripts.as_deref(), generation)
+        });
     }
 
     /// The items the open menu offers, each with its submenu. Empty while the host is still
@@ -258,7 +285,12 @@ impl Menu {
             }
         }
         self.loaded = Some(answer.ask.clone());
-        self.base = answer.base;
+        self.loaded_generation = answer.generation;
+        self.base = if answer.generation == self.host.generation() {
+            answer.base
+        } else {
+            Vec::new()
+        };
         self.script_items = scripts;
         self.loaded_scripts_at = scripts_at;
         self.items = combine(self.base.clone(), self.script_items.clone());
@@ -293,6 +325,7 @@ impl Menu {
     /// the window draws changed.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn land_scripts(&mut self) -> bool {
+        self.drop_stale_extensions();
         let Some(scan) = self.scan.take() else {
             return false;
         };
@@ -407,7 +440,7 @@ impl Menu {
             let host = self.host.clone();
             let item = item.clone();
             let ask = ask.clone();
-            let generation = host.generation();
+            let generation = self.loaded_generation;
             let (send, result) = mpsc::channel();
             std::thread::spawn(move || {
                 let result = host.activate_at(&item, &ask, generation);
