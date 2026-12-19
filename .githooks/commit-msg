@@ -82,7 +82,6 @@ attribution=''
 while IFS= read -r line; do
   if [[ $line == 'Created with '* ]]; then
     attribution=$line
-    break
   fi
 done <<<"$message"
 
