@@ -147,6 +147,10 @@ impl Material {
     /// screen: a supported Windows backdrop (which rules out Windows 10 and the CPU painter),
     /// or a Wayland compositor whose blur protocol is present and currently capable.
     pub fn supported(cx: &rune::Cx<crate::app::App>) -> bool {
+        // The hot launcher builds its own window, so a material choice would do nothing.
+        if cfg!(feature = "hot") {
+            return false;
+        }
         if cfg!(target_os = "macos") {
             return true;
         }
