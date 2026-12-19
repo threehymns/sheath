@@ -46,6 +46,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = cx.system_dark();
     // The shell tints itself only where the desktop actually drew the chosen backdrop; Rune
     // reports what it activated, and on macOS the material element's own fallback decides.
+    #[cfg(feature = "hot")]
+    let chosen = Material::Off;
+    #[cfg(not(feature = "hot"))]
     let chosen = s.config.material;
     let k = material::kit(dark, Material::active(chosen, cx.window_backdrop()));
     let material_supported = Material::supported(cx);
