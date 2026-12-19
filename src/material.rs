@@ -225,21 +225,15 @@ pub fn backdrop(_material: Material) -> Option<rune::El> {
 /// one when the setting changes while the app runs. Elsewhere the app is left as it was.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), not(feature = "hot")))]
 pub fn configure<S: 'static>(app: rune::App<S>) -> rune::App<S> {
-    app.window_options(rune::WindowOptions {
-        transparent: true,
-        ..Default::default()
-    })
-    .on_window(|window| remember(window.clone()))
+    app.window_options(rune::WindowOptions::default().transparent(true))
+        .on_window(|window| remember(window.clone()))
 }
 
 /// A macOS material is drawn by an element under the content, which needs the window itself
 /// to let it through.
 #[cfg(all(target_os = "macos", not(feature = "hot")))]
 pub fn configure<S: 'static>(app: rune::App<S>) -> rune::App<S> {
-    app.window_options(rune::WindowOptions {
-        transparent: true,
-        ..Default::default()
-    })
+    app.window_options(rune::WindowOptions::default().transparent(true))
 }
 
 #[cfg(all(
