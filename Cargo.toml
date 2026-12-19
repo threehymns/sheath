@@ -40,8 +40,7 @@ overflow-checks = false
 # a member only ever names features (`avar` names `ghostty`), never overrides an inherited
 # `default-features`, which older Cargo releases reject for edition-2024 workspaces.
 rune-tty = { path = "crates/rune-tty", version = "0.1.0", default-features = false }
-# The app's shared UI and keymap crates. Each one has a README stating its scope; `tests/scope.rs`
-# in each fails when it grows past that scope.
+# The app's shared UI and keymap crates.
 actions = { path = "crates/actions", version = "0.1.0" }
 actions-kdl = { path = "crates/actions-kdl", version = "0.1.0" }
 actions-ui = { path = "crates/actions-ui", version = "0.1.0" }
@@ -92,12 +91,12 @@ wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "235bd0b1f95ba84b9
 naga = { git = "https://github.com/anomalyco/rune", rev = "235bd0b1f95ba84b9982e5062fdf6c3ab01f4557" }
 
 [features]
-# Opt-in Rust hot-patching for desktop development; see "Live editing" in README.md.
+# Opt-in Rust hot-patching for desktop development.
 hot = ["rune/hot"]
 # Opt-in Rune developer tooling in release builds: without it Rune lists no
 # command-line flags, Sheath's own classifier refuses every one as unknown, and an
 # explicit headless run fails without tooling. Off by default, so the shipped binary
-# is unchanged; debug builds always have tooling. See "Headless perf runs" in README.md.
+# is unchanged; debug builds always have tooling.
 tooling = ["rune/tooling"]
 # Headless frame instrumentation on top of `tooling` (Rune's `frame-profile` already
 # implies it): a `--script` run prints the frame-cpu summary and the
@@ -125,7 +124,7 @@ chrome.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 kdl.workspace = true
 # Rune's defaults bundle Inter and IBM Plex Mono as fallback faces; the app passes the theme's
-# own fonts, so those bytes would only sit in the module unused (1.4 MB on the web build).
+# own fonts, so those bytes would only sit in the module unused.
 # `svg` (resvg rasterizing) is a native-only feature: the web build previews pictures by URL
 # through the browser's own codecs, and its demo tree has no SVG, so resvg would only sit in the
 # wasm unused.
