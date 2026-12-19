@@ -141,6 +141,12 @@ impl App {
         self.scan.is_pending()
     }
 
+    /// Scans landed for the folder on screen so far, for the watch-reconcile bench.
+    #[cfg(test)]
+    pub(crate) fn scan_landings(&self) -> usize {
+        self.scan_landings
+    }
+
     /// Clears the error a successful action leaves behind, including a deferred one for
     /// this folder: a refusal deferred against an outstanding refresh must not resurrect
     /// on some later refresh after the user has moved on and succeeded at something else.
@@ -202,6 +208,11 @@ impl App {
             // That scan was for a folder the window has left. An error owed by the folder on
             // screen is not this scan's to apply or discard.
             return false;
+        }
+        self.last_scan_began = Some(scan.began);
+        #[cfg(test)]
+        {
+            self.scan_landings += 1;
         }
         // A search parks the folder's rows while its matches are on screen. A read that lands
         // during one replaces that parked list, so clearing the field shows the folder as it is
