@@ -13,7 +13,30 @@ pub(crate) fn run(
     targets: &[PathBuf],
     folder: &Path,
 ) -> Result<(), String> {
+    if !still_offered(item, script) {
+        return Err(
+            "This Script changed or is no longer available. Reopen the menu to run it.".into(),
+        );
+    }
     rune_tty::spawn_detached(command(script, targets, folder), &item.label)
+}
+
+/// Whether the path still resolves to the file the menu offered, unchanged in place.
+fn still_offered(item: &Item, script: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use super::{ScriptStamp, executable};
+
+        item.script.as_deref() == Some(script)
+            && item.script_stamp.as_ref().is_some_and(|offered| {
+                ScriptStamp::capture(script).as_ref() == Some(offered) && executable(script)
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (item, script);
+        true
+    }
 }
 
 /// The command Nautilus would start: the selected files as arguments, the view folder as the

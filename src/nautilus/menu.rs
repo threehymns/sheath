@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{Latest, Waker};
 
@@ -68,6 +68,9 @@ struct ScriptScan {
 /// enough to have the menu ready.
 pub(super) const PRELOAD_DELAY: Duration = Duration::from_millis(120);
 
+/// How long the menu waits before asking again when timed-out hosts still hold work.
+const HOST_RETRY: Duration = Duration::from_secs(1);
+
 /// The items the open menu shows, and the background request that fills them.
 ///
 /// Listing extension items starts a Python host, so it runs on `Latest` rather than in the
@@ -98,6 +101,8 @@ pub struct Menu {
     loaded: Option<Ask>,
     /// The host generation that listed the extension items in `base`.
     loaded_generation: u64,
+    /// When a busy host may be asked again, after timed-out hosts finish their work.
+    retry_at: Option<Instant>,
     /// The menu on screen, when one is; items show only while this matches `loaded`.
     shown: Option<Ask>,
     jobs: Latest<Answer>,
@@ -125,6 +130,7 @@ impl Menu {
             activations: Vec::new(),
             loaded: None,
             loaded_generation: 0,
+            retry_at: None,
             shown: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
@@ -195,24 +201,51 @@ impl Menu {
         self.jobs.cancel();
         self.loaded = None;
         self.loaded_generation = 0;
+        self.retry_at = None;
         self.items.clear();
         self.base.clear();
         self.script_items.clear();
         self.loaded_scripts_at = 0;
     }
 
-    /// The setting went off, or the folder is an archive: nothing to offer and nothing to ask.
-    pub fn stop(&mut self) {
+    /// Whether there is no cached listing, scan, or open menu to clear.
+    fn listings_idle(&self) -> bool {
         let idle = self.items.is_empty()
             && self.loaded.is_none()
             && self.shown.is_none()
             && !self.jobs.is_pending()
             && self.fresh_scripts.is_none();
         #[cfg(not(target_arch = "wasm32"))]
-        let idle = idle && self.scan.is_none() && self.activations.is_empty();
+        let idle = idle && self.scan.is_none();
+        idle
+    }
+
+    /// Drops the menu's listings and scans while keeping accepted activation outcomes, so
+    /// entering an archive can hide the actions without interrupting work already running.
+    pub fn suspend(&mut self) {
+        if self.listings_idle() {
+            return;
+        }
+        self.clear_listing();
+    }
+
+    /// The setting went off or a picker started: nothing to offer, ask, or keep running.
+    pub fn stop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let idle = self.listings_idle() && self.activations.is_empty();
+        #[cfg(target_arch = "wasm32")]
+        let idle = self.listings_idle();
         if idle {
             return;
         }
+        self.clear_listing();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.activations.clear();
+        }
+    }
+
+    fn clear_listing(&mut self) {
         self.jobs.cancel();
         self.items.clear();
         self.base.clear();
@@ -222,10 +255,10 @@ impl Menu {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.scan = None;
-            self.activations.clear();
         }
         self.loaded = None;
         self.loaded_generation = 0;
+        self.retry_at = None;
         self.shown = None;
     }
 
@@ -237,15 +270,21 @@ impl Menu {
         }
     }
 
-    fn request(&self, ask: Ask) {
+    fn request(&mut self, ask: Ask) {
         if self.loaded.as_ref() == Some(&ask) {
             if self.loaded_generation == self.host.generation() {
-                return;
+                if self.retry_at.is_none_or(|at| Instant::now() < at) {
+                    return;
+                }
+                // The wait for retained timed-out work is over; ask the host again.
+                self.jobs.cancel();
+            } else {
+                // The ask was listed by a host generation that is gone. Clear the retained key
+                // so the same ask is listed again by the current host.
+                self.jobs.cancel();
             }
-            // The ask was listed by a host generation that is gone. Clear the retained key so
-            // the same ask is listed again by the current host.
-            self.jobs.cancel();
         }
+        self.retry_at = None;
         let generation = self.host.generation();
         let host = self.host.clone();
         let scripts = self.scripts.clone();
@@ -262,6 +301,12 @@ impl Menu {
         } else {
             &[]
         }
+    }
+
+    /// How long until a busy host may be asked again, when a retry is waiting.
+    pub fn retry_in(&self) -> Option<Duration> {
+        self.retry_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
     }
 
     /// One answer from the host, for the poll that runs every frame. A failed host still leaves
@@ -286,6 +331,11 @@ impl Menu {
         }
         self.loaded = Some(answer.ask.clone());
         self.loaded_generation = answer.generation;
+        self.retry_at = if answer.error.as_deref() == Some(super::host::RETIRED_BUSY) {
+            Some(Instant::now() + HOST_RETRY)
+        } else {
+            None
+        };
         self.base = if answer.generation == self.host.generation() {
             answer.base
         } else {

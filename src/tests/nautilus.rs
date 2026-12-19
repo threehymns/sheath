@@ -1,0 +1,208 @@
+use super::helpers::*;
+use crate::app::App;
+use rune::Runtime;
+
+/// An app whose Nautilus host reads only the given extension folder.
+fn nautilus_app(dir: &tempfile::TempDir, extensions: &std::path::Path) -> App {
+    let mut app = app(dir);
+    let host = crate::nautilus::test_host(vec![extensions.to_path_buf()]);
+    app.nautilus_host = host.clone();
+    app.nautilus = crate::nautilus::Menu::with(host.clone());
+    app.nautilus_columns = crate::nautilus::Columns::with(host.clone());
+    app.nautilus_attributes = crate::nautilus::Attributes::with(host);
+    app.config.nautilus_extensions = true;
+    app
+}
+
+/// Polls frames until `ready` holds; the extension host answers on other threads.
+fn poll_until(rt: &mut Runtime<App>, what: &str, ready: impl Fn(&App) -> bool) {
+    let started = std::time::Instant::now();
+    loop {
+        rt.frame(0.1);
+        if ready(&rt.state) {
+            return;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "{what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn zip_with_readme(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    use std::io::Write as _;
+    let path = dir.join(name);
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    writer
+        .start_file("readme.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"hello").unwrap();
+    writer.finish().unwrap();
+    path
+}
+
+#[test]
+fn a_picker_never_starts_or_lists_the_extension_host() {
+    if crate::nautilus::python().is_none() {
+        return;
+    }
+    let dir = fixture();
+    let extensions = tempfile::tempdir().unwrap();
+    let started = extensions.path().join("started");
+    std::fs::write(
+        extensions.path().join("nautilus-picker.py"),
+        r#"
+import os
+from gi.repository import Nautilus, GObject
+
+open(os.path.join(os.path.dirname(__file__), "started"), "w").close()
+
+class Picker(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, *args):
+        return [Nautilus.MenuItem(name="Picker::item", label="Picker")]
+"#,
+    )
+    .unwrap();
+    let mut app = nautilus_app(&dir, extensions.path());
+    app.pick = Some(crate::app::pick::Pick::new(
+        &crate::app::pick::parse(&["--pick".to_owned()])
+            .unwrap()
+            .unwrap(),
+    ));
+    let mut rt = runtime(app);
+    for _ in 0..4 {
+        rt.frame(0.1);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert!(
+        !started.exists(),
+        "a picker must not start the extension host"
+    );
+    assert!(
+        rt.state.nautilus.items().is_empty(),
+        "a picker shows no extension items"
+    );
+
+    rt.state.pick = None;
+    poll_until(&mut rt, "the host did not start outside a picker", |_| {
+        started.exists()
+    });
+    rt.state.nautilus_host.stop();
+}
+
+#[test]
+fn entering_an_archive_keeps_an_accepted_activation_outcome() {
+    if crate::nautilus::python().is_none() {
+        return;
+    }
+    let dir = fixture();
+    let extensions = tempfile::tempdir().unwrap();
+    std::fs::write(
+        extensions.path().join("nautilus-archive.py"),
+        r#"
+from gi.repository import Nautilus, GObject
+
+class Archive(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, *args):
+        return [Nautilus.MenuItem(name="Archive::plain", label="Plain")]
+"#,
+    )
+    .unwrap();
+    let archive = zip_with_readme(dir.path(), "bundle.zip");
+    let app = nautilus_app(&dir, extensions.path());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    right_click(&mut rt, "f:notes.md");
+    poll_until(&mut rt, "the extension menu did not list", |state| {
+        state
+            .nautilus
+            .items()
+            .first()
+            .is_some_and(|item| item.label == "Plain")
+    });
+    rt.state.activate_nautilus(0);
+    rt.state.open_archive(archive);
+    assert!(rt.state.in_archive(), "the archive is open");
+    poll_until(
+        &mut rt,
+        "the accepted activation outcome did not land in the archive",
+        |state| {
+            state.in_archive()
+                && state.nautilus.items().is_empty()
+                && state
+                    .notices
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.options.detail.contains("no callback"))
+        },
+    );
+    rt.state.nautilus_host.stop();
+}
+
+#[test]
+fn entering_an_archive_keeps_a_host_notice_from_an_accepted_callback() {
+    if crate::nautilus::python().is_none() {
+        return;
+    }
+    let dir = fixture();
+    let extensions = tempfile::tempdir().unwrap();
+    let started = extensions.path().join("started");
+    let release = extensions.path().join("release");
+    std::fs::write(
+        extensions.path().join("nautilus-notice.py"),
+        r#"
+import os
+import time
+from gi.repository import Nautilus, GObject
+
+here = os.path.dirname(__file__)
+
+class Notice(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, *args):
+        item = Nautilus.MenuItem(name="Notice::fail", label="Fail")
+        item.connect("activate", self.activate)
+        return [item]
+
+    def activate(self, item):
+        open(os.path.join(here, "started"), "w").close()
+        while not os.path.exists(os.path.join(here, "release")):
+            time.sleep(0.01)
+        raise RuntimeError("archive boom")
+"#,
+    )
+    .unwrap();
+    let archive = zip_with_readme(dir.path(), "bundle.zip");
+    let app = nautilus_app(&dir, extensions.path());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    right_click(&mut rt, "f:notes.md");
+    poll_until(&mut rt, "the extension menu did not list", |state| {
+        state
+            .nautilus
+            .items()
+            .first()
+            .is_some_and(|item| item.label == "Fail")
+    });
+    rt.state.activate_nautilus(0);
+    poll_until(&mut rt, "the accepted callback did not start", |_| {
+        started.exists()
+    });
+    rt.state.open_archive(archive);
+    assert!(rt.state.in_archive(), "the archive is open");
+    std::fs::write(&release, "").unwrap();
+    poll_until(
+        &mut rt,
+        "the host notice did not land in the archive",
+        |state| {
+            state.in_archive()
+                && state.nautilus.items().is_empty()
+                && state
+                    .notices
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.options.detail.contains("archive boom"))
+        },
+    );
+    rt.state.nautilus_host.stop();
+}

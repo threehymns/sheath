@@ -20,6 +20,8 @@ pub struct Item {
     /// The Script this item runs, when it is one; extension items and Script subfolders leave
     /// it empty.
     pub script: Option<PathBuf>,
+    /// The resolved file identity the Script offered, so a click runs the approved target.
+    pub(super) script_stamp: Option<scripts::ScriptStamp>,
     /// The item's place in the menu's preorder, which is what `activate` is given.
     pub index: usize,
     /// The provider's place in its extension and the item's place in that provider's flattened

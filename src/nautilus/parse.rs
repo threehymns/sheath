@@ -109,6 +109,7 @@ pub(super) fn parse(text: &str) -> Vec<Item> {
                 label: label.to_owned(),
                 sensitive,
                 script: None,
+                script_stamp: None,
                 index,
                 provider,
                 position,

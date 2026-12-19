@@ -9,6 +9,7 @@ fn scripts_survive_a_failed_extension_host() {
         label: "run".to_owned(),
         sensitive: true,
         script: Some(PathBuf::from("/scripts/run")),
+        script_stamp: None,
         index: 0,
         provider: 0,
         position: 0,
