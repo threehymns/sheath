@@ -1,11 +1,3 @@
-//! The extensions a MIME type stands for.
-//!
-//! A FileChooser filter names content types, while the picker matches names, so each type is
-//! widened to the extensions its files actually have. A type the table does not know adds no
-//! glob, and a filter with no globs at all shows every file rather than hiding the one the app
-//! asked for. The table is deliberately concrete: `text/*` covers the text formats a picker is
-//! asked for, not every subtype in existence, because an over-wide filter hides choices.
-
 /// The globs a MIME type stands for, for the types a file picker is asked for in practice. A
 /// parameter (`; charset=…`) is ignored, and a subtype wildcard covers the common formats of its
 /// family, as the portal allows.
@@ -17,7 +9,6 @@ pub fn mime_globs(mime: &str) -> &'static [&'static str] {
         .trim()
         .to_ascii_lowercase();
     match mime.as_str() {
-        // Documents and text.
         "text/plain" => &["*.txt", "*.text"],
         "text/markdown" | "text/x-markdown" => &["*.md", "*.markdown"],
         "text/html" => &["*.html", "*.htm"],
@@ -41,7 +32,6 @@ pub fn mime_globs(mime: &str) -> &'static [&'static str] {
         "application/epub+zip" => &["*.epub"],
         "text/x-tex" | "application/x-tex" => &["*.tex"],
         "application/x-desktop" => &["*.desktop"],
-        // Code a frontend may ask for by its language type.
         "application/javascript" | "application/x-javascript" | "text/javascript" => {
             &["*.js", "*.mjs", "*.cjs"]
         }
@@ -61,7 +51,6 @@ pub fn mime_globs(mime: &str) -> &'static [&'static str] {
         "text/x-php" | "application/x-httpd-php" => &["*.php"],
         "text/x-lua" => &["*.lua"],
         "text/x-haskell" => &["*.hs"],
-        // Archives, packages and disk images.
         "application/zip" | "application/x-zip" | "application/x-zip-compressed" => &["*.zip"],
         "application/x-tar" => &["*.tar"],
         "application/gzip" | "application/x-gzip" => &["*.gz", "*.tgz"],
@@ -80,7 +69,6 @@ pub fn mime_globs(mime: &str) -> &'static [&'static str] {
         "application/x-msdownload" => &["*.exe", "*.dll"],
         "application/x-bittorrent" => &["*.torrent"],
         "application/x-mobipocket-ebook" | "application/vnd.amazon.ebook" => &["*.mobi", "*.azw"],
-        // Office documents.
         "application/msword" => &["*.doc"],
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => &["*.docx"],
         "application/vnd.ms-excel" => &["*.xls"],
@@ -90,7 +78,6 @@ pub fn mime_globs(mime: &str) -> &'static [&'static str] {
         "application/vnd.oasis.opendocument.text" => &["*.odt"],
         "application/vnd.oasis.opendocument.spreadsheet" => &["*.ods"],
         "application/vnd.oasis.opendocument.presentation" => &["*.odp"],
-        // Pictures, sound and video.
         "image/png" => &["*.png"],
         "image/jpeg" | "image/jpg" | "image/pjpeg" => &["*.jpg", "*.jpeg"],
         "image/gif" => &["*.gif"],
@@ -119,7 +106,6 @@ pub fn mime_globs(mime: &str) -> &'static [&'static str] {
         "video/x-ms-wmv" => &["*.wmv"],
         "video/ogg" => &["*.ogv"],
         "video/x-flv" => &["*.flv"],
-        // Fonts.
         "font/ttf" | "application/x-font-ttf" => &["*.ttf"],
         "font/otf" | "application/x-font-otf" => &["*.otf"],
         "font/woff" | "application/font-woff" => &["*.woff"],
