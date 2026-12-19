@@ -51,10 +51,10 @@ material) and `acrylic` for its Acrylic (on macOS, Liquid Glass, or the popover 
 macOS 26; in a Wayland session, the compositor's behind-window blur, offered as `Blur` — there
 `mica` means that same blur). While one is on, the sidebar and the frame around the content card
 turn translucent so the material shows through; the content card stays solid, so text keeps its
-contrast. The settings panel offers the choice only where the desktop has an equivalent:
-Windows 11, macOS, and a Wayland session whose compositor supports behind-window blur. Everywhere
-else — Windows 10, X11, a compositor without blur — and on the web, a value in the file leaves
-the window as it was.
+contrast. The settings panel's Window section offers the choice only where the desktop has an
+equivalent: Windows 11, macOS, and a Wayland session whose compositor supports behind-window
+blur. Everywhere else — Windows 10, X11, a compositor without blur — and on the web, a value in
+the file leaves the window as it was.
 
 `config.kdl` also holds folder and entry rules, as top-level nodes beside `settings`, in file
 order:
