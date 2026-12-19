@@ -215,7 +215,7 @@ pub fn backdrop(material: Material) -> Option<rune::El> {
     };
     Some(
         rune::el()
-            .key("window-material")
+            .key("window-backdrop")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
