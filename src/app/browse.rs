@@ -439,26 +439,48 @@ impl App {
 
     /// Chooses the window's backdrop material and applies it to the open window.
     pub fn set_material(&mut self, material: crate::material::Material) {
-        self.config.set_material(material);
         // A picker changes nothing on disk, the config file included, as in `save_setting`.
-        if self.pick.is_none() {
-            let _ = self.store.edit(crate::config::CONFIG, |doc| {
-                crate::settings::Settings::write_material(doc, material)
-            });
+        if self.pick.is_some() {
+            self.config.set_material(material);
+            crate::material::apply(material);
+            return;
         }
-        crate::material::apply(material);
+        // Only a saved choice changes the window and the panel; a failed write leaves both
+        // on the saved value.
+        if self
+            .store
+            .edit(crate::config::CONFIG, |doc| {
+                crate::settings::Settings::write_material(doc, material)
+            })
+            .is_ok()
+        {
+            self.config.set_material(material);
+            crate::material::apply(material);
+            self.raise_config_notices();
+        }
     }
 
     /// Back to no material, taking the key out of `config.kdl`.
     pub fn reset_material(&mut self) {
-        self.config.reset_material();
-        if self.pick.is_none() {
-            let _ = self.store.edit(
+        // A picker changes nothing on disk, the config file included, as in `save_setting`.
+        if self.pick.is_some() {
+            self.config.reset_material();
+            crate::material::apply(self.config.material);
+            return;
+        }
+        // A failed write keeps the saved material, so Reset stays and can retry.
+        if self
+            .store
+            .edit(
                 crate::config::CONFIG,
                 crate::settings::Settings::clear_material,
-            );
+            )
+            .is_ok()
+        {
+            self.config.reset_material();
+            crate::material::apply(self.config.material);
+            self.raise_config_notices();
         }
-        crate::material::apply(self.config.material);
     }
 
     pub fn toggle_layout(&mut self) {

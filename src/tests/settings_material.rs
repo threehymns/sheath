@@ -162,6 +162,18 @@ fn the_window_section_appears_only_where_the_desktop_supports_a_material() {
     rt.frame(0.0);
     click(&mut rt, "open-settings");
 
+    if cfg!(feature = "hot") {
+        assert!(
+            rt.find("settings-window").is_none(),
+            "hot builds never offer a window material"
+        );
+        assert!(
+            rt.find("window-material").is_none(),
+            "hot builds draw no material control"
+        );
+        return;
+    }
+
     if cfg!(target_os = "macos") {
         assert!(
             rt.find("settings-window").is_some(),
@@ -200,6 +212,7 @@ fn the_window_section_appears_only_where_the_desktop_supports_a_material() {
     }
 }
 
+#[cfg(not(feature = "hot"))]
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_material_control_writes_the_choice_and_reset_takes_it_out() {
@@ -255,4 +268,87 @@ fn the_material_control_writes_the_choice_and_reset_takes_it_out() {
         rt.find("reset-window-material").is_none(),
         "the reset button leaves with the key"
     );
+}
+
+#[test]
+fn choosing_a_material_clears_its_config_notice() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "settings {\n    window-material \"smoke\"\n}\n",
+    )
+    .unwrap();
+    let (mut app, _path) = app_in_config_dir(&dir);
+    assert_eq!(app.notices.entries().len(), 1);
+
+    app.set_material(Material::Mica);
+
+    assert_eq!(app.config.material, Material::Mica);
+    assert!(app.store.write_error.is_none());
+    assert!(
+        app.notices.entries().is_empty(),
+        "replacing the bad value clears its notice"
+    );
+    let config = fs::read_to_string(dir.path().join("config.kdl")).unwrap();
+    assert!(config.contains("window-material \"mica\""), "{config}");
+}
+
+#[test]
+fn a_failed_material_save_keeps_the_saved_choice_and_its_reset() {
+    let dir = fixture();
+    let path = dir.path().join("config.kdl");
+    fs::write(
+        &path,
+        "settings {\n    window-material \"acrylic\"\n}\nsettings {\n    window-material \"smoke\"\n}\n",
+    )
+    .unwrap();
+    let (mut app, _path) = app_in_config_dir(&dir);
+    assert_eq!(app.config.material, Material::Acrylic);
+    assert!(app.config.material_set);
+    assert_eq!(
+        app.notices.entries().len(),
+        1,
+        "the bad duplicate is reported"
+    );
+
+    // A folder at the target path makes the atomic rename fail.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    app.reset_material();
+
+    assert_eq!(
+        app.config.material,
+        Material::Acrylic,
+        "a failed reset leaves the saved choice live"
+    );
+    assert!(app.config.material_set, "Reset stays available for a retry");
+    assert!(
+        app.store.write_error.is_some(),
+        "the failed save is reported"
+    );
+    assert_eq!(
+        app.notices.entries().len(),
+        1,
+        "a failed save leaves the config notice alone"
+    );
+    app.set_material(Material::Mica);
+    assert_eq!(
+        app.config.material,
+        Material::Acrylic,
+        "a failed choice leaves the saved choice live"
+    );
+    assert!(app.config.material_set);
+    assert_eq!(app.notices.entries().len(), 1);
+
+    fs::remove_dir(&path).unwrap();
+    app.reset_material();
+    assert_eq!(app.config.material, Material::Off);
+    assert!(!app.config.material_set);
+    assert!(app.store.write_error.is_none());
+    assert!(
+        app.notices.entries().is_empty(),
+        "the retried reset clears every material entry and its notice"
+    );
+    let config = fs::read_to_string(&path).unwrap();
+    assert!(!config.contains("window-material"), "{config}");
 }
