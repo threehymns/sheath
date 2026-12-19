@@ -234,3 +234,169 @@ class Odd(GObject.GObject, Nautilus.MenuProvider, Nautilus.ColumnProvider):
         }
     }
 }
+
+#[test]
+fn parent_accessors_stop_at_the_root_and_keep_tmp_parent() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("nautilus-parent.py"),
+        r#"
+from gi.repository import Nautilus, GObject
+
+class Parent(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, files):
+        file = files[0]
+        location = file.get_location()
+        info = file.get_parent_info()
+        upper = file.get_parent_location()
+        parts = [
+            location.get_parent().get_path() if location.get_parent() else "none",
+            info.get_location().get_path() if info else "none",
+            upper.get_path() if upper else "none",
+            file.get_parent_uri() or "none",
+        ]
+        return [Nautilus.MenuItem(name="Parent::item", label="|".join(parts))]
+"#,
+    )
+    .unwrap();
+    let host = Host::new(vec![dir.path().to_path_buf()]);
+    let root = host.files(&[PathBuf::from("/")]).unwrap();
+    assert_eq!(root[0].label, "none|none|none|none");
+    let tmp = host.files(&[PathBuf::from("/tmp")]).unwrap();
+    assert_eq!(tmp[0].label, "/|/|/|file:///");
+}
+
+#[test]
+fn a_failing_provider_is_skipped_and_later_providers_still_run() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("nautilus-failing.py"),
+        r#"
+from gi.repository import Nautilus, GObject
+
+class FailingMenu(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, *args):
+        yield Nautilus.MenuItem(name="Fail::yielded", label="Yielded")
+        raise RuntimeError("menu consume failed")
+
+class ExplodingItem(Nautilus.MenuItem):
+    def get_visible(self):
+        raise RuntimeError("walk failed")
+
+class WalkFails(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, *args):
+        return [ExplodingItem(name="Walk::bad", label="Bad")]
+
+class GoodMenu(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, *args):
+        return [Nautilus.MenuItem(name="Good::item", label="Good")]
+
+class FailingColumns(GObject.GObject, Nautilus.ColumnProvider):
+    def get_columns(self):
+        yield Nautilus.Column(name="Fail::one", attribute="one", label="One")
+        raise RuntimeError("column consume failed")
+
+class BrokenColumn:
+    def get_name(self):
+        raise RuntimeError("column fields failed")
+
+class ExplodingColumns(GObject.GObject, Nautilus.ColumnProvider):
+    def get_columns(self):
+        return [BrokenColumn()]
+
+class GoodColumns(GObject.GObject, Nautilus.ColumnProvider):
+    def get_columns(self):
+        return [Nautilus.Column(name="Good::two", attribute="two", label="Two")]
+"#,
+    )
+    .unwrap();
+    let target = dir.path().join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let host = Host::new(vec![dir.path().to_path_buf()]);
+
+    let items = host.files(std::slice::from_ref(&target)).unwrap();
+    assert_eq!(
+        items.len(),
+        1,
+        "only the good provider's item is kept: {items:?}"
+    );
+    assert_eq!(items[0].name, "Good::item");
+
+    let columns = host.columns().unwrap();
+    let labels: Vec<&str> = columns.iter().map(|column| column.label.as_str()).collect();
+    assert_eq!(labels, ["One", "Two"]);
+}
+
+#[test]
+fn an_extension_folder_with_a_path_separator_still_loads() {
+    if python().is_none() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("ext:with:separators%and é");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("nautilus-colon.py"),
+        r#"
+from gi.repository import Nautilus, GObject
+
+class Colon(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, *args):
+        return [Nautilus.MenuItem(name="Colon::item", label="Colon")]
+"#,
+    )
+    .unwrap();
+    let target = root.path().join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let host = Host::new(vec![dir]);
+    let items = host.files(std::slice::from_ref(&target)).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "Colon::item");
+}
+
+#[test]
+fn an_unterminated_request_at_eof_is_discarded() {
+    if python().is_none() {
+        return;
+    }
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let host = concat!(
+        include_str!("../host.py"),
+        "\n",
+        include_str!("../host_loading.py"),
+        "\n",
+        include_str!("../host_protocol.py")
+    );
+    let mut child = std::process::Command::new(python().unwrap())
+        .arg("-I")
+        .arg("-X")
+        .arg("utf8")
+        .arg("-c")
+        .arg(host)
+        .arg("serve")
+        .env("SHEATH_NAUTILUS_DIRS", "")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"columns\ncolumns").unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        text.lines().filter(|line| *line == "end").count(),
+        1,
+        "only the newline-terminated request was answered: {text}"
+    );
+    assert!(output.status.success(), "{output:?}");
+}

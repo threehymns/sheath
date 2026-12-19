@@ -279,7 +279,8 @@ def _items(path, provider, method, argument):
             for item in returned:
                 if isinstance(item, MenuItem):
                     _walk(item, 0, found)
-        except TypeError:
+        except Exception as exc:
+            _warn(path, "%s: %s" % (name, exc))
             return []
         return found
     return []
@@ -314,13 +315,37 @@ def _emit(path, item, depth, label, sensitive, provider, position, token):
     )
 
 
-def _emit_tree(path, found, provider, start, files, listing):
+def _first_leaf_slots(entry):
+    """How many offered entries the path to a submenu's first visible leaf needs."""
+    children = entry[4]
+    if not children:
+        return 1
+    return 1 + _first_leaf_slots(children[0])
+
+
+def _free_slots(listing):
+    """How many new actions this listing can add without evicting its own."""
+    used = sum(1 for action in _ACTIONS.values() if action[-1] == listing)
+    return _ACTIONS_LIMIT - used
+
+
+def _emit_tree(path, found, provider, start, files, listing, free):
     position = start
-    for item, depth, label, sensitive, children in found:
+    for entry in found:
+        if free <= 0:
+            return position, free
+        item, depth, label, sensitive, children = entry
+        if children and free < _first_leaf_slots(entry):
+            # A submenu without room for its first leaf would dangle. Leave the remaining
+            # slots for ordinary leaves and later submenus that fit.
+            continue
         token = _offer(path, provider, position, item, files, listing)
         if token is None:
-            return position
+            return position, free
         _emit(path, item, depth, label, sensitive, provider, position, token)
         position += 1
-        position = _emit_tree(path, children, provider, position, files, listing)
-    return position
+        free -= 1
+        position, free = _emit_tree(
+            path, children, provider, position, files, listing, free
+        )
+    return position, free

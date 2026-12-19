@@ -291,21 +291,27 @@ fn live() -> tempfile::TempDir {
     std::fs::write(
         dir.path().join("nautilus-live.py"),
         r#"
+import os
 import threading
 import time
 from gi.repository import Nautilus, GObject
 
 state = {"label": "Before"}
+trigger = os.path.join(os.path.dirname(__file__), "trigger")
 
 class Live(GObject.GObject, Nautilus.MenuProvider):
     def __init__(self):
-        threading.Thread(target=self.change, daemon=True).start()
+        self.started = False
 
     def get_file_items(self, files):
+        if not self.started:
+            self.started = True
+            threading.Thread(target=self.change, daemon=True).start()
         return [Nautilus.MenuItem(name="Live::item", label=state["label"])]
 
     def change(self):
-        time.sleep(1.0)
+        while not os.path.exists(trigger):
+            time.sleep(0.01)
         state["label"] = "After"
         self.emit_items_updated_signal()
 "#,
@@ -329,8 +335,10 @@ fn a_signal_re_lists_the_open_menu_from_the_same_instances() {
     land(&mut menu);
     assert_eq!(menu.items()[0].label, "Before");
 
+    std::fs::write(dir.path().join("trigger"), "").unwrap();
+    let started = std::time::Instant::now();
     let mut signalled = false;
-    for _ in 0..800 {
+    while started.elapsed() < Duration::from_secs(2) {
         if host.take_update() {
             signalled = true;
             break;

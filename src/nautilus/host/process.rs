@@ -73,7 +73,7 @@ impl HostShared {
 /// What the reader thread has seen: answer lines for the request in flight, and whether the
 /// host finished loading its extensions.
 pub(super) struct HostLines {
-    queue: Mutex<VecDeque<String>>,
+    queue: Mutex<VecDeque<(Instant, String)>>,
     ready: Condvar,
     closed: AtomicBool,
     loaded: AtomicBool,
@@ -91,7 +91,8 @@ impl HostLines {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn push(&self, line: String) {
-        self.queue.lock().unwrap().push_back(line);
+        let at = Instant::now();
+        self.queue.lock().unwrap().push_back((at, line));
         self.ready.notify_all();
     }
 
@@ -115,8 +116,13 @@ impl HostLines {
     pub(super) fn wait(&self, deadline: Instant) -> Result<String, String> {
         let mut queue = self.queue.lock().unwrap();
         loop {
-            if let Some(line) = queue.pop_front() {
-                return Ok(line);
+            if let Some((at, line)) = queue.pop_front() {
+                if at < deadline {
+                    return Ok(line);
+                }
+                return Err(
+                    "A Nautilus extension took too long to answer, so it was stopped.".into(),
+                );
             }
             if self.closed.load(Ordering::Acquire) {
                 return Err("The Nautilus extension host stopped.".into());
@@ -206,6 +212,54 @@ pub(super) fn path_bytes(path: &Path) -> Vec<u8> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn joined(dirs: &[PathBuf]) -> std::ffi::OsString {
-    std::env::join_paths(dirs).unwrap_or_default()
+pub(super) fn joined(dirs: &[PathBuf]) -> Result<String, String> {
+    let mut encoded = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let bytes = path_bytes(dir);
+        if bytes.contains(&0) {
+            return Err(format!(
+                "The Nautilus extension folder “{}” cannot be passed to python3.",
+                dir.display()
+            ));
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        encoded.push(super::super::parse::encode(&bytes));
+    }
+    Ok(encoded.join(":"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_late_answer_is_not_accepted() {
+        let lines = HostLines::new();
+        let expired = Instant::now() - Duration::from_millis(1);
+        lines.push("end".into());
+        let error = lines.wait(expired).unwrap_err();
+        assert!(error.contains("took too long"), "{error}");
+    }
+
+    #[test]
+    fn an_answer_queued_before_the_deadline_survives_a_delayed_waiter() {
+        let lines = HostLines::new();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        lines.push("end".into());
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(lines.wait(deadline).unwrap(), "end");
+    }
+
+    #[test]
+    fn extension_dirs_are_encoded_reversibly() {
+        let dirs = [PathBuf::from("/data/a:b%c"), PathBuf::from("/data/é")];
+        assert_eq!(joined(&dirs).unwrap(), "/data/a%3Ab%25c:/data/%C3%A9");
+        assert!(
+            joined(&[PathBuf::from("/data/\0")]).is_err(),
+            "a NUL path is a configuration error, not an empty list"
+        );
+    }
 }

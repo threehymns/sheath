@@ -50,8 +50,11 @@ info provides; an info provider that answers asynchronously is waited for, and w
 read when it completes. An extension that announces changed items through
 `emit_items_updated_signal` refreshes the open menu. Extensions run as your user inside
 Sheath's Python host, with the same access as Sheath, so only enable this setting when you
-trust the installed extensions and `python3`. Sheath drops its launch folder from Python's
-import path, and an action runs on the same provider instance that offered it.
+trust the installed extensions and `python3`. Sheath starts Python in isolated mode, so the
+launch folder and `PYTHONPATH` are not on `sys.path` and user site-packages are skipped; the
+host also drops the launch folder before loading extension code. Extensions still load from
+the nautilus-python extension folders, and an action runs on the same provider instance that
+offered it.
 
 Executables in `$XDG_DATA_HOME/nautilus/scripts` (usually `~/.local/share/nautilus/scripts`)
 are offered in a Scripts submenu, and its subfolders become submenus of their own. Each runs
