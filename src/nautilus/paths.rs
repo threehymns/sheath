@@ -15,8 +15,7 @@ pub fn dirs() -> Vec<PathBuf> {
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute());
-    let data_dirs =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
+    let data_dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
     dirs_in(home.as_deref(), data_home.as_deref(), &data_dirs)
 }
 
@@ -25,6 +24,11 @@ pub(super) fn dirs_in(
     data_home: Option<&Path>,
     data_dirs: &str,
 ) -> Vec<PathBuf> {
+    let data_dirs = if data_dirs.is_empty() {
+        "/usr/local/share:/usr/share"
+    } else {
+        data_dirs
+    };
     let mut roots = Vec::new();
     if let Some(root) = data_root(home, data_home) {
         roots.push(root);
@@ -94,10 +98,35 @@ pub fn python() -> Option<PathBuf> {
     if !supported() {
         return None;
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    python_in(&std::env::var_os("PATH")?)
+}
+
+/// The first usable `python3` on a PATH-like list, skipping files this user cannot execute.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn python_in(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    if path.is_empty() {
+        return None;
+    }
+    std::env::split_paths(path)
         .map(|dir| dir.join("python3"))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| candidate.is_file() && executable(candidate))
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn executable(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string, and `access` only reads it.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+fn executable(path: &Path) -> bool {
+    path.is_file()
 }
 
 #[cfg(target_arch = "wasm32")]

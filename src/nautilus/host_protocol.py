@@ -38,21 +38,20 @@ def _info_kind(provider):
     return None
 
 
-def _wait(handle, deadline):
-    """Waits for an asynchronous update, running GLib's timers and idle callbacks meanwhile
-    so an extension that completes from a timeout or idle handler gets to run."""
+def _pump(deadline, pending):
+    """Runs GLib timers and idle callbacks while pending() is true, until the deadline."""
     try:
         from gi.repository import GLib
 
         context = GLib.MainContext.default()
     except Exception:
         context = None
-    while not handle._done.is_set():
+    while pending():
         if time.monotonic() >= deadline:
             return False
         if context is not None:
             try:
-                while context.pending():
+                while context.pending() and pending() and time.monotonic() < deadline:
                     context.iteration(False)
             except Exception:
                 context = None
@@ -79,35 +78,42 @@ def _cancel(path, provider, handle):
         _warn(path, "cancel_update: %s" % exc)
 
 
-def _update_full(path, provider, file, deadline):
-    """One asynchronous info update, waited for so the attributes it sets are readable."""
-    handle = OperationHandle(provider)
-    closure = _Closure(handle)
-    try:
-        result = provider.update_file_info_full(provider, handle, closure, file)
-    except Exception as exc:
-        _warn(path, "update_file_info_full: %s" % exc)
-        return
-    if result != OperationResult.IN_PROGRESS:
-        return
-    if _wait(handle, deadline):
-        return
-    _warn(path, "update_file_info_full: gave up waiting")
-    _cancel(path, provider, handle)
+def _updates(loaded, files, deadline):
+    """Runs every provider's info updates, starting all async updates before waiting on any.
 
-
-def _update(path, provider, files, deadline):
-    kind = _info_kind(provider)
-    if kind is None:
+    Starting them together keeps one slow file or provider from using up the deadline that the
+    rest need. Updates still unfinished at the deadline are canceled.
+    """
+    pending = []
+    for path, providers in loaded:
+        for provider in providers:
+            if not isinstance(provider, InfoProvider):
+                continue
+            kind = _info_kind(provider)
+            if kind == "plain":
+                for file in files:
+                    try:
+                        provider.update_file_info(file)
+                    except Exception as exc:
+                        _warn(path, "update_file_info: %s" % exc)
+            elif kind == "full":
+                for file in files:
+                    handle = OperationHandle(provider)
+                    closure = _Closure(handle)
+                    try:
+                        result = provider.update_file_info_full(provider, handle, closure, file)
+                    except Exception as exc:
+                        _warn(path, "update_file_info_full: %s" % exc)
+                        continue
+                    if result == OperationResult.IN_PROGRESS:
+                        pending.append((path, provider, handle))
+    if not pending:
         return
-    for file in files:
-        if kind == "plain":
-            try:
-                provider.update_file_info(file)
-            except Exception as exc:
-                _warn(path, "update_file_info: %s" % exc)
-        else:
-            _update_full(path, provider, file, deadline)
+    _pump(deadline, lambda: any(not handle._done.is_set() for _, _, handle in pending))
+    for path, provider, handle in pending:
+        if not handle._done.is_set():
+            _warn(path, "update_file_info_full: gave up waiting")
+            _cancel(path, provider, handle)
 
 
 def _add_extension_folder(path):
@@ -139,16 +145,12 @@ def _menu_list(loaded, method, argument):
     )
     # Nautilus runs the info providers before the menu providers, so an item can read the
     # attributes they set on the files it is given.
-    deadline = time.monotonic() + ASYNC_WAIT
+    _updates(loaded, files, time.monotonic() + ASYNC_WAIT)
     for path, providers in loaded:
-        for provider in providers:
-            if isinstance(provider, InfoProvider):
-                _update(path, provider, files, deadline)
-    for path, providers in loaded:
-        for provider in providers:
+        for provider_index, provider in enumerate(providers):
             if not isinstance(provider, MenuProvider):
                 continue
-            _emit_tree(path, _items(path, provider, method, argument))
+            _emit_tree(path, _items(path, provider, method, argument), provider_index)
 
 
 def _list(dirs, method, argument):
@@ -176,23 +178,23 @@ def _columns_in(loaded):
                 if not attribute or attribute in seen:
                     continue
                 seen.add(attribute)
-                sys.stdout.write(
+                _out(
                     "%s\t%s\t%s\t%s\n"
-                    % (path, name, _field(column.get_label()) or name, attribute)
+                    % (_encode(path), name, _field(column.get_label()) or name, attribute)
                 )
 
 
 def _serve(dirs):
-    """Loads every extension once, then answers listing requests until the window stops the
-    process. Staying alive is what lets timers and monitors announce items-updated from the
-    same provider instances that answered the listing."""
+    """Loads every extension once, then answers listing requests until stdin reaches EOF or
+    the window stops the process. Staying alive is what lets timers and monitors announce
+    items-updated from the same provider instances that answered the listing."""
     loaded = _load(dirs)
-    sys.stdout.flush()
     requests = queue.Queue()
 
     def read():
         for line in sys.stdin:
             requests.put(line)
+        requests.put(None)
 
     threading.Thread(target=read, daemon=True).start()
 
@@ -201,8 +203,7 @@ def _serve(dirs):
             _reply(line, loaded)
         except Exception as exc:
             _warn("<host>", "request failed: %s" % exc)
-            sys.stdout.write("end\n")
-            sys.stdout.flush()
+            _out("end\n")
 
     try:
         # With PyGObject installed, a main loop is what runs GLib timeouts and Gio monitors.
@@ -221,6 +222,9 @@ def _serve(dirs):
                 line = requests.get_nowait()
             except queue.Empty:
                 return True
+            if line is None:
+                loop.quit()
+                return False
             busy[0] = True
             try:
                 handle(line)
@@ -230,17 +234,21 @@ def _serve(dirs):
 
         GLib.timeout_add(10, check)
         loop.run()
+        return 0
     except Exception:
         pass
     while True:
-        handle(requests.get())
+        line = requests.get()
+        if line is None:
+            return 0
+        handle(line)
 
 
 def _reply(line, loaded):
     """Answers one request, ending with `end` so the window knows the answer is whole."""
     parts = line.rstrip("\n").split("\t")
     mode = parts[0] if parts else ""
-    args = [urllib.parse.unquote(part) for part in parts[1:]]
+    args = [urllib.parse.unquote(part, errors="surrogateescape") for part in parts[1:]]
     if mode == "files":
         _menu_list(loaded, "get_file_items", [FileInfo(path) for path in args])
     elif mode == "background":
@@ -251,10 +259,13 @@ def _reply(line, loaded):
     elif mode == "attributes":
         count = int(args[0]) if args else 0
         _attributes_in(loaded, args[1 : 1 + count], args[1 + count :])
+    elif mode == "activate" and len(args) >= 5:
+        error = _activate_in(loaded, args[0], args[1], args[2], args[3], args[4], args[5:])
+        if error:
+            _out("fail\t%s\n" % _encode(_field(error)))
     else:
         _warn("<host>", "unknown request %s" % mode)
-    sys.stdout.write("end\n")
-    sys.stdout.flush()
+    _out("end\n")
 
 
 def _attributes(dirs, names, paths):
@@ -263,16 +274,14 @@ def _attributes(dirs, names, paths):
 
 def _attributes_in(loaded, names, paths):
     files = [FileInfo(path) for path in paths]
-    deadline = time.monotonic() + ASYNC_WAIT
-    for path, providers in loaded:
-        for provider in providers:
-            if isinstance(provider, InfoProvider):
-                _update(path, provider, files, deadline)
-    for file in files:
+    _updates(loaded, files, time.monotonic() + ASYNC_WAIT)
+    # Answer under the path the request named, not the normalized one FileInfo stores, so the
+    # list can match the row it asked about even if the folder path was not normalized.
+    for original, file in zip(paths, files):
         for name in names:
             value = file.get_string_attribute(name)
             if value:
-                sys.stdout.write("%s\t%s\t%s\n" % (file._path, name, _field(value)))
+                _out("%s\t%s\t%s\n" % (_encode(original), name, _field(value)))
 
 
 def _flatten(found):
@@ -281,8 +290,28 @@ def _flatten(found):
         yield from _flatten(children)
 
 
-def _activate(dirs, path, name, targets):
-    loaded = _load(dirs)
+def _run_handlers(path, label, item, handlers):
+    """Runs an item's activate callbacks off the protocol thread and reports any failure."""
+    for callback, extra in handlers:
+        try:
+            callback(item, *extra)
+        except Exception as exc:
+            _warn(path, "activate %s: %s" % (label, exc))
+            _out("notice\t%s\n" % _encode(_field("Couldn’t run %s: %s" % (label, exc))))
+            return
+
+
+def _activate_in(loaded, mode, path, provider_index, position, name, targets):
+    """Finds the item on its original provider instance and starts its callback.
+
+    Returns an error message when the click cannot be honored, or None once the callback
+    thread has started; a callback that throws is reported later as a notice.
+    """
+    try:
+        wanted_provider = int(provider_index)
+        wanted_position = int(position)
+    except (TypeError, ValueError):
+        return "The extension no longer offers this action."
     target = None
     for candidate, providers in loaded:
         if os.path.abspath(candidate) == os.path.abspath(path):
@@ -294,45 +323,59 @@ def _activate(dirs, path, name, targets):
             target = (path, _providers(path))
         except Exception as exc:
             _warn(path, exc)
-            return 1
+            return "Couldn’t load the extension."
         loaded.append(target)
+    path, providers = target
+    files = [FileInfo(target_path) for target_path in targets]
+    if mode == "background":
+        method = "get_background_items"
+        argument = files[0] if files else None
+        info_files = files[:1]
+    else:
+        method = "get_file_items"
+        argument = files
+        info_files = files
     # Nautilus runs every extension's info providers before the menu providers, including
     # when a menu item's callback reads attributes another extension set on the files.
-    deadline = time.monotonic() + ASYNC_WAIT
-    for candidate, providers in loaded:
-        for provider in providers:
-            if isinstance(provider, InfoProvider):
-                _update(candidate, provider, targets, deadline)
-    path, providers = target
-    folder = targets[0] if targets else None
-    for provider in providers:
-        if not isinstance(provider, MenuProvider):
-            continue
-        for method, argument in (
-            ("get_file_items", targets),
-            ("get_background_items", folder),
-        ):
-            for item in _flatten(_items(path, provider, method, argument)):
-                if _field(item.get_name()) != name:
-                    continue
-                handlers = item._handlers.get("activate", [])
-                if not handlers:
-                    _warn(path, "item %s has no activate callback" % name)
-                    return 1
-                for callback, extra in handlers:
-                    try:
-                        callback(item, *extra)
-                    except Exception as exc:
-                        _warn(path, "activate %s: %s" % (name, exc))
-                        return 1
-                return 0
-    _warn(path, "no item named %s" % name)
-    return 1
+    _updates(loaded, info_files, time.monotonic() + ASYNC_WAIT)
+    if not (0 <= wanted_provider < len(providers)):
+        return "The extension no longer offers this action."
+    provider = providers[wanted_provider]
+    if not isinstance(provider, MenuProvider):
+        return "The extension no longer offers this action."
+    items = list(_flatten(_items(path, provider, method, argument)))
+    item = None
+    if 0 <= wanted_position < len(items):
+        candidate = items[wanted_position]
+        if _field(candidate.get_name()) == name:
+            item = candidate
+    if item is None:
+        # The menu may have reordered dynamically since it was listed; fall back within the same
+        # provider so a repeated name in another provider can still never be picked.
+        item = next(
+            (candidate for candidate in items if _field(candidate.get_name()) == name),
+            None,
+        )
+    if item is None:
+        _warn(path, "no item named %s" % name)
+        return "The extension no longer offers this action."
+    if not item.get_sensitive():
+        return "This action is disabled."
+    handlers = item._handlers.get("activate", [])
+    if not handlers:
+        _warn(path, "item %s has no activate callback" % name)
+        return "This action has no callback."
+    label = _field(item.get_label()) or name
+    threading.Thread(
+        target=_run_handlers, args=(path, label, item, handlers), daemon=True
+    ).start()
+    return None
 
 
 def main(argv):
     if not argv:
         return 2
+    _isolate_output()
     _install_gi()
     dirs = [
         directory
@@ -352,11 +395,9 @@ def main(argv):
     elif mode == "attributes" and "--" in argv:
         split = argv.index("--")
         _attributes(dirs, argv[1:split], argv[split + 1 :])
-    elif mode == "activate" and len(argv) >= 3:
-        return _activate(dirs, argv[1], argv[2], [FileInfo(path) for path in argv[3:]])
     else:
         sys.stderr.write(
-            "usage: host.py list-files|list-background|list-columns|serve|attributes|activate …\n"
+            "usage: host.py list-files|list-background|list-columns|serve|attributes …\n"
         )
         return 2
     return 0

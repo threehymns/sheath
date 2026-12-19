@@ -7,15 +7,24 @@ its items, and prints them one per line as
 
     <extension path> TAB <depth> TAB <item name> TAB <label> TAB <sensitive>
 
-Submenus follow their parent with a larger depth; columns and attributes use their own
-tab-separated lines. With ``activate`` it loads the extensions, runs their InfoProviders, finds
-an item with that name in the chosen extension, and calls the callback behind it. GObject, Gio
-and the other namespaces come from the system's PyGObject when it is installed, as it is
-wherever nautilus-python is; only Nautilus itself is a stand-in, made of the small objects
-extensions call. An extension that needs a real GTK window (property pages, dialogs) fails
-while loading or while listing its items, is reported on stderr, and is skipped without
+Submenus follow their parent with a larger depth; columns, attributes and activation failures
+use their own lines. Paths are percent-encoded so a name with a tab or newline stays one field.
+With ``serve`` it loads the extensions once and answers requests from stdin, keeping provider
+instances alive so timers and monitors keep working and activation reaches the state that
+listed the item. Extension output goes to stderr, never to the protocol lines on stdout.
+GObject, Gio and the other namespaces come from the system's PyGObject when it is installed, as
+it is wherever nautilus-python is; only Nautilus itself is a stand-in, made of the small
+objects extensions call. An extension that needs a real GTK window (property pages, dialogs)
+fails while loading or while listing its items, is reported on stderr, and is skipped without
 taking the other extensions down.
 """
+
+import sys
+
+# `-c` puts the launch directory first on sys.path; drop it before anything else is imported,
+# so files there cannot stand in for the host's modules.
+if sys.path and sys.path[0] == "":
+    sys.path.pop(0)
 
 import importlib.util
 import inspect
@@ -23,15 +32,29 @@ import mimetypes
 import os
 import queue
 import stat
-import sys
 import threading
 import time
 import types
 import urllib.parse
 
+_PROTOCOL = sys.stdout
+_OUT_LOCK = threading.Lock()
+
+
+def _out(text):
+    """Writes a protocol line to the window, never to an extension's stdout."""
+    with _OUT_LOCK:
+        _PROTOCOL.write(text)
+        _PROTOCOL.flush()
+
+
+def _encode(text):
+    """One protocol token: reversible, with no tabs or line breaks."""
+    return urllib.parse.quote(str(text), safe="-._~/", errors="surrogateescape")
+
 
 def _field(text):
-    """One protocol field: no tabs or line breaks, so a label cannot forge a column."""
+    """One display field: no tabs or line breaks, so a label cannot forge a column."""
     return " ".join(str(text or "").split())
 
 
@@ -307,8 +330,7 @@ class MenuProvider:
 
     def emit_items_updated_signal(self):
         """Tell the host the provider's items changed, so the open menu is listed again."""
-        sys.stdout.write("updated\n")
-        sys.stdout.flush()
+        _out("updated\n")
 
 
 class OperationResult:
@@ -366,3 +388,12 @@ class InfoProvider:
     def update_complete_invoke(provider, handle, result=None):
         """The method spelling older nautilus-python used for the module-level function."""
         _update_complete(None, provider, handle, result)
+
+
+def _isolate_output():
+    """Keeps extension output off the protocol stream the window reads."""
+    global _PROTOCOL
+    sys.stdout.flush()
+    _PROTOCOL = os.fdopen(os.dup(1), "w", buffering=1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr

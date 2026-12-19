@@ -1,6 +1,4 @@
 use std::collections::{HashMap, VecDeque};
-#[cfg(not(target_arch = "wasm32"))]
-use std::ffi::OsStr;
 use std::io::Write;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufRead, BufReader};
@@ -15,7 +13,9 @@ use std::time::{Duration, Instant};
 use rune::Waker;
 
 use super::model::{Ask, Column, Item};
-use super::parse::{parse, parse_attributes, parse_columns};
+#[cfg(not(target_arch = "wasm32"))]
+use super::parse::decode_text;
+use super::parse::{encode, parse, parse_attributes, parse_columns};
 #[cfg(not(target_arch = "wasm32"))]
 use super::paths::python;
 use super::paths::{dirs, python_extensions, supported};
@@ -83,10 +83,11 @@ impl HostProcess {
     }
 }
 
-/// What the reader thread has seen: answer lines for the request in flight, and whether an
-/// extension announced new items while nothing was being listed.
+/// What the reader thread has seen: answer lines for the request in flight, whether an
+/// extension announced new items while nothing was being listed, and any delayed failure.
 struct HostLines {
     queue: Mutex<VecDeque<String>>,
+    notices: Mutex<VecDeque<String>>,
     ready: Condvar,
     closed: AtomicBool,
     updated: AtomicBool,
@@ -96,6 +97,7 @@ impl HostLines {
     fn new() -> HostLines {
         HostLines {
             queue: Mutex::new(VecDeque::new()),
+            notices: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
             closed: AtomicBool::new(false),
             updated: AtomicBool::new(false),
@@ -108,9 +110,9 @@ impl HostLines {
         self.ready.notify_all();
     }
 
-    /// Waits for one line of an answer, bounded so a hung extension cannot hold a worker forever.
-    fn wait(&self) -> Result<String, String> {
-        let deadline = Instant::now() + TIMEOUT;
+    /// Waits for one line of an answer until the deadline, so a hung extension cannot hold a
+    /// worker forever.
+    fn wait(&self, deadline: Instant) -> Result<String, String> {
         let mut queue = self.queue.lock().unwrap();
         loop {
             if let Some(line) = queue.pop_front() {
@@ -152,6 +154,14 @@ impl Host {
         *self.wake.lock().unwrap() = Some(waker);
     }
 
+    /// Wakes the window when a worker has an activation outcome or notice to land.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn wake(&self) {
+        if let Some(wake) = self.wake.lock().unwrap().as_ref() {
+            wake();
+        }
+    }
+
     /// Whether an extension announced new items since the last call.
     pub fn take_update(&self) -> bool {
         self.process
@@ -160,6 +170,18 @@ impl Host {
             .lines
             .updated
             .swap(false, Ordering::Relaxed)
+    }
+
+    /// A failed extension action announced after its request answered, if any.
+    pub fn take_notice(&self) -> Option<String> {
+        self.process
+            .lock()
+            .unwrap()
+            .lines
+            .notices
+            .lock()
+            .unwrap()
+            .pop_front()
     }
 
     /// Starts the host when the setting is on. Best effort: the request that needs it reports
@@ -229,6 +251,11 @@ impl Host {
                     if let Some(wake) = &wake {
                         wake();
                     }
+                } else if let Some(notice) = line.strip_prefix("notice\t") {
+                    lines.notices.lock().unwrap().push_back(decode_text(notice));
+                    if let Some(wake) = &wake {
+                        wake();
+                    }
                 } else {
                     lines.queue.lock().unwrap().push_back(line);
                     lines.ready.notify_all();
@@ -262,7 +289,7 @@ impl Host {
 
     /// Sends one request and waits for the `end` line. The tokens are percent-encoded so a path
     /// with a tab or a newline cannot forge a field.
-    fn request(&self, mode: &str, args: &[String]) -> Result<String, String> {
+    fn request(&self, mode: &str, args: &[Vec<u8>]) -> Result<String, String> {
         if !supported() || python_extensions(&self.dirs).is_empty() {
             return Ok(String::new());
         }
@@ -274,25 +301,36 @@ impl Host {
             line.push_str(&encode(arg));
         }
         line.push('\n');
-        let lines = {
+        let deadline = Instant::now() + TIMEOUT;
+        let (mut stdin, lines) = {
             let mut process = self.process.lock().unwrap();
             let lines = process.lines.clone();
-            let Some(stdin) = process.stdin.as_mut() else {
+            let Some(stdin) = process.stdin.take() else {
                 return Err("The Nautilus extension host is not running.".into());
             };
-            let failed = stdin
-                .write_all(line.as_bytes())
-                .and_then(|()| stdin.flush())
-                .is_err();
-            if failed {
-                process.stop();
-                return Err("Couldn’t talk to the Nautilus extension host.".into());
-            }
-            lines
+            (stdin, lines)
         };
+        let sent = send(&mut stdin, line.as_bytes(), deadline);
+        {
+            let mut process = self.process.lock().unwrap();
+            if !Arc::ptr_eq(&process.lines, &lines) || process.child.is_none() {
+                return Err("The Nautilus extension host stopped.".into());
+            }
+            match sent {
+                Ok(()) => process.stdin = Some(stdin),
+                Err(err) => {
+                    process.stop();
+                    return Err(if err.kind() == std::io::ErrorKind::TimedOut {
+                        "A Nautilus extension took too long to answer, so it was stopped.".into()
+                    } else {
+                        "Couldn’t talk to the Nautilus extension host.".into()
+                    });
+                }
+            }
+        }
         let mut out = String::new();
         loop {
-            match lines.wait() {
+            match lines.wait(deadline) {
                 Ok(line) if line == "end" => return Ok(out),
                 Ok(line) => {
                     out.push_str(&line);
@@ -312,14 +350,13 @@ impl Host {
         }
         let args = paths
             .iter()
-            .map(|path| path.to_string_lossy().into_owned())
+            .map(|path| path_bytes(path))
             .collect::<Vec<_>>();
         Ok(parse(&self.request("files", &args)?))
     }
 
     pub fn background(&self, folder: &Path) -> Result<Vec<Item>, String> {
-        let folder = folder.to_string_lossy().into_owned();
-        Ok(parse(&self.request("background", &[folder])?))
+        Ok(parse(&self.request("background", &[path_bytes(folder)])?))
     }
 
     pub fn columns(&self) -> Result<Vec<Column>, String> {
@@ -334,10 +371,48 @@ impl Host {
         if attributes.is_empty() || paths.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut args = vec![attributes.len().to_string()];
-        args.extend(attributes.iter().cloned());
-        args.extend(paths.iter().map(|path| path.to_string_lossy().into_owned()));
+        let mut args = vec![attributes.len().to_string().into_bytes()];
+        args.extend(
+            attributes
+                .iter()
+                .map(|attribute| attribute.as_bytes().to_vec()),
+        );
+        args.extend(paths.iter().map(|path| path_bytes(path)));
         Ok(parse_attributes(&self.request("attributes", &args)?))
+    }
+
+    /// Runs an extension item's callback in the long-lived host, on the provider instance that
+    /// offered it, and reports whether the host accepted the action. Scripts start directly.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn activate(&self, item: &Item, ask: &Ask) -> Result<(), String> {
+        if !item.children.is_empty() {
+            return Ok(());
+        }
+        if let Some(script) = &item.script {
+            return scripts::run(item, script, ask.selected(), ask.folder());
+        }
+        let mode: &[u8] = match ask {
+            Ask::Files { .. } => b"files",
+            Ask::Folder(_) => b"background",
+        };
+        let mut args = vec![
+            mode.to_vec(),
+            path_bytes(&item.extension),
+            item.provider.to_string().into_bytes(),
+            item.position.to_string().into_bytes(),
+            item.name.as_bytes().to_vec(),
+        ];
+        args.extend(ask.targets().iter().map(|path| path_bytes(path)));
+        let out = self.request("activate", &args)?;
+        if let Some(rest) = out.strip_prefix("fail\t") {
+            return Err(decode_text(rest.trim_end_matches('\n')));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn activate(&self, _item: &Item, _ask: &Ask) -> Result<(), String> {
+        Err("A browser tab has no Nautilus extensions.".into())
     }
 }
 
@@ -347,109 +422,76 @@ impl Drop for Host {
     }
 }
 
-/// Percent-encodes a token the host decodes with `urllib.parse.unquote`.
-fn encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'/' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
+/// Sends the request line within the deadline without holding the process lock, so a host that
+/// is still loading extensions and not reading stdin yet cannot block the window.
+fn send(stdin: &mut ChildStdin, bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::ErrorKind;
+        use std::os::unix::io::AsRawFd;
+
+        let fd = stdin.as_raw_fd();
+        // SAFETY: `fd` is a live descriptor owned by `stdin`, and F_GETFL only reads flags.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: `flags` are this descriptor's flags with O_NONBLOCK added.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut written = 0;
+        let mut result = Ok(());
+        while written < bytes.len() {
+            match stdin.write(&bytes[written..]) {
+                Ok(0) => {
+                    result = Err(std::io::Error::new(ErrorKind::WriteZero, "write zero"));
+                    break;
+                }
+                Ok(count) => written += count,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        result = Err(std::io::Error::new(ErrorKind::TimedOut, "write timed out"));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            }
+        }
+        // SAFETY: `flags` are the descriptor's original flags, restored before returning it.
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+        if result.is_ok() {
+            stdin.flush()?;
+        }
+        result
     }
-    out
+    #[cfg(not(unix))]
+    {
+        let _ = deadline;
+        stdin.write_all(bytes)?;
+        stdin.flush()
+    }
 }
 
-/// Runs one of an extension's items or one of the user's Scripts. Both are started detached:
-/// the callback may open a program, talk to a service, or take longer than a frame, and none
-/// of that belongs in the window's process.
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn activate_item(item: &Item, ask: &Ask) -> Result<(), String> {
-    if !item.children.is_empty() {
-        return Ok(());
-    }
-    if let Some(script) = &item.script {
-        return scripts::run(item, script, ask.selected(), ask.folder());
-    }
-    let Some(python) = python() else {
-        return Err("Nautilus extensions need python3 on the PATH.".into());
-    };
-    let mut command = Command::new(python);
-    command.arg("-c").arg(HOST);
-    command.args(host_args(item, ask.targets()));
-    command.env("SHEATH_NAUTILUS_DIRS", joined(&dirs()));
-    rune_tty::spawn_detached(command, &item.label)
-}
+/// A path as raw bytes on Unix, so a non-UTF-8 name reaches Python and comes back unchanged.
+fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
 
-#[cfg(target_arch = "wasm32")]
-pub(super) fn activate_item(_item: &Item, _ask: &Ask) -> Result<(), String> {
-    Err("A browser tab has no Nautilus extensions.".into())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn host_args<'a>(item: &'a Item, targets: &'a [PathBuf]) -> Vec<&'a OsStr> {
-    let mut args: Vec<&OsStr> = vec![
-        OsStr::new("activate"),
-        item.extension.as_os_str(),
-        OsStr::new(&item.name),
-    ];
-    args.extend(targets.iter().map(|path| path.as_os_str()));
-    args
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn joined(dirs: &[PathBuf]) -> std::ffi::OsString {
     std::env::join_paths(dirs).unwrap_or_default()
-}
-
-/// Asks a one-shot host for a listing and waits a bounded time for its answer. Only the
-/// activation test still uses this path; the window talks to its long-lived host instead.
-#[cfg(test)]
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn run(dirs: &[PathBuf], args: &[&OsStr]) -> Result<String, String> {
-    let Some(python) = python() else {
-        return Err("Nautilus extensions need python3 on the PATH.".into());
-    };
-    let mut command = Command::new(python);
-    command
-        .arg("-c")
-        .arg(HOST)
-        .args(args)
-        .env("SHEATH_NAUTILUS_DIRS", joined(dirs))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("Couldn’t start python3: {err}"))?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(
-                    "A Nautilus extension took too long to answer, so it was stopped.".into(),
-                );
-            }
-            Err(err) => return Err(format!("Couldn’t wait for python3: {err}")),
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("Couldn’t read python3’s answer: {err}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.status.success() && stdout.trim().is_empty() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let line = stderr
-            .lines()
-            .next()
-            .unwrap_or("A Nautilus extension failed.");
-        return Err(line.to_owned());
-    }
-    Ok(stdout)
 }
