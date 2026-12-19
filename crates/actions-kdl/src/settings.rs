@@ -69,6 +69,13 @@ fn quoted(value: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{08}' => out.push_str("\\b"),
             '\u{0C}' => out.push_str("\\f"),
+            // Control and bidi characters KDL refuses to read literally take a unicode escape.
+            '\u{0000}'..='\u{001F}'
+            | '\u{007F}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}' => out.push_str(&format!("\\u{{{:X}}}", ch as u32)),
             _ => out.push(ch),
         }
     }
