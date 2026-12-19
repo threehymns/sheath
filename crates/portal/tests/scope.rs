@@ -1,5 +1,3 @@
-//! Fails when the portal backend grows past its rule: it names no workspace crate.
-
 const README: &str = include_str!("../README.md");
 const SIBLINGS: &[&str] = &[
     "actions::",

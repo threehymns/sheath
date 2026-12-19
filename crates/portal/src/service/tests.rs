@@ -12,7 +12,6 @@ use std::process::{Command, Stdio};
 use zbus::Connection;
 use zbus::zvariant::Structure;
 
-/// A session bus for one test, so no running desktop is needed.
 struct TestBus {
     child: Child,
     address: String,
@@ -83,7 +82,7 @@ fn serve(connection: &Connection, exe: &Path) {
                 PATH,
                 Backend {
                     exe: exe.to_path_buf(),
-                    display_cache: Mutex::new(None),
+                    display_cache: DisplayCache::default(),
                     connection: connection.clone(),
                 },
             )
@@ -119,7 +118,6 @@ fn handle(name: &str) -> OwnedObjectPath {
     .unwrap()
 }
 
-/// A portal file filter, `(s a(us))`, as the frontend sends it.
 fn filter_value(label: &str, rows: &[(u32, &str)]) -> (String, Vec<(u32, String)>) {
     (
         label.to_owned(),
@@ -169,13 +167,11 @@ fn the_compositor_socket_in_the_runtime_folder_is_named() {
 fn a_cached_display_is_reused_while_it_is_still_listening() {
     let dir = tempfile::tempdir().unwrap();
     let _listener = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
-    let cache: DisplayCache = Mutex::new(None);
+    let cache = DisplayCache::default();
     assert_eq!(
         cached_display(dir.path(), &cache),
         Some(OsString::from("wayland-1"))
     );
-    // A socket that sorts earlier appearing afterwards does not displace the cached one: a
-    // rescan would name wayland-0, so wayland-1 here is the cache answering, not a scan.
     let _earlier = UnixListener::bind(dir.path().join("wayland-0")).unwrap();
     assert_eq!(
         cached_display(dir.path(), &cache),
@@ -195,13 +191,11 @@ fn a_cached_display_is_reused_while_it_is_still_listening() {
 fn a_display_whose_compositor_went_away_is_rescanned_for() {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
-    let cache: DisplayCache = Mutex::new(None);
+    let cache = DisplayCache::default();
     assert_eq!(
         cached_display(dir.path(), &cache),
         Some(OsString::from("wayland-1"))
     );
-    // The compositor goes away (its socket file stays, with nothing listening) and its
-    // replacement listens on a new name, as after a compositor restart.
     drop(listener);
     let _replacement = UnixListener::bind(dir.path().join("wayland-2")).unwrap();
     assert_eq!(
@@ -211,19 +205,6 @@ fn a_display_whose_compositor_went_away_is_rescanned_for() {
     );
 }
 
-// Every picker a bus-activated backend spawns pays this resolution: when the environment lost
-// `WAYLAND_DISPLAY`, the spawn rescans the whole runtime folder, sorts every `wayland-*` name
-// in it, and connects to each in turn until one is listening. This times 2,000 resolutions
-// over a folder holding 40 assorted service files, a lock file, 49 stale `wayland-*` files
-// (`wayland-1`..`wayland-49`) from dead compositors, and one listening compositor socket
-// (`wayland-99`, the lexical last of the 50 `wayland-*` names), through the
-// `cached_display` seam every spawn resolves its display through.
-//
-// Run with:
-//
-// ```sh
-// cargo test --release -p portal perf_portal_display_resolution -- --ignored --nocapture --test-threads=1
-// ```
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_portal_display_resolution() {
@@ -240,7 +221,7 @@ fn perf_portal_display_resolution() {
     let listener = UnixListener::bind(dir.path().join("wayland-99")).unwrap();
     // Draining accepted connections keeps the listen backlog from filling over 2,000 probes.
     std::thread::spawn(move || while listener.accept().is_ok() {});
-    let cache: DisplayCache = Mutex::new(None);
+    let cache = DisplayCache::default();
     let resolve = |cache: &DisplayCache| cached_display(dir.path(), cache);
     assert_eq!(
         resolve(&cache),
@@ -412,11 +393,11 @@ fn a_current_filter_sent_without_a_filters_list_is_the_answer() {
         "current_filter".to_owned(),
         OwnedValue::try_from(Value::Structure(Structure::from(filter.clone()))).unwrap(),
     );
-    let reported = raw_filter(&options, 0).expect("the filter the frontend named");
+    let reported = frontend_filter(&options, 0).expect("the filter the frontend named");
     let reported: (String, Vec<(u32, String)>) = reported.try_into().unwrap();
     assert_eq!(reported, filter);
     assert!(
-        raw_filter(&options, 1).is_none(),
+        frontend_filter(&options, 1).is_none(),
         "the request offered no second filter"
     );
 }

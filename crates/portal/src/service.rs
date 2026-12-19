@@ -1,13 +1,3 @@
-//! The D-Bus half: registering the backend, running one picker per request, and answering.
-//!
-//! The interface the session calls is the one in `org.freedesktop.impl.portal.FileChooser.xml`:
-//! each request method takes the request's handle object path, the app and window that asked, a
-//! title and the portal's options, and answers with a response code and a results map once the
-//! picker has closed. Cancelling arrives as `Close` on the handle object, which kills the window.
-//!
-//! The connection is the async one, and the picker is waited for with yields rather than a
-//! blocking wait: the same connection must keep serving the `Close` that ends it.
-
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
@@ -26,13 +16,9 @@ mod session;
 
 use session::{DisplayCache, spawn};
 
-/// The `FileChooser` object `xdg-desktop-portal` calls.
 pub struct Backend {
-    /// The binary each picker is a child of.
     exe: PathBuf,
-    /// The compositor socket found for this backend's environment, cached between spawns.
     display_cache: DisplayCache,
-    /// The connection this backend answers on, held from the moment the object is served.
     connection: Connection,
 }
 
@@ -76,8 +62,6 @@ impl Backend {
 }
 
 impl Backend {
-    /// Opens one picker for a request and waits for its window, because the interface answers in
-    /// its reply rather than in a signal.
     async fn begin(
         &self,
         method: Method,
@@ -88,17 +72,12 @@ impl Backend {
     ) -> (u32, HashMap<String, OwnedValue>) {
         let parsed = read_options(options);
         let request = spec::request(method, &parsed, title, parent_window);
-        // A `SaveFiles` request whose names are paths cannot be answered inside the folder the
-        // user chooses; refuse it before opening a dialog that could only fail afterwards.
         if method == Method::SaveFiles
             && let Err(error) = spec::validate_names(&request.names)
         {
             eprintln!("sheath: {error}");
             return (spec::FAILED, HashMap::new());
         }
-        // The picker reports the filter it settled on and the values it left its choices
-        // holding in a file, because stdout is the paths and a second pipe would be more
-        // machinery than this answer needs.
         let wants_report = (method != Method::SaveFiles && !request.filters.is_empty())
             || !request.choices.is_empty();
         let report = if wants_report {
@@ -149,8 +128,6 @@ impl Backend {
             child: slot.clone(),
             closed: closed.clone(),
         };
-        // A request whose object cannot be exported still gets a picker; only cancellation is
-        // lost.
         if let Err(error) = self
             .connection
             .object_server()
@@ -160,32 +137,7 @@ impl Backend {
             eprintln!("sheath: couldn’t export the request at {handle}: {error}");
         }
 
-        // Waited for with short yields: the pause grows to a 10ms ceiling, so an idle dialog
-        // checks its window a hundred times a second at most — negligible for a single
-        // dialog — and the exit is seen at the next poll within 10ms.
-        let mut pause = Duration::from_millis(2);
-        let status = loop {
-            let finished = {
-                let mut guard = match slot.lock() {
-                    Ok(guard) => guard,
-                    Err(_) => break None,
-                };
-                match guard.as_mut() {
-                    None => Some(None),
-                    Some(child) => match child.try_wait() {
-                        Ok(Some(status)) => Some(status.code()),
-                        Ok(None) => None,
-                        Err(_) => Some(None),
-                    },
-                }
-            };
-            if let Some(code) = finished {
-                break code;
-            }
-            async_io::Timer::after(pause).await;
-            pause = (pause * 2).min(Duration::from_millis(10));
-        };
-        // The window is gone, so the readers are at their end and their buffers can be taken.
+        let status = wait_for_exit(&slot).await;
         let output = output.join().unwrap_or_default();
         let complaints = complaints
             .and_then(|reader| reader.join().ok())
@@ -204,17 +156,12 @@ impl Backend {
         if answer.response == spec::FAILED {
             eprintln!("sheath: the picker exited with {status:?}");
         }
-        // The picker's own warnings belong in the journal whether or not it succeeded: this is
-        // the only place a portal-launched window can explain itself.
         if !complaints.is_empty() {
             eprintln!(
                 "sheath: picker: {}",
                 String::from_utf8_lossy(&complaints).trim_end()
             );
         }
-        // A `SaveFiles` answered with a folder: the result is each requested name inside it,
-        // in the order the request gave them. A request the user cancelled chose no folder, and
-        // stays cancelled rather than failing for the folder it never had.
         let mut paths = answer.paths;
         if method == Method::SaveFiles && answer.response == spec::CHOSE {
             let Some(folder) = paths.first().cloned() else {
@@ -233,10 +180,6 @@ impl Backend {
             .as_ref()
             .and_then(|report| std::fs::read_to_string(report.path()).ok())
             .map(|text| spec::report(&text));
-        // A request that asked for choices expects every one back. A report the picker never
-        // wrote, or one that lost a control, would answer the frontend with a success whose
-        // values are missing; that is a failure instead. A request without choices keeps its
-        // old answer, where only the filter could be left out.
         let needs_choices = !request.choices.is_empty() && answer.response == spec::CHOSE;
         if needs_choices {
             match &reported {
@@ -252,8 +195,6 @@ impl Backend {
                     );
                     return (spec::FAILED, HashMap::new());
                 }
-                // The answer names one id and one value per control the frontend offered, in
-                // that order: a report naming some other control is no answer for this one.
                 Some(report)
                     if report
                         .choices
@@ -271,10 +212,10 @@ impl Backend {
         let current_filter = if method == Method::SaveFiles || answer.response != spec::CHOSE {
             None
         } else {
-            report.filter.and_then(|index| raw_filter(options, index))
+            report
+                .filter
+                .and_then(|index| frontend_filter(options, index))
         };
-        // A cancelled or failed request chose no option either, so only a choice carries the
-        // choices the dialog left holding values.
         let choices = if answer.response == spec::CHOSE {
             report.choices
         } else {
@@ -284,8 +225,31 @@ impl Backend {
     }
 }
 
-/// The request object, so the frontend can cancel: `Close` kills the window and the request
-/// answers with the cancelled response.
+async fn wait_for_exit(child: &Mutex<Option<Child>>) -> Option<i32> {
+    let mut pause = Duration::from_millis(2);
+    loop {
+        let finished = {
+            let mut guard = match child.lock() {
+                Ok(guard) => guard,
+                Err(_) => return None,
+            };
+            match guard.as_mut() {
+                None => Some(None),
+                Some(child) => match child.try_wait() {
+                    Ok(Some(status)) => Some(status.code()),
+                    Ok(None) => None,
+                    Err(_) => Some(None),
+                },
+            }
+        };
+        if let Some(code) = finished {
+            return code;
+        }
+        async_io::Timer::after(pause).await;
+        pause = (pause * 2).min(Duration::from_millis(10));
+    }
+}
+
 struct RequestObject {
     child: Arc<Mutex<Option<Child>>>,
     closed: Arc<Mutex<bool>>,
@@ -305,8 +269,6 @@ impl RequestObject {
     }
 }
 
-/// The `results` map of an answer: the chosen files as `file://` URIs, the filter the user
-/// settled on when the picker reported one, and the value every choice was left holding.
 fn results(
     paths: &[PathBuf],
     current_filter: Option<OwnedValue>,
@@ -336,32 +298,25 @@ fn results(
     results
 }
 
-/// One of the `filters` the frontend sent, untouched, so the answer names the same filter the
-/// app offered rather than the picker's widened copy of it. A request that named only a
-/// `current_filter` is answered with that one, which the picker reports at index 0.
-fn raw_filter(options: &HashMap<String, OwnedValue>, index: usize) -> Option<OwnedValue> {
+fn offered_filters(options: &HashMap<String, OwnedValue>) -> Vec<OwnedValue> {
     let filters = options
         .get("filters")
         .and_then(|value| Vec::<OwnedValue>::try_from(value.clone()).ok())
         .unwrap_or_default();
-    if filters.is_empty() {
-        // A request that named only a `current_filter` offered that one filter, which the
-        // picker reports at index 0.
-        return options
-            .get("current_filter")
-            .filter(|_| index == 0)
-            .cloned();
+    if !filters.is_empty() {
+        return filters;
     }
-    filters.get(index).cloned()
+    options.get("current_filter").cloned().into_iter().collect()
 }
 
-/// The portal's `a{sv}` options, as the picker understands them.
+fn frontend_filter(options: &HashMap<String, OwnedValue>, index: usize) -> Option<OwnedValue> {
+    offered_filters(options).get(index).cloned()
+}
+
 fn read_options(options: &HashMap<String, OwnedValue>) -> Options {
     Options {
         directory: flag(options.get("directory")),
         multiple: flag(options.get("multiple")),
-        // `modal` defaults to yes: only a frontend that says `false` wants a dialog that does
-        // not take the input of the window that asked.
         non_modal: options
             .get("modal")
             .and_then(|value| bool::try_from(value.clone()).ok())
@@ -432,8 +387,6 @@ fn flag(value: Option<&OwnedValue>) -> bool {
         .unwrap_or(false)
 }
 
-/// Serves the backend for as long as the bus keeps it: the first dialog starts it, and every one
-/// after that finds it already here.
 pub fn serve() -> Result<(), String> {
     async_io::block_on(async {
         serve_backend().await?;
@@ -458,7 +411,7 @@ async fn serve_backend() -> Result<(), String> {
             PATH,
             Backend {
                 exe,
-                display_cache: Mutex::new(None),
+                display_cache: DisplayCache::default(),
                 connection: connection.clone(),
             },
         )
