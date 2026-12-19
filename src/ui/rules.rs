@@ -9,7 +9,7 @@ use rune_theme_opencode as theme;
 
 use super::dialogs::error_text;
 use super::rule_editor::rule_editor;
-use super::settings::{SETTINGS_CARD_WIDTH, SETTINGS_ROW_INSET, settings_section_action};
+use super::settings::{SETTINGS_ROW_INSET, settings_section_action};
 
 // Hairline between rows plus the padding above and below them: one step of a drag.
 const RULE_ROW_GAP: f32 = 1.0 + 2.0 * ROW_PAD;
@@ -23,7 +23,7 @@ const ROW_PAD: f32 = 4.0;
 const READ_ONLY_PICKER: &str = "Editing rules is unavailable while the file picker is open.";
 const READ_ONLY_BROKEN: &str = "The rules stay read only until the file parses again.";
 
-pub(super) fn rules_settings(s: &App, k: &Kit) -> El {
+pub(super) fn rules_settings(s: &App, k: &Kit, card_width: f32) -> El {
     let mut page = col().key("settings-rules").w_full().gap(24.0);
     // A picker changes nothing in the config file, so its rules are shown but not edited.
     let picking = s.pick.is_some();
@@ -72,11 +72,11 @@ pub(super) fn rules_settings(s: &App, k: &Kit) -> El {
                 .wrap(),
         );
     }
-    page = page.child(rule_section(s, k, Kind::Folder, read_only));
-    page.child(rule_section(s, k, Kind::Entry, read_only))
+    page = page.child(rule_section(s, k, Kind::Folder, read_only, card_width));
+    page.child(rule_section(s, k, Kind::Entry, read_only, card_width))
 }
 
-fn rule_section(s: &App, k: &Kit, kind: Kind, read_only: bool) -> El {
+fn rule_section(s: &App, k: &Kit, kind: Kind, read_only: bool, card_width: f32) -> El {
     let (section_key, title, empty) = match kind {
         Kind::Folder => (
             "settings-folder-rules",
@@ -104,9 +104,6 @@ fn rule_section(s: &App, k: &Kit, kind: Kind, read_only: bool) -> El {
         rows.push(empty_note(k, empty));
     }
     for (slot, &index) in members.iter().enumerate() {
-        let Some(key) = rule_key(&s.rules.rules, index) else {
-            continue;
-        };
         let editing = if read_only {
             None
         } else {
@@ -115,8 +112,8 @@ fn rule_section(s: &App, k: &Kit, kind: Kind, read_only: bool) -> El {
                 .filter(|edit| !edit.new && edit.index == index)
         };
         let row = match editing {
-            Some(edit) => rule_editor(k, edit),
-            None => rule_row(s, k, index, slot, kind, read_only, &key),
+            Some(edit) => rule_editor(k, edit, card_width),
+            None => rule_row(s, k, index, slot, kind, read_only, card_width),
         };
         let mut cell = col().w_full().child(row);
         if editing.is_some()
@@ -130,7 +127,7 @@ fn rule_section(s: &App, k: &Kit, kind: Kind, read_only: bool) -> El {
         rows.push(cell);
     }
     if let Some(edit) = adding {
-        rows.push(col().w_full().child(rule_editor(k, edit)));
+        rows.push(col().w_full().child(rule_editor(k, edit, card_width)));
     }
     let target = match kind {
         Kind::Folder => SettingsTarget::FolderRules,
@@ -142,7 +139,7 @@ fn rule_section(s: &App, k: &Kit, kind: Kind, read_only: bool) -> El {
             k.alpha(k.c.border_focus, 0.65 * strength),
         )
     });
-    settings_section_action(
+    let section = settings_section_action(
         k,
         section_key,
         title,
@@ -154,7 +151,17 @@ fn rule_section(s: &App, k: &Kit, kind: Kind, read_only: bool) -> El {
     .role("group")
     .label(title)
     .focusable(true)
-    .tab_index(-1)
+    .tab_index(-1);
+    // While the landing pulse marks the card, a ring around the label and card as well
+    // would double the outline; once the pulse is gone the ring is the focus cue.
+    if s.settings_search.flashing(target) {
+        section.no_focus_ring()
+    } else {
+        section
+            .radius(k.radius.lg)
+            .focus_ring(2.0, 2.0, k.c.border_focus)
+            .focus_ring_radius(k.radius.lg + 2.0)
+    }
 }
 
 fn add_rule_button(k: &Kit, kind: Kind, read_only: bool) -> Option<El> {
@@ -210,16 +217,17 @@ fn rule_row(
     slot: usize,
     kind: Kind,
     read_only: bool,
-    key: &str,
+    card_width: f32,
 ) -> El {
     let Some(rule) = s.rules.rules.get(index) else {
         return row();
     };
+    let key = rule_key(&s.rules.rules, index).unwrap_or_default();
     let mut line = row()
         .key(key)
         .role("listitem")
         .label(rule.summary())
-        .w(SETTINGS_CARD_WIDTH - 2.0 * ROW_MARGIN)
+        .w((card_width - 2.0 * ROW_MARGIN).max(0.0))
         .mx(ROW_MARGIN)
         .my(ROW_PAD)
         .min_h(RULE_ROW_HEIGHT)
@@ -348,6 +356,9 @@ fn rule_row(
                 },
             )
             .focusable(true)
+            // The rules card clips its rows, so a ring outside the row would lose its
+            // sides and bottom; draw it inside the row.
+            .focus_ring(2.0, -2.0, k.c.border_focus)
             .press_on_return()
             .on_key(move |s: &mut App, event, _| {
                 if !event.mods.alt || s.rule_edit_dirty() {

@@ -183,7 +183,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         sheet_layer(s, sheet, k, &mut layers);
     }
     if s.settings.is_some() {
-        settings_layer(s, k, &mut layers);
+        let (window_width, _) = cx.window_size();
+        settings_layer(s, k, &mut layers, window_width);
     }
     if !s.notices.entries().is_empty() {
         let mut region = rune_kit::ToastRegion::new();

@@ -11,9 +11,10 @@ use rune_kit::{
 };
 use rune_theme_opencode as theme;
 
-use super::settings::{SETTINGS_CARD_WIDTH, SETTINGS_ROW_INSET};
+use super::settings::SETTINGS_ROW_INSET;
 
 const PROP_WIDTH: f32 = 150.0;
+const PROP_MIN: f32 = 110.0;
 const KIND_WIDTH: f32 = 110.0;
 
 const CANCEL_WIDTH: f32 = 66.0;
@@ -28,11 +29,10 @@ const WELL_MARGIN: f32 = 4.0;
 // Fixed height of the refusal line, so a message arriving or leaving moves nothing below it.
 const PROBLEM_HEIGHT: f32 = 16.0;
 
-const WELL_WIDTH: f32 = SETTINGS_CARD_WIDTH - 2.0 * WELL_MARGIN;
-
 const KINDS: &[&str] = &["any", "file", "folder"];
 
-pub(super) fn rule_editor(k: &Kit, edit: &RuleEdit) -> El {
+pub(super) fn rule_editor(k: &Kit, edit: &RuleEdit, card_width: f32) -> El {
+    let well_width = (card_width - 2.0 * WELL_MARGIN).max(0.0);
     let head = row()
         .w_full()
         .gap(8.0)
@@ -40,7 +40,7 @@ pub(super) fn rule_editor(k: &Kit, edit: &RuleEdit) -> El {
         .child(rule_name_field(k, &edit.fields));
     let mut form = col()
         .key(format!("rule-editor-{}", edit.index))
-        .w(WELL_WIDTH)
+        .w(well_width)
         .mx(WELL_MARGIN)
         .my(WELL_MARGIN)
         .px(SETTINGS_ROW_INSET - WELL_MARGIN)
@@ -114,13 +114,13 @@ pub(super) fn rule_editor(k: &Kit, edit: &RuleEdit) -> El {
         }
     }
     let mut form = form.child(properties(k, edit));
-    for corner in actions(k, edit) {
+    for corner in actions(k, edit, well_width) {
         form = form.child(corner);
     }
     form
 }
 
-fn actions(k: &Kit, edit: &RuleEdit) -> Vec<El> {
+fn actions(k: &Kit, edit: &RuleEdit, well_width: f32) -> Vec<El> {
     let mut buttons = row()
         .key("rule-editor-actions")
         .justify_end()
@@ -164,10 +164,10 @@ fn actions(k: &Kit, edit: &RuleEdit) -> Vec<El> {
     );
     vec![
         cut.build(k.c.bg_base, k.c.border_muted)
-            .absolute(WELL_WIDTH - cut.bounds().0, 0.0)
+            .absolute(well_width - cut.bounds().0, 0.0)
             .key("rule-editor-corner"),
         buttons
-            .absolute(WELL_WIDTH - ACTIONS_GAP - width, ACTIONS_GAP)
+            .absolute(well_width - ACTIONS_GAP - width, ACTIONS_GAP)
             .w(width)
             .h(ACTIONS_HEIGHT)
             .radius(actions_radius),
@@ -192,6 +192,7 @@ fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index
         .w_full()
         .gap(6.0)
         .center_y()
+        .flex_wrap()
         .hover_group()
         .child(rule_field(
             k,
@@ -357,7 +358,9 @@ fn property_line(k: &Kit, edit: &RuleEdit, prop: RuleProp) -> El {
                 .width(PROP_WIDTH)
                 .open(edit.menu == Some(RuleMenu::Prop(prop)))
                 .on_toggle(move |s: &mut App| s.toggle_rule_menu(RuleMenu::Prop(prop)))
-                .trigger(k),
+                .trigger(k)
+                .shrink()
+                .min_w(PROP_MIN),
         )
         .child(
             IconButton::new(&theme::icons::TRASH)
