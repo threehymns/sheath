@@ -49,9 +49,31 @@ pub fn read_string(doc: &KdlDocument, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Writes a string setting, quoted and escaped as KDL so any value round-trips.
 pub fn write_string(doc: &mut KdlDocument, name: &str, value: &str) {
-    let body = format!("{name} \"{value}\"");
+    let body = format!("{name} {}", quoted(value));
     write_child(doc, "settings", name, &body);
+}
+
+fn quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub fn remove_string(doc: &mut KdlDocument, name: &str) {

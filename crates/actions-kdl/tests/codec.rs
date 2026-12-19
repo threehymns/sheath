@@ -178,3 +178,22 @@ fn removing_a_string_setting_clears_it_from_every_settings_block() {
         "the second block's unrelated setting stays: {text}"
     );
 }
+
+#[test]
+fn a_string_setting_escapes_quotes_and_backslashes_so_any_value_round_trips() {
+    let mut doc: KdlDocument = "settings {\n    grid #true\n}\n"
+        .parse()
+        .expect("the fixture parses");
+    let value = "a \"quoted\" \\ path\nnext";
+
+    actions_kdl::settings::write_string(&mut doc, "window-material", value);
+
+    let text = doc.to_string();
+    let reparsed: KdlDocument = text.parse().expect("the written file parses");
+    assert_eq!(
+        actions_kdl::settings::read_string(&reparsed, "window-material").as_deref(),
+        Some(value),
+        "the value survives the write: {text}"
+    );
+    assert!(text.contains("grid #true"), "{text}");
+}
