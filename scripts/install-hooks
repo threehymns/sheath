@@ -9,6 +9,10 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 force=0
+if (( $# > 1 )); then
+  printf 'usage: scripts/install-hooks [--force]\n' >&2
+  exit 2
+fi
 case "${1:-}" in
   "") ;;
   --force) force=1 ;;
