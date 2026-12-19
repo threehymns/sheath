@@ -18,6 +18,7 @@ pub mod pick;
 mod places;
 pub(crate) mod preview;
 mod reading;
+mod remove;
 mod rules_view;
 mod scan;
 mod scrolling;
@@ -136,6 +137,9 @@ pub struct App {
     // Reads the selected row: a folder's entry count or a file's text. On a worker, because a
     // sleeping drive does not answer a read on the frame.
     reads: reading::Reader,
+    // Trash and delete-for-good batches, run on a worker and landed in poll like a scan:
+    // removing 20,000 files on the submit's frame froze the window for the whole loop.
+    remover: remove::Remover,
     // The recursive search below the folder on screen, and the index behind it.
     finder: find::Finder,
     pub sidebar: PaneState,
@@ -440,6 +444,7 @@ impl App {
             folder_size: None,
             sizer: size::Sizer::default(),
             reads: reading::Reader::default(),
+            remover: remove::Remover::default(),
             finder: find::Finder::default(),
             sidebar: PaneState::new(212.0).range(176.0, 330.0),
             inspector,
@@ -1126,6 +1131,7 @@ pub fn setup(s: &mut App, wake: Waker) {
     crate::vfs::set_waker(wake.clone());
     s.sizer.set_waker(wake.clone());
     s.reads.set_waker(wake.clone());
+    s.remover.set_waker(wake.clone());
     s.previews.set_waker(wake.clone());
     let cache = std::sync::Arc::new(rune::ImageCache::new(wake.clone()));
     s.previews.attach(cache.clone());
