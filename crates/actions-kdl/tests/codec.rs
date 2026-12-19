@@ -184,7 +184,8 @@ fn a_string_setting_escapes_special_characters_so_any_value_round_trips() {
     let mut doc: KdlDocument = "settings {\n    grid #true\n}\n"
         .parse()
         .expect("the fixture parses");
-    let value = "a \"quoted\" \\ path\nnext\u{0001}\u{007F}\u{200E}\u{FEFF}";
+    let value =
+        "a \"quoted\" \\ path\nnext\u{0001}\u{007F}\u{0085}\u{200E}\u{2028}\u{2029}\u{FEFF}";
 
     actions_kdl::settings::write_string(&mut doc, "window-material", value);
 
