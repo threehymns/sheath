@@ -624,6 +624,8 @@ fn extension_cell(
     };
     let value = s.nautilus_attributes.get(&entry.path, &column.attribute);
     row()
+        .role("gridcell")
+        .row_index(i + 2)
         .w(crate::nautilus::COLUMN_WIDTH)
         .h_full()
         .px(style.cell_pad)
