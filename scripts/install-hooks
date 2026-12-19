@@ -126,9 +126,9 @@ if (( has_existing )); then
   for line in "${restore[@]}"; do printf '  %s\n' "$line" >&2; done
 fi
 
+chmod +x .githooks/*
+git config --local core.hooksPath .githooks
 if (( conflicting_worktree )); then
   git config --worktree --unset core.hooksPath
 fi
-chmod +x .githooks/*
-git config --local core.hooksPath .githooks
 printf 'hooks installed: core.hooksPath=%s\n' "$(git config --get core.hooksPath)"
