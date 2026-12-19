@@ -174,7 +174,29 @@ fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
             index,
         ));
     }
+    for column in s.nautilus_columns.columns() {
+        index += 1;
+        header = header.child(extension_header_cell(style, column, index));
+    }
     header
+}
+
+fn extension_header_cell(style: &TableStyle, column: &crate::nautilus::Column, index: usize) -> El {
+    row()
+        .role("columnheader")
+        .label(column.label.clone())
+        .column_index(index)
+        .w(crate::nautilus::COLUMN_WIDTH)
+        .h_full()
+        .px(style.cell_pad)
+        .center_y()
+        .child(
+            text(column.label.clone())
+                .font(style.header_font)
+                .color(style.header_text)
+                .truncate()
+                .shrink(),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,6 +373,7 @@ fn visible_columns(s: &App) -> usize {
     1 + usize::from(s.config.show_kind)
         + usize::from(s.config.show_size)
         + usize::from(s.config.show_modified)
+        + s.nautilus_columns.columns().len()
 }
 
 /// The size a row shows for `entry`: a folder has no size to show, so its cell is a dash,
@@ -442,6 +465,7 @@ struct RowVersion<'a> {
     relative: Option<&'a str>,
     row_height: u32,
     thumb: bool,
+    ext: u64,
 }
 
 fn row_version<'a>(
@@ -486,7 +510,25 @@ fn row_version<'a>(
         thumb: s.config.show_thumbnails
             && (entry.is_image || entry.is_apk)
             && s.has_thumbnail(entry),
+        ext: extension_version(s, entry),
     }
+}
+
+fn extension_version(s: &App, entry: &crate::app::Entry) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let columns = s.nautilus_columns.columns();
+    if columns.is_empty() {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    columns.len().hash(&mut hasher);
+    for column in columns {
+        column.attribute.hash(&mut hasher);
+        s.nautilus_attributes
+            .get(&entry.path, &column.attribute)
+            .hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn file_row_body(
@@ -563,7 +605,39 @@ fn file_row_body(
             })
             .on_drop_hover(move |s: &mut App, over, _| s.ext_row_hover(&hover_id, over));
     }
+    for spec in s.nautilus_columns.columns() {
+        column += 1;
+        line = line.child(extension_cell(s, i, style, spec, column));
+    }
     line
+}
+
+fn extension_cell(
+    s: &App,
+    i: usize,
+    style: TableStyle,
+    column: &crate::nautilus::Column,
+    column_index: usize,
+) -> El {
+    let Some(entry) = s.listing.row(i) else {
+        return row();
+    };
+    let value = s.nautilus_attributes.get(&entry.path, &column.attribute);
+    row()
+        .role("gridcell")
+        .row_index(i + 2)
+        .w(crate::nautilus::COLUMN_WIDTH)
+        .h_full()
+        .px(style.cell_pad)
+        .center_y()
+        .column_index(column_index)
+        .child(
+            text(value.to_owned())
+                .font(style.font)
+                .color(style.muted)
+                .truncate()
+                .shrink(),
+        )
 }
 
 fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime<Local>) -> El {

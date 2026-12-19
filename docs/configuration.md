@@ -31,6 +31,7 @@ settings {
     show-modified #true
     show-thumbnails #true
     system-icons #false
+    nautilus-extensions #false
 }
 ```
 
@@ -39,6 +40,25 @@ bar of the header's height, and is also the toolbar's layout button. `zebra-stri
 row backgrounds in the list layout. `show-thumbnails` draws a
 picture for each image, falling back to the file icon. `system-icons` draws folders and files
 with the desktop's own icons.
+`nautilus-extensions` (Linux only, off by default) offers the menu items of the Python Nautilus
+extensions the machine already has, read from the folders nautilus-python loads them from:
+`$XDG_DATA_HOME/nautilus-python/extensions` (usually `~/.local/share/nautilus-python/extensions`)
+and the same folder under each `$XDG_DATA_DIRS` entry. The extensions need `python3`; Sheath
+imports the Python scripts directly and does not load native `.so` extension modules, so only
+Python ones appear. Columns an extension adds are shown in the list, with the values its file
+info provides; an info provider that answers asynchronously is waited for, and what it set is
+read when it completes. An extension that announces changed items through
+`emit_items_updated_signal` refreshes the open menu. Extensions run as your user inside
+Sheath's Python host, with the same access as Sheath, so only enable this setting when you
+trust the installed extensions and `python3`. Sheath drops its launch folder from Python's
+import path, and an action runs on the same provider instance that offered it.
+
+Executables in `$XDG_DATA_HOME/nautilus/scripts` (usually `~/.local/share/nautilus/scripts`)
+are offered in a Scripts submenu, and its subfolders become submenus of their own. Each runs
+from the folder the menu was opened in, with the selected files as arguments (relative to that
+folder when they are inside it) and `NAUTILUS_SCRIPT_SELECTED_FILE_PATHS`,
+`NAUTILUS_SCRIPT_SELECTED_URIS` and `NAUTILUS_SCRIPT_CURRENT_URI` set to their absolute paths
+and URIs.
 `folders-first` keeps folders
 above files, `confirm-trash` asks before trashing, and `confirm-delete` asks
 before deleting something for good. `show-kind`, `show-size` and `show-modified` keep or drop
