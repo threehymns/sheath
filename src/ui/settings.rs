@@ -45,7 +45,7 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>, window_widt
         .key("settings-sidebar")
         .w(layout.rail)
         .h_full()
-        .pt(16.0)
+        .pt(10.0)
         .pb(16.0)
         .pl(10.0)
         .pr(6.0)
