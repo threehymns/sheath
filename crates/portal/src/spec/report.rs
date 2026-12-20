@@ -1,6 +1,3 @@
-//! The private report a picker leaves behind: the filter the dialog settled on and the
-//! value every choice was left holding.
-
 use super::args::decode_field;
 
 /// The picks a finished picker reported over the private report file: the filter index it

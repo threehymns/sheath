@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::app::preview::Finished;
 use crate::app::{App, Preview};
+use rune::Tx;
 
 impl App {
     pub fn calculate_folder_size(&mut self) {
@@ -24,7 +25,7 @@ impl App {
     }
 
     /// A finished walk, if the folder it measured is still the one chosen.
-    pub(crate) fn land_folder_size(&mut self) -> bool {
+    pub(crate) fn land_folder_size(&mut self, tx: &mut Tx) -> bool {
         let Some(total) = self.sizer.take() else {
             return false;
         };
@@ -35,6 +36,22 @@ impl App {
             return false;
         }
         self.folder_size = Some((total.bytes, total.items));
+        // Say the size once, at the landing: the inspector's text changing is the only
+        // sign otherwise, and `take` spends the walk so this cannot repeat per frame.
+        // The words mirror the inspector's row, floor included.
+        if let Some(entry) = self.selected_entry() {
+            let name = entry.name.clone();
+            let size = crate::format::size(total.bytes);
+            let size = if self.folder_size_incomplete() {
+                format!("at least {size}")
+            } else {
+                size
+            };
+            tx.announce(
+                format!("{name} size ready: {size} · {} items", total.items),
+                rune::LiveRegion::Polite,
+            );
+        }
         true
     }
 
@@ -42,7 +59,7 @@ impl App {
     #[cfg(test)]
     pub(crate) fn settle_size(&mut self) -> bool {
         self.wait_out(|| self.sizer.is_pending(), "the folder's size");
-        self.land_folder_size()
+        self.land_folder_size(&mut Tx::default())
     }
 
     /// Waits for a background answer, for the tests that read it in the same test. A worker that
