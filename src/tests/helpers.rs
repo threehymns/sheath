@@ -92,6 +92,77 @@ pub(super) fn runtime(app: App) -> Runtime<App> {
     rt
 }
 
+pub(super) fn open_settings(rt: &mut Runtime<App>) {
+    rt.frame(0.0);
+    click(rt, "open-settings");
+}
+
+pub(super) fn key(rt: &mut Runtime<App>, event: KeyEvent) {
+    rt.key(event);
+    rt.frame(0.1);
+}
+
+pub(super) fn plain(event: Key) -> KeyEvent {
+    KeyEvent {
+        key: event,
+        mods: Mods::default(),
+    }
+}
+
+pub(super) fn type_text(rt: &mut Runtime<App>, text: &str) {
+    key(
+        rt,
+        KeyEvent {
+            key: Key::Text(text.into()),
+            mods: Mods::default(),
+        },
+    );
+}
+
+pub(super) fn find_shortcut(rt: &mut Runtime<App>) {
+    key(
+        rt,
+        KeyEvent {
+            key: Key::Command('f'),
+            mods: command(),
+        },
+    );
+}
+
+pub(super) fn settle(rt: &mut Runtime<App>, frames: usize) {
+    for _ in 0..frames {
+        rt.frame(0.04);
+    }
+}
+
+pub(super) fn focused_key(rt: &Runtime<App>) -> Option<String> {
+    let tree = rt.accessibility_tree();
+    tree.nodes.iter().find_map(|(id, node)| {
+        (*id == tree.focus)
+            .then(|| node.author_id().map(str::to_owned))
+            .flatten()
+    })
+}
+
+pub(super) fn focused_label(rt: &Runtime<App>) -> Option<String> {
+    let tree = rt.accessibility_tree();
+    tree.nodes.iter().find_map(|(id, node)| {
+        (*id == tree.focus)
+            .then(|| node.label().map(str::to_owned))
+            .flatten()
+    })
+}
+
+pub(super) fn inside(rt: &Runtime<App>, key: &str, scope: &str) -> bool {
+    let Some((rect, _)) = rt.presented(key) else {
+        return false;
+    };
+    let Some((panel, _)) = rt.presented(scope) else {
+        return false;
+    };
+    rect[1] + 0.5 >= panel[1] && rect[1] + rect[3] <= panel[1] + panel[3] + 0.5
+}
+
 pub(super) fn open_rule_editor(rt: &mut Runtime<App>) {
     rt.frame(0.0);
     click(rt, "open-settings");

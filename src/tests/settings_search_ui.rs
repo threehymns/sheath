@@ -1,88 +1,17 @@
 use super::helpers::*;
-use crate::app::{App, SettingsTab};
+use crate::app::SettingsTab;
 use crate::keybinds::Action;
 use crate::settings::Setting;
 use crate::settings_search::SettingsTarget;
+use rune::Key;
 use rune::accesskit::{Node, Role, TreeUpdate};
-use rune::{Key, KeyEvent, Mods, Runtime};
 use std::fs;
-
-fn open_settings(rt: &mut Runtime<App>) {
-    rt.frame(0.0);
-    click(rt, "open-settings");
-}
-
-fn key(rt: &mut Runtime<App>, event: KeyEvent) {
-    rt.key(event);
-    rt.frame(0.1);
-}
-
-fn plain(event: Key) -> KeyEvent {
-    KeyEvent {
-        key: event,
-        mods: Mods::default(),
-    }
-}
-
-fn type_text(rt: &mut Runtime<App>, text: &str) {
-    key(
-        rt,
-        KeyEvent {
-            key: Key::Text(text.into()),
-            mods: Mods::default(),
-        },
-    );
-}
-
-fn find_shortcut(rt: &mut Runtime<App>) {
-    key(
-        rt,
-        KeyEvent {
-            key: Key::Command('f'),
-            mods: command(),
-        },
-    );
-}
-
-fn settle(rt: &mut Runtime<App>, frames: usize) {
-    for _ in 0..frames {
-        rt.frame(0.04);
-    }
-}
-
-fn focused_key(rt: &Runtime<App>) -> Option<String> {
-    let tree = rt.accessibility_tree();
-    tree.nodes.iter().find_map(|(id, node)| {
-        (*id == tree.focus)
-            .then(|| node.author_id().map(str::to_owned))
-            .flatten()
-    })
-}
-
-fn focused_label(rt: &Runtime<App>) -> Option<String> {
-    let tree = rt.accessibility_tree();
-    tree.nodes.iter().find_map(|(id, node)| {
-        (*id == tree.focus)
-            .then(|| node.label().map(str::to_owned))
-            .flatten()
-    })
-}
 
 fn node<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
     tree.nodes
         .iter()
         .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node))
         .unwrap_or_else(|| panic!("no accessibility node keyed {key:?}"))
-}
-
-fn inside(rt: &Runtime<App>, key: &str, scope: &str) -> bool {
-    let Some((rect, _)) = rt.presented(key) else {
-        return false;
-    };
-    let Some((panel, _)) = rt.presented(scope) else {
-        return false;
-    };
-    rect[1] + 0.5 >= panel[1] && rect[1] + rect[3] <= panel[1] + panel[3] + 0.5
 }
 
 #[test]

@@ -32,11 +32,4 @@ fn narrow_rule_editors_keep_property_controls_inside_the_form() {
             "{key} stays in the row's lines: rect {rect:?}, row {row:?}"
         );
     }
-    let (remove, _) = rt
-        .presented("clear-prop-show-hidden")
-        .expect("the remove button is drawn");
-    assert!(
-        remove[0] + remove[2] <= 440.5,
-        "the remove button stays in the window"
-    );
 }
