@@ -1,0 +1,62 @@
+# Throwaway Windows release CI. The workflow lives only on `ci/windows-release`: every push to
+# that branch builds the release binary on windows-latest and uploads it as an artifact.
+name: Windows Release
+
+on:
+  push:
+    branches: [ci/windows-release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        shell: bash
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update --target x86_64-pc-windows-msvc
+          rustc --version
+
+      - name: Install nasm
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          if (Get-Command nasm -ErrorAction SilentlyContinue) {
+            nasm -v
+            exit 0
+          }
+          choco install nasm -y --no-progress
+          nasm -v
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-release-
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Smoke-test release binary
+        shell: pwsh
+        run: .\target\x86_64-pc-windows-msvc\release\sheath.exe --version
+
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheath-x86_64-pc-windows-msvc-release
+          path: target/x86_64-pc-windows-msvc/release/sheath.exe
+          if-no-files-found: error
