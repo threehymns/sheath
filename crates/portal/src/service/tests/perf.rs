@@ -15,10 +15,7 @@ fn perf_portal_exit_wait() {
     let picker = script(
         dir.path(),
         "sleepy.sh",
-        &format!(
-            "#!/bin/sh\nsleep \"$(cat '{}')\"\nprintf '/tmp/chosen.txt\\0'\n",
-            sleep_file.display()
-        ),
+        "#!/bin/sh\nsleep \"$(cat \"$(dirname \"$0\")/sleep\")\"\nprintf '/tmp/chosen.txt\\0'\n",
     );
     let connection = connect(&bus);
     serve(&connection, &picker);
