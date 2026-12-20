@@ -3667,6 +3667,8 @@ name = "portal"
 version = "0.1.0"
 dependencies = [
  "async-io",
+ "async-process",
+ "futures-lite",
  "futures-util",
  "tempfile",
  "zbus",
