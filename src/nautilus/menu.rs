@@ -289,10 +289,16 @@ impl Menu {
     /// Drops extension items listed by a host generation that is gone, keeping the Scripts.
     fn drop_stale_extensions(&mut self) {
         if self.loaded.is_some() && self.loaded_generation != self.host.generation() {
-            self.open_submenus.clear();
             self.base.clear();
-            self.items = combine(self.base.clone(), self.script_items.clone());
+            self.rebuild_items();
         }
+    }
+
+    /// Rebuilds the items from the extension and Scripts lists, closing open submenus so
+    /// their indices cannot point at a changed item.
+    fn rebuild_items(&mut self) {
+        self.open_submenus.clear();
+        self.items = combine(self.base.clone(), self.script_items.clone());
     }
 
     fn request(&mut self, ask: Ask) {
@@ -350,7 +356,6 @@ impl Menu {
     }
 
     fn land_answer(&mut self, answer: Answer) -> Result<(), String> {
-        self.open_submenus.clear();
         let mut scripts = answer.scripts;
         let mut scripts_at = answer.scripts_at;
         if let Some((ask, fresh, at)) = self.fresh_scripts.take() {
@@ -377,7 +382,7 @@ impl Menu {
         };
         self.script_items = scripts;
         self.loaded_scripts_at = scripts_at;
-        self.items = combine(self.base.clone(), self.script_items.clone());
+        self.rebuild_items();
         match answer.error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -421,7 +426,7 @@ impl Menu {
                     }
                     self.script_items = scripts;
                     self.loaded_scripts_at = at;
-                    self.items = combine(self.base.clone(), self.script_items.clone());
+                    self.rebuild_items();
                     return true;
                 }
                 // The host answer is still on its way: keep this fresh list so `land`

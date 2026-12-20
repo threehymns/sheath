@@ -350,9 +350,8 @@ class Submenus(GObject.GObject, Nautilus.MenuProvider):
     assert!(rt.state.menu.is_none(), "picking the leaf closes the menu");
     assert!(labels(&rt).is_empty(), "closing the menu clears its items");
     poll_until(&mut rt, "the nested leaf did not activate", |_| {
-        activated.exists()
+        std::fs::read_to_string(&activated).ok().as_deref() == Some("Deep Action")
     });
-    assert_eq!(std::fs::read_to_string(&activated).unwrap(), "Deep Action");
 
     right_click(&mut rt, "f:notes.md");
     rt.frame(0.1);
