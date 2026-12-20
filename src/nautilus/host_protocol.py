@@ -1,8 +1,9 @@
 # Loaded as part of the host script concatenated in src/nautilus/host/mod.rs.
 
-# How long one listing or attributes request waits for asynchronous info updates before it
-# cancels them. Sheath stops a host that takes longer than three seconds, so the host gives
-# up first and still answers with whatever the extensions have set by then.
+# How long one info-update pass waits for asynchronous providers before it cancels them.
+# Listings and attributes answers still use whatever the extensions have set by then;
+# activation refuses to start when an update is unfinished. Sheath stops a host that takes
+# longer than three seconds, so the host gives up first.
 ASYNC_WAIT = 2.0
 
 
@@ -82,7 +83,8 @@ def _updates(loaded, files, deadline):
     """Runs every provider's info updates, starting all async updates before waiting on any.
 
     Starting them together keeps one slow file or provider from using up the deadline that the
-    rest need. Updates still unfinished at the deadline are canceled.
+    rest need. Updates still unfinished at the deadline are canceled, and False is returned so
+    activation can refuse to start with incomplete attributes.
     """
     pending = []
     for path, providers in loaded:
@@ -108,12 +110,15 @@ def _updates(loaded, files, deadline):
                     if result == OperationResult.IN_PROGRESS:
                         pending.append((path, provider, handle))
     if not pending:
-        return
+        return True
     _pump(deadline, lambda: any(not handle._done.is_set() for _, _, handle in pending))
+    finished = True
     for path, provider, handle in pending:
         if not handle._done.is_set():
+            finished = False
             _warn(path, "update_file_info_full: gave up waiting")
             _cancel(path, provider, handle)
+    return finished
 
 
 def _add_extension_folder(path):
@@ -315,8 +320,9 @@ def _attributes_in(loaded, names, paths):
                 _out("%s\t%s\t%s\n" % (_encode(original), _encode(name), _field(value)))
 
 
-def _run_handlers(path, label, item, handlers):
+def _run_handlers(path, label, item, handlers, scope):
     """Runs an item's activate callbacks off the protocol thread and reports any failure."""
+    _ACTION_SCOPES.files = scope
     try:
         for callback, extra in handlers:
             try:
@@ -326,6 +332,7 @@ def _run_handlers(path, label, item, handlers):
                 _out("notice\t%s\n" % _encode(_field("Couldn’t run %s: %s" % (label, exc))))
                 return
     finally:
+        _ACTION_SCOPES.files = None
         _callback_end()
 
 
@@ -353,13 +360,15 @@ def _activate_in(loaded, mode, path, provider_index, position, name, token, targ
         return "The extension no longer offers this action."
     # Nautilus runs every extension's info providers before the menu providers, including
     # when a menu item's callback reads attributes another extension set on the files. Refresh
-    # the exact FileInfo objects the provider was handed at listing time: its callback may
-    # still hold them.
+    # private copies, then let the callback read them through the FileInfo objects it was
+    # handed at listing time. Concurrent actions therefore never clear or change each other's
+    # attributes.
     files = offered_files or [FileInfo(target_path) for target_path in targets]
     info_files = files[:1] if mode == "background" else files
-    for info_file in info_files:
-        info_file._reset_extension_info()
-    _updates(loaded, info_files, time.monotonic() + ASYNC_WAIT)
+    refreshed = [info_file._empty_copy() for info_file in info_files]
+    if not _updates(loaded, refreshed, time.monotonic() + ASYNC_WAIT):
+        return "The extension did not finish preparing this action. Try again."
+    scope = dict(zip(info_files, refreshed))
     if not item.get_sensitive():
         return "This action is disabled."
     handlers = item._handlers.get("activate", [])
@@ -371,7 +380,9 @@ def _activate_in(loaded, mode, path, provider_index, position, name, token, targ
         return "The extension host stopped before this action could run."
     try:
         threading.Thread(
-            target=_run_handlers, args=(path, label, item, handlers), daemon=True
+            target=_run_handlers,
+            args=(path, label, item, handlers, scope),
+            daemon=True,
         ).start()
     except Exception:
         _callback_end()

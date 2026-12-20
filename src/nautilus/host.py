@@ -52,6 +52,7 @@ _LISTING = [0]
 _CALLBACK_LOCK = threading.Lock()
 _ACTIVE_CALLBACKS = [0]
 _STDIN_CLOSED = threading.Event()
+_ACTION_SCOPES = threading.local()
 
 
 def _out(text):
@@ -164,6 +165,35 @@ class File:
     def get_parent(self):
         parent = _parent_path(self._path)
         return File(parent) if parent is not None else None
+
+
+def _scoped_file(file):
+    """The action-local copy of a listed FileInfo on the current callback thread."""
+    scope = getattr(_ACTION_SCOPES, "files", None)
+    return scope.get(file) if scope is not None else None
+
+
+_THREAD_START = threading.Thread.start
+
+
+def _start_thread_in_scope(thread):
+    """Lets threads and timers started during an action read that action's attributes."""
+    scope = getattr(_ACTION_SCOPES, "files", None)
+    if scope is not None:
+        run = thread.run
+
+        def run_in_scope():
+            _ACTION_SCOPES.files = scope
+            try:
+                run()
+            finally:
+                _ACTION_SCOPES.files = None
+
+        thread.run = run_in_scope
+    return _THREAD_START(thread)
+
+
+threading.Thread.start = _start_thread_in_scope
 
 
 class FileInfo:
@@ -283,21 +313,24 @@ class FileInfo:
     def get_activation_uri(self):
         return self.get_uri()
 
+    def _extension_info(self):
+        return _scoped_file(self) or self
+
     def get_string_attribute(self, name):
-        return self._attributes.get(name, "")
+        return self._extension_info()._attributes.get(name, "")
 
     def add_string_attribute(self, name, value):
-        self._attributes[name] = str(value)
+        info = self._extension_info()
+        info._attributes[name] = str(value)
 
     def add_emblem(self, name):
-        self._emblems.append(str(name))
+        self._extension_info()._emblems.append(str(name))
 
-    def _reset_extension_info(self):
-        self._attributes.clear()
-        self._emblems.clear()
+    def _empty_copy(self):
+        return FileInfo(self._path)
 
     def get_emblems(self):
-        return list(self._emblems)
+        return list(self._extension_info()._emblems)
 
     def invalidate_extension_info(self):
         pass

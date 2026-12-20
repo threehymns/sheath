@@ -2,6 +2,7 @@ use super::*;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+mod info;
 mod timeout;
 
 fn wait_for_text(path: &Path, want: &str, what: &str) {
