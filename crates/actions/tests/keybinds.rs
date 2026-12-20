@@ -69,13 +69,17 @@ fn defaults_are_bound_and_an_unbound_action_has_no_chord() {
 #[test]
 fn a_chord_taken_by_another_action_is_a_conflict() {
     let mut binds = Keybinds::<Test>::defaults();
-    assert!(
-        matches!(
-            binds.set(Test::Rename, Some(&chord("ctrl+c"))),
-            Err(ShortcutError::Conflict)
-        ),
+    assert_eq!(
+        binds.set(Test::Rename, Some(&chord("ctrl+c"))),
+        Err(ShortcutError::Conflict),
         "Copy already holds Ctrl+C"
     );
+    assert_eq!(
+        binds.chord(Test::Rename),
+        Some(&chord("f2")),
+        "a refused chord leaves the existing binding alone"
+    );
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("ctrl+c")));
     assert!(binds.set(Test::Rename, Some(&chord("ctrl+r"))).is_ok());
     assert!(binds.is_custom(Test::Rename));
 }

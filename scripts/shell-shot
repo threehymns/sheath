@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Render the boot shell — the HTML in web/index.html, before any wasm runs — to a PNG, with the
-# browser settings held fixed so repeated runs are comparable. See docs/shell-match.md.
+# browser settings held fixed so repeated runs are comparable.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

@@ -1,14 +1,8 @@
 #!/usr/bin/env bash
 #
-# Reject a commit that stages a file too big to hold in context at once.
-#
-# Size is estimated as bytes / 4 tokens and measured on the staged blob -- the
-# content actually going into the commit, not the working tree. Files nobody
-# hand-writes (lockfiles, vendored trees, codegen output, binaries) are skipped
-# by the globs below.
-#
-# The remedy for each case, and the split procedure itself, live in
-# docs/splitting-files.md. Tune max_tokens if the limit changes.
+# Reject a commit that stages a file too big to hold in context at once. Sizes are
+# measured on the staged blob, not the working tree. The remedy is in
+# docs/splitting-files.md; tune max_tokens if the limit changes.
 
 set -uo pipefail
 
@@ -105,16 +99,15 @@ count=$(printf '%s' "$rows" | grep -c .)
   Sizes come from the staged blobs, so staging the split result is part of the
   fix. Fix each file one of three ways:
 
-    Split it      Hand-written source, tests, or a page with behaviour: follow
-                  docs/splitting-files.md. Big files are hard to review, hard
-                  to hold in context, and merge badly.
+    Split it      Hand-written source, tests, or a page with behaviour: split
+                  it into modules. Big files are hard to review, hard to hold
+                  in context, and merge badly.
     Skip it       Generated, vendored, or a fixture nobody hand-writes: add a
                   narrow glob to skip_globs above, e.g. 'tests/fixtures/*.json'.
     Bypass once   A mechanical commit that cannot be split: git commit
                   --no-verify, then split it in the next commit.
 
-  Done means every file above is under $max_tokens tokens and staged, with
-  cargo check and the touched crates' tests green.
+  Done means every file above is under $max_tokens tokens and staged.
 EOF
 } >&2
 
