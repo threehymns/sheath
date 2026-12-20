@@ -113,6 +113,25 @@ pub(super) fn click(rt: &mut Runtime<App>, key: &str) {
     rt.frame(0.1);
 }
 
+/// The point on a menu item carrying `label`, for menus whose item order is not the point.
+pub(super) fn menu_label_point(rt: &Runtime<App>, label: &str) -> (f32, f32) {
+    let rect = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.contains("-menu"))
+        .find(|e| e.text.as_deref() == Some(label))
+        .map(|e| e.rect)
+        .unwrap_or_else(|| panic!("no menu item labelled {label:?}"));
+    (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
+}
+
+pub(super) fn click_menu_label(rt: &mut Runtime<App>, label: &str) {
+    let (x, y) = menu_label_point(rt, label);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+}
+
 pub(super) fn press(rt: &mut Runtime<App>, key: PhysicalKeyCode) {
     for pressed in [true, false] {
         rt.physical_input(PhysicalInput::Key {

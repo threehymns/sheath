@@ -27,6 +27,7 @@ mod model;
 mod parse;
 mod paths;
 mod scripts;
+mod submenus;
 #[cfg(test)]
 mod tests;
 
@@ -37,9 +38,9 @@ pub use model::{Column, Item};
 pub use paths::{installed, installed_scripts, python, supported};
 
 #[cfg(test)]
-use menu::{Answer, combine};
+use menu::Answer;
 #[cfg(test)]
-use model::Ask;
+use model::{Ask, combine};
 #[cfg(test)]
 use parse::parse;
 #[cfg(test)]

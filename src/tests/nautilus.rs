@@ -262,3 +262,103 @@ class Notice(GObject.GObject, Nautilus.MenuProvider):
     );
     rt.state.nautilus_host.stop();
 }
+
+fn labels(rt: &Runtime<App>) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| e.path.contains("row-menu"))
+        .filter_map(|e| e.text)
+        .collect()
+}
+
+#[test]
+fn clicking_extension_submenus_opens_them_and_reaches_a_nested_item() {
+    if crate::nautilus::python().is_none() {
+        return;
+    }
+    let dir = fixture();
+    let extensions = tempfile::tempdir().unwrap();
+    let activated = extensions.path().join("activated");
+    std::fs::write(
+        extensions.path().join("nautilus-submenu.py"),
+        r#"
+import os
+from gi.repository import Nautilus, GObject
+
+here = os.path.dirname(os.path.abspath(__file__))
+
+class Submenus(GObject.GObject, Nautilus.MenuProvider):
+    def record(self, item):
+        with open(os.path.join(here, "activated"), "w", encoding="utf-8") as log:
+            log.write(item.get_label())
+
+    def get_file_items(self, *args):
+        parent = Nautilus.MenuItem(name="Sub::parent", label="Demo Extras")
+        menu = Nautilus.Menu(name="Sub::menu", label="Demo Extras")
+        first = Nautilus.MenuItem(name="Sub::first", label="First Action")
+        menu.append_item(first)
+        more = Nautilus.MenuItem(name="Sub::more", label="More Actions")
+        nested = Nautilus.Menu(name="Sub::nested", label="More Actions")
+        deep = Nautilus.MenuItem(name="Sub::deep", label="Deep Action")
+        deep.connect("activate", self.record)
+        nested.append_item(deep)
+        more.set_submenu(nested)
+        menu.append_item(more)
+        parent.set_submenu(menu)
+        return [parent]
+"#,
+    )
+    .unwrap();
+    let app = nautilus_app(&dir, extensions.path());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    right_click(&mut rt, "f:notes.md");
+    poll_until(
+        &mut rt,
+        "the extension submenu item did not list",
+        |state| {
+            state
+                .nautilus
+                .items()
+                .iter()
+                .any(|item| item.label == "Demo Extras" && !item.children.is_empty())
+        },
+    );
+    rt.frame(0.1);
+    assert!(!labels(&rt).contains(&"First Action".to_owned()));
+
+    click_menu_label(&mut rt, "Demo Extras");
+    let shown = labels(&rt);
+    assert!(
+        shown.iter().any(|label| label == "First Action"),
+        "the submenu opens on click: {shown:?}"
+    );
+    assert!(shown.iter().any(|label| label == "More Actions"));
+    assert!(
+        !shown.iter().any(|label| label == "Deep Action"),
+        "the nested submenu starts closed"
+    );
+
+    click_menu_label(&mut rt, "More Actions");
+    let shown = labels(&rt);
+    assert!(
+        shown.iter().any(|label| label == "Deep Action"),
+        "the nested submenu opens on click: {shown:?}"
+    );
+
+    click_menu_label(&mut rt, "Deep Action");
+    assert!(rt.state.menu.is_none(), "picking the leaf closes the menu");
+    assert!(labels(&rt).is_empty(), "closing the menu clears its items");
+    poll_until(&mut rt, "the nested leaf did not activate", |_| {
+        activated.exists()
+    });
+    assert_eq!(std::fs::read_to_string(&activated).unwrap(), "Deep Action");
+
+    right_click(&mut rt, "f:notes.md");
+    rt.frame(0.1);
+    assert!(
+        !labels(&rt).contains(&"First Action".to_owned()),
+        "a reopened menu starts with its submenus closed"
+    );
+    rt.state.nautilus_host.stop();
+}

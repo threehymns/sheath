@@ -8,15 +8,10 @@ use std::time::{Duration, Instant};
 use rune::{Latest, Waker};
 
 use super::host::Host;
-use super::model::{Ask, Item};
+use super::model::{Ask, Item, combine, find_item};
 use super::paths::supported;
 use super::scripts;
-
-/// Puts the Scripts after extension items already in hand.
-pub(super) fn combine(mut items: Vec<Item>, scripts: Vec<Item>) -> Vec<Item> {
-    scripts::append(&mut items, scripts);
-    items
-}
+use super::submenus::OpenSubmenus;
 
 /// One answer, with what it answered, so a late answer cannot label another menu.
 pub(super) struct Answer {
@@ -106,6 +101,8 @@ pub struct Menu {
     retry_at: Option<Instant>,
     /// The menu on screen, when one is; items show only while this matches `loaded`.
     shown: Option<Ask>,
+    /// The submenus open in the menu on screen, by item index.
+    open_submenus: OpenSubmenus,
     /// Cleared when listings are suspended or replaced, so queued workers stop before sending.
     listing_cancel: Arc<AtomicBool>,
     jobs: Latest<Answer>,
@@ -135,6 +132,7 @@ impl Menu {
             loaded_generation: 0,
             retry_at: None,
             shown: None,
+            open_submenus: OpenSubmenus::default(),
             listing_cancel: Arc::new(AtomicBool::new(false)),
             jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
@@ -151,6 +149,16 @@ impl Menu {
 
     pub fn set_waker(&self, waker: Waker) {
         self.jobs.set_waker(waker);
+    }
+
+    /// Whether the item's submenu is open in the menu on screen.
+    pub fn submenu_open(&self, index: usize) -> bool {
+        self.open_submenus.is_open(index)
+    }
+
+    /// Records that the item's submenu opened or closed.
+    pub fn set_submenu(&mut self, index: usize, open: bool) {
+        self.open_submenus.set(index, open);
     }
 
     /// Keeps the items the window is about to offer ready before a menu asks for them. A menu
@@ -175,6 +183,7 @@ impl Menu {
     /// Shows the items for these files, and the Scripts of the folder they are in, in the row
     /// menu that is opening.
     pub fn open_files(&mut self, targets: &[PathBuf], folder: &Path) {
+        self.open_submenus.clear();
         self.drop_stale_extensions();
         let ask = Ask::Files {
             targets: targets.to_vec(),
@@ -187,6 +196,7 @@ impl Menu {
 
     /// Shows the items that act on this folder in the folder menu that is opening.
     pub fn open_folder(&mut self, folder: &Path) {
+        self.open_submenus.clear();
         self.drop_stale_extensions();
         let ask = Ask::Folder(folder.to_path_buf());
         self.shown = Some(ask.clone());
@@ -197,11 +207,13 @@ impl Menu {
     /// The open menu is gone; its items stay cached for the next one over the same selection.
     pub fn close(&mut self) {
         self.shown = None;
+        self.open_submenus.clear();
     }
 
     /// An extension said its items changed: forget the cache and ask for the open menu's
     /// items again, so the next frame draws the new ones.
     pub fn refresh(&mut self) {
+        self.open_submenus.clear();
         self.cancel_listing();
         self.jobs.cancel();
         self.loaded = None;
@@ -256,6 +268,7 @@ impl Menu {
     }
 
     fn clear_listing(&mut self) {
+        self.open_submenus.clear();
         self.cancel_listing();
         self.jobs.cancel();
         self.items.clear();
@@ -276,6 +289,7 @@ impl Menu {
     /// Drops extension items listed by a host generation that is gone, keeping the Scripts.
     fn drop_stale_extensions(&mut self) {
         if self.loaded.is_some() && self.loaded_generation != self.host.generation() {
+            self.open_submenus.clear();
             self.base.clear();
             self.items = combine(self.base.clone(), self.script_items.clone());
         }
@@ -336,6 +350,7 @@ impl Menu {
     }
 
     fn land_answer(&mut self, answer: Answer) -> Result<(), String> {
+        self.open_submenus.clear();
         let mut scripts = answer.scripts;
         let mut scripts_at = answer.scripts_at;
         if let Some((ask, fresh, at)) = self.fresh_scripts.take() {
@@ -524,17 +539,4 @@ impl Menu {
             Err("A browser tab has no Nautilus extensions.".into())
         }
     }
-}
-
-/// The item at one of the host's preorder positions, submenus included.
-fn find_item(items: &[Item], index: usize) -> Option<&Item> {
-    for item in items {
-        if item.index == index {
-            return Some(item);
-        }
-        if let Some(found) = find_item(&item.children, index) {
-            return Some(found);
-        }
-    }
-    None
 }
