@@ -555,6 +555,7 @@ impl App {
             }
             None => {}
         }
+        self.settings_search.clear_rule_pulse();
         self.raise_config_notices();
     }
 

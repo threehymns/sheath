@@ -10,7 +10,7 @@ use std::time::Duration;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use super::scrolling::SEARCH_WAKE;
-use super::{App, SettingsTab, rule_key};
+use super::{App, SettingsTab};
 use crate::settings_search::{self, SettingsSearchHit, SettingsTarget};
 
 /// Two 650 ms pulses, as a quick locate cue on the page element a result opened.
@@ -20,10 +20,19 @@ const FLASH_PULSE_SECONDS: f64 = 0.65;
 /// A chosen result waiting one poll before it scrolls, focuses and pulses its page element.
 struct PendingReveal {
     target: SettingsTarget,
-    /// The rule's row key when a rule was chosen, so a rule list reloaded before the
-    /// reveal lands still resolves to that rule, or to nothing when it is gone.
-    rule: Option<String>,
+    /// The chosen rule when a rule was picked, so a rule list reloaded before the reveal
+    /// lands still resolves to that rule, or to nothing when it is gone.
+    rule: Option<PendingRule>,
     wait: u8,
+}
+
+/// A chosen rule as the pending reveal remembers it: where it sat, and the rule itself as
+/// KDL so duplicate-named rules stay apart. The row key cannot tell them apart for long:
+/// it numbers same-named rules by place, so a reload hands the chosen key to whichever
+/// copy slides into that place.
+struct PendingRule {
+    index: usize,
+    body: String,
 }
 
 #[derive(Default)]
@@ -82,6 +91,15 @@ impl SettingsSearch {
         self.target = None;
         self.reveal = None;
         self.flash_started = None;
+    }
+
+    /// Drops a pulse on a rule. A rule target names a place in the rule list, so a reload
+    /// that adds, removes or reorders rules would move the pulse to another rule.
+    pub(super) fn clear_rule_pulse(&mut self) {
+        if matches!(self.target, Some(SettingsTarget::Rule(_))) {
+            self.target = None;
+            self.flash_started = None;
+        }
     }
 }
 
@@ -171,7 +189,10 @@ impl App {
         }
         self.open_tab(target.tab());
         let rule = match target {
-            SettingsTarget::Rule(index) => rule_key(&self.rules.rules, index),
+            SettingsTarget::Rule(index) => self.rules.rules.get(index).map(|rule| PendingRule {
+                index,
+                body: rule.to_kdl(),
+            }),
             _ => None,
         };
         self.settings_search.target = None;
@@ -262,8 +283,8 @@ impl App {
                 let target = match pending.target {
                     SettingsTarget::Rule(_) => pending
                         .rule
-                        .as_deref()
-                        .and_then(|key| self.rule_at_key(key))
+                        .as_ref()
+                        .and_then(|rule| self.rule_at(rule))
                         .map(SettingsTarget::Rule),
                     target => Some(target),
                 };
@@ -325,9 +346,25 @@ impl App {
         redraw
     }
 
-    fn rule_at_key(&self, key: &str) -> Option<usize> {
-        (0..self.rules.rules.len())
-            .find(|&index| rule_key(&self.rules.rules, index).as_deref() == Some(key))
+    /// The index of the rule a pending reveal chose. A rule still at its old place with
+    /// the same content resolves there, identical neighbours included. Otherwise one rule
+    /// with that content must remain: several copies cannot be told apart, so none is
+    /// picked in place of a rule that is gone.
+    fn rule_at(&self, pending: &PendingRule) -> Option<usize> {
+        let rules = &self.rules.rules;
+        if rules
+            .get(pending.index)
+            .is_some_and(|rule| rule.to_kdl() == pending.body)
+        {
+            return Some(pending.index);
+        }
+        let mut matches = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.to_kdl() == pending.body)
+            .map(|(index, _)| index);
+        let index = matches.next()?;
+        matches.next().is_none().then_some(index)
     }
 }
 

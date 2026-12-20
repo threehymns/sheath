@@ -179,3 +179,119 @@ fn a_jump_is_skipped_when_its_rule_is_gone_before_it_lands() {
         "the replacement at the old index does not pulse"
     );
 }
+
+#[test]
+fn a_rule_jump_is_skipped_when_a_duplicate_name_inherits_the_chosen_key() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"alpha\" {\n    match path=\"/a\"\n    layout grid\n}\n\n\
+         folder-rule \"alpha\" {\n    match path=\"/b\"\n    layout list\n}\n",
+    )
+    .unwrap();
+    let (app, _) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    open_settings(&mut rt);
+
+    find_shortcut(&mut rt);
+    type_text(&mut rt, "alpha");
+    key(&mut rt, plain(Key::Enter));
+    // A config reload removes the chosen rule before the jump lands; the other rule
+    // named "alpha" slides up and takes its place and its row key.
+    rt.state.rules.rules.remove(0);
+    settle(&mut rt, 25);
+
+    assert_eq!(rt.state.settings, Some(SettingsTab::Rules));
+    assert_eq!(
+        focused_label(&rt).as_deref(),
+        Some("Search settings"),
+        "the jump does not land on the other rule that shares the chosen rule's name"
+    );
+    assert!(
+        rt.state
+            .settings_search
+            .pulse(SettingsTarget::Rule(0))
+            .is_none(),
+        "the survivor does not pulse in place of the removed rule"
+    );
+}
+
+#[test]
+fn a_rule_jump_follows_a_chosen_rule_across_a_reorder_of_its_duplicate_name() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"alpha\" {\n    match path=\"/a\"\n    layout grid\n}\n\n\
+         folder-rule \"alpha\" {\n    match path=\"/b\"\n    layout list\n}\n",
+    )
+    .unwrap();
+    let (app, _) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    open_settings(&mut rt);
+
+    find_shortcut(&mut rt);
+    type_text(&mut rt, "alpha /b");
+    key(&mut rt, plain(Key::Enter));
+    // A config reload swaps the two rules named "alpha": the chosen rule slides into
+    // the first place and its row key changes with its place.
+    rt.state.rules.rules.swap(0, 1);
+    settle(&mut rt, 25);
+
+    assert_eq!(rt.state.settings, Some(SettingsTab::Rules));
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("rule-alpha-0"),
+        "the jump lands on the chosen rule, not the other rule with its name"
+    );
+    assert!(
+        rt.state
+            .settings_search
+            .pulse(SettingsTarget::Rule(0))
+            .is_some(),
+        "the chosen rule is the one that pulses"
+    );
+}
+
+#[test]
+fn a_config_reload_clears_a_landed_rule_pulse() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"alpha\" {\n    match path=\"/a\"\n    layout grid\n}\n\n\
+         folder-rule \"beta\" {\n    match path=\"/b\"\n    layout list\n}\n",
+    )
+    .unwrap();
+    let (app, _) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    open_settings(&mut rt);
+
+    find_shortcut(&mut rt);
+    type_text(&mut rt, "alpha");
+    key(&mut rt, plain(Key::Enter));
+    settle(&mut rt, 3);
+    assert!(
+        rt.state
+            .settings_search
+            .pulse(SettingsTarget::Rule(0))
+            .is_some(),
+        "the jump lands and pulses the chosen rule"
+    );
+
+    // A config reload removes the pulsing rule while its pulse is still running.
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"beta\" {\n    match path=\"/b\"\n    layout list\n}\n",
+    )
+    .unwrap();
+    rt.state.store = crate::config::Store::at(dir.path().to_path_buf());
+    rt.state.apply_config();
+    settle(&mut rt, 3);
+
+    assert!(
+        rt.state
+            .settings_search
+            .pulse(SettingsTarget::Rule(0))
+            .is_none(),
+        "the rule that slides into the pulsing rule's place does not pulse"
+    );
+}
