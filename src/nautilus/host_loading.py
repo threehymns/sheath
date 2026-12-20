@@ -290,22 +290,25 @@ def _walk(item, depth, found):
     """One menu entry and its submenu, with the depth the tree is rebuilt from."""
     if not item.get_visible():
         return
-    label = _field(item.get_label()) or _field(item.get_name())
+    raw_name = item.get_name()
+    label = _field(item.get_label()) or _field(raw_name)
     children = []
     submenu = item.get_submenu()
     if submenu is not None:
         for child in submenu.get_items():
             _walk(child, depth + 1, children)
-    found.append((item, depth, label, item.get_sensitive(), children))
+    found.append(
+        (item, depth, label, _encode(raw_name), item.get_sensitive(), children)
+    )
 
 
-def _emit(path, item, depth, label, sensitive, provider, position, token):
+def _emit(path, depth, name, label, sensitive, provider, position, token):
     _out(
         "%s\t%d\t%s\t%s\t%s\t%d\t%d\t%s\n"
         % (
             _encode(path),
             depth,
-            _encode(item.get_name()),
+            name,
             label,
             "1" if sensitive else "0",
             provider,
@@ -317,7 +320,7 @@ def _emit(path, item, depth, label, sensitive, provider, position, token):
 
 def _first_leaf_slots(entry):
     """How many offered entries the path to a submenu's first visible leaf needs."""
-    children = entry[4]
+    children = entry[5]
     if not children:
         return 1
     return 1 + _first_leaf_slots(children[0])
@@ -334,7 +337,7 @@ def _emit_tree(path, found, provider, start, files, listing, free):
     for entry in found:
         if free <= 0:
             return position, free
-        item, depth, label, sensitive, children = entry
+        item, depth, label, name, sensitive, children = entry
         if children and free < _first_leaf_slots(entry):
             # A submenu without room for its first leaf would dangle. Leave the remaining
             # slots for ordinary leaves and later submenus that fit.
@@ -342,7 +345,7 @@ def _emit_tree(path, found, provider, start, files, listing, free):
         token = _offer(path, provider, position, item, files, listing)
         if token is None:
             return position, free
-        _emit(path, item, depth, label, sensitive, provider, position, token)
+        _emit(path, depth, name, label, sensitive, provider, position, token)
         position += 1
         free -= 1
         position, free = _emit_tree(

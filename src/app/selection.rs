@@ -379,7 +379,7 @@ impl App {
             return;
         }
         if let Err(err) = self.nautilus.activate(index) {
-            self.report_nautilus(err);
+            self.report_nautilus_action(err);
         }
     }
 
@@ -425,7 +425,7 @@ impl App {
         if let Some(result) = self.nautilus.land_activation() {
             redraw = true;
             if let Err(err) = result {
-                self.report_nautilus(err);
+                self.report_nautilus_action(err);
             }
         }
         if let Some(result) = self.nautilus.land() {
@@ -474,11 +474,14 @@ impl App {
             self.nautilus_attributes.stop();
             return;
         }
+        let listing = self.listing.version();
+        if !self.nautilus_attributes.wants(&attributes, listing) {
+            return;
+        }
         let paths: Vec<PathBuf> = (0..self.listing.len())
             .filter_map(|index| self.listing.row(index))
             .map(|entry| entry.path.clone())
             .collect();
-        let listing = self.listing.version();
         self.nautilus_attributes
             .preload(&attributes, &paths, listing);
     }
@@ -514,8 +517,17 @@ impl App {
 
     /// One toast per kind of problem, refreshed rather than stacked.
     fn report_nautilus(&mut self, detail: String) {
+        self.report_nautilus_with("nautilus-extensions", detail);
+    }
+
+    /// Activation failures use their own key so they do not replace a callback's notice.
+    fn report_nautilus_action(&mut self, detail: String) {
+        self.report_nautilus_with("nautilus-extensions-action", detail);
+    }
+
+    fn report_nautilus_with(&mut self, key: &'static str, detail: String) {
         self.show_notice(Notice::new(
-            "nautilus-extensions",
+            key,
             "Nautilus extensions and Scripts".into(),
             detail.clone(),
             detail,

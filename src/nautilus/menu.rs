@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -105,6 +106,8 @@ pub struct Menu {
     retry_at: Option<Instant>,
     /// The menu on screen, when one is; items show only while this matches `loaded`.
     shown: Option<Ask>,
+    /// Cleared when listings are suspended or replaced, so queued workers stop before sending.
+    listing_cancel: Arc<AtomicBool>,
     jobs: Latest<Answer>,
 }
 
@@ -132,6 +135,7 @@ impl Menu {
             loaded_generation: 0,
             retry_at: None,
             shown: None,
+            listing_cancel: Arc::new(AtomicBool::new(false)),
             jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
     }
@@ -198,6 +202,7 @@ impl Menu {
     /// An extension said its items changed: forget the cache and ask for the open menu's
     /// items again, so the next frame draws the new ones.
     pub fn refresh(&mut self) {
+        self.cancel_listing();
         self.jobs.cancel();
         self.loaded = None;
         self.loaded_generation = 0;
@@ -245,7 +250,13 @@ impl Menu {
         }
     }
 
+    fn cancel_listing(&mut self) {
+        self.listing_cancel.store(true, Ordering::SeqCst);
+        self.listing_cancel = Arc::new(AtomicBool::new(false));
+    }
+
     fn clear_listing(&mut self) {
+        self.cancel_listing();
         self.jobs.cancel();
         self.items.clear();
         self.base.clear();
@@ -274,13 +285,20 @@ impl Menu {
         if self.loaded.as_ref() == Some(&ask) {
             if self.loaded_generation == self.host.generation() {
                 if self.retry_at.is_none_or(|at| Instant::now() < at) {
+                    // A cached menu still cancels a pending preload for another selection.
+                    if self.jobs.is_busy() {
+                        self.cancel_listing();
+                        self.jobs.cancel();
+                    }
                     return;
                 }
                 // The wait for retained timed-out work is over; ask the host again.
+                self.cancel_listing();
                 self.jobs.cancel();
             } else {
                 // The ask was listed by a host generation that is gone. Clear the retained key
                 // so the same ask is listed again by the current host.
+                self.cancel_listing();
                 self.jobs.cancel();
             }
         }
@@ -288,8 +306,9 @@ impl Menu {
         let generation = self.host.generation();
         let host = self.host.clone();
         let scripts = self.scripts.clone();
+        let cancel = self.listing_cancel.clone();
         self.jobs.request_if_changed(&ask, move |ask| {
-            ask.run(&host, scripts.as_deref(), generation)
+            ask.run(&host, scripts.as_deref(), generation, &cancel)
         });
     }
 

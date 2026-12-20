@@ -141,6 +141,62 @@ class Archive(GObject.GObject, Nautilus.MenuProvider):
 }
 
 #[test]
+fn a_callback_notice_and_an_activation_failure_keep_separate_toasts() {
+    if crate::nautilus::python().is_none() {
+        return;
+    }
+    let dir = fixture();
+    let extensions = tempfile::tempdir().unwrap();
+    std::fs::write(
+        extensions.path().join("nautilus-both.py"),
+        r#"
+from gi.repository import Nautilus, GObject
+
+class Both(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, *args):
+        failing = Nautilus.MenuItem(name="Both::fail", label="Fail")
+        failing.connect("activate", self.activate)
+        plain = Nautilus.MenuItem(name="Both::plain", label="Plain")
+        return [failing, plain]
+
+    def activate(self, item):
+        raise RuntimeError("activation boom")
+"#,
+    )
+    .unwrap();
+    let app = nautilus_app(&dir, extensions.path());
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    right_click(&mut rt, "f:notes.md");
+    poll_until(&mut rt, "the extension menu did not list", |state| {
+        state.nautilus.items().len() == 2
+    });
+    let indices: Vec<usize> = rt
+        .state
+        .nautilus
+        .items()
+        .iter()
+        .map(|item| item.index)
+        .collect();
+    for index in indices {
+        rt.state.activate_nautilus(index);
+    }
+    poll_until(&mut rt, "both notices did not stay", |state| {
+        let details: Vec<&str> = state
+            .notices
+            .entries()
+            .iter()
+            .map(|entry| entry.options.detail.as_str())
+            .collect();
+        details
+            .iter()
+            .any(|detail| detail.contains("activation boom"))
+            && details.iter().any(|detail| detail.contains("no callback"))
+    });
+    rt.state.nautilus_host.stop();
+}
+
+#[test]
 fn entering_an_archive_keeps_a_host_notice_from_an_accepted_callback() {
     if crate::nautilus::python().is_none() {
         return;

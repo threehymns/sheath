@@ -158,6 +158,7 @@ pub struct Attributes {
     values: HashMap<PathBuf, HashMap<String, String>>,
     generation: u64,
     retry_at: Option<Instant>,
+    asked: Option<(Vec<String>, u64)>,
     jobs: Latest<AttributeAnswer>,
 }
 
@@ -174,6 +175,7 @@ impl Attributes {
             values: HashMap::new(),
             generation: 0,
             retry_at: None,
+            asked: None,
             jobs: Latest::default().debounce(PRELOAD_DELAY),
         }
     }
@@ -191,6 +193,26 @@ impl Attributes {
             .unwrap_or("")
     }
 
+    /// Whether this request differs from the one already asked for, so the list can skip
+    /// collecting every row's path while the same columns and listing are covered.
+    pub fn wants(&self, attributes: &[String], listing: u64) -> bool {
+        if !supported() || attributes.is_empty() {
+            return false;
+        }
+        if self.generation != self.host.generation() {
+            return true;
+        }
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return false;
+        }
+        if self.retry_at.is_some() {
+            return true;
+        }
+        self.asked
+            .as_ref()
+            .is_none_or(|(asked, asked_listing)| *asked_listing != listing || asked != attributes)
+    }
+
     pub fn preload(&mut self, attributes: &[String], paths: &[PathBuf], listing: u64) {
         if !supported() || attributes.is_empty() || paths.is_empty() {
             self.stop();
@@ -201,6 +223,7 @@ impl Attributes {
             self.jobs.cancel();
             self.values.clear();
             self.retry_at = None;
+            self.asked = None;
             self.generation = generation;
         }
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
@@ -212,6 +235,7 @@ impl Attributes {
             paths: paths.to_vec(),
             listing,
         };
+        self.asked = Some((attributes.to_vec(), listing));
         let host = self.host.clone();
         self.jobs
             .request_if_changed(&ask, move |ask| AttributeAnswer {
@@ -226,6 +250,7 @@ impl Attributes {
             // The host was replaced while this answer was on its way; do not cache attributes
             // from the old host.
             self.jobs.cancel();
+            self.asked = None;
             self.values.clear();
             self.generation = self.host.generation();
             return match answer.result {
@@ -247,6 +272,7 @@ impl Attributes {
             }
             Err(err) => {
                 self.jobs.cancel();
+                self.asked = None;
                 self.values.clear();
                 self.retry_at = Some(Instant::now() + REQUEST_RETRY);
                 Some(Err(err))
@@ -264,6 +290,7 @@ impl Attributes {
         self.jobs.cancel();
         self.values.clear();
         self.retry_at = None;
+        self.asked = None;
     }
 }
 

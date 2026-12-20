@@ -289,13 +289,23 @@ class ExplodingItem(Nautilus.MenuItem):
     def get_visible(self):
         raise RuntimeError("walk failed")
 
+class ExplodingName(Nautilus.MenuItem):
+    def get_name(self):
+        raise RuntimeError("name failed")
+
 class WalkFails(GObject.GObject, Nautilus.MenuProvider):
     def get_file_items(self, *args):
         return [ExplodingItem(name="Walk::bad", label="Bad")]
 
+    def get_background_items(self, *args):
+        return [ExplodingName(name="Name::bad", label="Bad")]
+
 class GoodMenu(GObject.GObject, Nautilus.MenuProvider):
     def get_file_items(self, *args):
         return [Nautilus.MenuItem(name="Good::item", label="Good")]
+
+    def get_background_items(self, *args):
+        return [Nautilus.MenuItem(name="Good::folder", label="Good folder")]
 
 class FailingColumns(GObject.GObject, Nautilus.ColumnProvider):
     def get_columns(self):
@@ -327,10 +337,77 @@ class GoodColumns(GObject.GObject, Nautilus.ColumnProvider):
         "only the good provider's item is kept: {items:?}"
     );
     assert_eq!(items[0].name, "Good::item");
+    let folders = host.background(dir.path()).unwrap();
+    assert_eq!(folders.len(), 1, "the good background provider stays");
+    assert_eq!(folders[0].name, "Good::folder");
 
     let columns = host.columns().unwrap();
     let labels: Vec<&str> = columns.iter().map(|column| column.label.as_str()).collect();
     assert_eq!(labels, ["One", "Two"]);
+}
+
+#[test]
+fn activation_refreshes_offered_file_attributes_from_scratch() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let seen = dir.path().join("seen");
+    std::fs::write(&source, "").unwrap();
+    std::fs::write(
+        dir.path().join("nautilus-refresh.py"),
+        r#"
+import os
+from gi.repository import Nautilus, GObject
+
+here = os.path.dirname(__file__)
+
+class Refresh(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvider):
+    def update_file_info(self, file):
+        if os.path.exists(os.path.join(here, "source")):
+            file.add_string_attribute("state", "present")
+
+    def get_file_items(self, files):
+        item = Nautilus.MenuItem(name="Refresh::item", label="Refresh")
+        item.connect("activate", self.activate, files[0])
+        return [item]
+
+    def activate(self, item, file):
+        temp = os.path.join(here, "seen.tmp")
+        with open(temp, "w") as handle:
+            handle.write("state=" + file.get_string_attribute("state"))
+        os.replace(temp, os.path.join(here, "seen"))
+"#,
+    )
+    .unwrap();
+    let target = dir.path().join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let host = Host::new(vec![dir.path().to_path_buf()]);
+    let items = host.files(std::slice::from_ref(&target)).unwrap();
+    assert_eq!(items.len(), 1);
+    std::fs::remove_file(&source).unwrap();
+    host.activate(
+        &items[0],
+        &Ask::Files {
+            targets: vec![target],
+            folder: dir.path().to_path_buf(),
+        },
+    )
+    .expect("the host accepts the action");
+    let started = std::time::Instant::now();
+    while !seen.exists() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the callback did not run"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "state=",
+        "an attribute the provider no longer sets must be cleared before the refresh"
+    );
 }
 
 #[test]

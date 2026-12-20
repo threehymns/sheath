@@ -477,7 +477,7 @@ class Imported(GObject.GObject, Nautilus.MenuProvider):
     std::fs::remove_file(&started).unwrap();
     host.stop();
     let error = host
-        .files_at(std::slice::from_ref(&target), generation)
+        .files_at(std::slice::from_ref(&target), generation, None)
         .unwrap_err();
     assert!(error.contains("stopped"), "{error}");
     std::thread::sleep(Duration::from_millis(150));

@@ -10,6 +10,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use std::time::Instant;
 
+/// The error a request reports when the extension host did not answer in time.
+pub(super) const TIMED_OUT: &str = "A Nautilus extension took too long to answer. The extension host will be replaced, and an action already running may still finish.";
+
 /// An abandoned child kept reachable for `stop` until it exits on its own. The handle stays
 /// unreaped until it is taken under this lock, so a signal can never reach a reused PID.
 pub(super) struct RetiredChild {
@@ -120,18 +123,14 @@ impl HostLines {
                 if at < deadline {
                     return Ok(line);
                 }
-                return Err(
-                    "A Nautilus extension took too long to answer, so it was stopped.".into(),
-                );
+                return Err(TIMED_OUT.into());
             }
             if self.closed.load(Ordering::Acquire) {
                 return Err("The Nautilus extension host stopped.".into());
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(
-                    "A Nautilus extension took too long to answer, so it was stopped.".into(),
-                );
+                return Err(TIMED_OUT.into());
             }
             let (next, _) = self
                 .ready
@@ -247,9 +246,14 @@ mod tests {
     #[test]
     fn an_answer_queued_before_the_deadline_survives_a_delayed_waiter() {
         let lines = HostLines::new();
-        let deadline = Instant::now() + Duration::from_millis(20);
         lines.push("end".into());
-        std::thread::sleep(Duration::from_millis(40));
+        let deadline = {
+            let queued = lines.queue.lock().unwrap();
+            let at = queued.front().unwrap().0;
+            at + Duration::from_millis(1)
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(Instant::now() > deadline, "the deadline has expired");
         assert_eq!(lines.wait(deadline).unwrap(), "end");
     }
 

@@ -207,6 +207,7 @@ impl App {
         self.crumbs_at.clear();
         self.menu = None;
         self.empty_menu = None;
+        self.nautilus.close();
         self.header_menu = None;
         self.place_menu = None;
         self.drive_menu = None;
