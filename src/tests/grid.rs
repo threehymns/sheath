@@ -511,7 +511,7 @@ fn the_grid_choice_is_remembered_for_the_folder() {
 }
 
 #[test]
-fn grid_arrows_clamp_to_the_visual_row_and_column() {
+fn grid_arrows_walk_across_row_edges_and_keep_their_column() {
     let dir = long_folder(24);
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
@@ -554,9 +554,30 @@ fn grid_arrows_clamp_to_the_visual_row_and_column() {
     key(&mut rt, Key::Right);
     assert_eq!(
         focused(&rt),
-        format!("{:02}", columns - 1),
-        "Right at the row's end stays in the row instead of wrapping below"
+        format!("{:02}", columns),
+        "Right at the row's end moves to the next row's first tile"
     );
+    key(&mut rt, Key::Left);
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", columns - 1),
+        "Left at the row's start moves back to the previous row's last tile"
+    );
+    rt.key(KeyEvent {
+        key: Key::Right,
+        mods: shift(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(focused(&rt), format!("{:02}", columns));
+    assert_eq!(
+        rt.state.selected_ids(),
+        [
+            format!("f:file{:02}.txt", columns - 1),
+            format!("f:file{:02}.txt", columns),
+        ],
+        "Shift+Right across a row edge extends the range to the next row's first tile"
+    );
+    key(&mut rt, Key::Left);
 
     key(&mut rt, Key::Down);
     assert_eq!(
@@ -575,8 +596,23 @@ fn grid_arrows_clamp_to_the_visual_row_and_column() {
     key(&mut rt, Key::Left);
     assert_eq!(
         focused(&rt),
-        format!("{:02}", columns),
-        "Left at the row's start stays in the row instead of wrapping above"
+        format!("{:02}", columns - 1),
+        "Left at the row's start wraps to the previous row's last tile"
+    );
+
+    key(&mut rt, Key::Home);
+    key(&mut rt, Key::Left);
+    assert_eq!(
+        focused(&rt),
+        "00",
+        "Left at the listing's first tile stays put"
+    );
+    key(&mut rt, Key::End);
+    key(&mut rt, Key::Right);
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", len - 1),
+        "Right at the listing's last tile stays put"
     );
 
     // The last row may be short: Down from the row above it, past its final tile's
@@ -596,6 +632,14 @@ fn grid_arrows_clamp_to_the_visual_row_and_column() {
         focused(&rt),
         format!("{:02}", last - columns),
         "Up keeps the column of the tile it came from"
+    );
+
+    click(&mut rt, &format!("f:file{last_row_start:02}.txt"));
+    key(&mut rt, Key::Left);
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", last_row_start - 1),
+        "Left at the short last row's start returns to the previous row's last tile"
     );
 }
 

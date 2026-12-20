@@ -3,14 +3,14 @@
 //     bun scripts/serve.js            # http://localhost:3000
 //     PORT=8080 bun scripts/serve.js
 //
-// The whole `target/web` folder is served from its root, with the module and wasm MIME types
-// the browser requires; a missing file is a 404, never the HTML page.
+// Missing files are 404s rather than the HTML page, so asset mistakes show up during
+// development.
 
 const root = new URL("../target/web/", import.meta.url);
 const port = Number(process.env.PORT ?? 3000);
 
-// The wasm module is most of the download, and gzip takes it from 8.6 MB to 3.7 MB. Compressed
-// bodies are kept per file until the next build replaces it, so a request never re-zips 8 MB.
+// The wasm module is most of the download, so compressible bodies are gzipped once per file
+// until the next build replaces it.
 const compressible = new Set([".html", ".js", ".wasm", ".css", ".json", ".svg"]);
 const zipped = new Map();
 
