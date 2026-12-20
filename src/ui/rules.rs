@@ -390,6 +390,13 @@ fn rule_row(
                     .key(format!("delete-rule-{index}"))
                     .group_opacity(0.0, 1.0),
             );
+    } else if read_only {
+        // A search jump still lands on a read-only row: it can take programmatic focus and
+        // draw the focus ring, but stays out of the Tab order and offers no press or drag.
+        line = line
+            .focusable(true)
+            .tab_index(-1)
+            .focus_ring(2.0, -2.0, k.c.border_focus);
     }
     line = line.offset(0.0, s.rule_drag.shift(kind, slot));
     if s.rule_drag.dragging() == Some((kind, slot)) {

@@ -142,3 +142,38 @@ fn a_rule_jump_follows_the_chosen_rule_across_a_reload() {
         "the chosen rule is the one that pulses"
     );
 }
+
+#[test]
+fn a_search_jump_focuses_a_read_only_rule_row() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"here\" {\n    match path=\"/a\"\n    layout grid\n}\n",
+    )
+    .unwrap();
+    let (app, _) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    // A file that stops parsing keeps its last-good rules on show, read only.
+    rt.state.rule_error = Some("config.kdl did not parse".to_owned());
+    open_settings(&mut rt);
+
+    find_shortcut(&mut rt);
+    type_text(&mut rt, "here");
+    key(&mut rt, plain(Key::Enter));
+    settle(&mut rt, 25);
+
+    assert_eq!(rt.state.settings, Some(SettingsTab::Rules));
+    assert!(rt.state.rules_read_only());
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("rule-here-0"),
+        "the read-only rule row takes focus on a search jump"
+    );
+    assert!(inside(&rt, "rule-here-0", "settings-scroll"));
+    assert!(
+        rt.state
+            .settings_search
+            .pulse(SettingsTarget::Rule(0))
+            .is_some()
+    );
+}
