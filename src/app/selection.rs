@@ -343,6 +343,7 @@ impl App {
             None => {
                 self.menu = None;
                 self.empty_menu = None;
+                self.nautilus.close();
             }
         }
     }
