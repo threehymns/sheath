@@ -349,8 +349,15 @@ fn property_line(k: &Kit, edit: &RuleEdit, prop: RuleProp) -> El {
         .w_full()
         .center_y()
         .gap(6.0)
+        .flex_wrap()
         .hover_group()
-        .child(text(name).font(k.ty.ui).color(k.c.text_base).w(96.0))
+        .child(
+            text(name)
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .w(96.0)
+                .truncate(),
+        )
         .child(
             Select::new(format!("prop-select-{name}"), prop.options())
                 .current(prop.label(&edit.draft.props))

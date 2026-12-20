@@ -30,6 +30,7 @@ mod rules_drag;
 mod rules_editor;
 mod rules_glob;
 mod rules_list;
+mod rules_narrow;
 mod rules_tab;
 mod scroll;
 mod selection;
