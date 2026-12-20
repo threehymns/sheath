@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_process::Child;
-use event_listener::Event;
 use futures_lite::future;
 use futures_lite::io::AsyncReadExt;
 use zbus::zvariant::{Array, OwnedObjectPath, OwnedValue, Str, Value};
@@ -125,9 +124,9 @@ impl Backend {
             }
             buffer
         };
-        let close = Arc::new(CloseSignal::default());
+        let control = Arc::new(RequestControl::new(child));
         let object = RequestObject {
-            close: close.clone(),
+            control: control.clone(),
         };
         if let Err(error) = self
             .connection
@@ -138,12 +137,9 @@ impl Backend {
             eprintln!("sheath: couldn’t export the request at {handle}: {error}");
         }
 
-        let (status, (output, complaints)) = future::zip(
-            wait_for_exit(&mut child, &close),
-            future::zip(output, complaints),
-        )
-        .await;
-        let cancelled = close.is_closed();
+        let (status, (output, complaints)) =
+            future::zip(control.wait_for_exit(), future::zip(output, complaints)).await;
+        let cancelled = control.is_closed();
 
         let _ = self
             .connection
@@ -226,65 +222,63 @@ impl Backend {
     }
 }
 
-enum WaitOutcome {
-    Exited(Option<i32>),
-    Closed,
-}
-
-async fn wait_for_exit(child: &mut Child, close: &CloseSignal) -> Option<i32> {
-    let listener = close.wake.listen();
-    if !close.is_closed() {
-        let outcome = future::race(
-            async {
-                WaitOutcome::Exited(child.status().await.ok().and_then(|status| status.code()))
-            },
-            async {
-                listener.await;
-                WaitOutcome::Closed
-            },
-        )
-        .await;
-        if let WaitOutcome::Exited(code) = outcome {
-            return code;
-        }
-    }
-    let _ = child.kill();
-    child.status().await.ok().and_then(|status| status.code())
-}
-
-struct CloseSignal {
+struct RequestControl {
+    child: Mutex<Option<Child>>,
     closed: AtomicBool,
-    wake: Event,
 }
 
-impl Default for CloseSignal {
-    fn default() -> Self {
+impl RequestControl {
+    fn new(child: Child) -> Self {
         Self {
+            child: Mutex::new(Some(child)),
             closed: AtomicBool::new(false),
-            wake: Event::new(),
         }
     }
-}
 
-impl CloseSignal {
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        self.wake.notify(1);
+        if let Some(child) = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+        {
+            let _ = child.kill();
+        }
     }
 
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
+
+    async fn wait_for_exit(&self) -> Option<i32> {
+        let status = {
+            let mut child = self
+                .child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match child.as_mut() {
+                Some(child) => child.status(),
+                None => return None,
+            }
+        };
+        let code = status.await.ok().and_then(|status| status.code());
+        self.child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        code
+    }
 }
 
 struct RequestObject {
-    close: Arc<CloseSignal>,
+    control: Arc<RequestControl>,
 }
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
 impl RequestObject {
     fn close(&self) {
-        self.close.close();
+        self.control.close();
     }
 }
 

@@ -8,7 +8,6 @@ description = "The xdg-desktop-portal FileChooser backend that runs Sheath's pic
 zbus = { version = "5", default-features = false, features = ["async-io"] }
 async-io = "2"
 async-process = "2"
-event-listener = "5"
 futures-lite = "2"
 tempfile = "3"
 

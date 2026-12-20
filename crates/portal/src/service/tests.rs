@@ -151,21 +151,49 @@ fn closing_a_waiting_picker_kills_it() {
 
     let dir = tempfile::tempdir().unwrap();
     let picker = script(dir.path(), "sleep.sh", "#!/bin/sh\nexec sleep 5\n");
-    let mut child = super::session::spawn(&picker, &[], &DisplayCache::default()).unwrap();
-    let close = Arc::new(CloseSignal::default());
+    let child = super::session::spawn(&picker, &[], &DisplayCache::default()).unwrap();
+    let close = Arc::new(RequestControl::new(child));
     let signal = close.clone();
     let closer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
         signal.close();
     });
     let at = Instant::now();
-    let status = async_io::block_on(wait_for_exit(&mut child, &close));
+    let status = async_io::block_on(close.wait_for_exit());
     closer.join().unwrap();
     assert_eq!(status, None, "the killed picker carries no exit code");
     assert!(close.is_closed());
     assert!(
         at.elapsed() < Duration::from_secs(2),
         "Close stops the wait promptly"
+    );
+}
+
+#[test]
+fn closing_a_picker_kills_it_without_a_waiter() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let picker = script(dir.path(), "sleep.sh", "#!/bin/sh\nexec sleep 5\n");
+    let child = super::session::spawn(&picker, &[], &DisplayCache::default()).unwrap();
+    let mut control = RequestControl::new(child);
+    control.close();
+    let child = control.child.get_mut().unwrap().as_mut().unwrap();
+    let at = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_status().unwrap() {
+            break status;
+        }
+        assert!(
+            at.elapsed() < Duration::from_secs(2),
+            "Close kills the picker without a waiter"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        status.code(),
+        None,
+        "the killed picker carries no exit code"
     );
 }
 
