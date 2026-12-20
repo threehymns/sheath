@@ -10,19 +10,28 @@ use std::time::Duration;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use super::scrolling::SEARCH_WAKE;
-use super::{App, SettingsTab};
+use super::{App, SettingsTab, rule_key};
 use crate::settings_search::{self, SettingsSearchHit, SettingsTarget};
 
 /// Two 650 ms pulses, as a quick locate cue on the page element a result opened.
 const FLASH_SECONDS: f64 = 1.3;
 const FLASH_PULSE_SECONDS: f64 = 0.65;
 
+/// A chosen result waiting one poll before it scrolls, focuses and pulses its page element.
+struct PendingReveal {
+    target: SettingsTarget,
+    /// The rule's row key when a rule was chosen, so a rule list reloaded before the
+    /// reveal lands still resolves to that rule, or to nothing when it is gone.
+    rule: Option<String>,
+    wait: u8,
+}
+
 #[derive(Default)]
 pub struct SettingsSearch {
     pub query: TextEdit,
     pub selected: usize,
     target: Option<SettingsTarget>,
-    reveal: Option<(SettingsTarget, u8)>,
+    reveal: Option<PendingReveal>,
     flash_started: Option<f64>,
     now: f64,
 }
@@ -106,6 +115,7 @@ impl App {
         self.settings_search.query.clear();
         self.settings_search.query.focused = true;
         self.settings_search.selected = 0;
+        self.settings_search.reveal = None;
     }
 
     pub fn clear_settings_search(&mut self, tx: &mut Tx) {
@@ -157,9 +167,17 @@ impl App {
             self.close_rule_edit();
         }
         self.open_tab(target.tab());
+        let rule = match target {
+            SettingsTarget::Rule(index) => rule_key(&self.rules.rules, index),
+            _ => None,
+        };
         self.settings_search.target = None;
         self.settings_search.flash_started = None;
-        self.settings_search.reveal = Some((target, 1));
+        self.settings_search.reveal = Some(PendingReveal {
+            target,
+            rule,
+            wait: 1,
+        });
         true
     }
 
@@ -236,45 +254,57 @@ impl App {
             return false;
         }
         let mut redraw = false;
-        if let Some((target, wait)) = self.settings_search.reveal {
-            if wait == 0 {
-                self.settings_search.reveal = None;
-                // A rule open in its editor replaces the row; land on the editor instead.
-                let editor_index = match target {
-                    SettingsTarget::Rule(index)
-                        if self
-                            .rule_edit
-                            .as_ref()
-                            .is_some_and(|edit| !edit.new && edit.index == index) =>
-                    {
-                        Some(index)
-                    }
-                    _ => None,
+        if let Some(pending) = self.settings_search.reveal.take() {
+            if pending.wait == 0 {
+                let target = match pending.target {
+                    SettingsTarget::Rule(_) => pending
+                        .rule
+                        .as_deref()
+                        .and_then(|key| self.rule_at_key(key))
+                        .map(SettingsTarget::Rule),
+                    target => Some(target),
                 };
-                let key = editor_index
-                    .map(|index| format!("rule-editor-{index}"))
-                    .unwrap_or_else(|| target.dom_key(&self.rules));
-                if !key.is_empty() {
-                    match target {
-                        SettingsTarget::FolderRules | SettingsTarget::EntryRules => {
-                            tx.scroll_key_to(key, 12.0);
+                if let Some(target) = target {
+                    // A rule open in its editor replaces the row; land on the editor instead.
+                    let editor_index = match target {
+                        SettingsTarget::Rule(index)
+                            if self
+                                .rule_edit
+                                .as_ref()
+                                .is_some_and(|edit| !edit.new && edit.index == index) =>
+                        {
+                            Some(index)
                         }
-                        _ => {
-                            tx.scroll_center_unless_visible_in("settings-scroll", key);
+                        _ => None,
+                    };
+                    let key = editor_index
+                        .map(|index| format!("rule-editor-{index}"))
+                        .unwrap_or_else(|| target.dom_key(&self.rules));
+                    if !key.is_empty() {
+                        match target {
+                            SettingsTarget::FolderRules | SettingsTarget::EntryRules => {
+                                tx.scroll_key_to(key, 12.0);
+                            }
+                            _ => {
+                                tx.scroll_center_unless_visible_in("settings-scroll", key);
+                            }
                         }
                     }
+                    let focus = editor_index
+                        .map(|_| "rule-field-name".to_owned())
+                        .unwrap_or_else(|| target.focus_key(&self.rules));
+                    if !focus.is_empty() {
+                        tx.focus(focus, true);
+                    }
+                    self.settings_search.target = Some(target);
+                    self.settings_search.flash_started = Some(t);
+                    redraw = true;
                 }
-                let focus = editor_index
-                    .map(|_| "rule-field-name".to_owned())
-                    .unwrap_or_else(|| target.focus_key(&self.rules));
-                if !focus.is_empty() {
-                    tx.focus(focus, true);
-                }
-                self.settings_search.target = Some(target);
-                self.settings_search.flash_started = Some(t);
-                redraw = true;
             } else {
-                self.settings_search.reveal = Some((target, wait - 1));
+                self.settings_search.reveal = Some(PendingReveal {
+                    wait: pending.wait - 1,
+                    ..pending
+                });
                 redraw = true;
             }
         }
@@ -290,6 +320,11 @@ impl App {
             }
         }
         redraw
+    }
+
+    fn rule_at_key(&self, key: &str) -> Option<usize> {
+        (0..self.rules.rules.len())
+            .find(|&index| rule_key(&self.rules.rules, index).as_deref() == Some(key))
     }
 }
 
