@@ -5,6 +5,25 @@ use super::host::Host;
 use super::menu::Answer;
 use super::scripts;
 
+/// Puts the Scripts after extension items already in hand.
+pub(super) fn combine(mut items: Vec<Item>, script_items: Vec<Item>) -> Vec<Item> {
+    scripts::append(&mut items, script_items);
+    items
+}
+
+/// The item at one of the host's preorder positions, submenus included.
+pub(super) fn find_item(items: &[Item], index: usize) -> Option<&Item> {
+    for item in items {
+        if item.index == index {
+            return Some(item);
+        }
+        if let Some(found) = find_item(&item.children, index) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// One item in the Nautilus menu: an extension's, or one of the user's Scripts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {

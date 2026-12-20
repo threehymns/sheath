@@ -205,24 +205,6 @@ fn right_clicking_past_the_last_row_opens_the_folders_own_menu() {
     assert!(dir.path().join("New Folder").is_dir());
 }
 
-/// The point on a menu item carrying `label`, for menus whose item order is not the point.
-fn menu_label_point(rt: &Runtime<App>, label: &str) -> (f32, f32) {
-    let rect = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.text.as_deref() == Some(label))
-        .map(|e| e.rect)
-        .unwrap_or_else(|| panic!("no menu item labelled {label:?}"));
-    (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
-}
-
-fn click_menu_label(rt: &mut Runtime<App>, label: &str) {
-    let (x, y) = menu_label_point(rt, label);
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.1);
-}
-
 #[test]
 fn a_folder_rows_menu_makes_a_folder_in_it_and_adds_it_to_the_sidebar() {
     let dir = fixture();
