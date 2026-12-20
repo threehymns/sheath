@@ -108,6 +108,9 @@ impl App {
 
     pub fn settings_search_changed(&mut self, tx: &mut Tx) {
         self.settings_search.selected = 0;
+        // The edited query replaces the chosen result, so a jump still owed to the old
+        // query must not land.
+        self.settings_search.reveal = None;
         tx.scroll_to_y("settings-search-scroll", 0.0);
     }
 
