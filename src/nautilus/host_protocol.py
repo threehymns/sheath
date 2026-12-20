@@ -357,6 +357,8 @@ def _activate_in(loaded, mode, path, provider_index, position, name, token, targ
     # still hold them.
     files = offered_files or [FileInfo(target_path) for target_path in targets]
     info_files = files[:1] if mode == "background" else files
+    for info_file in info_files:
+        info_file._reset_extension_info()
     _updates(loaded, info_files, time.monotonic() + ASYNC_WAIT)
     if not item.get_sensitive():
         return "This action is disabled."

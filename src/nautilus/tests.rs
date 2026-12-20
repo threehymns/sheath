@@ -35,6 +35,7 @@ fn scripts_survive_a_failed_extension_host() {
     assert_eq!(items[0].children[0].label, "run");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_data_folders_follow_the_xdg_order_and_only_keep_absolute_system_paths() {
     let dirs = dirs_in(
@@ -64,6 +65,7 @@ fn the_data_folders_follow_the_xdg_order_and_only_keep_absolute_system_paths() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn an_empty_xdg_data_dirs_uses_the_default_roots() {
     let dirs = dirs_in(Some(Path::new("/home/me")), None, "");

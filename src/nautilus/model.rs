@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use super::host::Host;
 use super::menu::Answer;
@@ -76,12 +77,18 @@ impl Ask {
     /// The extension items this menu would offer and the Scripts beside them. They stay apart
     /// so a later Scripts scan can replace its own half without asking the host again. A host
     /// failure comes back with the Scripts, so one broken extension does not hide them.
-    pub(super) fn run(&self, host: &Host, scripts_dir: Option<&Path>, generation: u64) -> Answer {
+    pub(super) fn run(
+        &self,
+        host: &Host,
+        scripts_dir: Option<&Path>,
+        generation: u64,
+        cancel: &AtomicBool,
+    ) -> Answer {
         let scripts_at = scripts::snapshot_stamp();
         let scripts = scripts_dir.map(scripts::discover).unwrap_or_default();
         let result = match self {
-            Ask::Files { targets, .. } => host.files_at(targets, generation),
-            Ask::Folder(folder) => host.background_at(folder, generation),
+            Ask::Files { targets, .. } => host.files_at(targets, generation, Some(cancel)),
+            Ask::Folder(folder) => host.background_at(folder, generation, Some(cancel)),
         };
         Answer::new(self.clone(), result, scripts, scripts_at, generation)
     }

@@ -242,7 +242,7 @@ class Exit(GObject.GObject, Nautilus.MenuProvider):
     }
     let old_generation = host.generation();
     let error = host
-        .files_at(std::slice::from_ref(&target), old_generation)
+        .files_at(std::slice::from_ref(&target), old_generation, None)
         .unwrap_err();
     assert!(error.contains("stopped"), "{error}");
     assert_ne!(host.generation(), old_generation);
@@ -286,7 +286,7 @@ class Wait(GObject.GObject, Nautilus.MenuProvider):
     let waiting = {
         let host = host.clone();
         let target = target.clone();
-        std::thread::spawn(move || host.files_at(&[target], generation))
+        std::thread::spawn(move || host.files_at(&[target], generation, None))
     };
     let started = std::time::Instant::now();
     while !started_file.exists() {
@@ -301,7 +301,7 @@ class Wait(GObject.GObject, Nautilus.MenuProvider):
     let fresh = {
         let host = host.clone();
         let target = target.clone();
-        std::thread::spawn(move || host.files_at(&[target], stopped_generation))
+        std::thread::spawn(move || host.files_at(&[target], stopped_generation, None))
     };
     let error = waiting.join().unwrap().unwrap_err();
     assert!(error.contains("stopped"), "{error}");

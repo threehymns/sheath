@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ mod process;
 mod requests;
 #[cfg(not(target_arch = "wasm32"))]
 use process::joined;
-use process::{HostLines, HostProcess, HostShared, RetiredChild, send};
+use process::{HostLines, HostProcess, HostShared, RetiredChild, TIMED_OUT, send};
 
 /// The extension host. It is Python because the extensions it loads are Python: it has to
 /// import their modules and hand them the Nautilus objects their menu providers expect.
@@ -309,15 +309,22 @@ impl Host {
 
     /// Sends one request bound to the host generation the caller saw when it scheduled the
     /// work, so work queued behind a stop cannot start a replacement host. The tokens are
-    /// percent-encoded so a path with a tab or a newline cannot forge a field.
-    fn request_at(&self, mode: &str, args: &[Vec<u8>], generation: u64) -> Result<String, String> {
+    /// percent-encoded so a path with a tab or a newline cannot forge a field. A listing whose
+    /// cancel flag is set before it reaches the host is dropped without starting or writing.
+    fn request_at(
+        &self,
+        mode: &str,
+        args: &[Vec<u8>],
+        generation: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, String> {
         if self.generation() != generation {
             return Err("The Nautilus extension host stopped.".into());
         }
         if !supported() || python_extensions(&self.dirs).is_empty() {
             return Ok(String::new());
         }
-        self.send_request(mode, args, generation)
+        self.send_request(mode, args, generation, cancel)
     }
 
     fn send_request(
@@ -325,9 +332,16 @@ impl Host {
         mode: &str,
         args: &[Vec<u8>],
         generation: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
         let _serial = self.requests.lock().unwrap();
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst)) {
+            return Ok(String::new());
+        }
         self.start(Some(generation))?;
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst)) {
+            return Ok(String::new());
+        }
         let mut line = String::from(mode);
         for arg in args {
             line.push('\t');
@@ -373,7 +387,7 @@ impl Host {
                         }
                     }
                     return Err(if timed_out {
-                        "A Nautilus extension took too long to answer, so it was stopped.".into()
+                        TIMED_OUT.into()
                     } else {
                         "Couldn’t talk to the Nautilus extension host.".into()
                     });

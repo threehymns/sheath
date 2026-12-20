@@ -292,6 +292,10 @@ class FileInfo:
     def add_emblem(self, name):
         self._emblems.append(str(name))
 
+    def _reset_extension_info(self):
+        self._attributes.clear()
+        self._emblems.clear()
+
     def get_emblems(self):
         return list(self._emblems)
 

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use super::super::model::{Ask, Column, Item};
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,13 +16,14 @@ use super::process::path_bytes;
 impl Host {
     #[cfg(test)]
     pub fn files(&self, paths: &[PathBuf]) -> Result<Vec<Item>, String> {
-        self.files_at(paths, self.generation())
+        self.files_at(paths, self.generation(), None)
     }
 
     pub(in crate::nautilus) fn files_at(
         &self,
         paths: &[PathBuf],
         generation: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Item>, String> {
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -30,23 +32,25 @@ impl Host {
             .iter()
             .map(|path| path_bytes(path))
             .collect::<Vec<_>>();
-        Ok(parse(&self.request_at("files", &args, generation)?))
+        Ok(parse(&self.request_at("files", &args, generation, cancel)?))
     }
 
     #[cfg(test)]
     pub fn background(&self, folder: &Path) -> Result<Vec<Item>, String> {
-        self.background_at(folder, self.generation())
+        self.background_at(folder, self.generation(), None)
     }
 
     pub(in crate::nautilus) fn background_at(
         &self,
         folder: &Path,
         generation: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Item>, String> {
         Ok(parse(&self.request_at(
             "background",
             &[path_bytes(folder)],
             generation,
+            cancel,
         )?))
     }
 
@@ -60,6 +64,7 @@ impl Host {
             "columns",
             &[],
             generation,
+            None,
         )?))
     }
 
@@ -92,6 +97,7 @@ impl Host {
             "attributes",
             &args,
             generation,
+            None,
         )?))
     }
 
@@ -133,7 +139,7 @@ impl Host {
             item.token.as_bytes().to_vec(),
         ];
         args.extend(ask.targets().iter().map(|path| path_bytes(path)));
-        let out = match self.send_request("activate", &args, generation) {
+        let out = match self.send_request("activate", &args, generation, None) {
             Ok(out) => out,
             Err(err) if err.contains("took too long") => {
                 return Err("A Nautilus extension took too long to answer. The action may still be running."

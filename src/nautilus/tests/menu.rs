@@ -177,6 +177,67 @@ fn all_outstanding_activation_results_are_kept_until_polled() {
 }
 
 #[test]
+fn suspending_a_menu_drops_a_listing_queued_behind_another_request() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let release = dir.path().join("release");
+    let calls = dir.path().join("calls");
+    std::fs::write(
+        dir.path().join("nautilus-queued.py"),
+        r#"
+import os
+import time
+from gi.repository import Nautilus, GObject
+
+here = os.path.dirname(__file__)
+
+class Queued(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, *args):
+        with open(os.path.join(here, "calls"), "a") as handle:
+            handle.write("call\n")
+        while not os.path.exists(os.path.join(here, "release")):
+            time.sleep(0.01)
+        return [Nautilus.MenuItem(name="Queued::item", label="Queued")]
+"#,
+    )
+    .unwrap();
+    let target = dir.path().join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let host = std::sync::Arc::new(Host::new(vec![dir.path().to_path_buf()]));
+    let first = {
+        let host = host.clone();
+        let target = target.clone();
+        std::thread::spawn(move || host.files(&[target]))
+    };
+    let started = Instant::now();
+    while !calls.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the first listing did not reach the host"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut menu = Menu::with(host.clone());
+    menu.scripts = None;
+    menu.open_files(std::slice::from_ref(&target), dir.path());
+    // Outlast the 120 ms debounce so the worker is waiting on the host request lock.
+    std::thread::sleep(Duration::from_millis(300));
+    menu.suspend();
+    std::fs::write(&release, "").unwrap();
+    first.join().unwrap().expect("the first listing answered");
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap(),
+        "call\n",
+        "a suspended listing must not reach the provider"
+    );
+    assert!(menu.land().is_none());
+    host.stop();
+}
+
+#[test]
 fn a_busy_host_error_is_retried_after_the_retired_work_finishes() {
     let folder = std::path::PathBuf::from("/view");
     let ask = Ask::Folder(folder.clone());
