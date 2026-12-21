@@ -7,7 +7,8 @@ use actions_ui::settings::{settings_row, settings_section};
 use chrome::{Corner, CornerControl};
 use rune::{DragAutoScroll, El, Icon, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance, Switch, glyphs, scrim,
+    Button, ButtonVariant, ControlSize, Kit, ScrollBar, ScrollBarStyle, Select, SelectAppearance,
+    Switch, glyphs, scrim,
 };
 
 use crate::Window;
@@ -161,7 +162,9 @@ pub fn layer(s: &Window, tab: SettingsTab, k: &Kit, layers: &mut Vec<El>) {
                         .pb(24.0)
                         .gap(24.0)
                         .child(body),
-                ),
+                )
+                // The page's bar follows the system show preference; a page that fits shows none.
+                .scroll_bar_styled(ScrollBarStyle::from_kit(k)),
         );
     // The Done button sits in a bite taken out of the dialog's top-right corner.
     let done = CornerControl {

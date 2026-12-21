@@ -1,7 +1,9 @@
 use crate::app::{App, PREVIEW_LIMIT, Preview};
 use crate::format;
 use rune::{Align, DragAutoScroll, El, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, file_icon, glyphs};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, ScrollBar, ScrollBarStyle, file_icon, glyphs,
+};
 
 use super::entry_icon;
 
@@ -361,7 +363,10 @@ fn preview_section(s: &App, k: &'static Kit) -> El {
                                     .color(k.c.text_muted)
                                     .wrap_anywhere(),
                             ),
-                    ),
+                    )
+                    // The panel itself does not scroll; only the text does, and its bar
+                    // follows the system show preference. A preview that fits shows none.
+                    .scroll_bar_styled(ScrollBarStyle::from_kit(k)),
             );
         }
         Some(Preview::Image) => {
