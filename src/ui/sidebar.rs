@@ -191,7 +191,7 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive, is_current: bool) -> El {
         // The unmount button sits in the row's trailing slot, at its end: the kit holds that
         // slot outside its hidden leading slot, so the button is a Tab stop of its own.
         let row = row.icon(&crate::icons::DRIVE);
-        // A picker changes nothing: the menus hide eject there, and the row button
+        // A picker changes nothing: it offers no drive menu, and the row button
         // (guarded to a no-op under pick) is not offered as a Tab stop either.
         if s.pick.is_some() {
             row
@@ -270,6 +270,7 @@ fn unmount_button(k: &'static Kit, id: String, name: String) -> El {
     .key(key)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_row(
     s: &App,
     k: &'static Kit,

@@ -1,7 +1,7 @@
 use actions::{Action, Keybinds};
 use rune::{
-    Color, Cursor, El, GrowthSpec, Icon, Key, KeyEvent, Spring, TextEdit, Tx, col, el, icon, row,
-    text,
+    Color, Cursor, DragAutoScroll, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, Spring,
+    TextEdit, Tx, col, el, icon, row, text,
 };
 use rune_kit::{Kit, TextInput, scrim};
 use std::borrow::Cow;
@@ -62,8 +62,6 @@ pub trait PaletteHost<A: Action>: Sized {
     fn palette_enabled(&self, action: A) -> bool;
     fn palette_run(&mut self, action: A, tx: &mut Tx);
     fn palette_close(&mut self);
-    /// Wraps the list in the host's scroll area. Each app keeps its own scroll bookkeeping.
-    fn palette_scroll(&self, content: El) -> El;
 
     fn palette_edit(&mut self) -> &mut TextEdit {
         &mut self.palette_mut().query
@@ -132,6 +130,14 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
     let panel = if k.dark { k.c.bg_base } else { k.c.layer_02 };
     let field = TextInput::new(&palette.query)
         .placeholder("Type a command")
+        // The field keeps the keyboard while the arrows move the highlight, so the
+        // highlighted row is its active descendant: a screen reader follows the arrows
+        // without the focus leaving the field.
+        .active_descendant(
+            program
+                .get(palette.selected)
+                .map(|action| format!("command-{}", action.id())),
+        )
         .leading_icon(k.glyph.search)
         .width(None)
         .plain()
@@ -142,7 +148,13 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
         .build(k)
         .key("command-field");
     // Padding lives on the list, not on each row: margins on a `w_full` row would overflow it.
-    let mut list = col().key("command-list").w_full().px(6.0).py(6.0);
+    let mut list = col()
+        .key("command-list")
+        .role("listbox")
+        .label("Commands")
+        .w_full()
+        .px(6.0)
+        .py(6.0);
     if program.is_empty() {
         list = list.child(
             row().key("command-none").px(12.0).py(14.0).child(
@@ -152,8 +164,8 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
             ),
         );
     } else {
-        // The rows are virtual: the panel shows about eleven at a time (each host's scroll
-        // area caps the list at 380pt), so building and laying out every filtered action on
+        // The rows are virtual: the panel shows about eleven at a time (the scroll viewport
+        // caps the list at 380pt), so building and laying out every filtered action on
         // every keystroke paid for rows nobody sees. Only the mounted window builds;
         // `scroll_into_view` still reaches any row by its key, which is what the arrow keys
         // drive. The estimate is the plain row height: Rune adds the container gap to the
@@ -186,8 +198,21 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
             .virtual_overscan(0.5, 0.25);
         list = list.child(window);
     }
+    let list = col()
+        .key("command-scroll")
+        .w_full()
+        .max_h(380.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(12.0)
+        .scroll_margin(CLEARANCE_ROWS * (ROW_HEIGHT + ROW_GAP))
+        .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
+        .child(list);
     let panel = col()
         .key("command-bar")
+        .role("dialog")
+        .label("Command palette")
         .w(560.0)
         .max_h(440.0)
         .radius(10.0)
@@ -202,7 +227,7 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
                 .w_full()
                 .fill(k.c.border_muted),
         )
-        .child(s.palette_scroll(list));
+        .child(list);
     (
         scrim("command-scrim", |s: &mut H| s.palette_close()).fill(k.alpha(k.c.black, 0.28)),
         col()
@@ -230,6 +255,12 @@ fn palette_row<A: Action, H: PaletteHost<A> + 'static>(
     let is_selected = index == s.palette().selected;
     let mut line = row()
         .key(format!("command-{}", action.id()))
+        .role("option")
+        .label(action.label())
+        // On an option, checked state reads as selected state: the highlighted row is
+        // the selected one, and a command that cannot run reads as disabled.
+        .checked(is_selected)
+        .disabled(!enabled)
         .w_full()
         .h(ROW_HEIGHT)
         .px(8.0)

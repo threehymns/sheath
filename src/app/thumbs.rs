@@ -65,6 +65,14 @@ impl Thumbs {
 
     pub(super) fn attach(&mut self, cache: Arc<ImageCache>) {
         self.cache = Some(cache);
+        // Decodes asked for before a cache was attached captured none and
+        // settle quietly (see `start`), so drop any still in flight and
+        // forget the window and retry flag: the next request pass re-asks
+        // the same window, now with somewhere to put the pixels, instead
+        // of skipping it as unchanged.
+        self.pending.clear();
+        self.window = None;
+        self.retry = false;
     }
 
     /// Starts a request pass for one window's pictures: pins them against eviction, drops
@@ -107,9 +115,17 @@ impl Thumbs {
             None => Latest::default(),
         };
         let key = key.clone();
-        job.request(key.clone(), move |key| {
+        // `request_opt`: a decode with no picture and no error (asked before
+        // a cache was attached) settles without landing or waking, so an
+        // idle window draws nothing for it. A failure still lands, as
+        // `Finished` with its error, and is remembered as failed in `take`.
+        job.request_opt(key.clone(), move |key| {
             let (image, error) = decode_at(&key).into_image(cache.as_deref(), &key, &handed);
-            Finished { key, image, error }
+            if image.is_none() && error.is_none() {
+                None
+            } else {
+                Some(Finished { key, image, error })
+            }
         });
         self.pending.insert(key, job);
     }
@@ -121,11 +137,6 @@ impl Thumbs {
         for (key, job) in std::mem::take(&mut self.pending) {
             match job.take() {
                 Some(finished) => {
-                    // Before `setup` there is nowhere to put the pixels; ask again next pass.
-                    if finished.image.is_none() && finished.error.is_none() {
-                        self.retry = true;
-                        continue;
-                    }
                     self.store(finished.key, finished.image);
                     landed = true;
                 }
@@ -133,7 +144,15 @@ impl Thumbs {
                 None if job.is_pending() => {
                     self.pending.insert(key, job);
                 }
-                // Settled without an answer. Dropping a `Latest` cancels it, so it stays gone.
+                // Settled without an answer: a quiet `request_opt` settle
+                // (no cache was attached when it was asked) or a lost
+                // worker. Dropping a `Latest` cancels it, so it stays gone.
+                // With no cache attached the pass asks again next time --
+                // `attach` also clears the window, so a picture asked for
+                // before it gains its chance once one is there.
+                None if self.cache.is_none() => {
+                    self.retry = true;
+                }
                 None => {}
             }
         }
@@ -241,7 +260,7 @@ impl App {
     /// The rows the thumbnail window covers: the viewport's slice of the list or grid, plus
     /// overscan. Before the first layout sized the viewport, one page is asked for.
     fn thumb_window(&self) -> (usize, usize) {
-        let offset = self.told_offset();
+        let offset = self.list_scroll();
         let height = self.rows_view[3];
         if self.is_grid() {
             let columns = self.grid_columns().max(1);
@@ -359,30 +378,4 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // The pool is offered the whole window in one pass. Offering a dozen at a time made each
-    // batch wait for its slowest decode before the next could start, so a folder loaded at the
-    // batch rate rather than at the decoders' rate.
-    #[test]
-    fn the_whole_window_is_offered_at_once() {
-        let pictures: Vec<Key> = (0..40)
-            .map(|i| {
-                Key::file(
-                    &std::env::temp_dir().join(format!("sheath-missing-{i}.png")),
-                    None,
-                    i as u64,
-                    THUMB_PIXELS,
-                )
-            })
-            .collect();
-        let mut thumbs = Thumbs::default();
-        thumbs.queue(&pictures, (0, pictures.len(), 0));
-        assert_eq!(
-            thumbs.pending.len() + thumbs.waiting.len(),
-            pictures.len(),
-            "every picture in the window is in flight before the first frame"
-        );
-    }
-}
+mod tests;

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+#
+# The slow gate: formatting, compilation, lints, the keybind refusal guard and the
+# tests. Run it yourself for a full check. CI checks formatting only, because the
+# native build needs Zig 0.17 (see `.github/workflows/checks.yml`).
+#
+#   scripts/gate            # everything
+#   scripts/gate fmt        # one step, by name: refusal, fmt, check, clippy, test
+
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+case "${1:-all}" in
+  all|refusal|fmt|check|clippy|test) ;;
+  *)
+    printf 'unknown step: %s (use refusal, fmt, check, clippy, test or nothing)\n' "$1" >&2
+    exit 2
+    ;;
+esac
+
+steps() {
+  if [ "${1:-all}" = all ]; then
+    printf '%s\n' refusal fmt check clippy test
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+for step in $(steps "${1:-all}"); do
+  printf 'gate: %s\n' "$step" >&2
+  case $step in
+    refusal) scripts/check-keybind-refusal ;;
+    fmt) cargo fmt --all -- --check ;;
+    check) cargo check --workspace --all-targets ;;
+    clippy) cargo clippy --workspace --all-targets -- -D warnings ;;
+    test) cargo test --workspace ;;
+  esac
+done

@@ -181,6 +181,13 @@ fn well_radius(k: &Kit) -> f32 {
 fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index: usize) -> El {
     let list = if exclude { "x" } else { "m" };
     let prefix = format!("{list}{index}");
+    // The spoken name of each field in the row: which matcher it belongs to, then its
+    // purpose. The placeholders paint the shorter forms beside the field.
+    let who = if exclude {
+        format!("Exclude matcher {}", index + 1)
+    } else {
+        format!("Matcher {}", index + 1)
+    };
     let mut line = row()
         .w_full()
         .gap(6.0)
@@ -190,6 +197,7 @@ fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index
             k,
             &edit.fields,
             &format!("{prefix}.path"),
+            &format!("{who} path glob"),
             "path glob",
             190.0,
         ));
@@ -200,6 +208,7 @@ fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index
                     k,
                     &edit.fields,
                     &format!("{prefix}.min-items"),
+                    &format!("{who} minimum items"),
                     "min items",
                     80.0,
                 ))
@@ -207,6 +216,7 @@ fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index
                     k,
                     &edit.fields,
                     &format!("{prefix}.max-items"),
+                    &format!("{who} maximum items"),
                     "max items",
                     80.0,
                 ));
@@ -217,6 +227,7 @@ fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index
                     k,
                     &edit.fields,
                     &format!("{prefix}.name"),
+                    &format!("{who} name glob"),
                     "name glob",
                     130.0,
                 ))
@@ -224,6 +235,7 @@ fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index
                     k,
                     &edit.fields,
                     &format!("{prefix}.extension"),
+                    &format!("{who} extension"),
                     "extension",
                     90.0,
                 ))

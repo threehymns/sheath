@@ -87,6 +87,29 @@ fn ctrl_p_and_ctrl_shift_p_open_the_command_bar() {
 }
 
 #[test]
+fn the_command_bar_keeps_the_commands_the_row_menu_no_longer_offers() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.state.open_palette();
+    let actions = rt.state.palette_actions();
+    for action in [
+        Action::MakeAlias,
+        Action::SaveLayoutRule,
+        Action::ShowEntry,
+        Action::HideEntry,
+        Action::PickRule,
+        Action::ViewFolderRules,
+        Action::ViewEntryRules,
+    ] {
+        assert!(
+            actions.contains(&action),
+            "{action:?} stays in the command bar"
+        );
+    }
+}
+
+#[test]
 fn the_command_bar_filters_and_runs_a_command() {
     let dir = fixture();
     let (app, _path) = app_in_config_dir(&dir);

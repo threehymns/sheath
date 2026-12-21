@@ -678,7 +678,7 @@ fn resetting_a_setting_leaves_a_ruled_folder_alone() {
 
     let (mut app, _path) = app_in_config_dir(&dir);
     assert!(app.is_grid());
-    app.reset_setting(Setting::ScrollInertia);
+    app.reset_setting(Setting::ZebraStripes);
     assert!(
         app.is_grid(),
         "the rule still decides the layout after a reset"

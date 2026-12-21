@@ -31,6 +31,14 @@ use rune::AppSpec;
 /// builds start the same app from the same spec.
 pub fn launch() {
     rune::set_app_id("dev.sheath.Sheath");
+    // Names in any script: Han characters take the regional forms of the reader's own
+    // language — Japanese under a Japanese interface, Korean under Korean — so the OS's
+    // most-preferred language (the browser's `navigator.languages` on web) becomes the
+    // text language before any window shapes text. Rune does not wire this itself; it
+    // loads the matching system CJK faces on demand, and no preferred language leaves
+    // the default forms.
+    let languages = rune::system_languages();
+    rune::text::set_language(languages.first().map(String::as_str));
     let (fonts, families) = rune_tty::fonts::spec();
     let app = rune::App::new(AppSpec {
         min_size: Some((1000.0, 600.0)),

@@ -157,20 +157,7 @@ pub(super) fn event_for(app: &App, action: Action, key: Key) -> KeyEvent {
 }
 
 pub(super) fn scroll_offset(rt: &Runtime<App>) -> f32 {
-    rt.state.told("files-table").get().offset[1]
-}
-
-pub(super) fn trackpad_burst(rt: &mut Runtime<App>, frames: usize) -> Vec<f32> {
-    let (x, y) = rt.find("files-table").expect("the list is on screen");
-    let mut at = vec![scroll_offset(rt)];
-    for _ in 0..frames {
-        for _ in 0..4 {
-            rt.wheel_event(WheelEvent::new(0.0, -9.0).precise(true).at(x, y));
-        }
-        rt.frame(1.0 / 60.0);
-        at.push(scroll_offset(rt));
-    }
-    at
+    rt.state.list_scroll()
 }
 
 pub(super) fn scroll_settings_into_view(rt: &mut Runtime<App>, key: &str) {

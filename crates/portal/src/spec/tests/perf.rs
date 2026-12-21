@@ -1,8 +1,3 @@
-//! `save_files` latency bench: one call resolves a whole `SaveFiles` request, so the timed
-//! region is one call each. Two folders: an empty one, where no name collides; and one
-//! holding every requested name and its `(1)` variant, where each name must be numbered
-//! to `(2)`. Both cases assert the answer keeps the request's order before reporting.
-
 use super::super::*;
 use std::hint::black_box;
 use std::time::Instant;
@@ -18,7 +13,7 @@ fn perf_portal_save_files() {
     let names: Vec<PathBuf> = (0..5_000)
         .map(|index| PathBuf::from(format!("file-{index}.txt")))
         .collect();
-    let mut pass = |folder: &Path| {
+    let pass = |folder: &Path| {
         let at = Instant::now();
         let saved = save_files(folder, &names).unwrap();
         let elapsed = at.elapsed().as_secs_f64() * 1e3;
@@ -28,7 +23,6 @@ fn perf_portal_save_files() {
 
     let empty = tempfile::tempdir().unwrap();
     let expected: Vec<PathBuf> = names.iter().map(|name| empty.path().join(name)).collect();
-    // Untimed warm-up: the folder listing and allocator have run once.
     for _ in 0..2 {
         black_box(pass(empty.path()).0);
     }
