@@ -61,24 +61,43 @@ fn await_empty(dir: &Path, deadline: Instant) {
     }
 }
 
-/// Best-effort: takes this bench's files back out of the desktop Trash on Unix, so
-/// five trials do not leave 100,000 trashed files behind. CI runs
-/// are ephemeral either way; a miss here only leaves the trash fuller.
-fn clean_trash() {
-    #[cfg(unix)]
-    {
-        let Ok(home) = std::env::var("HOME") else {
-            return;
-        };
-        for sub in ["files", "info"] {
-            let dir = Path::new(&home).join(".local/share/Trash").join(sub);
-            let Ok(read) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in read.flatten() {
-                if entry.file_name().to_string_lossy().starts_with("file") {
-                    let _ = fs::remove_file(entry.path());
-                }
+/// Guards an isolated `XDG_DATA_HOME` for the duration of the Unix benchmark so
+/// `trash::delete` writes only into this benchmark's temporary directory and can never
+/// touch the user's real Trash.
+#[cfg(unix)]
+struct TrashGuard {
+    previous: Option<std::ffi::OsString>,
+    root: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl TrashGuard {
+    fn new(root: &Path) -> Self {
+        let xdg = root.join("xdg");
+        fs::create_dir_all(&xdg).unwrap();
+        let previous = std::env::var_os("XDG_DATA_HOME");
+        // SAFETY: manual benchmark runs with `--test-threads=1` and sets this before
+        // spawning the app runtime's threads.
+        unsafe { std::env::set_var("XDG_DATA_HOME", &xdg) };
+        Self {
+            previous,
+            root: xdg,
+        }
+    }
+
+    fn clear(&self) {
+        let _ = fs::remove_dir_all(self.root.join("Trash"));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TrashGuard {
+    fn drop(&mut self) {
+        // SAFETY: matches `TrashGuard::new`; dropped after the runtime is dropped.
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var("XDG_DATA_HOME", value),
+                None => std::env::remove_var("XDG_DATA_HOME"),
             }
         }
     }
@@ -87,9 +106,23 @@ fn clean_trash() {
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_sheets_remove_worker() {
-    let dir = TempDir::new().unwrap();
-    populate(dir.path());
-    let mut rt = runtime(app(&dir));
+    let temp = TempDir::new().unwrap();
+    let work = temp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    #[cfg(unix)]
+    let trash = TrashGuard::new(temp.path());
+    populate(&work);
+    let mut app = crate::app::App::open_with(work.clone(), crate::settings::Settings::default());
+    app.store = crate::config::Store::none();
+    app.keybinds = crate::keybinds::Keybinds::defaults();
+    app.recorders = crate::keybinds::Keybinds::recorders();
+    app.inspector.set_open(app.config.inspector);
+    app.views = crate::views::Views::default();
+    app.rules = crate::rules::Rules::default();
+    app.rule_error = None;
+    app.reload();
+    app.settle_scan();
+    let mut rt = runtime(app);
     rt.frame(0.0);
     assert_eq!(rt.state.listing.folder_len(), FILES);
 
@@ -108,7 +141,7 @@ fn perf_sheets_remove_worker() {
         rt.state.submit_sheet(&mut Tx::default());
         returns.push(at.elapsed().as_secs_f64() * 1e3);
 
-        await_empty(dir.path(), Instant::now() + Duration::from_secs(180));
+        await_empty(&work, Instant::now() + Duration::from_secs(180));
         totals.push(at.elapsed().as_secs_f64() * 1e3);
 
         // The empty folder then lands over frames: the landing poll reloads, and the
@@ -119,7 +152,7 @@ fn perf_sheets_remove_worker() {
             frames += 1;
         }
         land_frames.push(frames as f64);
-        assert_eq!(count(dir.path()), 0, "the folder is empty on disk");
+        assert_eq!(count(&work), 0, "the folder is empty on disk");
         assert_eq!(
             rt.state.listing.folder_len(),
             0,
@@ -131,14 +164,18 @@ fn perf_sheets_remove_worker() {
             rt.state.error
         );
 
-        clean_trash();
+        #[cfg(unix)]
+        trash.clear();
         if trial < 4 {
-            populate(dir.path());
+            populate(&work);
             rt.state.reload();
             rt.state.settle_scan();
             assert_eq!(rt.state.listing.folder_len(), FILES);
         }
     }
+    drop(rt);
+    #[cfg(unix)]
+    drop(trash);
     let return_ms = median_ms(returns);
     let total_ms = median_ms(totals);
     let frames_median = median_ms(land_frames);
