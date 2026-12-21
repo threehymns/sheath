@@ -52,6 +52,9 @@ _LISTING = [0]
 _CALLBACK_LOCK = threading.Lock()
 _ACTIVE_CALLBACKS = [0]
 _STDIN_CLOSED = threading.Event()
+# The action's FileInfo copies live on the activation thread and on threads and timers it
+# starts. Workers that already existed, or callbacks run on the GLib loop, carry no action
+# context and still read the listing objects they were given.
 _ACTION_SCOPES = threading.local()
 
 
@@ -188,8 +191,16 @@ def _start_thread_in_scope(thread):
                 run()
             finally:
                 _ACTION_SCOPES.files = None
+                _callback_end()
 
         thread.run = run_in_scope
+        with _CALLBACK_LOCK:
+            _ACTIVE_CALLBACKS[0] += 1
+        try:
+            return _THREAD_START(thread)
+        except Exception:
+            _callback_end()
+            raise
     return _THREAD_START(thread)
 
 
@@ -475,6 +486,7 @@ class OperationHandle:
         self._provider = provider
         self._done = threading.Event()
         self._result = OperationResult.IN_PROGRESS
+        self._finished_at = None
 
     def complete(self):
         self._finish(OperationResult.COMPLETE)
@@ -484,6 +496,7 @@ class OperationHandle:
 
     def _finish(self, result):
         self._result = result
+        self._finished_at = time.monotonic()
         self._done.set()
 
 

@@ -54,6 +54,15 @@ pub struct Item {
     pub children: Vec<Item>,
 }
 
+/// A menu click bound to the item the menu drew and the selection it was drawn for.
+/// `Menu::activate` refuses it when either changed, so a rebuild cannot run another action
+/// under the same index.
+#[derive(Clone, Debug)]
+pub struct Click {
+    pub(super) item: Item,
+    pub(super) ask: Ask,
+}
+
 /// What a menu was asked about: the chosen files, or the folder whose background it is for.
 /// It doubles as the request's key, so an answer shows only for the menu that asked for it.
 #[derive(Clone, Debug, PartialEq, Eq)]

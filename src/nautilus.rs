@@ -34,7 +34,7 @@ mod tests;
 pub use columns::{Attributes, COLUMN_WIDTH, Columns};
 pub use host::Host;
 pub use menu::Menu;
-pub use model::{Column, Item};
+pub use model::{Click, Column, Item};
 pub use paths::{installed, installed_scripts, python, supported};
 
 #[cfg(test)]

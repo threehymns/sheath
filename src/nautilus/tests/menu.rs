@@ -280,3 +280,132 @@ fn a_busy_host_error_is_retried_after_the_retired_work_finishes() {
     }
     assert!(menu.retry_in().is_none());
 }
+
+#[test]
+fn a_same_scripts_rescan_keeps_the_open_submenu() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let scripts = root.path().join("scripts");
+    let view = root.path().join("view");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::create_dir_all(&view).unwrap();
+    let target = view.join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let script = scripts.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut menu = Menu::at(Vec::new());
+    menu.scripts = Some(scripts);
+    let targets = [target];
+    menu.open_files(&targets, &view);
+    let wait = Instant::now();
+    loop {
+        menu.land_scripts();
+        if let Some(result) = menu.land() {
+            result.expect("the Scripts are listed");
+            break;
+        }
+        assert!(
+            wait.elapsed() < Duration::from_secs(2),
+            "the menu did not list"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(menu.items()[0].label, "Scripts");
+    let index = menu.items()[0].index;
+
+    menu.open_files(&targets, &view);
+    menu.set_submenu(index, true);
+    let wait = Instant::now();
+    while menu.scanning_scripts() {
+        assert!(
+            !menu.land_scripts(),
+            "a rescan with the same Scripts must not rebuild the menu"
+        );
+        assert!(menu.submenu_open(index), "the open submenu closed");
+        assert!(
+            wait.elapsed() < Duration::from_secs(2),
+            "the rescan did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(menu.submenu_open(index));
+}
+
+fn extension_item(label: &str, token: &str) -> Item {
+    Item {
+        extension: std::path::PathBuf::from("/ext/action.py"),
+        name: "Action::item".to_owned(),
+        name_bytes: b"Action::item".to_vec(),
+        label: label.to_owned(),
+        sensitive: true,
+        script: None,
+        script_stamp: None,
+        index: 0,
+        provider: 0,
+        position: 0,
+        token: token.to_owned(),
+        children: Vec::new(),
+    }
+}
+
+#[test]
+fn a_click_is_refused_when_a_rebuild_replaces_the_drawn_action() {
+    let ask = Ask::Folder(std::path::PathBuf::from("/view"));
+    let mut menu = Menu::at(Vec::new());
+    menu.show_for_test(ask.clone());
+    menu.accept_answer(Answer::new(
+        ask.clone(),
+        Ok(vec![extension_item("First", "token-1")]),
+        Vec::new(),
+        0,
+        0,
+    ))
+    .expect("the first answer lands");
+    let click = menu
+        .click(&menu.items()[0])
+        .expect("the drawn item can be clicked");
+    menu.accept_answer(Answer::new(
+        ask,
+        Ok(vec![extension_item("Second", "token-2")]),
+        Vec::new(),
+        0,
+        0,
+    ))
+    .expect("the rebuilt answer lands");
+    let error = menu.activate(&click).unwrap_err();
+    assert!(error.contains("menu changed"), "{error}");
+}
+
+#[test]
+fn a_click_is_refused_when_the_selection_changed() {
+    let first = Ask::Folder(std::path::PathBuf::from("/one"));
+    let second = Ask::Folder(std::path::PathBuf::from("/two"));
+    let mut menu = Menu::at(Vec::new());
+    menu.show_for_test(first.clone());
+    menu.accept_answer(Answer::new(
+        first,
+        Ok(vec![extension_item("First", "token-1")]),
+        Vec::new(),
+        0,
+        0,
+    ))
+    .expect("the first answer lands");
+    let click = menu
+        .click(&menu.items()[0])
+        .expect("the drawn item can be clicked");
+    menu.close();
+    menu.show_for_test(second.clone());
+    menu.accept_answer(Answer::new(
+        second,
+        Ok(vec![extension_item("First", "token-1")]),
+        Vec::new(),
+        0,
+        0,
+    ))
+    .expect("the other selection lands");
+    let error = menu.activate(&click).unwrap_err();
+    assert!(error.contains("selection changed"), "{error}");
+}

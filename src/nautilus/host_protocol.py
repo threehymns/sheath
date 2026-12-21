@@ -84,9 +84,12 @@ def _updates(loaded, files, deadline):
 
     Starting them together keeps one slow file or provider from using up the deadline that the
     rest need. Updates still unfinished at the deadline are canceled, and False is returned so
-    activation can refuse to start with incomplete attributes.
+    activation can refuse to start with incomplete attributes. A provider that reports FAILED
+    or raises, or a completion that lands after the deadline, also returns False; listings and
+    attribute queries ignore the result and keep whatever values were set.
     """
     pending = []
+    finished = True
     for path, providers in loaded:
         for provider in providers:
             if not isinstance(provider, InfoProvider):
@@ -98,6 +101,10 @@ def _updates(loaded, files, deadline):
                         provider.update_file_info(file)
                     except Exception as exc:
                         _warn(path, "update_file_info: %s" % exc)
+                        finished = False
+                        continue
+                    if time.monotonic() > deadline:
+                        finished = False
             elif kind == "full":
                 for file in files:
                     handle = OperationHandle(provider)
@@ -106,18 +113,25 @@ def _updates(loaded, files, deadline):
                         result = provider.update_file_info_full(provider, handle, closure, file)
                     except Exception as exc:
                         _warn(path, "update_file_info_full: %s" % exc)
+                        finished = False
                         continue
                     if result == OperationResult.IN_PROGRESS:
                         pending.append((path, provider, handle))
-    if not pending:
-        return True
-    _pump(deadline, lambda: any(not handle._done.is_set() for _, _, handle in pending))
-    finished = True
+                    elif result != OperationResult.COMPLETE:
+                        finished = False
+                    if time.monotonic() > deadline:
+                        finished = False
+    if pending:
+        _pump(deadline, lambda: any(not handle._done.is_set() for _, _, handle in pending))
     for path, provider, handle in pending:
         if not handle._done.is_set():
             finished = False
             _warn(path, "update_file_info_full: gave up waiting")
             _cancel(path, provider, handle)
+        elif handle._result != OperationResult.COMPLETE:
+            finished = False
+        elif handle._finished_at is None or handle._finished_at > deadline:
+            finished = False
     return finished
 
 
