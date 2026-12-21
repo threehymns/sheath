@@ -7,7 +7,10 @@ use rune::{
     Align, Cursor, Drag, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec, Spring, SurfaceFit,
     Transition, Tx, col, el, icon, memo, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SortDir, TableStyle, file_icon, glyphs};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, ScrollBar, ScrollBarStyle, SortDir, TableStyle,
+    file_icon, glyphs,
+};
 use std::borrow::Cow;
 
 use super::entry_icon;
@@ -97,7 +100,11 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
                     tx.live_only();
                 }
             })
-            .child(file_rows(s, k, style)),
+            .child(file_rows(s, k, style))
+            // The bar follows the system show preference and drives the viewport
+            // itself; content that fits shows no bar. The row pitch makes drags step
+            // by rows.
+            .scroll_bar_styled(ScrollBarStyle::from_kit(k).row_pitch(ROW_HEIGHT)),
     )
 }
 

@@ -6,7 +6,7 @@ use rune::{
     Align, Cursor, El, GrowthSpec, ScrollSpec, Spring, SurfaceFit, Transition, Tx, col, el, memo,
     row, text,
 };
-use rune_kit::{Kit, SortDir, file_icon, glyphs};
+use rune_kit::{Kit, ScrollBar, ScrollBarStyle, SortDir, file_icon, glyphs};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -92,7 +92,11 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
                 // make Rune compare every row's key to find that none moved, which on a
                 // large folder costs more than drawing the tile that changed.
                 .virtual_rows_version((s.keys_version(), columns)),
-        );
+        )
+        // The bar follows the system show preference and drives the viewport
+        // itself; content that fits shows no bar. The row pitch makes drags step
+        // by virtual rows.
+        .scroll_bar_styled(ScrollBarStyle::from_kit(k).row_pitch(GRID_ROW_HEIGHT));
     grid.child(grid_toolbar(s, k).transition(mount(cut)))
         .child(viewport)
 }
