@@ -157,7 +157,7 @@ fn keyboard_stepping_in_the_grid_centres_the_virtual_row() {
     assert!(app.is_grid(), "the layout switch puts the grid up");
 
     let mut tx = Tx::default();
-    app.move_selection_grid(1, 0, Mods::default(), &mut tx);
+    app.move_selection_grid(1, Mods::default(), &mut tx);
     let index = app.selected_index().expect("a tile is focused");
     let key = app.scroll_key(index).expect("the tile has a scroll key");
     assert!(
