@@ -107,7 +107,8 @@ pub(super) fn rule_picker_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
                 .child(list)
                 // The bar follows the system show preference; a short list shows none.
-                .scroll_bar_styled(ScrollBarStyle::from_kit(k)),
+                // Rows are 40pt with a 1pt gap, so a thumb drag steps by rows.
+                .scroll_bar_styled(ScrollBarStyle::from_kit(k).row_pitch(41.0)),
         );
     layers.push(
         scrim("rule-picker-scrim", |s: &mut App| s.close_rule_picker())
