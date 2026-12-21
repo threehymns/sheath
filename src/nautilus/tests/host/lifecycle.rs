@@ -45,9 +45,12 @@ fn a_replaced_host_invalidates_cached_menu_items_until_relisted() {
     menu.open_files(std::slice::from_ref(&target), dir.path());
     land(&mut menu);
     assert_eq!(menu.items().len(), 1);
+    let click = menu
+        .click(&menu.items()[0])
+        .expect("the drawn item can be clicked");
 
     host.stop();
-    menu.activate(0).expect("the click is queued");
+    menu.activate(&click).expect("the click is queued");
     let started = std::time::Instant::now();
     let outcome = loop {
         if let Some(result) = menu.land_activation() {
@@ -73,7 +76,10 @@ fn a_replaced_host_invalidates_cached_menu_items_until_relisted() {
     );
     land(&mut menu);
     assert_eq!(menu.items().len(), 1);
-    menu.activate(0).expect("the fresh item is queued");
+    let click = menu
+        .click(&menu.items()[0])
+        .expect("the fresh item can be clicked");
+    menu.activate(&click).expect("the fresh item is queued");
     let started = std::time::Instant::now();
     loop {
         if let Some(result) = menu.land_activation() {

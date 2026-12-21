@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 use rune::{Latest, Waker};
 
 use super::host::Host;
-use super::model::{Ask, Item, combine, find_item};
+use super::model::{Ask, Item, combine};
 use super::paths::supported;
 use super::scripts;
 use super::submenus::OpenSubmenus;
+
+mod click;
 
 /// One answer, with what it answered, so a late answer cannot label another menu.
 pub(super) struct Answer {
@@ -424,8 +426,11 @@ impl Menu {
                     if at < self.loaded_scripts_at {
                         return false;
                     }
-                    self.script_items = scripts;
                     self.loaded_scripts_at = at;
+                    if scripts == self.script_items {
+                        return false;
+                    }
+                    self.script_items = scripts;
                     self.rebuild_items();
                     return true;
                 }
@@ -506,42 +511,4 @@ impl Menu {
 
     #[cfg(target_arch = "wasm32")]
     fn scan_scripts(&mut self, _ask: Ask) {}
-
-    /// Runs one of the items — a Script directly, or an extension's callback through the
-    /// running host — on the files the menu was opened for. A callback that has already closed
-    /// its menu still runs the loaded item; the loaded items and ask identify what the index
-    /// belongs to. While another menu is shown and still loading, do nothing.
-    pub fn activate(&mut self, index: usize) -> Result<(), String> {
-        if self.shown.is_some() && self.shown != self.loaded {
-            return Ok(());
-        }
-        let Some(item) = find_item(&self.items, index) else {
-            return Ok(());
-        };
-        let Some(ask) = self.loaded.as_ref() else {
-            return Ok(());
-        };
-        if item.script.is_some() {
-            return self.host.activate(item, ask);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let host = self.host.clone();
-            let item = item.clone();
-            let ask = ask.clone();
-            let generation = self.loaded_generation;
-            let (send, result) = mpsc::channel();
-            std::thread::spawn(move || {
-                let result = host.activate_at(&item, &ask, generation);
-                let _ = send.send(result);
-                host.wake();
-            });
-            self.activations.push(result);
-            Ok(())
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Err("A browser tab has no Nautilus extensions.".into())
-        }
-    }
 }

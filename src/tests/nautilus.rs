@@ -30,6 +30,19 @@ fn poll_until(rt: &mut Runtime<App>, what: &str, ready: impl Fn(&App) -> bool) {
     }
 }
 
+/// The click handle for one of the menu's drawn top-level items, by preorder index.
+fn click_item(app: &App, index: usize) -> crate::nautilus::Click {
+    let item = app
+        .nautilus
+        .items()
+        .iter()
+        .find(|item| item.index == index)
+        .expect("the menu offers the item");
+    app.nautilus
+        .click(item)
+        .expect("the item was drawn for the loaded selection")
+}
+
 fn zip_with_readme(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     use std::io::Write as _;
     let path = dir.join(name);
@@ -121,7 +134,8 @@ class Archive(GObject.GObject, Nautilus.MenuProvider):
             .first()
             .is_some_and(|item| item.label == "Plain")
     });
-    rt.state.activate_nautilus(0);
+    let click = click_item(&rt.state, 0);
+    rt.state.activate_nautilus(click);
     rt.state.open_archive(archive);
     assert!(rt.state.in_archive(), "the archive is open");
     poll_until(
@@ -179,7 +193,8 @@ class Both(GObject.GObject, Nautilus.MenuProvider):
         .map(|item| item.index)
         .collect();
     for index in indices {
-        rt.state.activate_nautilus(index);
+        let click = click_item(&rt.state, index);
+        rt.state.activate_nautilus(click);
     }
     poll_until(&mut rt, "both notices did not stay", |state| {
         let details: Vec<&str> = state
@@ -240,7 +255,8 @@ class Notice(GObject.GObject, Nautilus.MenuProvider):
             .first()
             .is_some_and(|item| item.label == "Fail")
     });
-    rt.state.activate_nautilus(0);
+    let click = click_item(&rt.state, 0);
+    rt.state.activate_nautilus(click);
     poll_until(&mut rt, "the accepted callback did not start", |_| {
         started.exists()
     });

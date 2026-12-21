@@ -308,18 +308,19 @@ mv "${0%/*}/marker.tmp" "${0%/*}/marker"
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let index = {
+        let click = {
             let items = menu.items();
             assert_eq!(items.len(), 1, "one Scripts submenu: {items:?}");
             assert_eq!(items[0].label, "Scripts");
             assert_eq!(items[0].children.len(), 1);
             assert_eq!(items[0].children[0].label, "here.sh");
-            items[0].children[0].index
+            menu.click(&items[0].children[0])
+                .expect("the Script can be clicked")
         };
 
         // A delayed callback still has the loaded answer after the menu closes.
         menu.close();
-        menu.activate(index).expect("the script starts");
+        menu.activate(&click).expect("the script starts");
         let marker = scripts.join("marker");
         let started = Instant::now();
         while !marker.exists() {
@@ -411,7 +412,7 @@ mv "${0%/*}/marker.tmp" "${0%/*}/marker"
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let index = {
+        let click = {
             let items = menu.items();
             assert_eq!(items.len(), 1, "one Scripts submenu: {items:?}");
             assert_eq!(items[0].label, "Scripts");
@@ -423,11 +424,11 @@ mv "${0%/*}/marker.tmp" "${0%/*}/marker"
             let leaf = &folder.children[0];
             assert_eq!(leaf.label, "record.sh");
             assert_eq!(leaf.script.as_deref(), Some(script.as_path()));
-            leaf.index
+            menu.click(leaf).expect("the Script can be clicked")
         };
 
         // The real callback activates while the menu is still shown, then closes it.
-        menu.activate(index).expect("the script starts");
+        menu.activate(&click).expect("the script starts");
         menu.close();
         let marker = tools.join("marker");
         let started = Instant::now();

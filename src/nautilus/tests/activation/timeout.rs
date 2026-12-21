@@ -217,3 +217,59 @@ class Limit(GObject.GObject, Nautilus.MenuProvider):
         "a submenu that cannot fit its first leaf is omitted"
     );
 }
+
+#[test]
+fn a_timeout_keeps_a_child_thread_of_an_accepted_callback_alive() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("nautilus-child-thread.py"),
+        r#"
+import os
+import threading
+import time
+from gi.repository import Nautilus, GObject
+
+class Child(GObject.GObject, Nautilus.MenuProvider):
+    def __init__(self):
+        self.listed = 0
+
+    def get_file_items(self, *args):
+        self.listed += 1
+        if self.listed > 1:
+            time.sleep(3.2)
+        item = Nautilus.MenuItem(name="Child::item", label="Child")
+        item.connect("activate", self.activate)
+        return [item]
+
+    def activate(self, item):
+        threading.Thread(target=self.finish, daemon=True).start()
+
+    def finish(self):
+        time.sleep(4.0)
+        marker = os.path.join(os.path.dirname(__file__), "marker")
+        with open(marker, "w") as handle:
+            handle.write("child\n")
+"#,
+    )
+    .unwrap();
+    let target = dir.path().join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let host = Host::new(vec![dir.path().to_path_buf()]);
+    let items = host.files(std::slice::from_ref(&target)).unwrap();
+    let ask = Ask::Files {
+        targets: vec![target.clone()],
+        folder: dir.path().to_path_buf(),
+    };
+    host.activate(&items[0], &ask)
+        .expect("the host accepts the action");
+    let error = host.files(std::slice::from_ref(&target)).unwrap_err();
+    assert!(error.contains("took too long"), "{error}");
+    wait_for_text(
+        &dir.path().join("marker"),
+        "child\n",
+        "EOF ended the host before the callback's child thread finished",
+    );
+}

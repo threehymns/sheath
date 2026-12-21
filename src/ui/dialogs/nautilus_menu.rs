@@ -15,10 +15,12 @@ pub(super) fn nautilus_item(s: &App, item: &crate::nautilus::Item, empty: bool) 
         .icon(icon)
         .disabled(!item.sensitive);
     if item.children.is_empty() {
-        let index = item.index;
+        let click = s.nautilus.click(item);
         entry = entry.on_select(move |s: &mut App| {
             // Activate while this menu is the loaded one, then close it.
-            s.activate_nautilus(index);
+            if let Some(click) = click.clone() {
+                s.activate_nautilus(click);
+            }
             if empty {
                 s.close_empty_menu();
             } else {

@@ -369,11 +369,11 @@ impl App {
         self.config.nautilus_extensions && self.pick.is_none()
     }
 
-    pub fn activate_nautilus(&mut self, index: usize) {
+    pub fn activate_nautilus(&mut self, click: crate::nautilus::Click) {
         if !self.nautilus_available() {
             return;
         }
-        if let Err(err) = self.nautilus.activate(index) {
+        if let Err(err) = self.nautilus.activate(&click) {
             self.report_nautilus_action(err);
         }
     }
@@ -403,6 +403,9 @@ impl App {
             self.nautilus_columns.preload();
             self.preload_nautilus_attributes();
         } else {
+            if !self.nautilus_columns.columns().is_empty() {
+                redraw = true;
+            }
             self.nautilus_columns.stop();
             self.nautilus_attributes.stop();
             if enabled {
