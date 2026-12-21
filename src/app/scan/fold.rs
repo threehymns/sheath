@@ -15,12 +15,22 @@ pub(in crate::app) fn contains_folded(name: &str, query: &str) -> bool {
     } else if name.is_ascii() {
         false
     } else {
-        // Restarting from the name at each start keeps this allocation-free.
-        let starts = lowered_chars(name).count();
-        (0..starts).any(|start| {
-            let mut lowered = lowered_chars(name).skip(start);
-            query.chars().all(|want| lowered.next() == Some(want))
-        })
+        // Advance one lowered stream so nonmatches never rescan the prefix.
+        let mut wanted = query.chars();
+        let Some(first) = wanted.next() else {
+            return true;
+        };
+        let mut starts = lowered_chars(name);
+        while let Some(ch) = starts.next() {
+            if ch != first {
+                continue;
+            }
+            let mut rest = starts.clone();
+            if wanted.clone().all(|want| rest.next() == Some(want)) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -39,6 +49,6 @@ pub(in crate::app) fn starts_with_folded(name: &str, query: &str) -> bool {
 }
 
 /// `name` through `char::to_lowercase` with no copy: `name.to_lowercase()`'s chars.
-fn lowered_chars(name: &str) -> impl Iterator<Item = char> + '_ {
+fn lowered_chars(name: &str) -> impl Iterator<Item = char> + Clone + '_ {
     name.chars().flat_map(char::to_lowercase)
 }

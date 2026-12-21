@@ -16,14 +16,19 @@ use std::time::Instant;
 /// callers pass), across ASCII names, accented names and the one-to-many `İ` expansion.
 #[test]
 fn folded_compares_match_the_lowercase_reference() {
+    let long_no_match = format!("{}-000000.txt", "\u{e9}".repeat(120));
+    let long_late_match = format!("{}-z.txt", "\u{e9}".repeat(120));
     let names = [
         "Notes.txt",
         "CAF\u{c9}-notes.txt",
         "caf\u{e9}.txt",
         "\u{130}stanbul.txt",
+        "\u{130}i\u{307}x",
         "Stra\u{df}e.txt",
         "R\u{e9}sum\u{e9}.md",
         "plain.txt",
+        long_no_match.as_str(),
+        long_late_match.as_str(),
         "",
     ];
     let queries = [
@@ -32,12 +37,15 @@ fn folded_compares_match_the_lowercase_reference() {
         "caf\u{e9}",
         "\u{e9}",
         "i\u{307}st",
+        "\u{307}st",
+        "i\u{307}x",
         "ist",
         "stra\u{df}e",
         "strasse",
         "r\u{e9}sum\u{e9}",
         "plain",
         "txt",
+        "z",
         "zzz",
     ];
     for name in names {
