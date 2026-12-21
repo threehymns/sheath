@@ -1,10 +1,5 @@
-//! The pane's cell: its size, read from the mono font itself, and the grid that size fits in
-//! the rect the pane was laid out in. A drag reflows through the same measurement, so the shell
-//! is always told the columns and rows the rows are drawn at.
-
 use super::Terminal;
 
-#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     /// Reads the cell from the mono font itself, the way a terminal does: the advance is the
     /// cell's width and the font's own line box its height, both rounded to whole device pixels.
@@ -47,9 +42,6 @@ impl Terminal {
         self.scale = scale;
         self.cell = (advance * scale).round().max(1.0) / scale;
         self.line = (box_height * scale).round().max(1.0) / scale;
-        // The shaper advances by the font's own width; tracking it to the pixel-aligned cell is
-        // how the glyphs land on the same grid the pane draws and points at. Only the text
-        // renderer shapes again, so the raster build does not carry it.
         let tracking = self.cell - advance;
         #[cfg(any(feature = "text-renderer", not(has_engine)))]
         {
@@ -95,17 +87,6 @@ mod tests {
 
     use super::Terminal;
 
-    // Every poll measures the mono font again, over the same style and scale the last poll
-    // used, so the advance and line-box measure of "M" run even when nothing that could
-    // change the cell has changed. This times 100k `measure` calls with an unchanged style
-    // and scale: the first call puts the font's cell in place, the warmup and every timed
-    // call after it re-measure over those same inputs.
-    //
-    // Run with:
-    //
-    // ```sh
-    // cargo test --release -p rune-tty --features text-renderer perf_measure_unchanged -- --ignored --nocapture --test-threads=1
-    // ```
     #[test]
     #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
     fn perf_measure_unchanged() {

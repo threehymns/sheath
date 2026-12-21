@@ -14,7 +14,7 @@
 
 mod table;
 
-use table::Stroke;
+use table::{Quarter, Stroke};
 
 /// The most rectangles one cell needs: a double cross is eight half-rules, a rounded corner is
 /// eight treads of its arc, a three-quadrant block is three.
@@ -42,19 +42,14 @@ impl Default for Metrics {
 }
 
 impl Metrics {
-    /// A light stroke's width, in points: one device pixel, so a rule stays a hairline however
-    /// much the display is scaled.
     fn unit(self) -> f32 {
         1.0 / self.scale.max(0.5)
     }
 
-    /// A width in points as a fraction of the cell. Clamped so a heavy double pair on a tiny
-    /// cell still fits inside it.
     fn across(self, points: f32) -> f32 {
         (points / self.cell.max(1.0)).clamp(0.0, 1.0 / 6.0)
     }
 
-    /// A height in points as a fraction of the row.
     fn down(self, points: f32) -> f32 {
         (points / self.line.max(1.0)).clamp(0.0, 1.0 / 6.0)
     }
@@ -105,9 +100,9 @@ pub fn cell(c: char, m: Metrics) -> Option<Shapes> {
     let unit = m.unit();
     let x_unit = m.across(unit);
     let y_unit = m.down(unit);
-    if let Some((centre, start)) = table::rounded(c) {
+    if let Some((centre, quarter)) = table::rounded(c) {
         let mut out = Shapes::new();
-        arc(&mut out, centre, start, x_unit, y_unit);
+        arc(&mut out, centre, quarter, x_unit, y_unit);
         return Some(out);
     }
     let [up, down, left, right] = table::strokes(c)?;
@@ -117,13 +112,8 @@ pub fn cell(c: char, m: Metrics) -> Option<Shapes> {
     };
     let vertical_pair = matches!(up, Stroke::Double) || matches!(down, Stroke::Double);
     let horizontal_pair = matches!(left, Stroke::Double) || matches!(right, Stroke::Double);
-    // A single rule stops at the cell's centre, so a horizontal and a vertical crossing there
-    // meet exactly. A double pair straddles the centre, so a rule running the other way crosses
-    // both of its strokes instead of stopping in the gap between them.
     let cross_y = if horizontal_pair { 1.5 * y_unit } else { 0.0 };
     let cross_x = if vertical_pair { 1.5 * x_unit } else { 0.0 };
-    // A rule leaving the cell both ways at the same weight is one band across the whole cell:
-    // drawing it as two halves is the same pixels and one element more per cell.
     let full_v = up == down && matches!(up, Stroke::Light | Stroke::Heavy);
     let full_h = left == right && matches!(left, Stroke::Light | Stroke::Heavy);
 
@@ -221,14 +211,9 @@ pub fn cell(c: char, m: Metrics) -> Option<Shapes> {
     Some(out)
 }
 
-/// The quarter arc about `centre` that starts in quarter `start`, as a staircase of treads: each
-/// one is a step's box widened by the stroke, so the curve is drawn from the same pixels a
-/// straight rule is, never leaves its cell, and joins the neighbouring cells' rules flush.
-fn arc(out: &mut Shapes, centre: (f32, f32), start: u8, x_unit: f32, y_unit: f32) {
-    /// Steps per quarter: the treads stay about a device pixel wide at a normal cell size, so the
-    /// corner reads as a curve and not as two shorter square corners.
+fn arc(out: &mut Shapes, centre: (f32, f32), quarter: Quarter, x_unit: f32, y_unit: f32) {
     const STEPS: u8 = 8;
-    let from = f32::from(start) * std::f32::consts::FRAC_PI_2;
+    let from = f32::from(quarter as u8) * std::f32::consts::FRAC_PI_2;
     let point = |step: u8| {
         let turn = f32::from(step) / f32::from(STEPS);
         let angle = from + turn * std::f32::consts::FRAC_PI_2;
@@ -247,8 +232,6 @@ fn arc(out: &mut Shapes, centre: (f32, f32), start: u8, x_unit: f32, y_unit: f32
     }
 }
 
-/// The two strokes of a double rule, as `[start, end]` spans either side of the centreline: each
-/// one light, with a light-sized gap between them.
 fn pair(centre: f32, thickness: f32) -> [(f32, f32); 2] {
     let t = thickness;
     [
@@ -257,7 +240,6 @@ fn pair(centre: f32, thickness: f32) -> [(f32, f32); 2] {
     ]
 }
 
-/// Calls `emit` with the start and end of each dash of a dashed rule, in cell fractions.
 fn dash(count: u8, mut emit: impl FnMut(f32, f32)) {
     let count = count.max(1);
     let step = 1.0 / f32::from(count);

@@ -1,37 +1,25 @@
-//! Painting one grid row into an RGBA band: selection, backgrounds, cell-filling shapes, glyphs
-//! and the rules a pen asks for, plus the pixel fills, blends and mask blits they are made of.
-//! The band is one image row, so the painter has no idea where the row sits in the grid.
-
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::atlas::{Atlas, Glyph, ascii_run};
 use super::{Palette, rgb};
 use crate::grid::{Line, Pen, UnderlineKind};
 
-/// The glyph's em box as a fraction of the row, and the baseline's place down the row. Both are
-/// the same numbers the text path's font box produces at the sizes the pane measures.
 const GLYPH_SIZE: f32 = 0.78;
 const BASELINE: f32 = 0.8;
 
-/// How far a faux italic leans the top of a glyph to the right, in pixels per row.
 const ITALIC_SHEAR: f32 = 0.22;
 
-/// The size a row's glyphs are rasterized at.
 pub fn glyph_size(line_px: u32) -> u32 {
     (line_px as f32 * GLYPH_SIZE).round().max(4.0) as u32
 }
 
-/// One row's band of the image, with the geometry every fill needs.
 pub struct Surface<'a> {
     dst: &'a mut [u8],
     width: u32,
     height: u32,
-    /// What an untouched pixel would show: the pane's fill behind the image. Flattening a
-    /// translucent glyph or wash against it keeps every written pixel opaque.
     bg: [u8; 3],
 }
 
-/// A rectangle in image pixels.
 struct Rect {
     x0: i32,
     y0: i32,
@@ -49,7 +37,6 @@ impl<'a> Surface<'a> {
         }
     }
 
-    /// Fills a rectangle with an opaque colour, clamped to the image.
     fn fill(&mut self, rect: Rect, color: [u8; 3]) {
         let x0 = rect.x0.clamp(0, self.width as i32);
         let x1 = rect.x1.clamp(0, self.width as i32);
@@ -68,7 +55,6 @@ impl<'a> Surface<'a> {
         }
     }
 
-    /// Blends a colour over a rectangle at `alpha` (0-255), clamped to the image.
     fn blend(&mut self, rect: Rect, color: [u8; 3], alpha: u8) {
         let x0 = rect.x0.clamp(0, self.width as i32);
         let x1 = rect.x1.clamp(0, self.width as i32);
@@ -86,9 +72,6 @@ impl<'a> Surface<'a> {
         }
     }
 
-    /// Draws a glyph in `color`, sheared to the right at the top for a faux italic. `x` and `y`
-    /// are the top-left of the image, already including the placement. A colour glyph brings its
-    /// own colours, so it is drawn as it is rather than in the run's ink.
     fn blit(&mut self, x: i32, y: i32, glyph: &Glyph, color: [u8; 3], shear: f32) {
         if glyph.color {
             self.blit_color(x, y, glyph);
@@ -120,7 +103,6 @@ impl<'a> Surface<'a> {
         }
     }
 
-    /// Blits an RGBA glyph (an emoji) over what is already there, in its own colours.
     fn blit_color(&mut self, x: i32, y: i32, glyph: &Glyph) {
         for row in 0..glyph.height {
             let py = y + row as i32;
@@ -148,8 +130,6 @@ impl<'a> Surface<'a> {
     }
 }
 
-/// Paints one grid row: the selection, backgrounds, cell-filling shapes, then the glyphs and the
-/// rules the pen asks for.
 pub fn paint_line(
     atlas: &Atlas,
     surface: &mut Surface,
@@ -159,8 +139,6 @@ pub fn paint_line(
     palette: Palette,
 ) {
     let bottom = line_px as i32;
-    // Search matches sit under everything: the cell's own background and the selection both
-    // stay visible over them, as they do in Ghostty's own renderer.
     for mark in &line.matches {
         surface.blend(
             Rect {
@@ -173,8 +151,6 @@ pub fn paint_line(
             if mark.current { 132 } else { 56 },
         );
     }
-    // The selection sits under the cell backgrounds, the order the text path paints them in: a
-    // selected cell that also carries a background shows the background.
     if let Some((start, end)) = line.selection {
         surface.blend(
             Rect {
@@ -199,8 +175,6 @@ pub fn paint_line(
             rgb(bg),
         );
     }
-    // Shapes snap to whole device pixels from the cell's own column, so two cells' rules abut
-    // instead of leaving the hairline a font's glyph leaves.
     for shape in &line.shapes {
         let [x0, y0, x1, y1] = shape.rect;
         let left = ((f32::from(shape.col) + x0) * cell_px as f32).round() as i32;
@@ -223,9 +197,6 @@ pub fn paint_line(
         let color = pen_color(run.pen, palette);
         let text = line.text.get(run.start..run.end).unwrap_or_default();
         let mut col = u32::from(run.cols.0);
-        // A run with no wide column in it is one cell per character, which is every ordinary
-        // row: read the atlas by the byte instead of segmenting the text and hashing a
-        // one-character string for every cell.
         let first_wide = line
             .wide
             .partition_point(|column| u32::from(*column) < u32::from(run.cols.0));
@@ -255,12 +226,7 @@ pub fn paint_line(
                 col = col.saturating_add(1);
             }
         } else {
-            // One cell holds one grapheme cluster, so the text is walked by cluster: a `👍🏽` or an
-            // `é` written as two codepoints is one cell, one advance, however many characters it
-            // takes to write.
             for cluster in text.graphemes(true) {
-                // A wide cluster covers two cells and the frame says which ones, so the cell after
-                // it starts where the grid puts it instead of in the cell it also covers.
                 let wide = line
                     .wide
                     .binary_search_by_key(&col, |column| u32::from(*column))
@@ -279,8 +245,6 @@ pub fn paint_line(
                         continue;
                     };
                     let at = col;
-                    // A wide glyph owns two cells. A colour emoji's font advances it by one, so it
-                    // is centred across both rather than drawn against the left edge of two.
                     let left = if wide && glyph.color {
                         at as i32 * cell_px as i32 + (2 * cell_px as i32 - glyph.width as i32) / 2
                     } else {
@@ -325,8 +289,6 @@ pub fn paint_line(
                     rule(top, x0, x1);
                     rule(top + thickness + 1, x0, x1);
                 }
-                // Each cell gets a couple of dashes or dots, so the pattern reads as one
-                // under a word instead of restarting on every cell its run covers.
                 UnderlineKind::Dotted => {
                     let period = (cell_px as i32 / 2).max(2);
                     let ink = thickness.max(1);
@@ -345,8 +307,6 @@ pub fn paint_line(
                         x += period;
                     }
                 }
-                // A saw of one-thickness steps: at terminal sizes it reads as the squiggle a
-                // spell checker draws, and it stays sharp at any scale.
                 UnderlineKind::Curly => {
                     let step = thickness.max(1);
                     let rise = (thickness * 2).max(2);
@@ -377,7 +337,6 @@ pub fn paint_line(
     }
 }
 
-/// The run's foreground, dimmed halfway to the background when the pen is faint.
 fn pen_color(pen: Pen, palette: Palette) -> [u8; 3] {
     let color = rgb(pen.fg);
     if pen.faint {
@@ -391,8 +350,6 @@ fn pen_color(pen: Pen, palette: Palette) -> [u8; 3] {
     }
 }
 
-/// A zero-width character that is not drawn as a mark: joiners, variation selectors and the
-/// directional marks. Drawing their glyph would show a tofu box instead of nothing.
 fn format_char(c: char) -> bool {
     matches!(
         c as u32,
@@ -402,10 +359,6 @@ fn format_char(c: char) -> bool {
     )
 }
 
-/// Blends a colour onto one pixel. An unwritten pixel is transparent, so the pane's fill is
-/// used as what is under it; a written one is opaque. Either way the result is opaque, which is
-/// what lets the glyph loop stay a pair of multiply-adds per channel instead of the full
-/// straight-alpha source-over with a divide.
 fn over(pixel: &mut [u8; 4], color: [u8; 3], alpha: u8, bg: [u8; 3]) {
     let src = u32::from(alpha);
     if src == 0 {
@@ -426,8 +379,6 @@ fn over(pixel: &mut [u8; 4], color: [u8; 3], alpha: u8, bg: [u8; 3]) {
     pixel[3] = 255;
 }
 
-/// Blends a straight-alpha RGBA pixel onto one, flattening it onto the pane's fill when nothing
-/// has written the pixel yet, so the image stays opaque where a glyph was drawn.
 fn over_rgba(pixel: &mut [u8; 4], src: &[u8; 4], bg: [u8; 3]) {
     let alpha = u32::from(src[3]);
     if alpha == 0 {
@@ -446,8 +397,6 @@ fn over_rgba(pixel: &mut [u8; 4], src: &[u8; 4], bg: [u8; 3]) {
     pixel[3] = 255;
 }
 
-/// Writes one 4-byte pixel across a span by doubling it: four bytes, then eight, then sixteen,
-/// which is a handful of `memcpy`s instead of a loop over every pixel.
 fn fill_span(dst: &mut [u8], pixel: [u8; 4]) {
     let len = dst.len();
     if len < 4 {

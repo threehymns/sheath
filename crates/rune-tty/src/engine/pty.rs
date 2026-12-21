@@ -1,6 +1,3 @@
-//! The shell's side of the pane: the PTY, the shell on the other end, and the reader thread
-//! that keeps the bytes coming. Nothing here knows what a terminal screen is.
-
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -12,14 +9,8 @@ use std::time::{Duration, Instant};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use rune::Waker;
 
-/// Bytes the reader will queue before it stops reading. With the queue full the pty stays full,
-/// the program blocks in its next write, and its own frame rate becomes the rate the screen can
-/// show. Without a limit a program that draws as fast as it can runs away from the screen: the
-/// queue grows without end, every frame parses more than the one before it, and the pane falls
-/// further behind the longer it runs.
 pub const QUEUE_LIMIT: usize = 2 * 1024 * 1024;
 
-/// Bytes the reader takes off the pty per read.
 const CHUNK: usize = 256 * 1024;
 
 /// Which shell family the pane started, retained so later commands the pane types (a folder
@@ -36,7 +27,6 @@ pub enum ShellKind {
     Elvish,
 }
 
-/// The kind of the shell a program path names, by its file stem.
 fn shell_kind(shell: &OsStr) -> ShellKind {
     let stem = Path::new(shell)
         .file_stem()
@@ -63,8 +53,6 @@ pub enum ShellFamily {
     Other,
 }
 
-/// The family of `shell`, by the same names [`integration`] recognises (plus `sh`, the Unix
-/// fallback [`shell`] names): only what the spawn path already detects is claimed.
 fn family_of(shell: &Path) -> ShellFamily {
     match shell.file_name().and_then(|name| name.to_str()) {
         Some("sh" | "bash" | "zsh") => ShellFamily::Posix,
@@ -73,30 +61,60 @@ fn family_of(shell: &Path) -> ShellFamily {
     }
 }
 
-/// The shell and the two ends of its PTY, with the queue the reader thread fills.
+/// Coalesces a burst of output into one wake of the frame loop.
+pub struct Notifier {
+    pending: AtomicBool,
+    wake: Waker,
+}
+
+impl Notifier {
+    fn new(wake: Waker) -> Notifier {
+        Notifier {
+            pending: AtomicBool::new(false),
+            wake,
+        }
+    }
+
+    /// Wakes the frame loop unless a frame is already pending.
+    pub fn notify(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            (self.wake)();
+        }
+    }
+
+    /// Marks the start of a drain: later pushes wake for themselves.
+    pub fn begin_drain(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+
+    /// Marks the end of a drain: clears the flag, then wakes again if bytes remain.
+    pub fn end_drain(&self, incoming: &Incoming) {
+        self.pending.store(false, Ordering::Release);
+        if incoming.len() > 0 {
+            (self.wake)();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+}
+
 pub struct Session {
     pub kind: ShellKind,
     pub master: Box<dyn MasterPty + Send>,
     pub writer: Box<dyn Write + Send>,
     pub child: Box<dyn Child + Send + Sync>,
-    /// Bytes the reader thread has taken off the PTY and not yet parsed.
     pub incoming: Arc<Incoming>,
-    /// Set while a frame is pending, so a burst of output asks for one frame and not one each.
-    pub pending: Arc<AtomicBool>,
-    /// The quoting family of the shell that was started, for a follow-up `cd`.
+    pub notifier: Arc<Notifier>,
     pub family: ShellFamily,
 }
 
-/// The screen's inbox: bytes the shell wrote and the app has not parsed yet, and the room the
-/// reader waits for once the queue is full.
 pub struct Incoming {
     queue: Mutex<VecDeque<u8>>,
-    /// Signalled when the app takes bytes, so the reader can read again.
     room: Condvar,
-    /// Each queued chunk and when it arrived, oldest first: the front's age is how far the
-    /// screen is behind the shell.
     arrivals: Mutex<VecDeque<(usize, Instant)>>,
-    /// Set when the pane ends, so a reader waiting for room stops instead of waiting forever.
     closed: AtomicBool,
 }
 
@@ -110,7 +128,6 @@ impl Incoming {
         }
     }
 
-    /// Adds bytes, and remembers when they arrived so the lag can be read back.
     fn push(&self, bytes: &[u8]) {
         let Ok(mut queue) = self.queue.lock() else {
             return;
@@ -122,8 +139,6 @@ impl Incoming {
         }
     }
 
-    /// Drops the arrival times of the bytes just taken, so the front is always the oldest byte
-    /// still waiting rather than the first byte that ever filled the queue.
     fn spent(&self, len: usize) {
         let Ok(mut arrivals) = self.arrivals.lock() else {
             return;
@@ -142,9 +157,6 @@ impl Incoming {
         }
     }
 
-    /// Takes up to `budget` bytes from the front, oldest first, into `out`, and wakes the reader
-    /// if there is room again. The buffer is the caller's, so a burst that parses chunk after
-    /// chunk does not allocate one per chunk.
     pub fn take_into(&self, budget: usize, out: &mut Vec<u8>) {
         out.clear();
         let Ok(mut queue) = self.queue.lock() else {
@@ -153,8 +165,6 @@ impl Incoming {
         if queue.is_empty() {
             return;
         }
-        // Draining the front leaves the rest where it is: a full queue is not copied per chunk,
-        // so catching up on a burst costs the bytes parsed and not the backlog behind them.
         let take = budget.min(queue.len());
         out.extend(queue.drain(..take));
         drop(queue);
@@ -162,7 +172,6 @@ impl Incoming {
         self.room.notify_all();
     }
 
-    /// The same take as a fresh buffer, for a test that reads what came out.
     #[cfg(test)]
     pub fn take(&self, budget: usize) -> Vec<u8> {
         let mut out = Vec::new();
@@ -174,8 +183,6 @@ impl Incoming {
         self.queue.lock().map(|queue| queue.len()).unwrap_or(0)
     }
 
-    /// How long the oldest unparsed byte has waited. A frame drawn now shows the screen as it was
-    /// this long ago.
     pub fn lag(&self) -> Duration {
         self.arrivals
             .lock()
@@ -184,8 +191,6 @@ impl Incoming {
             .unwrap_or(Duration::ZERO)
     }
 
-    /// Ends the pane: a reader parked on a full queue leaves instead of waiting for room that
-    /// will never come.
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.room.notify_all();
@@ -196,15 +201,10 @@ impl Incoming {
 /// script in `ENV`, zsh through `ZDOTDIR`, and fish and elvish through `XDG_DATA_DIRS`. The
 /// scripts are the ones libghostty ships, written to a cache directory by `resources_dir`.
 struct Integration {
-    /// Arguments the shell needs to pick the scripts up.
     args: Vec<&'static str>,
-    /// Variables to set for it, in the order they are set.
     env: Vec<(&'static str, OsString)>,
 }
 
-/// The integration for `shell`, or `None` when it is a shell without a script. `lookup` reads the
-/// environment the shell would otherwise inherit, so the values this replaces are handed back to
-/// it and its startup files see what they expect.
 fn integration(
     shell: &Path,
     resources: &Path,
@@ -296,8 +296,6 @@ fn shell(
     OsString::from("/bin/sh")
 }
 
-/// Whether a shell named by `SHELL` can be started: a path that is a file, or a program on
-/// `PATH`.
 fn exists(shell: &OsStr) -> bool {
     let path = Path::new(shell);
     path.is_file()
@@ -313,7 +311,6 @@ fn on_path(program: &str) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
-/// Opens a PTY, starts the user's shell on it, and puts a thread on the reading end.
 pub fn spawn(
     dir: &Path,
     cols: u16,
@@ -371,7 +368,6 @@ pub fn spawn(
         }
     }
     command.env("COLORTERM", "truecolor");
-    // Programs read these to pick a terminal's own behaviours, the way they do in Ghostty.
     command.env("TERM_PROGRAM", "ghostty");
     command.env(
         "TERM_PROGRAM_VERSION",
@@ -392,28 +388,23 @@ pub fn spawn(
         .map_err(|err| format!("Couldn't write the terminal: {err}"))?;
 
     let incoming = Arc::new(Incoming::new());
-    let pending = Arc::new(AtomicBool::new(false));
-    read_forever(reader, Arc::clone(&incoming), Arc::clone(&pending), wake);
+    let notifier = Arc::new(Notifier::new(wake));
+    read_forever(reader, Arc::clone(&incoming), Arc::clone(&notifier));
     Ok(Session {
         kind: shell_kind(&shell),
         master: pair.master,
         writer,
         child,
         incoming,
-        pending,
+        notifier,
         family: family_of(Path::new(&shell)),
     })
 }
 
-/// Copies the shell's output into the queue on its own thread. It never parses, and it stops
-/// reading while the queue is full: a program that writes faster than the app draws waits in its
-/// next write, as it would in any terminal, instead of filling memory with a backlog the screen
-/// may never catch up with.
 fn read_forever(
     mut reader: Box<dyn Read + Send>,
     incoming: Arc<Incoming>,
-    pending: Arc<AtomicBool>,
-    wake: Waker,
+    notifier: Arc<Notifier>,
 ) {
     std::thread::spawn(move || {
         let mut chunk = [0u8; CHUNK];
@@ -436,25 +427,18 @@ fn read_forever(
             }
             match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => {
-                    if !pending.swap(true, Ordering::AcqRel) {
-                        wake();
-                    }
+                    notifier.notify();
                     break;
                 }
                 Ok(read) => {
                     incoming.push(&chunk[..read]);
-                    // Coalesce a burst into one frame: a wake already queued will drain
-                    // everything this reader added.
-                    if !pending.swap(true, Ordering::AcqRel) {
-                        wake();
-                    }
+                    notifier.notify();
                 }
             }
         }
     });
 }
 
-/// The pane ends, so a reader waiting for room is let go.
 pub fn close(incoming: &Incoming) {
     incoming.close();
 }

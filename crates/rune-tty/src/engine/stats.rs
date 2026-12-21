@@ -1,5 +1,3 @@
-//! What the pane is behind by, for the frame-rate report `SHEATH_TERM_STATS` prints.
-
 use std::time::Duration;
 
 use super::Engine;

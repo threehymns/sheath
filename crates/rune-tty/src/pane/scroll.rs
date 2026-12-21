@@ -1,8 +1,3 @@
-//! The pane's scroll: where the rows sit in the scrollback, whole rows back from the bottom
-//! plus the fraction of a row the content is shifted by. Keeping the fraction out of
-//! libghostty's viewport is what makes a trackpad's small deltas move pixels without
-//! re-wrapping the screen.
-
 use super::Terminal;
 
 /// A row's place in the scroll: whole rows back from the bottom, and the fraction of a row the
@@ -14,9 +9,6 @@ pub fn split(scroll: f32) -> (usize, f32) {
     (whole as usize, scroll - whole)
 }
 
-// The pane's state is built on both targets; only the native build has an engine behind it, so
-// the web build's copy has fields and methods nothing reads.
-#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     /// The wheel's delta in points: a whole line per twenty points, kept fractional so a
     /// trackpad glides and a notched wheel still lands on a line.

@@ -1,7 +1,3 @@
-//! What the program drew, read back out of libghostty: one run per pen change, cell backgrounds
-//! and cell-filling shapes resolved against the terminal's palette, and the overscan rows above
-//! and below the viewport. The view is the only consumer.
-
 use std::time::Instant;
 
 use ghostty_vt::render::{CellIteration, CellIterator, CursorVisualStyle, Dirty, RowIterator};
@@ -21,26 +17,22 @@ impl Engine {
         let colors = snapshot.colors().ok()?;
         let default_fg = color(colors.foreground);
         let default_bg = color(colors.background);
+        let kept = if last {
+            let mut count_iter = RowIterator::new().ok()?;
+            let mut count = count_iter.update(&snapshot).ok()?;
+            let mut row_count = 0usize;
+            while count.next().is_some() {
+                row_count += 1;
+            }
+            row_count.checked_sub(1)
+        } else {
+            Some(0)
+        };
         let mut rows_iter = RowIterator::new().ok()?;
         let mut iter = rows_iter.update(&snapshot).ok()?;
         let mut cells_iter = CellIterator::new().ok()?;
         let mut scratch = std::mem::take(&mut self.scratch);
         let mut line = None;
-        // Walking to the last row is cheap; scraping every row to keep only it was not.
-        // `rows()` failing falls back to scraping each row. When it succeeds, `rows() - 1`
-        // is taken as the row iterator's last index — the same rows-to-iterator
-        // correspondence `fill_into` already trusts when it walks `0..rows`. If that count
-        // is ahead of the iterator, or updating the kept row fails, this returns `None`
-        // where scraping every row would have kept the last row it managed to read.
-        // `Dirty::Full` below means no row this read skipped is trusted by the next fill.
-        let kept = if last {
-            snapshot
-                .rows()
-                .ok()
-                .map(|rows| rows.saturating_sub(1) as usize)
-        } else {
-            Some(0)
-        };
         let mut index = 0usize;
         while let Some(row) = iter.next() {
             let row_index = index;
@@ -82,19 +74,11 @@ impl Engine {
     pub fn fill(&mut self, out: &mut Frame) {
         let at = Instant::now();
         self.fill_into(out);
-        // Every readback is a new image even when it painted the same thing: the view's cache
-        // tells one frame from the next on this, so a build that only moved the hover underline
-        // reuses the last image instead of compositing the grid again.
         out.generation = out.generation.wrapping_add(1);
         self.readback_time += at.elapsed();
     }
 
-    /// Reads the screen into `out`, reusing its buffers. Only rows libghostty reports as dirty
-    /// are read again, and a cell with no styling skips the colour calls that would find none;
-    /// cells past a row's last visible glyph are not built at all.
     fn fill_into(&mut self, out: &mut Frame) {
-        // Images first: they are the terminal's own state, not part of the row snapshot, and
-        // reading them needs the terminal from both sides.
         self.read_images(out);
         if out.title != self.title {
             out.title.clone_from(&self.title);
@@ -110,8 +94,6 @@ impl Engine {
             return;
         };
         let defaults = (color(colors.foreground), color(colors.background));
-        // A program that set its own background with OSC 11 (a TUI matching its theme, say)
-        // draws on that colour, not on the one the pane started with.
         out.background = Some(defaults.1);
         let cols = snapshot.cols().unwrap_or(self.cols);
         let rows = snapshot.rows().unwrap_or(self.rows);
@@ -120,12 +102,6 @@ impl Engine {
         }
         out.cols = cols;
         out.rows = rows;
-        // Only a partial render state is worth walking: a clean one has marked nothing dirty
-        // since the last readback, so every row is the row the frame already holds. Anything
-        // that changes what the viewport shows (a scroll, a resize, the theme) says so through
-        // `force_full` instead, so a clean state is the frame a smooth scroll draws for most of
-        // its notches, and re-reading the whole screen for it was the largest thing the pane did
-        // per frame.
         // OSC 10 and 11 move the default colours under rows that are already on screen, and
         // libghostty marks no row dirty for either: a row read before the move holds the colour
         // it was read in, so the whole grid is read again when the pair changes. A theme switch
@@ -133,9 +109,6 @@ impl Engine {
         let mut edges_stale = false;
         if self.defaults.is_some_and(|drawn| drawn != defaults) {
             self.force_full = true;
-            // The rows above and below the viewport were read against the old pair as well.
-            // They are read again at the end of this fill, once the snapshot is done with, so
-            // this frame draws them in the new colour instead of a blank strip.
             edges_stale = self.lead.is_some() || self.trail.is_some();
             self.edges_at = None;
             self.lead = None;
@@ -150,9 +123,6 @@ impl Engine {
             out.lines.push(Line::default());
         }
         out.lines.truncate(rows as usize);
-        // An iterator that cannot be made, or a row whose cells cannot be walked, leaves this
-        // frame without rows it never read, and the snapshot is marked clean either way: the
-        // next fill reads all of it rather than trusting rows this one did not reach.
         let Ok(mut rows_iter) = RowIterator::new() else {
             self.force_full = true;
             return;
@@ -199,9 +169,6 @@ impl Engine {
         }
         self.scratch = scratch;
         let _ = snapshot.set_dirty(Dirty::Clean);
-        // DECSCUSR picks the shape and OSC 12 the colour: a program that asks for a bar cursor
-        // in its insert mode, or tints the cursor to match its own theme, draws in Ghostty
-        // exactly what it asked for, and the pane reads the same two pieces of state.
         out.cursor = snapshot
             .cursor_viewport()
             .ok()
@@ -235,14 +202,10 @@ impl Engine {
             out.lead = None;
             out.trail = None;
         }
-        // Search matches come from the search, not the render state: they move with the query
-        // or the selected match while the grid itself does not change. Read last, so the
-        // snapshot's borrow of the terminal is over.
         super::find::fill_matches(self, out);
     }
 }
 
-/// The one character a cell holds, when it holds exactly one.
 fn single(text: &str) -> Option<char> {
     let mut chars = text.chars();
     match (chars.next(), chars.next()) {
@@ -251,8 +214,6 @@ fn single(text: &str) -> Option<char> {
     }
 }
 
-/// Fills one line from a row's cells: one run per change of pen, and no cell work for the blank
-/// tail of a row.
 fn read_cells(
     cells: &mut CellIteration<'_>,
     line: &mut Line,
@@ -265,11 +226,6 @@ fn read_cells(
     let mut used_cols = 0u16;
     let mut col = 0u16;
     while let Some(cell) = cells.next() {
-        // A wide character covers two cells, and the cell it covers holds no character of its
-        // own: it belongs to the wide cell's run, not to a blank of its own, which is what keeps
-        // the row's text from drawing a space the grid does not have. The cell a soft wrap
-        // leaves at the end of a row is the same: its wide character is on the row above. Each
-        // of the two is a column of the row, so the counter still steps once per cell.
         let wide = cell
             .raw_cell()
             .and_then(|cell| cell.wide())
@@ -280,11 +236,6 @@ fn read_cells(
         }
         let width = if matches!(wide, CellWide::Wide) { 2 } else { 1 };
         let styled = cell.has_styling().unwrap_or(true);
-        // A cell's background does not have to live in its style: an erase paints the pen's
-        // background straight into the cells, which is how a program like an editor fills its
-        // base colour, and those cells report no styling at all. Read for every cell, since
-        // reading it only for the styled ones left them with the pane's own colour until a
-        // character was written over them.
         let bg = cell.bg_color().ok().flatten().map(color);
         let pen = if styled {
             let style = cell.style().unwrap_or_default();
@@ -318,11 +269,6 @@ fn read_cells(
         if cell.graphemes_utf8(scratch).is_err() || scratch.is_empty() {
             scratch.push(' ');
         }
-        // A cell-filling character is drawn from the cell's own rectangle, not from the font's
-        // glyph: the glyph is only exactly one cell if the family was designed that way, and a
-        // hairline between two of them reads as a broken bar or a rule that does not join. The
-        // text keeps a space in that cell, so the byte-to-cell mapping the runs use still holds
-        // and the font draws nothing underneath the shape.
         let mut filled = false;
         if let Some(c) = single(scratch)
             && let Some(shape) = shapes::cell(c, metrics)
@@ -344,9 +290,6 @@ fn read_cells(
         if width == 2 {
             line.wide.push(col);
         }
-        // A blank cell still belongs to the row when it carries a background or a style: a
-        // full-width bar is spaces, and trimming them would cut the bar short. A shape is
-        // visible for the same reason, so its column is kept too.
         if scratch != " " || styled || pen.bg.is_some() || filled {
             used = end;
             used_cols = col + width;
@@ -366,7 +309,6 @@ fn read_cells(
             }),
         }
     }
-    // Trailing blanks only pad the row; dropping them keeps every line's text short.
     if line.text.len() > used {
         line.text.truncate(used);
         line.runs.retain(|run| run.start < used);
@@ -379,8 +321,6 @@ fn read_cells(
     }
 }
 
-/// SGR 4's underline styles, in the renderer's own terms. A style a later libghostty adds
-/// draws as the single rule rather than nothing.
 fn underline_kind(style: Underline) -> UnderlineKind {
     match style {
         Underline::None => UnderlineKind::None,
@@ -392,8 +332,6 @@ fn underline_kind(style: Underline) -> UnderlineKind {
     }
 }
 
-/// DECSCUSR's shape, in the renderer's own terms. Any shape a later libghostty adds draws as
-/// the default block rather than nothing.
 fn cursor_shape(style: CursorVisualStyle) -> CursorShape {
     match style {
         CursorVisualStyle::Bar => CursorShape::Bar,

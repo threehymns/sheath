@@ -1,7 +1,3 @@
-//! The command that takes a pane's shell to a folder, in each shell kind's own form, and
-//! the quoting of paths that command needs. Split out of `layout` so the pane's own state
-//! leaves room to grow; `layout` reaches these through `mod nav`.
-
 #[cfg(has_engine)]
 use crate::engine::ShellKind;
 
@@ -134,7 +130,6 @@ pub(super) fn shell_quote_cmd(path: &str) -> String {
     format!("\"{path}\"")
 }
 
-/// Whether a path needs no quoting at all: plain ASCII path characters only.
 #[cfg(has_engine)]
 pub(super) fn plain_path(path: &str) -> bool {
     !path.is_empty()

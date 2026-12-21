@@ -18,7 +18,6 @@
 pub mod fonts;
 pub mod grid;
 mod pane;
-#[cfg_attr(not(has_engine), allow(dead_code))]
 pub mod shapes;
 
 #[cfg(has_engine)]
@@ -48,13 +47,10 @@ pub use pane::{COLLAPSE_DRAG, Drain, MAX_HEIGHT, MIN_HEIGHT, Terminal, split};
 /// this list at launch as the terminal's fallback for the icons only it draws; see [`fonts`].
 pub const FONTS: &[&[u8]] = &[rune_theme_opencode::FONTS[0], rune_theme_opencode::FONTS[1]];
 
-/// The screen's horizontal padding: the pointer's local points include it, a cell does not.
-/// Kept small: a terminal wants its columns, and the pane's own edge already separates it.
 pub(crate) const PAD: f32 = 6.0;
 
 /// Progress a program reported for its own work (OSC 9;4). The pane's header draws it, so a
 /// long build or download shows how far along it is without a prompt of its own.
-#[cfg_attr(not(has_engine), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
     pub kind: ProgressKind,
@@ -63,7 +59,6 @@ pub struct Progress {
 }
 
 /// Which state a [`Progress`] report is in.
-#[cfg_attr(not(has_engine), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgressKind {
     /// Determinate work.
@@ -78,7 +73,6 @@ pub enum ProgressKind {
 
 /// The colours the terminal hands libghostty as its defaults: what an unstyled cell draws in,
 /// and what `OSC 10`/`11` report. The view paints the same pair, so the grid and the pane agree.
-#[cfg_attr(not(has_engine), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Theme {
     #[cfg(has_engine)]
@@ -118,9 +112,6 @@ fn rgb(color: rune::Color) -> RgbColor {
     }
 }
 
-/// Opens a link a program printed (OSC 8). A URL is handed to the platform's launcher as
-/// written, but only for the schemes a terminal's links actually use: a program must not be able
-/// to talk the viewer into launching an arbitrary handler.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn open_url(_url: &str) -> Result<(), String> {
     Err("A browser tab can’t open links from the demo folder.".into())
@@ -151,9 +142,6 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
 /// Starts a program without waiting for it, detached from the viewer's own console.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_detached(mut command: Command, label: &str) -> Result<(), String> {
-    // The launched program, and whatever it forks (a browser's zygote, say), must not write to
-    // the app's own console: its log lines would land in the terminal the app was started from,
-    // and once that pipe closes a stray write surfaces there as "Broken pipe".
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

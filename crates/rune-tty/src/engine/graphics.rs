@@ -1,14 +1,3 @@
-//! Kitty graphics, read back out of libghostty: the placements the program put on the screen and
-//! the pixels behind them. The protocol itself (chunked transmits, the file, temporary file and
-//! shared memory mediums, PNG and zlib payloads, placement ids, deletes and the replies a
-//! program gets) is libghostty's, enabled on the terminal in [`super::Engine::spawn`]. This is
-//! the half the pane draws: one [`Placement`] per placement on screen, with the image decoded
-//! once and reused until its pixels change.
-//!
-//! Unicode placeholders (a virtual placement, where the image is anchored to `U+10EEEE` cells
-//! instead of a position) are stored and answered by libghostty but not drawn yet: the storage
-//! has no position for them, and the pane reads positions from the storage.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,7 +6,6 @@ use ghostty_vt::kitty::graphics::{Image, ImageFormat};
 use super::Engine;
 use crate::grid::{Frame, ImageLayer, ImagePixels, Placement};
 
-/// Decoded pixels kept per image id, with the image generation they were read at.
 pub type ImageCache = HashMap<u32, (u64, Arc<ImagePixels>)>;
 
 impl Engine {
@@ -33,7 +21,6 @@ impl Engine {
             return;
         };
         if generation == 0 {
-            // Nothing was ever transmitted, so nothing is placed and nothing is cached.
             self.images.clear();
             return;
         }
@@ -84,19 +71,12 @@ impl Engine {
         self.placements = Some(place);
         out.images
             .sort_by_key(|placement| (placement.layer, placement.z));
-        // Keep the decoded pixels only for the images still on screen: a delete, or a placement
-        // that scrolled away, must not hold its pixels for the life of the shell, and an image
-        // that is still placed keeps its copy, so a new animation frame decodes only itself
-        // instead of the whole screen's worth.
         let placed = &out.images;
         self.images
             .retain(|id, _| placed.iter().any(|placement| placement.image == *id));
     }
 }
 
-/// Which side of the text a z-index draws on, in the protocol's terms: the smallest values put
-/// the image under the cell backgrounds, the other negatives under the text, and everything else
-/// over it.
 fn layer_of(z: i32) -> ImageLayer {
     if z <= i32::MIN / 2 {
         ImageLayer::BelowBackground
@@ -107,9 +87,6 @@ fn layer_of(z: i32) -> ImageLayer {
     }
 }
 
-/// The decoded pixels for an image id, read again only when libghostty says its contents moved.
-/// The cache is a parameter rather than the engine so the storage's borrow of the terminal does
-/// not fight the cache's.
 fn pixels(cache: &mut ImageCache, id: u32, image: &Image<'_>) -> Option<Arc<ImagePixels>> {
     let generation = image.generation().ok()?;
     if let Some((cached, pixels)) = cache.get(&id)
@@ -122,8 +99,6 @@ fn pixels(cache: &mut ImageCache, id: u32, image: &Image<'_>) -> Option<Arc<Imag
     Some(pixels)
 }
 
-/// One image as RGBA. libghostty hands back decoded pixels for every format it accepted, PNG
-/// included, so this only widens the narrower ones.
 fn decode(image: &Image<'_>) -> Option<ImagePixels> {
     let width = image.width().ok()?;
     let height = image.height().ok()?;
@@ -170,7 +145,6 @@ fn decode(image: &Image<'_>) -> Option<ImagePixels> {
             }
             rgba
         }
-        // A format a later libghostty adds: drawing nothing beats drawing the wrong pixels.
         _ => return None,
     };
     Some(ImagePixels {

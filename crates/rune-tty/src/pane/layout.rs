@@ -1,6 +1,3 @@
-//! Whether the pane shows, how tall it is, and what a drag through its minimum does. The grid,
-//! the shell and the frame live beside this module; nothing here touches any of them.
-
 use std::path::PathBuf;
 
 use super::{COLLAPSE_DRAG, MAX_HEIGHT, MIN_HEIGHT, Terminal};
@@ -13,9 +10,6 @@ use nav::{navigation_bytes, shell_quote_fish};
 #[cfg(has_engine)]
 mod nav;
 
-// The pane's state is built on both targets; only the native build has an engine behind it, so
-// the web build's copy has fields and methods nothing reads.
-#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     pub fn is_open(&self) -> bool {
         self.open
@@ -44,8 +38,6 @@ impl Terminal {
     /// folder on screen.
     pub fn close(&mut self) {
         self.session = self.session.wrapping_add(1);
-        // The engine leaves before the collapse, so losing focus does not write a report into a
-        // PTY that is about to be hung up.
         #[cfg(has_engine)]
         let engine = self.engine.take();
         self.collapse();
@@ -123,12 +115,6 @@ impl Terminal {
         }
     }
 
-    /// Shows the pane in `dir`, starting a shell there the first time and keeping the one it
-    /// already has — brought to `dir` first when it is somewhere else: "Open Terminal Here"
-    /// means here, and a shell resurfaced in the folder it started in is a pane that ignored
-    /// the command it was just given. `follow` is for the explicit opens (the row menu, the
-    /// command bar, the toggle): bringing the pane back with a drag must not type a `cd` into
-    /// whatever program happens to be running.
     fn open_inner(&mut self, dir: PathBuf, follow: bool) {
         #[cfg(not(has_engine))]
         let _ = follow;
@@ -142,8 +128,6 @@ impl Terminal {
             #[cfg(not(has_engine))]
             {
                 let _ = dir;
-                // The reason differs by build: a browser tab has no shell at all, and a
-                // native build without the terminal feature was made without one on purpose.
                 #[cfg(target_arch = "wasm32")]
                 let why = "the browser tab has no shell";
                 #[cfg(not(target_arch = "wasm32"))]
@@ -154,19 +138,17 @@ impl Terminal {
         }
         #[cfg(has_engine)]
         if follow && self.engine.is_some() && !self.follow_to(&dir) {
-            // The follow declined — no prompt mark yet, a program running, a half-typed
-            // line, unknown quoting — so there is no safe way to take this shell to `dir`.
-            // An explicit open still has to land in `dir` (the same guarantee `open_here`
-            // gives), so the un-followable session is replaced by a fresh shell there
-            // instead of resurfacing in the folder it started in. A shell already in
-            // `dir` makes `follow_to` say true and is kept; the drag path passes
-            // `follow = false` and never reaches this.
-            self.close();
-            self.open = true;
-            self.fresh = true;
-            self.pending = Some(dir);
+            self.replace_session(dir);
         }
         self.set_focus(true);
+    }
+
+    #[cfg(has_engine)]
+    fn replace_session(&mut self, dir: PathBuf) {
+        self.close();
+        self.open = true;
+        self.fresh = true;
+        self.pending = Some(dir);
     }
 
     /// Whether the shell behind the pane is sitting at an empty prompt, so typing at it
@@ -192,27 +174,11 @@ impl Terminal {
         }
     }
 
-    /// Types the shell's own navigation command into the running shell when it reports
-    /// (OSC 7) a folder other than `dir` and sits at an empty prompt. A program holding
-    /// the mouse has the terminal's input, so nothing is typed at it; a shell that never
-    /// reported its folder — or never marked a prompt (OSC 133), still has a half-typed
-    /// line, or runs a command, or quotes paths in a syntax this pane does not know — is
-    /// left where it is rather than guessed at. Says whether the shell is in `dir`
-    /// afterwards: already there counts, declined does not. The already-there shortcut
-    /// needs an actual report: the spawn folder seeds `pwd`, and a shell that never
-    /// reports OSC 7 keeps that seed after a manual `cd`, so an unreported match falls
-    /// through to the prompt and quoting gates — a decline there is what makes
-    /// `open_here` replace the shell instead of trusting the seed. The command itself is
-    /// written in the shell kind's own navigation syntax (PowerShell, `cmd`, Elvish), and
-    /// a POSIX-kind shell's quoting family decides between POSIX and fish quoting, with
-    /// an unknown family declining.
     #[cfg(has_engine)]
     fn follow_to(&mut self, dir: &std::path::Path) -> bool {
         let Some(engine) = self.engine.as_mut() else {
             return false;
         };
-        // Parse whatever is queued first: a typed character's echo and a command's end mark
-        // are prompt state, and both may still be sitting in the reader's queue.
         engine.drain();
         let Some(pwd) = engine.pwd() else {
             return false;
@@ -223,9 +189,6 @@ impl Terminal {
         if engine.mouse_tracking() {
             return false;
         }
-        // One probe carries both readiness readings: the engine's (primary screen, OSC 133
-        // prompt, nothing typed on its line) and the pane's (the same mark tracked across
-        // queued input, so a follow-up `cd` never extends a half-typed line).
         let probe = engine.prompt_probe();
         if !probe.ready || probe.input_since_prompt || probe.cursor_input {
             return false;
@@ -237,12 +200,8 @@ impl Terminal {
                     format!("cd -- {}\n", shell_quote_fish(&dir.display().to_string())).into_bytes()
                 }
                 ShellFamily::Posix => navigation_bytes(kind, dir),
-                // An unknown POSIX-kind shell (`nu`, `xonsh`, ...): quoting guessed at
-                // is a mistyped `cd`.
                 ShellFamily::Other => return false,
             },
-            // Kinds with a navigation syntax of their own (Elvish, PowerShell, `cmd`)
-            // are known quoting even though `family_of` leaves them `Other`.
             _ => navigation_bytes(kind, dir),
         };
         engine.write_follow(&command);
@@ -262,8 +221,6 @@ impl Terminal {
     /// its shell back, a closed one starts a fresh shell in `dir`, and neither takes the
     /// keyboard from the browser.
     pub fn expand(&mut self, dir: PathBuf, height: f32) {
-        // A drag brings the pane back as it was: no following to `dir`, which here is only
-        // the folder the browser is in, not a folder the user asked the shell to go to.
         self.open_inner(dir, false);
         self.opened = true;
         self.set_focus(false);
@@ -330,7 +287,6 @@ mod quote_tests {
     fn fish_paths_escape_inside_single_quotes() {
         assert_eq!(shell_quote_fish("/tmp/a b"), "'/tmp/a b'");
         assert_eq!(shell_quote_fish("/tmp/a'b"), "'/tmp/a\\'b'");
-        // A backslash before a quote must not end the string early either.
         assert_eq!(shell_quote_fish("/tmp/a\\'b"), "'/tmp/a\\\\\\'b'");
         assert_eq!(shell_quote_fish("/tmp/a\\b"), "'/tmp/a\\\\b'");
     }
@@ -346,8 +302,6 @@ mod follow_tests {
     use super::Terminal;
     use crate::engine::Engine;
 
-    /// A pane with a spawned shell seeded in `dir` and nothing fed to it: no OSC 7, no prompt
-    /// mark — the state of an OSC 7-less shell that has not been touched since it started.
     fn seeded(dir: &Path) -> Terminal {
         let wake: Waker = Arc::new(|| {});
         let engine = Engine::spawn(dir, 40, 10, (8.0, 16.0), 2.0, crate::theme(true), wake)
@@ -358,10 +312,6 @@ mod follow_tests {
         term
     }
 
-    /// The seeded spawn folder equalling the target is not "already there": unreported, the
-    /// equality falls through to the prompt gate, declines, and `open_here` replaces the
-    /// shell with a fresh one in the target instead of keeping a shell a manual `cd` may
-    /// have moved elsewhere.
     #[test]
     fn an_unreported_seed_declines_and_open_here_replaces_the_shell() {
         let dir = std::env::temp_dir();
@@ -385,8 +335,6 @@ mod follow_tests {
         assert!(term.is_open(), "and the pane still opened");
     }
 
-    /// Once the shell has reported the target folder itself, already-there counts again —
-    /// no prompt mark needed, because the report is the shell saying where it is.
     #[test]
     fn a_reported_match_shortcuts_the_gates() {
         let dir = std::env::temp_dir();

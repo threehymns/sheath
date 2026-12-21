@@ -1,7 +1,3 @@
-//! Everything one frame's [`Terminal::drain`](super::Terminal::drain) produced. The app turns the
-//! copies into clipboard writes and the notifications into toasts; the standalone window closes a
-//! block whose shell ended. Copies and notifications are empty on the web build.
-
 use std::time::Duration;
 
 #[derive(Default)]

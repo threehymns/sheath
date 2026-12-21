@@ -14,70 +14,44 @@ use rune_kit::Kit;
 /// The rows, the cursor and the notice, with no input attached: the app's pane and the standalone
 /// terminal window both draw this, and each wires the handlers it has to it.
 pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
-    // The text rows are drawn on the font's own line box, the one the pane measured its cell
-    // from and the one cell-filling glyphs are drawn to. The theme's line height is for
-    // paragraphs. Only the text renderer needs them.
     #[cfg(any(feature = "text-renderer", not(has_engine)))]
     let mono = t.text_style(k.ty.mono);
     #[cfg(any(feature = "text-renderer", not(has_engine)))]
     let (cell, height) = (t.cell, t.line);
-    // The offset is the scroll itself, so it must land on the frame it is asked for: a spring
-    // here lags the fraction and then chases a whole line every time the viewport steps, which
-    // reads as the top row sliding half out and snapping back.
-    // The rows sit on the terminal's own background: a program that set one with OSC 11
-    // recolours the whole pane, not just the cells it painted.
     let mut lines = col()
         .key("terminal-lines")
         .w_full()
         .fill(t.frame.background.unwrap_or(k.c.bg_base))
         .offset(0.0, t.offset())
         .transition(Transition::none())
-        // A terminal cell changes in one frame: no layout, colour or fill eases. A spring here
-        // makes a background bar or a rule fade from its old colour over the run it covers, and
-        // that run is exactly the stretch of the row to the right of the cell that changed.
         .motion(Spring::NONE)
         .instant_changes();
-    // The native default draws the whole grid as one streamed image: its selection, shapes and
-    // overscan rows come with it. The text renderer builds those as elements instead and is a
-    // build-time fallback (`text-renderer`) and the only one on the web.
     if let Some(picture) = texture(t, scale, k) {
         lines = lines.child(picture);
     }
     #[cfg(any(feature = "text-renderer", not(has_engine)))]
     {
-        // Rows are reused from the terminal's cache when the line and everything it was built
-        // from are unchanged, so a blink, a hover or a wheel over the same frame costs only
-        // the rows that moved.
+        let style = crate::rows::RowStyle {
+            mono,
+            cell,
+            height,
+            scale,
+            k,
+        };
         let mut cache = t.text_rows.borrow_mut();
-        // The row above the viewport, hung one line up so the fraction of it the scroll shows
-        // fills the top edge instead of background that fills in when the viewport steps.
         if let Some(lead) = &t.frame.lead {
-            lines = lines.child(
-                cache
-                    .lead(lead, mono, cell, height, scale, k)
-                    .absolute(0.0, -height),
-            );
+            lines = lines.child(cache.lead(lead, style).absolute(0.0, -height));
         }
         for (index, line) in t.frame.lines.iter().enumerate() {
-            lines = lines.child(cache.row(index, line, mono, cell, height, scale, k));
+            lines = lines.child(cache.row(index, line, style));
         }
-        // The row below the viewport, hung under the last line: the pane is seldom a whole
-        // number of lines tall, and the strip the last row does not reach is this row's top.
         if let Some(trail) = &t.frame.trail {
             let top = t.frame.rows as f32 * height;
-            lines = lines.child(
-                cache
-                    .trail(trail, mono, cell, height, scale, k)
-                    .absolute(0.0, top),
-            );
+            lines = lines.child(cache.trail(trail, style).absolute(0.0, top));
         }
     }
 
-    // The cursor is drawn over the grid, whichever renderer made it: the image carries none, so
-    // a blink and a move cost no upload, and both paths draw the same shapes.
     if let Some((x, y)) = t.frame.cursor.filter(|_| t.cursor_on()) {
-        // The program's own cursor colour (OSC 12) when it set one, else the theme's accent,
-        // muted while the pane is unfocused.
         let color = t.frame.cursor_color.unwrap_or(if t.focus {
             k.c.text_accent
         } else {
@@ -94,8 +68,6 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
                 .transition(Transition::none())
                 .fill(fill)
         };
-        // DECSCUSR: a bar for an editor's insert mode, and the block the pane has always drawn
-        // for the shapes it does not single out.
         lines = match t.frame.cursor_shape {
             CursorShape::Block => lines.child(at("block", 0.0, 0.0, t.cell, t.line)),
             CursorShape::Bar => lines.child(at("bar", 0.0, 0.0, bar, t.line)),
@@ -110,9 +82,6 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
         };
     }
 
-    // A hovered OSC 8 link is underlined under the cells it covers, the way Ghostty shows which
-    // link a click would open. It is drawn over the grid, not into it: the streamed image is not
-    // rebuilt for a pointer move, so crossing a row of links costs nothing but the hit test.
     if let Some((row, start, end)) = t.hovered() {
         lines = lines.child(
             el().key("terminal-link-underline")
@@ -141,9 +110,6 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .clip_rounded(0.0)
-        // No vertical padding: the clip is the visible box, so it has to be the row band. Any
-        // inset above or below the rows is a strip that is cut by the clip instead of being
-        // filled by the row entering there, which makes a row pop at half its height.
         .px(PAD)
         .transition(Transition::none());
     if let Some(notice) = &t.notice {
@@ -156,9 +122,6 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
                 .transition(Transition::none()),
         );
     } else if let Some(error) = &t.error {
-        // The shell did not start, so no rows will ever arrive: the reason the pane stays empty
-        // belongs in the pane itself, where a window that draws no headers still shows it,
-        // instead of "Starting the shell…" forever.
         view = view.child(
             text(error.clone())
                 .key("terminal-start-error")
@@ -179,23 +142,16 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
         view = view.child(lines);
     }
     if t.hovered().is_some() {
-        // A link under the pointer reads as something to click, the way Ghostty shows it.
         view = view.cursor(Cursor::Pointer);
     }
     view
 }
 
-/// The grid as one image, the desktop default. It covers the lead and trail rows as well, hung
-/// one row up inside the scrolled container: the clip cuts the part above the viewport, and the
-/// fraction of a row the scroll shows is already in the image. A notice, an error or an empty
-/// frame is left to the text below.
 #[cfg(all(has_engine, not(feature = "text-renderer")))]
 fn texture(t: &Terminal, scale: f32, k: &'static Kit) -> Option<El> {
     if t.notice.is_some() || t.error.is_some() || t.frame.lines.is_empty() {
         return None;
     }
-    // The image is the grid itself: the cursor is an element of the view drawn over it, so a
-    // blink or a move does not rebuild the image.
     let palette = crate::raster::Palette {
         bg: crate::raster::rgb(t.frame.background.unwrap_or(k.c.bg_base)),
         selection: crate::raster::rgb(k.c.text_accent),
@@ -230,8 +186,6 @@ pub fn wire<S: 'static>(
             let Some(term) = wheel_at(s) else {
                 return false;
             };
-            // A program that captured the mouse scrolls its own view; shift takes the mouse
-            // back and scrolls the pane's history, as Ghostty's `mouse-shift-capture` does.
             let shift = tx.mods().shift;
             if !shift
                 && let Some(cell) = term.hovered_cell()
@@ -299,8 +253,6 @@ pub fn terminal_cell(t: &Terminal, at: (f32, f32)) -> Option<(u16, u16)> {
     Some((col as u16, row as u16))
 }
 
-/// The cell a point names, clamped to the grid's edge rather than rejected: a drag that runs off
-/// the pane still selects to the row or column under its edge.
 fn cell_of(t: &Terminal, x: f32, y: f32) -> (f32, f32) {
     (
         (x / t.cell.max(1.0)).floor().clamp(0.0, 4000.0),
@@ -312,15 +264,10 @@ pub fn terminal_drag(t: &mut Terminal, drag: &Drag, tx: &mut Tx) {
     let (x, y) = cell_of(t, drag.x - PAD, drag.y - t.offset());
     let at = (x as u16, y as u16);
     let mods = tx.mods();
-    // A program that asked for the mouse gets the gesture; otherwise a drag selects text. Shift
-    // takes the mouse back for the selection, which is what Ghostty's `mouse-shift-capture`
-    // leaves off by default, so a drag over `tmux` or `vim` still copies.
     let tracking = t.mouse_tracking() && !mods.shift;
     match drag.phase {
         Phase::Down => {
             t.set_focus(true);
-            // Cmd+click (Ctrl+click off macOS) opens the OSC 8 link under the pointer, the way
-            // Ghostty does. The rest of this gesture belongs to the link, not to a selection.
             if (mods.cmd || mods.ctrl)
                 && !tracking
                 && let Some(uri) = t.hyperlink_at(at)
@@ -332,9 +279,6 @@ pub fn terminal_drag(t: &mut Terminal, drag: &Drag, tx: &mut Tx) {
             if tracking {
                 t.mouse(MouseAction::Press, at, false);
             } else {
-                // A second press on the same cell is a double click, which takes the word under
-                // it, and a third takes its line, as they do in Ghostty. Alt turns the drag into
-                // a block over the columns between its ends.
                 let clicks = t.click_count(at);
                 t.clear_selection();
                 t.begin_selection(at, clicks, mods.alt);

@@ -37,6 +37,19 @@ use crate::grid::{Frame, Line, Placement};
 
 use compose::{Geometry, Pass, Raster, band_rects, placement_bands};
 
+const TEXT_WORKER_PIXELS: u64 = 2_000_000;
+const IMAGE_WORKER_PIXELS: u64 = 300_000;
+
+pub(super) fn worker_count(pixels: u64, min_pixels: u64, max_workers: usize) -> usize {
+    if pixels < min_pixels {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(max_workers)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     pub bg: [u8; 3],
@@ -51,8 +64,6 @@ pub fn rgb(color: rune::Color) -> [u8; 3] {
     [byte(color.r), byte(color.g), byte(color.b)]
 }
 
-/// What the cached image was made in. A view build that changed nothing about the grid (a moved
-/// element, a hover underline) leaves all of this equal and reuses the pixels.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     cols: u16,
@@ -62,38 +73,19 @@ struct Stamp {
     palette: Palette,
 }
 
-/// The raster and the image it last produced, which the pane streams until the grid changes.
-///
-/// One per terminal: the diff below is against the rows this cache painted, so a window holding
-/// several panes must not share it.
 pub(crate) struct Cache {
     raster: Raster,
     pixels: Pixels,
-    /// The pixels of the image last handed to [`Pixels`], kept so the rows that did not change
-    /// keep theirs: only the bands that changed are painted again.
     rgba: Vec<u8>,
-    /// Whether `rgba` holds the image `pixels` holds. A whole compose hands its buffer to
-    /// `pixels` and recycles the one `pixels` gives back, whose bands are the previous image's,
-    /// so only the repainted bands are fresh then: a stepped scroll restores the buffer from
-    /// `pixels` before shifting it, or it would move the previous image's bands.
     rgba_current: bool,
     width: u32,
     height: u32,
-    /// The geometry and palette the pixels are in. `None` until an image is drawn.
     drawn: Option<Stamp>,
-    /// The rows as the image holds them, for telling which ones changed.
     rows: Vec<Line>,
     lead: Option<Line>,
     trail: Option<Line>,
-    /// The kitty graphics placements the image holds. A frame carrying these same images leaves
-    /// them in the pixels; a changed one repaints only the bands its old and new boxes cover.
     placements: Vec<Placement>,
-    /// The frame's generation the image was painted at: the engine bumps it on every readback,
-    /// so an equal one means no row can have changed since.
     generation: u64,
-    /// The font generation the atlas was built in. The Nerd Font fallback is found on a thread
-    /// while the window is already drawing, so a cache built before it landed is rebuilt once
-    /// with the face, rather than keeping the bundled one for the session.
     face: u64,
 }
 
@@ -116,9 +108,6 @@ impl Cache {
         }
     }
 
-    /// Sizes the buffer to a whole image, zeroed. A frame that is not the same size as the last
-    /// one, or is painted in another palette, is composed whole, so nothing of the old image may
-    /// survive in it.
     fn reset(&mut self, width: u32, height: u32) {
         self.width = width;
         self.height = height;
@@ -132,9 +121,6 @@ impl Cache {
 }
 
 impl Cache {
-    /// The visible grid as an RGBA image, at device pixels, with one overscan row above and
-    /// below. Its top is one row above the viewport: the view hangs it there and lets the clip
-    /// cut it. `None` until a font and a size are known.
     fn compose(
         &mut self,
         frame: &Frame,
@@ -169,17 +155,9 @@ impl Cache {
             && cache.width == width
             && cache.height == height
             && cache.rows.len() == usize::from(frame.rows);
-        // A placement that did not move and whose pixels did not change is already in the image.
-        // The engine keeps one `Arc` per image generation, so comparing pointers tells a new
-        // frame from the one already composited; a changed one repaints only the bands its old
-        // and new boxes cover, below.
         let placements_same = same_placements(&cache.placements, &frame.images);
         let has_images = !frame.images.is_empty() || !cache.placements.is_empty();
-        // An equal generation says this is the frame the image was painted from: the engine
-        // bumps it on every readback, so no row can have changed. A test's composed frame has
-        // generation zero and is always diffed.
         let settled = geometry_same && frame.generation > 0 && cache.generation == frame.generation;
-        // Only a geometry or palette change is painted whole.
         let full = !geometry_same;
         let bands_total = usize::from(frame.rows) + 2;
         let row_bytes = width as usize * line_px as usize * 4;
@@ -200,37 +178,15 @@ impl Cache {
             if cache.trail.as_ref() != frame.trail.as_ref() {
                 bands.push(bands_total - 1);
             }
-            // A viewport that stepped by whole rows is still showing the rows it was showing,
-            // one band over: a wheel notch, or a line of a program's output scrolling the
-            // screen. The pixels move with it and only the bands that have no source are
-            // painted, which is what a scroll costs instead of the whole grid. A placement is
-            // anchored to the viewport, so moving the text's pixels would move the image with
-            // it: a frame carrying one is diffed band by band instead. The retained buffer is
-            // restored from the streamed image first when a whole compose handed its buffer
-            // over, or the shift would move the previous image's bands.
-            if !has_images
-                && bands.len() * 2 > bands_total
-                && let Some((step, paints)) = stepped(cache, frame, bands_total)
-                && paints.len() + 2 < bands_total
-                && cache.restore_rgba()
-            {
-                shift_pixels(&mut cache.rgba, row_bytes, bands_total, step);
-                bands = paints;
-                shifted = true;
-            }
+            shifted = step_scroll(cache, frame, &mut bands, bands_total, row_bytes, has_images);
         }
         if !full && !placements_same {
-            // A changed placement (a sprite move, one video frame) repaints the bands its old
-            // and new boxes cover, on top of any text bands above; offscreen boxes cover none.
-            // `has_images` kept a stepped scroll out above, so these bands never shift.
             placement_bands(&cache.placements, scale, width, height, line_px, &mut bands);
             placement_bands(&frame.images, scale, width, height, line_px, &mut bands);
             bands.sort_unstable();
             bands.dedup();
         }
         if bands.is_empty() {
-            // Even when nothing is painted (an offscreen placement), remember the placements
-            // the image now holds, or every later frame would re-diff this change.
             if !placements_same {
                 cache.placements.clone_from(&frame.images);
             }
@@ -238,8 +194,6 @@ impl Cache {
             return Some(cache.pixels.clone());
         }
         if !full {
-            // A repainted band starts from nothing, the way the whole image does: the pane's fill
-            // shows through wherever no glyph, wash or background wrote a pixel.
             for &band in &bands {
                 let at = band * row_bytes;
                 if let Some(band) = cache.rgba.get_mut(at..at + row_bytes) {
@@ -254,8 +208,6 @@ impl Cache {
             line_px,
             scale,
         };
-        // Past its cap the atlas drops every cache here, at the frame boundary and before the
-        // preload inside `paint` rebuilds what these bands need (see `Atlas::clear_if_over_cap`).
         cache.raster.trim_atlas();
         cache.raster.paint(
             frame,
@@ -267,9 +219,6 @@ impl Cache {
             },
             &mut cache.rgba,
         );
-        // Remember what was painted, so the next frame can tell its rows from these. Only the
-        // rows that changed are cloned: the rest are already the line this frame carries, and
-        // an echo that rewrote one row should not copy the whole screen's text and allocations.
         for (index, line) in frame.lines.iter().enumerate() {
             match cache.rows.get_mut(index) {
                 Some(slot) if slot == line => {}
@@ -288,10 +237,6 @@ impl Cache {
         cache.drawn = Some(stamp);
         cache.generation = frame.generation;
         if full {
-            // Hand the painted buffer to the image and take back the one it held, sized for
-            // the next compose, and the spare keeps its allocation. Its bands are the previous
-            // image's, so the retained buffer is not the diff master until a stepped scroll
-            // restores it; a partial repaint zeroes its bands before painting them.
             let mut spare = cache
                 .pixels
                 .replace(width, height, std::mem::take(&mut cache.rgba));
@@ -299,10 +244,6 @@ impl Cache {
             cache.rgba = spare;
             cache.rgba_current = false;
         } else {
-            // Only the bands painted again are copied into the streamed image: the retained
-            // buffer is the source, and the bands it did not touch keep the pixels the image
-            // already holds. A stepped scroll shifted every band of the retained buffer, but
-            // paints only the bands that entered at an edge, so the whole image is copied.
             bands.sort_unstable();
             let rects = band_rects(&bands, shifted, width, height, line_px);
             cache
@@ -323,8 +264,6 @@ impl crate::Terminal {
     }
 }
 
-/// The pane's image path for a test or a benchmark that has a frame and no terminal: one cache
-/// per test thread, which is what a single pane holds.
 #[cfg(test)]
 fn picture(frame: &Frame, cell: f32, line: f32, scale: f32, palette: Palette) -> Option<Pixels> {
     TEST.with(|slot| {
@@ -339,8 +278,6 @@ thread_local! {
     static TEST: RefCell<Option<Cache>> = const { RefCell::new(None) };
 }
 
-/// The image the last [`picture`] composed, for a test that compares it with a whole compose:
-/// read back from the streamed [`Pixels`], whose bytes are the ones the view uploads.
 #[cfg(test)]
 fn streamed_for_test() -> Vec<u8> {
     TEST.with(|slot| {
@@ -356,7 +293,6 @@ fn streamed_for_test() -> Vec<u8> {
     })
 }
 
-/// Atlas cache sizes in the test cache, for the ignored cold-clusters bench.
 #[cfg(test)]
 fn atlas_cache_sizes_for_test() -> (usize, usize, usize, usize) {
     TEST.with(|slot| {
@@ -367,9 +303,6 @@ fn atlas_cache_sizes_for_test() -> (usize, usize, usize, usize) {
     })
 }
 
-/// Whether two frames carry the same placements: the same images, in the same places, at the
-/// same sizes. An image's pixels are one `Arc` per engine readback, so two placements built from
-/// one image generation share it, and a new video frame under the same image id does not.
 fn same_placements(old: &[Placement], new: &[Placement]) -> bool {
     old.len() == new.len()
         && old.iter().zip(new).all(|(was, now)| {
@@ -385,8 +318,6 @@ fn same_placements(old: &[Placement], new: &[Placement]) -> bool {
         })
 }
 
-/// The line a band holds: the overscan row above the viewport, the viewport's rows, then the one
-/// below it.
 fn band_line(frame: &Frame, band: usize) -> Option<&Line> {
     if band == 0 {
         frame.lead.as_ref()
@@ -397,15 +328,29 @@ fn band_line(frame: &Frame, band: usize) -> Option<&Line> {
     }
 }
 
-/// How far the viewport stepped between two frames, in bands, with the bands that do not line up
-/// with the image it already holds. Positive is the content moving down the image, which is the
-/// viewport going back into history; negative is content moving up, which is a program's output
-/// scrolling the screen. `None` when no step fits.
-///
-/// Every band it does not list holds exactly what the band it moves there holds: a line that
-/// compares equal is painted equal, which is the rule the per-row diff already trusts.
+fn step_scroll(
+    cache: &mut Cache,
+    frame: &Frame,
+    bands: &mut Vec<usize>,
+    bands_total: usize,
+    row_bytes: usize,
+    has_images: bool,
+) -> bool {
+    if has_images || bands.len() * 2 <= bands_total {
+        return false;
+    }
+    let Some((step, paints)) = stepped(cache, frame, bands_total) else {
+        return false;
+    };
+    if paints.len() + 2 >= bands_total || !cache.restore_rgba() {
+        return false;
+    }
+    shift_pixels(&mut cache.rgba, row_bytes, bands_total, step);
+    *bands = paints;
+    true
+}
+
 fn stepped(cache: &Cache, frame: &Frame, total: usize) -> Option<(isize, Vec<usize>)> {
-    // A step big enough to be a jump (a scrollbar, a page of history) is cheaper painted whole.
     const MAX_STEP: isize = 8;
     let last = total as isize;
     let old = |band: isize| -> Option<&Line> {
@@ -440,7 +385,6 @@ fn stepped(cache: &Cache, frame: &Frame, total: usize) -> Option<(isize, Vec<usi
                 paints.push(band);
             }
         }
-        // A scroll paints the bands that entered at an edge; anything past that is not a step.
         if paints.len() as isize <= step.abs() + 2 {
             return Some((step, paints));
         }
@@ -448,7 +392,6 @@ fn stepped(cache: &Cache, frame: &Frame, total: usize) -> Option<(isize, Vec<usi
     None
 }
 
-/// Moves the image by `step` bands in place: what a scroll keeps is the pixels it already has.
 fn shift_pixels(rgba: &mut [u8], row_bytes: usize, total: usize, step: isize) {
     if step > 0 {
         let step = step as usize;

@@ -1,7 +1,3 @@
-//! Scrollback search: Ghostty's matcher over the screen and its history, the bounded steps that
-//! keep a keystroke from waiting on a quarter million rows, and the rows of matches the pane
-//! draws. The query and the field live with the pane; this only holds what the matcher found.
-
 use std::time::{Duration, Instant};
 
 use ghostty_vt::screen::GridRef;
@@ -11,8 +7,6 @@ use ghostty_vt::terminal::PointSpace;
 use super::Engine;
 use crate::grid::{Frame, Highlight};
 
-/// How much of a frame one search step may take. The matcher keeps its progress, so a query
-/// over the whole scrollback lands over a few frames instead of one long one.
 pub const SEARCH_BUDGET: Duration = Duration::from_millis(4);
 
 impl Engine {
@@ -33,17 +27,12 @@ impl Engine {
             let Some(find) = self.find.as_mut() else {
                 return false;
             };
-            // The pane owns the scroll: it draws a fractional offset the terminal knows nothing
-            // about, so a match is scrolled to from here once the search lands.
             let _ = find.set_select_scroll(Some(Scroll::None));
             if find.set_needle(&self.vt, Some(needle)).is_err() {
                 return false;
             }
         }
         self.search_pending = true;
-        // No full readback: the grid did not move, and `fill_matches` redraws the highlights
-        // from the search alone on the next fill. A completion that scrolls to its match
-        // forces one through `set_scroll`, the only path here that changes the rows.
         self.search_step(SEARCH_BUDGET);
         true
     }
@@ -55,9 +44,6 @@ impl Engine {
             None => false,
         };
         if moved {
-            // A match already on screen has nowhere to scroll, which is not a failure to move:
-            // `scroll_to_match` forces a full readback only when it actually scrolls, and the
-            // highlights are redrawn from the search either way.
             let _ = self.scroll_to_match();
         }
         moved
@@ -94,8 +80,6 @@ impl Engine {
     pub fn end_search(&mut self) {
         if self.find.take().is_some() {
             self.search_pending = false;
-            // No full readback: the viewport did not move, and `fill_matches` clears the
-            // marks on the next fill now that there is no search to read them from.
         }
     }
 
@@ -128,9 +112,6 @@ impl Engine {
                     }
                 }
             }
-            // A fresh query starts on the newest match, the way a terminal's search does.
-            // Selecting it changes only the highlights, which `fill_matches` redraws; the
-            // scroll below forces a full readback only when the viewport actually moves.
             if complete && find.selected_index().ok().flatten().is_none() {
                 let _ = find.select_next(&self.vt);
             }
@@ -140,12 +121,10 @@ impl Engine {
             self.scroll_to_match();
             self.history = self.vt.scrollback_rows().unwrap_or(self.history);
         } else {
-            (self.wake)();
+            self.notifier.notify();
         }
     }
 
-    /// Scrolls the viewport so the selected match is visible, placing it at the top of the
-    /// viewport the way Ghostty's search does.
     fn scroll_to_match(&mut self) -> bool {
         let back = {
             let Some(find) = self.find.as_ref() else {
@@ -165,9 +144,6 @@ impl Engine {
     }
 }
 
-/// Writes the viewport's matches into the rows the pane draws. A match that wraps covers the
-/// rest of its first row, every row between, and the start of its last, which is how a wrapped
-/// line's match reads as one selection.
 pub fn fill_matches(engine: &Engine, out: &mut Frame) {
     for line in &mut out.lines {
         line.matches.clear();

@@ -25,7 +25,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use buffers::Buffers;
@@ -55,128 +54,64 @@ const MAX_SCROLLBACK: usize = 32 * 1024 * 1024;
 /// protocol, so this is what lets a program draw at all. Ghostty's own default.
 const KITTY_IMAGE_STORAGE: u64 = 320 * 1024 * 1024;
 
-/// Bytes one parse step hands libghostty, so the frame's time budget can be checked between
-/// steps instead of after everything queued has been parsed.
 const PARSE_CHUNK: usize = 64 * 1024;
 
-/// How long one frame may spend parsing. Bytes past this wait for the next frame, so a burst
-/// costs more frames rather than longer ones: the screen stays at the display's rate and falls
-/// behind the shell by at most [`pty::QUEUE_LIMIT`], instead of every frame growing with the
-/// backlog and the two chasing each other down.
 const PARSE_BUDGET: Duration = Duration::from_millis(6);
 
-/// How long mode 2026 may hold the screen before the pane draws anyway, the way Ghostty caps a
-/// synchronized-output hold. The terminal has no clock of its own, so a program that starts a
-/// hold and never ends it would otherwise freeze the pane for good.
 const HOLD_LIMIT: Duration = Duration::from_secs(1);
 
 pub struct Engine {
-    /// The shell family running behind the pane, for the commands the pane types itself.
     kind: ShellKind,
     vt: Vt,
     render: RenderState,
     keys: KeyEncoder,
     mouse: mouse::Encoder,
-    /// The shell's process handles. They are options because [`kill`](Engine::kill) hands them
-    /// to a helper thread, leaving the engine without a process to talk to.
     master: Option<Box<dyn MasterPty + Send>>,
     writer: Option<Box<dyn Write + Send>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
-    /// Bytes the reader thread has taken off the PTY and not yet parsed.
     incoming: Arc<Incoming>,
-    /// Bytes parsed since the shell started, for the frame-rate and lag measurement.
     parsed: u64,
-    /// Time in the parser and in the readback, so a frame can be split by phase.
     parse_time: Duration,
     readback_time: Duration,
     bell: Rc<Cell<bool>>,
-    /// How many rows back from the bottom the viewport is drawn, as last told to libghostty.
     applied: usize,
     cols: u16,
     rows: u16,
     cell: (u32, u32),
-    /// The cell box and display scale the shapes are computed in, so the cell-filling characters
-    /// are drawn one device pixel thick at whatever size the pane is showing.
     metrics: Metrics,
     title: String,
-    /// The shell has exited; its status is read once, so the drain stops asking for it.
     exited: bool,
-    /// The cell the current selection started at, in viewport coordinates.
     anchor: Option<(u16, u16)>,
-    /// How many presses in a row started the selection: a double click selects a word, a
-    /// triple click its line, and a drag extends the same way.
     clicks: u8,
-    /// Whether the selection is a block over the columns between its ends, which is what
-    /// Alt+drag takes, rather than a run of characters.
     block: bool,
-    /// The colours the terminal is drawing in, so a theme switch reaches the cells and the
-    /// light/dark answer a program can query.
     theme: Theme,
-    /// Reused between frames: the grid rebuild writes into these instead of allocating a string
-    /// per cell.
     scratch: String,
     key_event: EncoderEvent,
     keybuf: Vec<u8>,
-    /// The parse, reply and pointer buffers, reused between frames.
     buffers: Buffers,
-    /// The rows just above and just below the viewport, drawn outside the first and last lines
-    /// while a fractional scroll shows part of a row at an edge. Without them the strips there
-    /// are background that fills in all at once when the viewport steps, which reads as a jump.
     lead: Option<Line>,
     trail: Option<Line>,
     edges_at: Option<usize>,
-    /// Set when the viewport, the selection or the size moved: every row is read again.
     force_full: bool,
-    /// The default colours the rows in the frame were read in. A program moves them with OSC 10
-    /// and 11 without marking a row dirty, and a row keeps the colour it was read in.
     defaults: Option<(Color, Color)>,
-    /// Cached libghostty answers, which are otherwise a call per frame, per drag or per key.
     history: usize,
     tracking: bool,
     keys_stale: bool,
-    /// One wake per batch of output: the reader asks for a frame only when none is pending, and
-    /// a drain that left bytes queued asks again.
-    pending: Arc<AtomicBool>,
-    wake: Waker,
-    /// Events libghostty raised for the chunk being parsed, kept between chunks so the parse
-    /// loop does not allocate a vector per chunk.
+    notifier: Arc<pty::Notifier>,
     events: Vec<Event>,
-    /// Text the program put on the clipboard (OSC 52), waiting for the app to take it.
     clipboard: Vec<String>,
-    /// Progress the running program reported (OSC 9;4), or `None` when it reports none.
     progress: Option<Progress>,
-    /// Notifications the running program addressed to the desktop (OSC 9, OSC 777), waiting for
-    /// the app to take them.
     notes: Vec<(String, String)>,
-    /// When the running program started holding the screen for synchronized output (mode 2026),
-    /// or `None` when it is not holding it.
     hold: Option<Instant>,
-    /// The directory the running program reported (OSC 7), for the header to fall back to when
-    /// the program sets no title. Seeded with the spawn folder, which is only a guess once the
-    /// user `cd`s by hand: a shell that never reports OSC 7 keeps the seed stale, so
-    /// [`reported`](Engine::pwd_reported) says whether a report ever replaced it.
     pwd: Option<PathBuf>,
-    /// Whether the running program has ever reported its directory (OSC 7, absorbed in
-    /// `parse`). The seeded `pwd` counts as reported nowhere a follow-up `cd` decides: an
-    /// unreported seed falling through the equality shortcut in `follow` is what lets a manual
-    /// `cd` in an OSC 7-less shell be seen, by declining into a fresh shell instead.
     reported: bool,
-    /// The quoting family of the shell that was started, for a follow-up `cd`.
     family: ShellFamily,
-    /// Whether libghostty last reported the cursor at an OSC 133 prompt or input area.
     prompt_marked: bool,
-    /// Whether input was written since that prompt began, through [`write`](Engine::write) or
-    /// a key in `send_key`: a half-typed command the follow-up `cd` must not append itself to.
     input_since_prompt: bool,
-    /// Whether the cursor line holds typed input cells, as last read off the screen.
     line_has_input: bool,
-    /// The search over the screen and its history, while the pane's search field is open.
     find: Option<ghostty_vt::search::Search>,
-    /// Whether that search has more of the scrollback to walk through.
     search_pending: bool,
-    /// The kitty graphics placements, walked when a frame is read back.
     placements: Option<ghostty_vt::kitty::graphics::PlacementIterator>,
-    /// Decoded pixels per placed image id, with the image generation they were read at.
     images: graphics::ImageCache,
 }
 
@@ -224,11 +159,6 @@ impl Engine {
         // program can query (CSI 14/16/18 t, and the in-band reports of mode 2048) are answered
         // in these units, and a terminal that never resized has a cell of no pixels at all.
         let _ = vt.resize(cols, rows, cell.0.max(1.0) as u32, cell.1.max(1.0) as u32);
-        // Kitty graphics: the image storage, every transmission medium the protocol defines (the
-        // escape-code payload, files, temporary files and shared memory), the PNG decoder
-        // libghostty calls for `f=100` payloads, and the same storage limit Ghostty sets. The
-        // protocol itself, chunked transmits and deletes included, is libghostty's; the pane
-        // reads the placements back in `read_images`.
         let _ = vt.set_kitty_image_storage_limit(KITTY_IMAGE_STORAGE);
         // The file and shared memory mediums, as Ghostty allows them. The temporary-file medium
         // is left at libghostty's default (disabled): the crate's setter for that option passes
@@ -243,7 +173,7 @@ impl Engine {
         )));
 
         let bell = Rc::new(Cell::new(false));
-        let session = pty::spawn(dir, cols, rows, cell, wake.clone())?;
+        let session = pty::spawn(dir, cols, rows, cell, wake)?;
 
         let history = vt.scrollback_rows().unwrap_or(0);
         let tracking = vt.is_mouse_tracking().unwrap_or(false);
@@ -288,15 +218,12 @@ impl Engine {
             history,
             tracking,
             keys_stale: true,
-            pending: session.pending,
-            wake,
+            notifier: session.notifier,
             events: Vec::new(),
             clipboard: Vec::new(),
             progress: None,
             notes: Vec::new(),
             hold: None,
-            // The shell starts in `dir`, so that is its folder until an OSC 7 says otherwise:
-            // the header and a later "open here" follow from a known place, not a guess.
             pwd: Some(dir.to_path_buf()),
             reported: false,
             family: session.family,
@@ -313,16 +240,12 @@ impl Engine {
     /// Parses what the reader brought, sends the replies the program asked for, and says whether
     /// anything the pane draws changed.
     pub fn drain(&mut self) -> bool {
-        self.pending.store(false, Ordering::Release);
+        self.notifier.begin_drain();
         let mut changed = false;
-        // A search that is still walking the scrollback takes another bounded step, and the
-        // rows it has found so far are already in the frame.
         if self.search_pending {
             self.search_step(SEARCH_BUDGET);
             changed = true;
         }
-        // A hold that ran past its limit is let go before anything else: a frame never drawn is
-        // worse than one drawn mid-sequence, and the program has had its second.
         if let Some(started) = self.hold
             && started.elapsed() >= HOLD_LIMIT
         {
@@ -356,28 +279,12 @@ impl Engine {
             changed = true;
         }
         if changed {
-            // The modes and the page list only move when bytes did.
             self.keys_stale = true;
             self.history = self.vt.scrollback_rows().unwrap_or(self.history);
             self.tracking = self.vt.is_mouse_tracking().unwrap_or(false);
-            // The prompt mark moves with the bytes too (OSC 133): sampled here, between
-            // chunks of output, so a command's C/D and the next prompt's A are each seen.
             self.sync_prompt();
         }
-        // Bytes left over from the budget, and bytes that arrived while this drain ran, get the
-        // next frame, not the one after. Clear pending unconditionally, before looking at what
-        // is left: a push that landed during this drain was already consumed above, so the queue
-        // reads empty here and a clear tied to bytes remaining would never run, leaving its
-        // false->true swap set to swallow the next push's wake. The ordering is safe either way
-        // round: a push completed before the store is visible to the len() lock below, so its
-        // bytes either still queue (and we wake) or were consumed (and the store clears their
-        // swap); a push after the store swaps false->true and wakes itself. The wake is not
-        // recorded as pending: leaving the flag set for it would swallow every reader wake
-        // after it.
-        self.pending.store(false, Ordering::Release);
-        if self.incoming.len() > 0 {
-            (self.wake)();
-        }
+        self.notifier.end_drain(&self.incoming);
 
         self.parse_time += at.elapsed();
         changed
@@ -459,11 +366,7 @@ impl Engine {
         let mut replies = Vec::new();
         self.absorb_all(&mut replies);
         self.sync_prompt();
-        // The parse loop refreshes the history count from the same place, and a test that scrolls
-        // the viewport needs it to have moved with the bytes it fed.
         self.history = self.vt.scrollback_rows().unwrap_or(self.history);
-        // The replies the query asked for, which a test has no pty to write them to. Tests that
-        // are only feeding output are free to drop them.
         replies
     }
 
@@ -531,187 +434,7 @@ impl Engine {
     }
 }
 
-// The report parsers live with the parse loop; the tests reach them through here.
 pub use parse::{directory, progress_of, scheme, trim_trailing};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use rune::{Key, KeyEvent, Mods};
-
-    fn spawned(dir: &Path) -> Engine {
-        let wake: Waker = Arc::new(|| {});
-        Engine::spawn(dir, 40, 10, (8.0, 16.0), 2.0, crate::theme(true), wake)
-            .expect("a shell on a pty")
-    }
-
-    fn key(key: Key) -> KeyEvent {
-        KeyEvent {
-            key,
-            mods: Mods::default(),
-        }
-    }
-
-    /// The spawn folder seeds `pwd` for the header and a new pane's guess, but it is not a
-    /// report: only an OSC 7 the shell actually sends marks the directory reported, which is
-    /// what a follow-up `cd` trusts.
-    #[test]
-    fn the_seeded_pwd_is_unreported_until_osc7_says_so() {
-        let dir = std::env::temp_dir();
-        let mut engine = spawned(&dir);
-        assert_eq!(engine.pwd(), Some(dir.as_path()), "seeded at spawn");
-        assert!(!engine.pwd_reported(), "a seed is not a report");
-
-        let other = dir.join("elsewhere");
-        engine.feed(format!("\x1b]7;file://{}\x07", other.display()).as_bytes());
-        assert_eq!(engine.pwd(), Some(other.as_path()));
-        assert!(engine.pwd_reported(), "OSC 7 replaced the seed");
-        engine.kill();
-    }
-
-    /// A key typed at the prompt marks input since the prompt began, before any echo comes
-    /// back: letters and Enter (and arrows, which encode non-empty too) close the prompt gate
-    /// a follow-up `cd` is typed through, until the next prompt cycle.
-    #[test]
-    fn send_key_marks_input_since_the_prompt() {
-        let dir = std::env::temp_dir();
-        let mut engine = spawned(&dir);
-        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
-        assert!(engine.at_prompt(), "an empty marked prompt is followable");
-
-        assert!(engine.send_key(&key(Key::Text("x".to_owned()))));
-        assert!(
-            !engine.at_prompt(),
-            "a typed letter closes the gate at once, echo or no echo"
-        );
-
-        engine.feed(b"\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
-        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
-        assert!(engine.at_prompt(), "the next empty prompt reopens it");
-        assert!(engine.send_key(&key(Key::Enter)));
-        assert!(!engine.at_prompt(), "Enter counts as input too");
-        engine.kill();
-    }
-
-    /// `read_edge(true)` trusts `snapshot.rows() - 1` as the row iterator's last index, the
-    /// correspondence `fill_into` already walks `0..rows` on: at a scrolled-back viewport it
-    /// must return the viewport's last row, not an earlier one, and `fetch_edges` must land
-    /// its lead and trail on the rows just outside the viewport.
-    #[test]
-    fn read_edge_selects_first_and_last_viewport_rows() {
-        let dir = std::env::temp_dir();
-        let mut engine = spawned(&dir);
-        // 25 known lines in a 40x10 grid: the bottom viewport holds lines 15..=24.
-        let mut screen = String::from("\x1b[2J\x1b[H");
-        for row in 0..25 {
-            if row > 0 {
-                screen.push_str("\r\n");
-            }
-            screen.push_str(&format!("line-{row:02}"));
-        }
-        engine.feed(screen.as_bytes());
-        assert!(
-            engine.scrollback() >= 2,
-            "25 lines at 10 rows leave scrollback to scroll into"
-        );
-        assert!(
-            engine.set_scroll(2),
-            "scrolling back two rows moves the viewport"
-        );
-
-        let first = engine
-            .read_edge(false)
-            .expect("the first viewport row reads back");
-        assert_eq!(first.text.trim_end(), "line-13", "first row two back");
-        let last = engine
-            .read_edge(true)
-            .expect("the last viewport row reads back");
-        assert_eq!(last.text.trim_end(), "line-22", "last row two back");
-
-        engine.fetch_edges();
-        let lead = engine.lead.as_ref().expect("fetch_edges reads a lead row");
-        assert_eq!(lead.text.trim_end(), "line-12", "row above the viewport");
-        let trail = engine
-            .trail
-            .as_ref()
-            .expect("fetch_edges reads a trail row");
-        assert_eq!(trail.text.trim_end(), "line-23", "row below the viewport");
-        engine.kill();
-    }
-
-    /// Fractional-scrollback edge reads at a fullscreened grid, for before/after
-    /// numbers. Run in release with `cargo test --release -p rune-tty
-    /// perf_terminal_read_edge -- --ignored --nocapture` (debug timings are not
-    /// comparable); reports measurements, not a timing threshold.
-    #[test]
-    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
-    fn perf_terminal_read_edge() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let dir = std::env::temp_dir();
-        let wake: Waker = Arc::new(|| {});
-        let (cols, rows) = (200u16, 35u16);
-        let mut engine =
-            Engine::spawn(&dir, cols, rows, (8.0, 16.0), 2.0, crate::theme(true), wake)
-                .expect("a shell on a pty");
-        let body = "the quick brown fox jumps over the lazy dog compiling sheath v0.1.0 ";
-        let mut screen = String::new();
-        for row in 0..60 {
-            let text: String = format!("{row:>4} {}", body.repeat(4))
-                .chars()
-                .take(cols as usize)
-                .collect();
-            screen.push_str(&text);
-            screen.push_str("\r\n");
-        }
-        engine.feed(screen.as_bytes());
-        engine.set_scroll(20);
-        assert!(
-            engine.scrollback() >= 20,
-            "60 lines at {rows} rows leave scrollback to scroll into"
-        );
-        for _ in 0..5 {
-            let warm = engine
-                .read_edge(true)
-                .expect("read_edge(true) reads a row back");
-            assert!(!warm.text.is_empty(), "the last viewport row is not blank");
-            black_box(warm);
-            engine.fetch_edges();
-        }
-        let lead = engine.lead.as_ref().expect("fetch_edges reads a lead row");
-        assert!(!lead.text.is_empty(), "the lead row is not blank");
-        let trail = engine
-            .trail
-            .as_ref()
-            .expect("fetch_edges reads a trail row");
-        assert!(!trail.text.is_empty(), "the trail row is not blank");
-        let mut edge = Vec::with_capacity(200);
-        for _ in 0..200 {
-            let at = Instant::now();
-            let result = engine.read_edge(true);
-            let elapsed = at.elapsed().as_secs_f64() * 1e3;
-            black_box(result);
-            edge.push(elapsed);
-        }
-        edge.sort_by(f64::total_cmp);
-        println!(
-            "read_edge(true) {cols}x{rows} scrolled 20: median {:.3} ms, p95 {:.3} ms",
-            edge[edge.len() / 2],
-            edge[(edge.len() as f64 * 0.95) as usize]
-        );
-        let mut edges = Vec::with_capacity(200);
-        for _ in 0..200 {
-            let at = Instant::now();
-            engine.fetch_edges();
-            edges.push(at.elapsed().as_secs_f64() * 1e3);
-        }
-        edges.sort_by(f64::total_cmp);
-        println!(
-            "fetch_edges {cols}x{rows} scrolled 20: median {:.3} ms, p95 {:.3} ms",
-            edges[edges.len() / 2],
-            edges[(edges.len() as f64 * 0.95) as usize]
-        );
-        engine.kill();
-    }
-}
+mod tests;

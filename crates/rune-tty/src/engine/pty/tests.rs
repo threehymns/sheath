@@ -1,9 +1,5 @@
-//! The PTY's own tests: the shell the pane picks on each platform, the integration scripts it
-//! hands that shell, and the queue the reader thread fills.
-
 use super::*;
 
-/// The environment the shell would inherit: what the integration has to preserve.
 fn lookup(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
     move |key| {
         pairs
@@ -107,7 +103,6 @@ fn fish_prepends_the_vendor_directory_to_xdg_data_dirs() {
     );
 }
 
-/// A shell without a script is started exactly as it would have been.
 #[test]
 fn a_shell_without_a_script_is_started_untouched() {
     for shell in ["/bin/sh", "/bin/dash", "/bin/ksh", "/usr/bin/nu"] {
@@ -190,9 +185,6 @@ fn unix_keeps_shell_and_bin_sh() {
     );
 }
 
-/// The quoting family is only ever what the spawn path detects: `sh`/`bash`/`zsh` take POSIX
-/// quoting and fish its own; elvish and every other shell stay unknown, so a follow-up `cd`
-/// declines into them rather than mistyping.
 #[test]
 fn only_the_detected_shells_claim_a_quoting_family() {
     for shell in ["/bin/sh", "/usr/bin/bash", "/usr/bin/zsh"] {
@@ -237,32 +229,12 @@ fn the_queue_gives_one_budget_at_a_time_and_keeps_the_rest() {
     incoming.close();
 }
 
-/// The reader's wake pattern, against a counting stand-in for the window waker: queue the
-/// bytes, then ask for a frame only when none is pending.
 #[cfg(not(target_arch = "wasm32"))]
-fn reader_push(
-    incoming: &Incoming,
-    pending: &AtomicBool,
-    wakes: &std::sync::atomic::AtomicUsize,
-    bytes: &[u8],
-) {
+fn reader_push(incoming: &Incoming, notifier: &Notifier, bytes: &[u8]) {
     incoming.push(bytes);
-    if !pending.swap(true, Ordering::AcqRel) {
-        wakes.fetch_add(1, Ordering::SeqCst);
-    }
+    notifier.notify();
 }
 
-/// A push that lands after a drain cleared `pending` at entry but before the drain's parse
-/// loop empties the queue is consumed by that same drain: the parse loop's next take finds
-/// nothing and breaks, the queue reads empty at the drain's end, and no frame is re-asked
-/// for. The drain must still clear `pending` there, or the push's `false->true` swap stays
-/// set and the next push swaps `true->true` and never wakes, stalling output until an
-/// unrelated event.
-///
-/// The interleaving is forced, not timed: a pusher thread holds the queue lock, so the
-/// drain's parse cannot take anything until it lets go, and it pushes only once the
-/// drain's entry clear is visible. The push therefore always lands mid-drain, after the
-/// clear and before the take that empties the queue.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pty_pending_push_during_drain_does_not_lose_next_wake() {
@@ -270,8 +242,6 @@ fn pty_pending_push_during_drain_does_not_lose_next_wake() {
 
     use crate::engine::Engine;
 
-    // The reader thread the spawn starts holds the original queue, flag and no-op waker.
-    // Replacing all three on the engine leaves this test staging every push itself.
     let noop: Waker = Arc::new(|| {});
     let mut engine = Engine::spawn(
         &std::env::temp_dir(),
@@ -289,10 +259,9 @@ fn pty_pending_push_during_drain_does_not_lose_next_wake() {
         counted.fetch_add(1, Ordering::SeqCst);
     });
     engine.incoming = Arc::new(Incoming::new());
-    engine.pending = Arc::new(AtomicBool::new(false));
-    engine.wake = wake;
+    engine.notifier = Arc::new(Notifier::new(wake));
 
-    reader_push(&engine.incoming, &engine.pending, &wakes, b"first");
+    reader_push(&engine.incoming, &engine.notifier, b"first");
     assert_eq!(
         wakes.load(Ordering::SeqCst),
         1,
@@ -301,31 +270,19 @@ fn pty_pending_push_during_drain_does_not_lose_next_wake() {
 
     let locked = Arc::new(AtomicBool::new(false));
     let pusher = std::thread::spawn({
-        let (incoming, pending, wakes, locked) = (
+        let (incoming, notifier, locked) = (
             Arc::clone(&engine.incoming),
-            Arc::clone(&engine.pending),
-            Arc::clone(&wakes),
+            Arc::clone(&engine.notifier),
             Arc::clone(&locked),
         );
         move || {
             let mut queue = incoming.queue.lock().expect("the queue is not poisoned");
             locked.store(true, Ordering::Release);
-            // The drain's parse is blocked on this lock, so this push lands after the
-            // drain's entry clear and before the take that would empty the queue.
-            while pending.load(Ordering::Acquire) {
+            while notifier.is_pending() {
                 std::thread::yield_now();
             }
-            // Still holding the lock the parse loop waits on, so extend in place (push
-            // would re-lock): the reader's order, bytes first, then the swap. The swap
-            // stays under the lock too: dropping it first would let the drain take and
-            // reach its end-of-drain clear between the extend and the swap, leaving
-            // `pending` set when the push finally swaps — harmless in the engine (the
-            // counted wake still asks for a frame and that frame's entry clear resets
-            // it) but a coin flip for the assertions below.
             queue.extend(b"second");
-            if !pending.swap(true, Ordering::AcqRel) {
-                wakes.fetch_add(1, Ordering::SeqCst);
-            }
+            notifier.notify();
             drop(queue);
         }
     });
@@ -342,10 +299,10 @@ fn pty_pending_push_during_drain_does_not_lose_next_wake() {
         "the drain consumed the push that landed during it"
     );
     assert!(
-        !engine.pending.load(Ordering::Acquire),
+        !engine.notifier.is_pending(),
         "a drain that consumed a mid-drain push leaves nothing pending"
     );
-    reader_push(&engine.incoming, &engine.pending, &wakes, b"third");
+    reader_push(&engine.incoming, &engine.notifier, b"third");
     assert_eq!(
         wakes.load(Ordering::SeqCst),
         3,

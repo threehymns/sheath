@@ -1,11 +1,7 @@
-//! The compose loop at a fullscreened grid, timed by hand.
-
 use super::palette;
 use crate::grid::{Frame, Line, Pen, Run};
 use crate::raster::Raster;
 
-/// The compose loop at a fullscreened grid, for before/after numbers. Run with
-/// `cargo test --release perf_texture_compose -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_texture_compose() {
@@ -120,10 +116,6 @@ fn perf_texture_compose() {
     );
 }
 
-/// Preloading one screen at forty sizes, for before/after numbers on how much of the atlas a
-/// font-size, DPR or display-scale transition leaves behind. A window drag-resize is not one:
-/// it changes only the rect, hence cols and rows, and leaves the cell size unchanged. Run with
-/// `cargo test --release -p rune-tty perf_atlas_many_sizes -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_atlas_many_sizes() {
@@ -191,13 +183,6 @@ fn perf_atlas_many_sizes() {
     );
 }
 
-/// The first emoji lookup a fresh process makes after `start()`, timed while the font
-/// generation is still zero: the blocking call `Atlas::new` made during the first picture.
-/// The face `OnceLock` is one-shot, so only the first call in a fresh test process measures
-/// the walk — run alone by exact name with `--test-threads=1`, as the CI bench step does;
-/// any later call reads the cache. The atlas time after it is warm (the emoji face is
-/// settled by then on the blocking path) and is context only. Run with
-/// `cargo test --release -p rune-tty perf_emoji_face_first -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_emoji_face_first() {

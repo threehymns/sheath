@@ -1,13 +1,8 @@
-//! Glyphs the mono face cannot draw: the system's colour emoji font, in its own colours, and a
-//! sequence that stays in its one cell.
-
 use crate::grid::{Frame, Line, Pen};
 use crate::raster::Raster;
 
 use super::{emoji_font_present, palette, pixel, run};
 
-/// An emoji the mono cannot draw comes from the system's colour emoji font, the way Rune draws
-/// one in its text: in its own colours, centred across the two cells it covers.
 #[test]
 fn a_colour_emoji_is_drawn_in_colour_across_its_two_cells() {
     if !emoji_font_present() {
@@ -49,8 +44,6 @@ fn a_colour_emoji_is_drawn_in_colour_across_its_two_cells() {
     );
 }
 
-/// A cell holds a whole emoji sequence: the skin-tone modifier belongs to `👍`'s cell, not to a
-/// column of its own, so the cell after the pair starts two columns along.
 #[test]
 fn a_combining_emoji_is_one_cell_wide() {
     if !emoji_font_present() {
@@ -62,7 +55,6 @@ fn a_combining_emoji_is_one_cell_wide() {
         ..Line::default()
     };
     line.wide.push(0);
-    // `👍🏽` is one cell of eight bytes; `x` is the cell two columns along.
     line.runs.push(run(Pen::default(), (0, 3), 0, 9));
     let frame = Frame {
         cols: 4,

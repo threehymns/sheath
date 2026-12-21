@@ -1,31 +1,32 @@
-//! One row of the text renderer: its selection, backgrounds, cell-filling shapes and styled
-//! spans, built as elements. The desktop default streams the whole grid as one texture instead
-//! and never calls this; the text renderer and the web build draw rows this way.
-
 #![cfg(any(feature = "text-renderer", not(has_engine)))]
 
 use crate::grid::{Line, UnderlineKind};
 use rune::{El, Span, Transition, el, text};
 use rune_kit::Kit;
 
-pub(crate) fn line_row(
-    name: String,
-    line: &Line,
-    mono: rune::TextStyle,
-    cell: f32,
-    height: f32,
-    scale: f32,
-    k: &'static Kit,
-) -> El {
-    // Rows are cut, never faded: a row slipping past an edge is clipped by the clip box, and a
-    // mount or exit fade would make it pop in and out instead.
+/// The style, geometry and kit colours one row is built at.
+#[derive(Clone, Copy)]
+pub(crate) struct RowStyle {
+    pub(crate) mono: rune::TextStyle,
+    pub(crate) cell: f32,
+    pub(crate) height: f32,
+    pub(crate) scale: f32,
+    pub(crate) k: &'static Kit,
+}
+
+pub(crate) fn line_row(name: String, line: &Line, style: RowStyle) -> El {
+    let RowStyle {
+        mono,
+        cell,
+        height,
+        scale,
+        k,
+    } = style;
     let mut element = el()
         .key(name)
         .w_full()
         .h(height)
         .transition(Transition::none());
-    // Search matches go in first, so the selection and the cell backgrounds draw over them, the
-    // order the texture uses too.
     for mark in &line.matches {
         let width = f32::from(mark.cols.1.saturating_sub(mark.cols.0) + 1) * cell;
         element = element.child(
@@ -48,13 +49,6 @@ pub(crate) fn line_row(
                 .fill(k.alpha(k.c.text_accent, 0.24)),
         );
     }
-    // Cell backgrounds are rectangles over the run's cells: flush with each other, the row edges
-    // and the pane, which is what a terminal draws. The shaper's own span background pads and
-    // rounds, so it is left off.
-    // Overlay keys come from the cell they cover, never their position in the vector: a cell
-    // that gains or loses a background or a shape changes the element at that cell alone. A
-    // positional key would renumber every element to its right, remapping their rectangles
-    // for a frame, which reads as a flash travelling along the rest of the row.
     for run in &line.runs {
         let Some(bg) = run.pen.bg else { continue };
         let width = f32::from(run.cols.1.saturating_sub(run.cols.0)) * cell;
@@ -67,14 +61,8 @@ pub(crate) fn line_row(
                 .fill(bg),
         );
     }
-    // Cell-filling characters are rectangles, not glyphs: their edges are snapped to whole
-    // device pixels from the cell's own column, so two cells' rules abut instead of leaving the
-    // hairline a font's glyph leaves when the family's design does not tile.
     let snap_x =
         |col: u16, fraction: f32| ((f32::from(col) + fraction) * cell * scale).round() / scale;
-    // One cell can need several rectangles (a double cross, an arc), so the key is the cell's
-    // column and the rectangle's ordinal within that cell. Both are stable when cells to the
-    // left change shape; only the rects of the cell that changed are replaced.
     let mut ordinal = 0u16;
     let mut column = None;
     for shape in &line.shapes {
@@ -110,8 +98,6 @@ pub(crate) fn line_row(
             color: Some(run.pen.fg),
             bg: None,
             bg_pad: 0.0,
-            // A span can carry one rule, not the style SGR 4 asked for: the raster renderer
-            // draws the squiggle and the doubled rule, and this one underlines the text.
             underline: (run.pen.underline != UnderlineKind::None)
                 .then(|| run.pen.underline_color.unwrap_or(run.pen.fg)),
             italic: run.pen.italic,
@@ -137,68 +123,39 @@ pub(crate) fn line_row(
     element.child(body)
 }
 
-/// One built row and everything it was built from: its line, its style and geometry, and the
-/// kit colours the row paints with. A later frame whose row is still all of these reuses the
-/// element instead of cloning its text, rebuilding its spans and formatting its keys again.
 struct CachedRow {
     line: Line,
     el: El,
-    mono: rune::TextStyle,
-    cell: f32,
-    height: f32,
-    scale: f32,
+    style: RowStyle,
     accent: rune::Color,
     base: rune::Color,
     blend: Option<rune::Color>,
 }
 
 impl CachedRow {
-    fn fresh(
-        &self,
-        line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
-        k: &Kit,
-    ) -> bool {
+    fn fresh(&self, line: &Line, style: RowStyle) -> bool {
         self.line == *line
-            && self.mono == mono
-            && self.cell == cell
-            && self.height == height
-            && self.scale == scale
-            && self.accent == k.c.text_accent
-            && self.base == k.c.text_base
-            && self.blend == k.blend_over
+            && self.style.mono == style.mono
+            && self.style.cell == style.cell
+            && self.style.height == style.height
+            && self.style.scale == style.scale
+            && self.accent == style.k.c.text_accent
+            && self.base == style.k.c.text_base
+            && self.blend == style.k.blend_over
     }
 
-    fn build(
-        name: String,
-        line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
-        k: &'static Kit,
-    ) -> CachedRow {
+    fn build(name: String, line: &Line, style: RowStyle) -> CachedRow {
         CachedRow {
             line: line.clone(),
-            el: line_row(name, line, mono, cell, height, scale, k),
-            mono,
-            cell,
-            height,
-            scale,
-            accent: k.c.text_accent,
-            base: k.c.text_base,
-            blend: k.blend_over,
+            el: line_row(name, line, style),
+            style,
+            accent: style.k.c.text_accent,
+            base: style.k.c.text_base,
+            blend: style.k.blend_over,
         }
     }
 }
 
-/// The text renderer's built rows, keyed by row index like the streamed image's row cache: a
-/// blink, a hover or a wheel rebuilds the view over lines that did not change, and only the
-/// rows that changed are built again. The element carries its formatted keys with it, so a
-/// reuse formats none of them.
 #[derive(Default)]
 pub(crate) struct RowCache {
     rows: Vec<Option<CachedRow>>,
@@ -207,72 +164,36 @@ pub(crate) struct RowCache {
 }
 
 impl RowCache {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn row(
-        &mut self,
-        index: usize,
-        line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
-        k: &'static Kit,
-    ) -> El {
+    pub(crate) fn row(&mut self, index: usize, line: &Line, style: RowStyle) -> El {
         if self.rows.len() <= index {
             self.rows.resize_with(index + 1, || None);
         }
         if let Some(cached) = &self.rows[index]
-            && cached.fresh(line, mono, cell, height, scale, k)
+            && cached.fresh(line, style)
         {
             return cached.el.clone();
         }
-        let built = CachedRow::build(format!("t{index}"), line, mono, cell, height, scale, k);
+        let built = CachedRow::build(format!("t{index}"), line, style);
         let el = built.el.clone();
         self.rows[index] = Some(built);
         el
     }
 
-    pub(crate) fn lead(
-        &mut self,
-        line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
-        k: &'static Kit,
-    ) -> El {
-        Self::edge(&mut self.lead, "lead", line, mono, cell, height, scale, k)
+    pub(crate) fn lead(&mut self, line: &Line, style: RowStyle) -> El {
+        Self::edge(&mut self.lead, "lead", line, style)
     }
 
-    pub(crate) fn trail(
-        &mut self,
-        line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
-        k: &'static Kit,
-    ) -> El {
-        Self::edge(&mut self.trail, "trail", line, mono, cell, height, scale, k)
+    pub(crate) fn trail(&mut self, line: &Line, style: RowStyle) -> El {
+        Self::edge(&mut self.trail, "trail", line, style)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn edge(
-        slot: &mut Option<CachedRow>,
-        name: &str,
-        line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
-        k: &'static Kit,
-    ) -> El {
+    fn edge(slot: &mut Option<CachedRow>, name: &str, line: &Line, style: RowStyle) -> El {
         if let Some(cached) = slot.as_ref()
-            && cached.fresh(line, mono, cell, height, scale, k)
+            && cached.fresh(line, style)
         {
             return cached.el.clone();
         }
-        let built = CachedRow::build(name.to_owned(), line, mono, cell, height, scale, k);
+        let built = CachedRow::build(name.to_owned(), line, style);
         let el = built.el.clone();
         *slot = Some(built);
         el
@@ -290,10 +211,6 @@ mod perf_tests {
         samples[samples.len() / 2]
     }
 
-    /// The text-row build at a fullscreened grid, unchanged and with one row rewritten per
-    /// call: a cursor blink or a hover rebuilds the view over rows that did not change, and
-    /// this is what that rebuild costs. Run with
-    /// `cargo test --release -p rune-tty --features text-renderer perf_text_rows -- --ignored --nocapture`.
     #[test]
     #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
     fn perf_text_rows_unchanged() {
@@ -368,7 +285,6 @@ mod perf_tests {
         term.line = 16.5;
         term.frame = frame;
 
-        // Outside the timed region: the fixture, and a first build for any cache to fill.
         black_box(crate::surface::screen_of(&term, 2.0, k));
         let mut unchanged = Vec::new();
         for _ in 0..200 {
