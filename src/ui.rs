@@ -44,6 +44,9 @@ pub(super) fn entry_icon(
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = theme::kit(cx.system_dark());
     s.dark.set(cx.system_dark());
+    // Reading the show preference subscribes this view and its memos to it, so flipping the
+    // OS setting between always and when-scrolling restyles the bars live, next frame.
+    let _ = cx.scroll_bars();
     s.scale.set(cx.env().scale.max(1.0));
     // The picker's filter sheet is a layer, so the list starts before the body.
     let mut layers = Vec::new();

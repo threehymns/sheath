@@ -1,6 +1,6 @@
 use crate::app::App;
 use rune::{Cursor, DragAutoScroll, El, ScrollSpec, col, el, row, text};
-use rune_kit::{Kit, scrim};
+use rune_kit::{Kit, ScrollBar, ScrollBarStyle, scrim};
 
 pub(super) fn rule_picker_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let Some(selected) = s.rule_picker else {
@@ -105,7 +105,9 @@ pub(super) fn rule_picker_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
                     stick_bottom: false,
                 })
                 .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
-                .child(list),
+                .child(list)
+                // The bar follows the system show preference; a short list shows none.
+                .scroll_bar_styled(ScrollBarStyle::from_kit(k)),
         );
     layers.push(
         scrim("rule-picker-scrim", |s: &mut App| s.close_rule_picker())

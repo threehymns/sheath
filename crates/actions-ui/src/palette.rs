@@ -3,7 +3,7 @@ use rune::{
     Color, Cursor, DragAutoScroll, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, Spring,
     TextEdit, Tx, col, el, icon, row, text,
 };
-use rune_kit::{Kit, TextInput, scrim};
+use rune_kit::{Kit, ScrollBar, ScrollBarStyle, TextInput, scrim};
 use std::borrow::Cow;
 
 use crate::keycaps::{KeySize, tray};
@@ -208,7 +208,10 @@ pub fn layers<A: Action, H: PaletteHost<A> + 'static>(
         .scroll_edge_fade(12.0)
         .scroll_margin(CLEARANCE_ROWS * (ROW_HEIGHT + ROW_GAP))
         .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
-        .child(list);
+        .child(list)
+        // The bar follows the system show preference, pitched at the palette rows'
+        // stride; a short programme shows none.
+        .scroll_bar_styled(ScrollBarStyle::from_kit(k).row_pitch(ROW_HEIGHT + ROW_GAP));
     let panel = col()
         .key("command-bar")
         .role("dialog")

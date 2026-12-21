@@ -26,6 +26,9 @@ const GRIP: f32 = 6.0;
 pub fn view(s: &Window, cx: &mut Cx<Window>) -> El {
     let k = theme::kit(cx.system_dark());
     s.dark.set(cx.system_dark());
+    // Reading the show preference subscribes this view and its memos to it, so flipping the
+    // OS setting between always and when-scrolling restyles the bars live, next frame.
+    let _ = cx.scroll_bars();
     s.scale.set(cx.env().scale.max(1.0));
     // The build-time clock only feeds the stats report, so it runs only when that is on.
     let at = s.stats_on.then(Instant::now);

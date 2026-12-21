@@ -6,7 +6,8 @@ use crate::settings::Setting;
 use chrome::{Corner, CornerControl};
 use rune::{DragAutoScroll, El, Icon, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Switch, glyphs, scrim,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar,
+    ScrollBarStyle, Switch, glyphs, scrim,
 };
 
 use rune_theme_opencode as theme;
@@ -122,7 +123,9 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
                         .pb(24.0)
                         .gap(24.0)
                         .child(body),
-                ),
+                )
+                // The page's bar follows the system show preference; a page that fits shows none.
+                .scroll_bar_styled(ScrollBarStyle::from_kit(k)),
         );
     let done = CornerControl {
         panel: [0.0, 0.0, SETTINGS_DIALOG_WIDTH, 0.0],

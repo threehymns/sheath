@@ -8,7 +8,10 @@ use crate::app::App;
 use crate::app::pick::Mode;
 use rune::{AutoComplete, Cursor, DragAutoScroll, El, HasPopup, ScrollSpec, col, el, row, text};
 use rune_kit::headless::Popover;
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, Switch, TextInput, scrim};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, Placement, ScrollBar, ScrollBarStyle, Switch,
+    TextInput, scrim,
+};
 
 use super::divider;
 
@@ -307,7 +310,10 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             stick_bottom: false,
         })
         .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
-        .child(list);
+        .child(list)
+        // The bar follows the system show preference, pitched at the rows' stride
+        // (36pt rows, 1pt apart); a list that fits shows none.
+        .scroll_bar_styled(ScrollBarStyle::from_kit(k).row_pitch(37.0));
     let panel = col()
         .key("pick-menu")
         .role("dialog")
@@ -406,7 +412,10 @@ fn choice_menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             stick_bottom: false,
         })
         .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
-        .child(list);
+        .child(list)
+        // As the filter sheet's: the bar follows the system show preference, pitched at the
+        // rows' stride (36pt rows, 1pt apart).
+        .scroll_bar_styled(ScrollBarStyle::from_kit(k).row_pitch(37.0));
     let panel = col()
         .key("pick-choice-menu")
         .role("dialog")
