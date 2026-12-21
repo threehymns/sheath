@@ -210,7 +210,7 @@ impl App {
             // screen is not this scan's to apply or discard.
             return false;
         }
-        self.last_scan_began = Some(scan.began);
+        self.last_scan_began = scan.error.is_none().then_some(scan.began);
         #[cfg(test)]
         {
             self.scan_landings += 1;

@@ -1791,12 +1791,12 @@ fn perf_watch_retarget() {
 // A watcher that opens asks the frame for one more read, on the theory that the folder was
 // listed before the watcher existed and a change in between went unseen. On a navigation the
 // scan for the new folder and the watcher for it open together, so when that scan's read
-// began after opening the watcher was asked for, the read already covers the gap and the
-// extra read is a second full relist plus a second main-thread landing of the same rows.
-// Times alternating
-// navigations between two 10,000-entry folders, frames until quiescent (watcher open, no
-// scan pending, stable across extra frames), and counts the scans that land per navigation:
-// two today (the navigation scan and the reconcile), one once a covered watcher skips it.
+// began after the watcher registered, the read already covers the gap and the extra read
+// is a second full relist plus a second main-thread landing of the same rows. Times
+// alternating navigations between two 10,000-entry folders, frames until quiescent
+// (watcher open, no scan pending, stable across extra frames), and counts the scans that
+// land per navigation: two today (the navigation scan and the reconcile), one once a
+// covered watcher skips it.
 //
 // Run with:
 // cargo test --release perf_watch_reconcile -- --ignored --nocapture --test-threads=1

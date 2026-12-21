@@ -248,8 +248,8 @@ pub struct App {
     // A watcher that opened while a search parked the rows or an archive owned the list: the
     // one read it asks for still waits for a frame that shows the folder itself.
     reconcile_owed: bool,
-    // When the last scan landed for the folder on screen began its read: a watcher whose
-    // opening was asked for at or before that instant already had its gap covered by
+    // When the last successful scan landed for the folder on screen began its read: a
+    // watcher that registered at or before that instant already had its gap covered by
     // that read, so it owes no reconcile read of its own.
     last_scan_began: Option<Instant>,
     // When a watcher change is due its one coalesced reload, and when the first change of
