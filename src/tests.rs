@@ -1,6 +1,7 @@
 mod a11y;
 mod a11y_dialogs;
 mod archive;
+mod archive_reparse;
 mod browse;
 mod commands;
 mod drag;

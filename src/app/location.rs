@@ -12,6 +12,15 @@ use super::scan::Scan;
 use rune_kit::SortDir;
 use std::path::{Component, PathBuf};
 
+/// An archive destination `show_archive_location` prepared for this showing, carried
+/// into `show_inner` so the showing lists from it without a second freshness check
+/// after the location and history have committed to it. The web build never prepares
+/// one (it never builds the archive location), so its showing carries `()`.
+#[cfg(not(target_arch = "wasm32"))]
+type PreparedArchive = super::archive::Archive;
+#[cfg(target_arch = "wasm32")]
+type PreparedArchive = ();
+
 /// Where the window is looking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Location {
@@ -139,48 +148,96 @@ impl App {
     /// Shows a location and lists it. `select` names a row chosen once the read lands, which is
     /// how Up leaves the archive's own row chosen in the folder around it.
     pub(super) fn show(&mut self, location: Location, select: Option<String>) {
+        self.show_inner(location, select, None);
+    }
+
+    /// Shows an archive location whose archive `show_archive_location` already
+    /// prepared and freshness-checked before committing this showing to it: the
+    /// showing takes that archive as it is, with no second freshness check that
+    /// could fail after the destination has been entered in the history.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn show_prepared(&mut self, location: Location, archive: super::archive::Archive) {
+        self.show_inner(location, None, Some(archive));
+    }
+
+    fn show_inner(
+        &mut self,
+        location: Location,
+        select: Option<String>,
+        prepared: Option<PreparedArchive>,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = prepared;
         #[cfg(not(target_arch = "wasm32"))]
         let shown = self.location();
         #[cfg(not(target_arch = "wasm32"))]
         let archive = match &location {
             Location::Folder(_) => None,
             Location::Archive { file, inner } => {
-                // An archive `show_archive_location` just opened for this step is
-                // parked in `self.archive`: take it instead of parsing the file a
-                // second time for the same showing.
-                if self
-                    .archive
-                    .as_ref()
-                    .is_some_and(|opened| opened.is_showing(file, inner))
-                {
-                    self.archive.take()
+                if let Some(prepared) = prepared {
+                    // `show_archive_location` prepared and freshness-checked this
+                    // archive for this destination before pushing it, so take it as
+                    // it is: no check here may fail with the destination already in
+                    // the history and the rows still showing the folder left.
+                    Some(prepared)
                 } else {
-                    match super::archive::Archive::open(file.clone(), inner.clone()) {
-                        Ok(archive) => Some(archive),
-                        Err(error) => {
-                            self.error =
-                                Some(format!("Couldn’t open “{}”: {error}", file.display()));
-                            // The location failed to open, so it is no step of the window's
-                            // walk: drop it from the history and leave the cursor on the
-                            // location still on screen, wherever that now sits.
-                            if self.history.get(self.at) == Some(&location) {
-                                self.history.remove(self.at);
-                                let nearest = self
-                                    .history
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, step)| **step == shown)
-                                    .min_by_key(|(index, _)| index.abs_diff(self.at))
-                                    .map(|(index, _)| index);
-                                self.at = match nearest {
-                                    Some(index) => index,
-                                    None if self.history.is_empty() => 0,
-                                    None => self.at.min(self.history.len() - 1),
-                                };
+                    // A Back/Forward step between two folders of the archive already
+                    // in memory takes the parked archive too, but only once it is
+                    // known to still read: a file corrupted or replaced under the
+                    // window re-reads here, and a failed re-read rejects the step
+                    // below exactly as a failed fresh open does — before the view
+                    // is reset or `inner` moves — instead of landing the old rows
+                    // with an error banner in the new folder. Fresh items cost one
+                    // stamp check and no parse.
+                    let mut failure: Option<String> = None;
+                    let parked_here = self
+                        .archive
+                        .as_ref()
+                        .is_some_and(|parked| parked.file == *file);
+                    let archive = if parked_here {
+                        let parked = self.archive.as_mut().expect("checked parked above");
+                        match parked.ensure_fresh() {
+                            Ok(()) => {
+                                parked.retarget(file, inner);
+                                self.archive.take()
                             }
-                            return;
+                            Err(error) => {
+                                failure = Some(error);
+                                None
+                            }
                         }
+                    } else {
+                        match super::archive::Archive::open(file.clone(), inner.clone()) {
+                            Ok(archive) => Some(archive),
+                            Err(error) => {
+                                failure = Some(error);
+                                None
+                            }
+                        }
+                    };
+                    if let Some(error) = failure {
+                        self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                        // The location failed to open, so it is no step of the window's
+                        // walk: drop it from the history and leave the cursor on the
+                        // location still on screen, wherever that now sits.
+                        if self.history.get(self.at) == Some(&location) {
+                            self.history.remove(self.at);
+                            let nearest = self
+                                .history
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, step)| **step == shown)
+                                .min_by_key(|(index, _)| index.abs_diff(self.at))
+                                .map(|(index, _)| index);
+                            self.at = match nearest {
+                                Some(index) => index,
+                                None if self.history.is_empty() => 0,
+                                None => self.at.min(self.history.len() - 1),
+                            };
+                        }
+                        return;
                     }
+                    archive
                 }
             }
         };
@@ -261,9 +318,10 @@ impl App {
         self.reload();
     }
 
-    /// Lists the open archive's folder on this thread. The read `show` runs right after
-    /// opening is answered from the entries that opening just read; every later read
-    /// re-reads the archive, so a change on disk surfaces here as it does for a folder.
+    /// Lists the open archive's folder on this thread. While the archive file is
+    /// unchanged since its entries were read, they answer the read as they are; a
+    /// changed stamp re-reads the archive here, so a change on disk surfaces as it
+    /// does for a folder.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn read_archive(
         &mut self,
