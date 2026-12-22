@@ -1,5 +1,5 @@
 use crate::app::App;
-use rune::{Cursor, El, col, el, row, text};
+use rune::{Cursor, DragAutoScroll, El, ScrollSpec, col, el, row, text};
 use rune_kit::{Kit, scrim};
 
 pub(super) fn rule_picker_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
@@ -95,12 +95,18 @@ pub(super) fn rule_picker_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
                 .w_full()
                 .fill(k.c.border_muted),
         )
-        .child(scroll::area(
-            s,
-            "rule-picker-scroll",
-            col().w_full().max_h(380.0).scroll_edge_fade(12.0),
-            list,
-        ));
+        .child(
+            col()
+                .key("rule-picker-scroll")
+                .w_full()
+                .max_h(380.0)
+                .scroll_edge_fade(12.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
+                .child(list),
+        );
     layers.push(
         scrim("rule-picker-scrim", |s: &mut App| s.close_rule_picker())
             .fill(k.alpha(k.c.black, 0.28)),

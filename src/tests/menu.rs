@@ -2,7 +2,6 @@ use super::helpers::*;
 use crate::app::{App, SheetKind};
 use rune::accesskit::{Role, Toggled};
 use rune::{Key, KeyEvent, Mods, Runtime};
-use std::fs;
 
 /// The open menu's role and name, read from the accessible tree the way a screen reader does.
 fn open_menu(rt: &Runtime<App>, key: &str) -> (Role, Option<String>) {
@@ -30,11 +29,11 @@ fn right_clicking_a_row_opens_the_menu_and_rename_opens_a_focused_sheet() {
         (Role::Menu, Some("File actions".to_owned()))
     );
     assert!(
-        rt.find("row-menu-item2").is_some(),
-        "Open Terminal Here sits beside Reveal"
+        rt.find("row-menu-item1").is_some(),
+        "Open Terminal Here follows Open"
     );
 
-    click(&mut rt, "row-menu-item4");
+    click(&mut rt, "row-menu-item3");
     assert!(rt.state.menu.is_none(), "picking an item closes the menu");
     assert_eq!(
         rt.state.sheet.as_ref().map(|s| s.kind),
@@ -67,10 +66,10 @@ fn the_row_menu_offers_move_and_trash_for_the_clicked_row() {
     rt.frame(0.0);
 
     right_click(&mut rt, "f:file2.txt");
-    assert!(rt.find("row-menu-item5").is_some(), "Move is in the menu");
-    assert!(rt.find("row-menu-item7").is_some(), "Trash is in the menu");
+    assert!(rt.find("row-menu-item4").is_some(), "Move is in the menu");
+    assert!(rt.find("row-menu-item6").is_some(), "Trash is in the menu");
 
-    click(&mut rt, "row-menu-item7");
+    click(&mut rt, "row-menu-item6");
     assert_eq!(
         rt.state.sheet.as_ref().map(|s| s.kind),
         Some(SheetKind::Trash)
@@ -124,89 +123,17 @@ fn escape_and_an_outside_press_close_the_row_menu() {
 }
 
 #[test]
-fn the_row_menu_offers_to_hide_an_entry_a_rule_revealed() {
-    let dir = fixture();
-    fs::write(
-        dir.path().join("config.kdl"),
-        format!(
-            "entry-rule \"secret\" {{\n    match path=\"{}\"\n    hidden #false\n}}\n",
-            dir.path().join(".secret").display()
-        ),
-    )
-    .unwrap();
-
-    let (app, _path) = app_in_config_dir(&dir);
-    let mut rt = runtime(app);
-    rt.frame(0.0);
-    assert!(
-        names(&rt.state).contains(&".secret"),
-        "the rule keeps the dot file on screen"
-    );
-
-    right_click(&mut rt, "f:.secret");
-    click(&mut rt, "row-menu-item17");
-    let elements = rt.elements();
-    let labels: Vec<&str> = elements
-        .iter()
-        .filter_map(|element| element.text.as_deref())
-        .collect();
-    assert!(
-        labels.contains(&"Always Hide This Entry"),
-        "the menu reads the row as shown: {labels:?}"
-    );
-}
-
-#[test]
-fn the_row_menu_rules_submenu_opens_and_picks_a_rule() {
-    let dir = fixture();
-    let mut rt = runtime(app(&dir));
-    rt.frame(0.0);
-
-    right_click(&mut rt, "f:notes.md");
-    assert!(
-        rt.find("row-menu-item17").is_some(),
-        "Rules is in the row menu"
-    );
-    assert!(
-        rt.find("row-menu-item17-sub-item1").is_none(),
-        "submenu is not open yet"
-    );
-
-    click(&mut rt, "row-menu-item17");
-    assert!(
-        rt.find("row-menu-item17-sub-item0").is_some(),
-        "Save This Layout as a Rule is in the submenu"
-    );
-    assert!(
-        rt.find("row-menu-item17-sub-item1").is_some(),
-        "Show All Rules is in the submenu"
-    );
-    assert!(
-        rt.find("row-menu-item17-sub-item2").is_some(),
-        "Always Hide This Entry is in the submenu"
-    );
-
-    click(&mut rt, "row-menu-item17-sub-item1");
-    assert!(rt.state.menu.is_none(), "picking closes the menu");
-    assert!(!rt.state.menu_rules, "picking resets menu_rules");
-    assert!(
-        rt.state.rule_picker.is_some(),
-        "Show All Rules opens the rule picker"
-    );
-}
-
-#[test]
 fn the_row_menu_copies_and_duplicates_the_clicked_row() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
 
     right_click(&mut rt, "f:notes.md");
-    click(&mut rt, "row-menu-item9");
+    click(&mut rt, "row-menu-item8");
     assert!(rt.state.clipboard.is_some(), "Copy fills the clipboard");
 
     right_click(&mut rt, "f:notes.md");
-    click(&mut rt, "row-menu-item12");
+    click(&mut rt, "row-menu-item11");
     rt.frame(0.1);
     assert!(
         dir.path().join("notes copy.md").exists(),
@@ -266,6 +193,12 @@ fn right_clicking_past_the_last_row_opens_the_folders_own_menu() {
         open_menu(&rt, "empty-menu-menu").1.as_deref(),
         Some("Folder actions")
     );
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.path.contains("empty-menu") && e.text.as_deref() == Some("Settings")),
+        "Settings stays out of the folder's menu"
+    );
 
     click(&mut rt, "empty-menu-item0");
     assert!(rt.state.empty_menu.is_none(), "picking an item closes it");
@@ -317,7 +250,7 @@ fn a_folder_rows_menu_makes_a_folder_in_it_and_adds_it_to_the_sidebar() {
 }
 
 #[test]
-fn a_file_rows_menu_names_the_name_but_makes_no_folder() {
+fn a_file_rows_menu_offers_copy_path_and_leaves_out_the_removed_actions() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
@@ -330,9 +263,15 @@ fn a_file_rows_menu_names_the_name_but_makes_no_folder() {
         .filter_map(|e| e.text)
         .collect();
     assert!(
-        labels.iter().any(|label| label == "Copy Name"),
-        "Copy Name stands beside Copy Path: {labels:?}"
+        labels.iter().any(|label| label == "Copy Path"),
+        "Copy Path stays in the row menu: {labels:?}"
     );
+    for gone in ["Copy Name", "Reveal in File Manager", "Make Alias", "Rules"] {
+        assert!(
+            !labels.iter().any(|label| label == gone),
+            "{gone} left the row menu: {labels:?}"
+        );
+    }
     assert!(
         !labels.iter().any(|label| label == "New Folder"),
         "a file takes no New Folder of its own: {labels:?}"
@@ -424,18 +363,10 @@ fn a_pickers_row_menu_leaves_out_the_actions_that_change_things() {
     assert!(rt.find("row-menu-item0").is_some(), "Open is still offered");
     assert!(
         rt.find("row-menu-item1").is_some(),
-        "Reveal in File Manager follows it"
+        "Copy Path follows it, since a picker draws no terminal pane"
     );
     assert!(
-        rt.find("row-menu-item2").is_some(),
-        "and Copy Name follows it, a clipboard read like Copy Path"
-    );
-    assert!(
-        rt.find("row-menu-item3").is_some(),
-        "and Copy Path ends the menu, since a picker draws no terminal pane"
-    );
-    assert!(
-        rt.find("row-menu-item4").is_none(),
+        rt.find("row-menu-item2").is_none(),
         "nothing after it is offered: no shell, rename, move, trash, delete, cut, paste,\n         duplicate, alias or rule writes something"
     );
 }
@@ -489,7 +420,7 @@ fn right_clicking_a_header_keeps_or_drops_a_column() {
     );
     assert_eq!(
         open_menu(&rt, "header-menu-menu").1.as_deref(),
-        Some("Column options")
+        Some("View Options")
     );
 
     click(&mut rt, "header-menu-item0");

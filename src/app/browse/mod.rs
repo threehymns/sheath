@@ -6,7 +6,6 @@ use crate::settings::Setting;
 use rune_kit::SortDir;
 use std::path::{Path, PathBuf};
 
-use super::listing::Listing;
 use super::scan::{SEARCH_LIMIT, Scan};
 
 use super::*;
@@ -197,10 +196,6 @@ impl App {
         self.open_terminal_at(path);
     }
 
-    pub fn entry_hidden(&self, entry: &Entry) -> bool {
-        Listing::hidden(entry, &self.rules, self.show_hidden)
-    }
-
     /// Drops the search-carrying ids from the selection a read still owes, keeping plain
     /// folder-row ids: they answer to the folder itself, which a query change leaves be.
     fn drop_search_pending(&mut self) {
@@ -213,7 +208,6 @@ impl App {
     }
 
     pub fn apply_filter(&mut self) {
-        self.stop_scrolling();
         let query = self.search.text.trim().to_lowercase();
         self.watch
             .retarget_with(&self.cwd, !query.is_empty() && !self.in_archive());
@@ -282,7 +276,6 @@ impl App {
                 self.layout_cut = false;
                 self.apply_rules();
                 if self.layout != before {
-                    self.stop_scrolling();
                     self.reveal_focused();
                 }
             }
@@ -290,16 +283,6 @@ impl App {
                 self.sort_entries();
                 self.apply_filter();
                 self.reveal_focused();
-            }
-            Setting::ScrollInertia => {
-                if !on {
-                    self.stop_coasting();
-                }
-            }
-            Setting::Overscroll => {
-                if !on {
-                    self.stop_bouncing();
-                }
             }
             Setting::ConfirmTrash
             | Setting::ConfirmDelete
@@ -320,7 +303,6 @@ impl App {
             Layout::Grid
         };
         self.layout_cut = false;
-        self.stop_scrolling();
         self.reveal_focused();
         if self.rule_presentation().layout.is_some() {
             self.visit.layout = Some(self.layout);
@@ -356,7 +338,7 @@ impl App {
         match setting {
             // Only the settings whose reset changes what the listing shows get the
             // re-sort/re-filter a toggle would do; resetting an unrelated setting must
-            // not kill scroll animation or re-read the folder under the user's feet.
+            // not re-read the folder under the user's feet.
             Setting::ShowHidden => self.apply_filter(),
             Setting::FoldersFirst => {
                 self.sort_entries();
@@ -375,12 +357,6 @@ impl App {
             _ => {}
         }
         self.inspector.set_open(self.config.inspector);
-        if !self.config.scroll_inertia {
-            self.stop_coasting();
-        }
-        if !self.config.overscroll {
-            self.stop_bouncing();
-        }
     }
 
     pub fn sort_column(&self) -> (&str, SortDir) {

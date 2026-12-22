@@ -1,5 +1,5 @@
 use super::helpers::*;
-use rune::{Mods, PhysicalInput};
+use rune::{Mods, PhysicalInput, WheelEvent};
 use std::fs;
 use std::path::PathBuf;
 
@@ -204,15 +204,18 @@ fn dragging_a_row_against_an_edge_scrolls_the_rows_under_it() {
         "the drop follows the rows that passed under the pointer: {aimed} -> {passed}"
     );
 
-    rt.pointer_move(x, top + 4.0);
+    let [_, header_top, _, header_height] = rt.presented("header").expect("the header").0;
+    rt.pointer_move(x, header_top + header_height * 0.5);
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
     assert!(
         scroll_offset(&rt) < after - 10.0,
-        "the top edge scrolled back up: {after} -> {}",
+        "the edge scrolled back up over the header: {after} -> {}",
         scroll_offset(&rt)
     );
+
+    rt.pointer_move(x, top + 4.0);
 
     rt.pointer_move(x, top + 200.0);
     rt.frame(1.0 / 60.0);
@@ -226,6 +229,126 @@ fn dragging_a_row_against_an_edge_scrolls_the_rows_under_it() {
         dir.path().join("d05").join("d00").is_dir(),
         "the row was dropped on the folder it ended over"
     );
+}
+
+#[test]
+fn a_press_near_the_edge_does_not_scroll_before_the_drag_starts() {
+    let dir = long_folder(40);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (vx, vy) = rt.find("files-table").expect("the list is on screen");
+    for _ in 0..2 {
+        rt.wheel_event(WheelEvent::new(0.0, -120.0).at(vx, vy));
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let [_, top, _, height] = rt.presented("files-table").expect("the list").0;
+    let bottom = top + height;
+    let (x, y) = (0..40)
+        .filter_map(|i| {
+            let [x, y, _, h] = rt.presented(&format!("name-f:file{i:02}.txt"))?.0;
+            let center = y + h * 0.5;
+            (center > top && center < bottom).then_some((x + 4.0, center))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("a row is on screen");
+    assert!(
+        y > bottom - 48.0,
+        "the row is in the bottom edge zone: {y} against {bottom}"
+    );
+    let before = scroll_offset(&rt);
+
+    rt.pointer_down(x, y);
+    rt.frame(0.05);
+    rt.pointer_move(x, y + 1.0);
+    rt.frame(0.05);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state
+            .file_drag
+            .as_ref()
+            .is_some_and(|drag| !drag.dragging),
+        "a one-point move is still a press, not a drag"
+    );
+    assert!(
+        (scroll_offset(&rt) - before).abs() < 0.01,
+        "the edge did not scroll during the press: {before} -> {}",
+        scroll_offset(&rt)
+    );
+    rt.pointer_up(x, y + 1.0);
+    rt.frame(0.1);
+}
+
+#[test]
+fn dragging_a_column_edge_does_not_scroll_the_rows() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let (x, y) = rt.find("files-table").expect("the list is on screen");
+    for _ in 0..3 {
+        rt.wheel_event(WheelEvent::new(0.0, -120.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let before = scroll_offset(&rt);
+    assert!(before > 100.0, "the list is scrolled down: {before}");
+
+    let (gx, gy) = rt.find("size/resize").expect("the resize handle");
+    rt.pointer_down(gx, gy);
+    rt.frame(0.05);
+    rt.pointer_move(gx + 30.0, gy);
+    rt.frame(0.05);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        (scroll_offset(&rt) - before).abs() < 0.01,
+        "resizing a column did not scroll the list: {before} -> {}",
+        scroll_offset(&rt)
+    );
+    rt.pointer_up(gx + 30.0, gy);
+    rt.frame(0.1);
+}
+
+#[test]
+fn dragging_the_terminal_grip_does_not_scroll_the_rows() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.state.term.open(dir.path().to_path_buf());
+    rt.frame(0.1);
+    let (x, y) = rt.find("files-table").expect("the list is on screen");
+    for _ in 0..3 {
+        rt.wheel_event(WheelEvent::new(0.0, -120.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let before = scroll_offset(&rt);
+    assert!(before > 100.0, "the list is scrolled down: {before}");
+
+    let (gx, gy) = rt.find("terminal-grip").expect("the terminal grip");
+    rt.pointer_down(gx, gy);
+    rt.frame(0.05);
+    rt.pointer_move(gx, gy - 12.0);
+    rt.frame(0.05);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        (scroll_offset(&rt) - before).abs() < 0.01,
+        "resizing the terminal did not scroll the list: {before} -> {}",
+        scroll_offset(&rt)
+    );
+    rt.pointer_up(gx, gy - 12.0);
+    rt.frame(0.1);
 }
 
 #[test]
@@ -1748,6 +1871,43 @@ fn copying_a_search_hit_onto_its_own_folder_numbers_the_copy() {
         fs::read_to_string(dir.path().join("alpha").join("inner copy.txt")).unwrap(),
         "inside",
         "the copy numbered beside the hit"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn copying_a_listed_file_that_became_a_folder_into_itself_is_refused() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    assert!(
+        !app.listing
+            .find("f:file2.txt")
+            .expect("the file is listed")
+            .is_dir,
+        "the listing remembers a file"
+    );
+    let source = dir.path().join("file2.txt");
+    fs::remove_file(&source).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(source.join("sub")).unwrap();
+    let destination = dir.path().join("alias");
+    std::os::unix::fs::symlink(source.join("sub"), &destination).unwrap();
+
+    assert!(
+        !app.copy_selection_into(&destination),
+        "the stale file flag must not skip the containment check"
+    );
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("can’t copy into itself")),
+        "the refusal is reported: {:?}",
+        app.error
+    );
+    assert!(
+        !source.join("sub").join("file2.txt").exists(),
+        "nothing was copied inside the source"
     );
 }
 

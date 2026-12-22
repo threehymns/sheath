@@ -241,7 +241,6 @@ impl App {
                 }
             }
         };
-        self.stop_scrolling();
         // A reveal, an error banner or a watcher reconcile owed by the folder being left
         // must not land in this one. (The archive failure above returns before this and
         // keeps the error it just raised.)
@@ -264,7 +263,6 @@ impl App {
         self.ext_drop_crumb = None;
         self.crumbs_at.clear();
         self.menu = None;
-        self.menu_rules = false;
         self.empty_menu = None;
         self.header_menu = None;
         self.place_menu = None;
@@ -309,6 +307,12 @@ impl App {
             self.term.follow(path);
         }
         self.visit = Default::default();
+        // A shown location is a departure and arrival: forget which folder
+        // was last announced, so returning (including out of an archive back
+        // to its holding folder, whose reload bypasses `land_scan` while
+        // open) speaks its readiness again. Watcher reloads never reach
+        // `show`, so same-folder silence is preserved.
+        self.announced_folder = None;
         self.pending_select = select.map(|name| (vec![super::entry::row_id(None, &name)], false));
         self.apply_rules();
         self.reload();

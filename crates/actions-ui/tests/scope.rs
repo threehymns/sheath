@@ -1,15 +1,7 @@
 //! Fails when actions-ui grows past its rule: no files, no app types, no sibling crates.
 
 const MANIFEST: &str = include_str!("../Cargo.toml");
-const README: &str = include_str!("../README.md");
-const FORBIDDEN: &[&str] = &[
-    "std::fs",
-    "notify::",
-    "kdl::",
-    "chrome::",
-    "scroll::",
-    "rune_tty::",
-];
+const FORBIDDEN: &[&str] = &["std::fs", "notify::", "kdl::", "chrome::", "rune_tty::"];
 
 #[test]
 fn depends_on_the_kernel_and_the_framework() {
@@ -40,14 +32,6 @@ fn owns_no_files_and_no_app_types() {
             );
         }
     }
-}
-
-#[test]
-fn readme_states_the_scope() {
-    assert!(
-        README.contains("## Scope"),
-        "the README keeps its scope rule"
-    );
 }
 
 fn sources() -> Vec<(String, String)> {

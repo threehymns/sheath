@@ -1,5 +1,5 @@
 use super::{
-    App, DragExport, FILES, FileDrag, PLACE_EDGE_BAND, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer,
+    App, DragExport, FileDrag, PLACE_EDGE_BAND, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer,
 };
 use crate::places::Section;
 use rune::{
@@ -392,10 +392,7 @@ impl App {
         if !inside(self.rows_view, x, y) {
             return;
         }
-        let local = (
-            x - self.rows_view[0],
-            y - self.rows_view[1] + scroll - self.overshoot(FILES),
-        );
+        let local = (x - self.rows_view[0], y - self.rows_view[1] + scroll);
         let Some(index) = self.index_at(local) else {
             return;
         };
@@ -719,22 +716,42 @@ impl App {
             return false;
         }
         // A folder and something inside it chosen together copy once, under the folder.
-        let items = super::files::without_descendants(
-            &items,
-            |(path, _, _)| path.as_path(),
-            |(_, _, is_dir)| *is_dir,
-        );
+        // A selection of only files has no folder to anchor a descendant, so it skips the
+        // helper's clone and ancestor walk.
+        let items = if items.iter().any(|(_, _, is_dir)| *is_dir) {
+            super::files::without_descendants(
+                &items,
+                |(path, _, _)| path.as_path(),
+                |(_, _, is_dir)| *is_dir,
+            )
+        } else {
+            items
+        };
         let many = items.len() > 1;
         // Names are planned against the batch as well as the disk: two same-named hits from a
         // search would otherwise overwrite (or, for folders, half-delete) each other. The
         // target claims are folded names, as a paste's are.
-        let mut planned: Vec<String> = Vec::new();
+        let mut planned: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut planned_targets: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut plan: Vec<(PathBuf, String, String)> = Vec::new();
         let mut existing: Option<std::collections::HashSet<String>> = None;
+        // The destination is canonicalized once, and each source folder once, instead of
+        // paying two canonicalize calls per selected row. Each source's link metadata is
+        // read fresh so a stale listing flag cannot skip the containment check when a
+        // file became a folder.
+        let canon_destination = crate::vfs::canonicalize(destination).ok();
+        let mut parent_canon: std::collections::HashMap<PathBuf, Option<PathBuf>> =
+            std::collections::HashMap::new();
         for (path, name, is_dir) in &items {
-            if super::files::into_itself(path, destination) {
+            if let Ok(meta) = crate::vfs::symlink_metadata(path)
+                && super::files::into_itself_canon(
+                    path,
+                    destination,
+                    canon_destination.as_deref(),
+                    &meta,
+                )
+            {
                 self.error = Some(if many {
                     format!("The folder “{name}” can’t copy into itself or one of its folders.")
                 } else {
@@ -742,9 +759,18 @@ impl App {
                 });
                 return false;
             }
-            let own_folder = path
-                .parent()
-                .is_some_and(|dir| super::files::same_folder(dir, destination));
+            let own_folder = path.parent().is_some_and(|dir| {
+                if dir == destination {
+                    return true;
+                }
+                let canon = parent_canon
+                    .entry(dir.to_path_buf())
+                    .or_insert_with(|| crate::vfs::canonicalize(dir).ok());
+                match (canon.as_deref(), canon_destination.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                }
+            });
             let folded = super::files::folded_name(name);
             if !own_folder && crate::vfs::lexists(&destination.join(name)) {
                 self.error = Some(format!(
@@ -753,14 +779,13 @@ impl App {
                 ));
                 return false;
             }
-            if planned.contains(&folded) {
+            if !planned.insert(folded) {
                 self.error = Some(format!(
                     "Two items named “{name}” can’t both land in “{}”.",
                     destination.display()
                 ));
                 return false;
             }
-            planned.push(folded);
             let target_name = if own_folder {
                 let existing =
                     existing.get_or_insert_with(|| super::files::exact_listing(destination));
@@ -1308,33 +1333,51 @@ impl App {
         // source-side cleanup already guards, not a collision with itself.
         let mut missing: Vec<String> = Vec::new();
         let mut colliding: Vec<String> = Vec::new();
-        let mut planned: Vec<String> = Vec::new();
+        let mut planned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // One stat per source answers existence and the into-itself check, and the
+        // destination and each source folder are canonicalized once instead of per source.
+        let canon_destination = crate::vfs::canonicalize(destination).ok();
+        let mut parent_canon: std::collections::HashMap<PathBuf, Option<PathBuf>> =
+            std::collections::HashMap::new();
         for source in sources {
             let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
-            if !crate::vfs::lexists(source) {
+            let Ok(meta) = crate::vfs::symlink_metadata(source) else {
                 missing.push(name);
                 continue;
-            }
-            if super::files::into_itself(source, destination) {
+            };
+            if super::files::into_itself_canon(
+                source,
+                destination,
+                canon_destination.as_deref(),
+                &meta,
+            ) {
                 return refuse(
                     self,
                     "A folder can’t land inside itself or one of its folders.".into(),
                 );
             }
-            if op == Transfer::Move
-                && !source
-                    .parent()
-                    .is_some_and(|dir| super::files::same_folder(dir, destination))
-            {
+            let own_folder = source.parent().is_some_and(|dir| {
+                if dir == destination {
+                    return true;
+                }
+                let canon = parent_canon
+                    .entry(dir.to_path_buf())
+                    .or_insert_with(|| crate::vfs::canonicalize(dir).ok());
+                match (canon.as_deref(), canon_destination.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                }
+            });
+            if op == Transfer::Move && !own_folder {
                 let folded = super::files::folded_name(&name);
-                if (crate::vfs::lexists(&destination.join(&name)) || planned.contains(&folded))
+                let repeated = !planned.insert(folded);
+                if (crate::vfs::lexists(&destination.join(&name)) || repeated)
                     && !colliding.contains(&name)
                 {
                     colliding.push(name);
                 }
-                planned.push(folded);
             }
         }
         if !missing.is_empty() || !colliding.is_empty() {

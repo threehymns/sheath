@@ -137,13 +137,24 @@ pub const CHOSE: u32 = 0;
 pub const CANCELLED: u32 = 1;
 pub const FAILED: u32 = 2;
 
+fn current_filter_index(options: &Options, filters: &[Filter]) -> Option<usize> {
+    let wanted = options.current_filter.as_ref()?;
+    options
+        .filters
+        .iter()
+        .position(|filter| filter == wanted)
+        .or_else(|| {
+            let widened = filter(&wanted.0, &wanted.1);
+            filters.iter().position(|filter| *filter == widened)
+        })
+}
+
 /// The picker invocation for a method, the window that asked, and its options.
 pub fn request(method: Method, options: &Options, title: &str, parent_window: &str) -> Request {
     let mode = match method {
         Method::OpenFile if options.directory => Mode::Folder,
         Method::OpenFile => Mode::Open,
         Method::SaveFile => Mode::Save,
-        // A set of names is answered by one folder, each name joined onto it.
         Method::SaveFiles => Mode::Folder,
     };
     let mut filters: Vec<Filter> = options
@@ -151,38 +162,17 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
         .iter()
         .map(|(label, rows)| filter(label, rows))
         .collect();
-    // A frontend can send a `current_filter` and no `filters` list at all. That filter is then
-    // the only one the request offers, so it joins the list the dialog starts from.
     if filters.is_empty()
         && let Some((label, rows)) = &options.current_filter
     {
         filters.push(filter(label, rows));
     }
-    // A frontend's `current_filter` is normally one of the filters it sent, and it wants that
-    // filter's place in its own list: the untouched rows are matched first, because two rows
-    // can widen to the same globs and only the row says which one the frontend meant. A filter
-    // that arrived on its own is the first, and only, one; one that matches no row is looked
-    // for by its parsed form, so a MIME row widened to globs still finds its filter.
-    let current_filter = options.current_filter.as_ref().and_then(|wanted| {
-        options
-            .filters
-            .iter()
-            .position(|filter| filter == wanted)
-            .or_else(|| {
-                let wanted = filter(&wanted.0, &wanted.1);
-                filters.iter().position(|filter| *filter == wanted)
-            })
-    });
-    // A save dialog starts at the file it is saving over: the frontend's own name when it sent
-    // one, otherwise the current file's name, in the folder that holds it.
+    let current_filter = current_filter_index(options, &filters);
     let current_file = (mode == Mode::Save)
         .then_some(options.current_file.as_deref())
         .flatten();
     let current_name = current_file.and_then(Path::file_name);
     let frontend_named = !options.name.trim().is_empty();
-    // A basename that is not UTF-8 has no field text that spells it, but the picker can still
-    // answer the file: its bytes travel as their own argument, and the picker reads the field's
-    // text from them. An ordinary UTF-8 name keeps travelling as `--name`, unchanged.
     let name_bytes = current_name
         .filter(|name| !frontend_named && name.to_str().is_none())
         .map(|name| PathBuf::from(name.to_os_string()));
@@ -190,7 +180,6 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
         if frontend_named {
             options.name.clone()
         } else if name_bytes.is_some() {
-            // The picker derives the text from the bytes, so no lossy copy is made here.
             String::new()
         } else {
             current_name
@@ -202,8 +191,6 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
     };
     Request {
         mode,
-        // A set of names is answered by one destination folder, while an open that names
-        // several folders answers every folder chosen.
         multiple: options.multiple && method != Method::SaveFiles,
         modal: !options.non_modal,
         name,
@@ -219,8 +206,6 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
             .current_folder
             .clone()
             .or_else(|| current_file.and_then(Path::parent).map(Path::to_path_buf)),
-        // A frontend names the dialog for its own task (“Open Image”, “Export Report”); the
-        // picker uses the name rather than deciding one for every app on the desktop.
         title: title.trim().to_owned(),
         parent_window: parent_window.trim().to_owned(),
         names: if method == Method::SaveFiles {
@@ -237,8 +222,6 @@ pub fn request(method: Method, options: &Options, title: &str, parent_window: &s
 pub fn filter(label: &str, rows: &[(u32, String)]) -> Filter {
     let mut globs: Vec<String> = Vec::new();
     for (kind, value) in rows {
-        // A row may restate a glob another row already gave, as a MIME type widened and then
-        // listed again; the dropdown shows each pattern once.
         let listed: Vec<String> = match kind {
             0 => vec![value.clone()],
             _ => mime_globs(value)
@@ -265,8 +248,6 @@ pub fn filter(label: &str, rows: &[(u32, String)]) -> Filter {
 /// What a finished child means to the portal.
 pub fn outcome(status: Option<i32>, stdout: &[u8]) -> Answer {
     match status {
-        // No exit code and no `Close`: the picker was killed by a signal, which is a failure.
-        // An explicit `Close` is handled before this, as a cancellation.
         None => Answer {
             response: FAILED,
             paths: Vec::new(),
@@ -313,14 +294,7 @@ pub fn validate_names(names: &[PathBuf]) -> Result<(), String> {
         return Err("a SaveFiles request named no files".to_owned());
     }
     for name in names {
-        // The whole name compared with its final component: `report.txt` is one name, while
-        // `a/.` ends in a folder component and so names more than a file inside the chosen one.
-        let single = name.file_name() == Some(name.as_os_str());
-        let bytes = name.as_os_str().as_encoded_bytes();
-        let trailing_separator = bytes
-            .last()
-            .is_some_and(|byte| std::path::is_separator(*byte as char));
-        if !single || trailing_separator || bytes.contains(&0) {
+        if !is_plain_file_name(name) {
             return Err(format!(
                 "{} is not a file name inside the chosen folder",
                 name.display()
@@ -328,6 +302,15 @@ pub fn validate_names(names: &[PathBuf]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn is_plain_file_name(name: &Path) -> bool {
+    let single = name.file_name() == Some(name.as_os_str());
+    let bytes = name.as_os_str().as_encoded_bytes();
+    let trailing_separator = bytes
+        .last()
+        .is_some_and(|byte| std::path::is_separator(*byte as char));
+    single && !trailing_separator && !bytes.contains(&0)
 }
 
 /// The answer to a `SaveFiles` request: each requested name joined onto the folder the picker
@@ -338,10 +321,6 @@ pub fn save_files(folder: &Path, names: &[PathBuf]) -> Result<Vec<PathBuf>, Stri
     if !folder.is_dir() {
         return Err(format!("{} is not a folder", folder.display()));
     }
-    // One listing of the folder answers every collision question: the names it holds, plus
-    // each name handed out below, are the taken set. Asking the filesystem per name (and
-    // scanning the names already handed out) made a request of N names cost N stats and
-    // N²/2 comparisons, on the caller's executor, before the reply could go out.
     let mut taken: HashSet<OsString> = HashSet::new();
     let entries = std::fs::read_dir(folder)
         .map_err(|error| format!("couldn’t read {}: {error}", folder.display()))?;
@@ -357,7 +336,7 @@ pub fn save_files(folder: &Path, names: &[PathBuf]) -> Result<Vec<PathBuf>, Stri
             if suffix > 9999 {
                 return Err(format!("couldn’t find a free name for {}", name.display()));
             }
-            candidate = unique_name(name, suffix).into_os_string();
+            candidate = numbered_name(name, suffix).into_os_string();
         }
         taken.insert(candidate.clone());
         saved.push(folder.join(&candidate));
@@ -365,10 +344,8 @@ pub fn save_files(folder: &Path, names: &[PathBuf]) -> Result<Vec<PathBuf>, Stri
     Ok(saved)
 }
 
-/// `report.pdf` with a numbered suffix before its extension: `report (1).pdf`. The name is
-/// treated as bytes, because a file name the app sent need not be UTF-8.
 #[cfg(unix)]
-fn unique_name(name: &Path, suffix: u32) -> PathBuf {
+fn numbered_name(name: &Path, suffix: u32) -> PathBuf {
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -387,7 +364,7 @@ fn unique_name(name: &Path, suffix: u32) -> PathBuf {
 }
 
 #[cfg(not(unix))]
-fn unique_name(name: &Path, suffix: u32) -> PathBuf {
+fn numbered_name(name: &Path, suffix: u32) -> PathBuf {
     let name = name.to_string_lossy();
     match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {

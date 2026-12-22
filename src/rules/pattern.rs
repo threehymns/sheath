@@ -75,13 +75,45 @@ fn tokens(pattern: &[u8]) -> Vec<Token> {
 pub(crate) struct CompiledGlob {
     source: String,
     tokens: Vec<Token>,
+    /// Exact bytes before the first wildcard, which every match starts with.
+    prefix: Vec<u8>,
+    /// Exact bytes after the last wildcard, which every match ends with, except that a
+    /// whole-component `**` before `/` may skip that `/` with it (`**/a` matches `a`).
+    suffix: Vec<u8>,
+    wildcard: bool,
+    /// Exactly one `*` and nothing else wildcarded: matching is the prefix and suffix
+    /// with a separator-free run between them.
+    single_star: bool,
 }
 
 impl CompiledGlob {
     pub(crate) fn compile(pattern: &str) -> Self {
+        let tokens = tokens(pattern.as_bytes());
+        let wildcards = tokens
+            .iter()
+            .filter(|token| matches!(token, Token::Any | Token::Star | Token::GlobStar))
+            .count();
+        let wildcard = wildcards > 0;
+        let single_star = wildcards == 1 && tokens.iter().any(|token| matches!(token, Token::Star));
+        let prefix: Vec<u8> = tokens
+            .iter()
+            .map_while(|token| match token {
+                Token::Literal(byte) | Token::Separator(byte) => Some(*byte),
+                _ => None,
+            })
+            .collect();
+        let suffix = if wildcard {
+            suffix_bytes(&tokens)
+        } else {
+            Vec::new()
+        };
         Self {
             source: pattern.to_owned(),
-            tokens: tokens(pattern.as_bytes()),
+            tokens,
+            prefix,
+            suffix,
+            wildcard,
+            single_star,
         }
     }
 
@@ -90,7 +122,24 @@ impl CompiledGlob {
     }
 
     pub(crate) fn matches(&self, text: &[u8]) -> bool {
+        if !self.wildcard {
+            return text == self.prefix.as_slice();
+        }
+        // A match must hold the literal bytes before the first wildcard at the start and
+        // the literal bytes after the last wildcard at the end, with room for both. This
+        // rejects most non-matching rows in constant time without building the DP tables;
+        // a trailing `*.log` against a `.txt` folder, say.
+        if text.len() < self.prefix.len() + self.suffix.len()
+            || !text.starts_with(&self.prefix)
+            || !text.ends_with(&self.suffix)
+        {
+            return false;
+        }
         let len = text.len();
+        if self.single_star {
+            let middle = &text[self.prefix.len()..len - self.suffix.len()];
+            return !middle.iter().any(|&byte| is_separator(byte));
+        }
         // Three rows of the suffix table, token by token from the last: `next` is the row for
         // the tokens after the current one, `after` the row after those (only a `GlobStar`
         // reads it, for the tokens past its separator), and `current` is filled in for the
@@ -150,6 +199,26 @@ impl CompiledGlob {
         }
         next[0]
     }
+}
+
+/// The literal bytes after a glob's last wildcard. A whole-component `**` followed by `/`
+/// may skip that separator, so the leading `/` of the suffix is dropped for that pair.
+fn suffix_bytes(tokens: &[Token]) -> Vec<u8> {
+    let mut suffix = Vec::new();
+    for index in (0..tokens.len()).rev() {
+        match tokens[index] {
+            Token::Literal(byte) | Token::Separator(byte) => suffix.push(byte),
+            Token::GlobStar => {
+                if matches!(tokens.get(index + 1), Some(Token::Separator(b'/'))) {
+                    suffix.pop();
+                }
+                break;
+            }
+            Token::Any | Token::Star => break,
+        }
+    }
+    suffix.reverse();
+    suffix
 }
 
 /// A path pattern compiled once: `~` expanded and `\` folded to `/` at compile time, plus the

@@ -73,17 +73,28 @@ fn right_clicking_a_place_offers_a_menu_and_removing_hides_its_row() {
     let key = format!("place-{alpha_id}");
     right_click(&mut rt, &key);
     assert!(rt.state.place_menu.is_some(), "the place menu opens");
-    assert!(rt.find("place-menu-item0").is_some(), "Open is offered");
     assert!(
-        rt.find("place-menu-item1").is_some(),
+        rt.find("place-menu-item0").is_some(),
         "Show in Folder is offered"
     );
-    assert!(rt.find("place-menu-item3").is_some(), "Rename is offered");
+    let labels: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.contains("place-menu"))
+        .filter_map(|e| e.text)
+        .collect();
     assert!(
-        rt.find("place-menu-item4").is_some(),
+        !labels
+            .iter()
+            .any(|label| label.starts_with("Open") || label.starts_with("Mount")),
+        "no Open or Mount stands in the place menu: {labels:?}"
+    );
+    assert!(rt.find("place-menu-item2").is_some(), "Rename is offered");
+    assert!(
+        rt.find("place-menu-item3").is_some(),
         "Rename on Disk is offered"
     );
-    assert!(rt.find("place-menu-item5").is_some(), "Remove is offered");
+    assert!(rt.find("place-menu-item4").is_some(), "Remove is offered");
 
     rt.key(KeyEvent {
         key: Key::Escape,
@@ -94,7 +105,7 @@ fn right_clicking_a_place_offers_a_menu_and_removing_hides_its_row() {
     assert!(rt.find(&key).is_some(), "and leaves the place alone");
 
     right_click(&mut rt, &key);
-    click(&mut rt, "place-menu-item5");
+    click(&mut rt, "place-menu-item4");
     rt.frame(0.1);
 
     assert!(
@@ -140,7 +151,7 @@ fn the_place_menu_renames_the_display_name_in_place() {
 
     let key = format!("place-{alpha_id}");
     right_click(&mut rt, &key);
-    click(&mut rt, "place-menu-item3");
+    click(&mut rt, "place-menu-item2");
     rt.frame(0.1);
 
     assert!(rt.state.place_menu.is_none(), "the menu closes");
@@ -164,7 +175,7 @@ fn the_place_menu_renames_the_display_name_in_place() {
     );
 
     right_click(&mut rt, &key);
-    click(&mut rt, "place-menu-item3");
+    click(&mut rt, "place-menu-item2");
     rt.frame(0.1);
     rt.key(KeyEvent {
         key: Key::Text("Projects".into()),
@@ -222,7 +233,7 @@ fn the_place_menu_renames_the_folder_on_disk_and_follows_it() {
     assert_eq!(rt.state.cwd.as_path(), alpha.as_path());
 
     right_click(&mut rt, &format!("place-{alpha_id}"));
-    click(&mut rt, "place-menu-item4");
+    click(&mut rt, "place-menu-item3");
     rt.frame(0.1);
 
     assert_eq!(
@@ -299,7 +310,7 @@ fn the_place_menu_shows_a_place_in_its_folder() {
     assert_eq!(rt.state.cwd.as_path(), second.as_path());
 
     right_click(&mut rt, &format!("place-{alpha_id}"));
-    click(&mut rt, "place-menu-item1");
+    click(&mut rt, "place-menu-item0");
     rt.frame(0.1);
     rt.frame(0.1);
 
@@ -316,7 +327,7 @@ fn the_place_menu_shows_a_place_in_its_folder() {
 }
 
 #[test]
-fn right_clicking_a_mounted_drive_offers_open_show_eject_and_a_terminal() {
+fn right_clicking_a_mounted_drive_offers_show_eject_and_a_terminal() {
     let dir = fixture();
     let alpha = dir.path().join("alpha");
     let mut app = app(&dir);
@@ -326,26 +337,37 @@ fn right_clicking_a_mounted_drive_offers_open_show_eject_and_a_terminal() {
 
     right_click(&mut rt, "drive-volume:stick");
     assert!(rt.state.drive_menu.is_some(), "the drive menu opens");
-    assert!(rt.find("drive-menu-item0").is_some(), "Open is offered");
     assert!(
-        rt.find("drive-menu-item1").is_some(),
+        rt.find("drive-menu-item0").is_some(),
         "Show in Folder is offered"
     );
-    assert!(rt.find("drive-menu-item3").is_some(), "Eject is offered");
+    let labels: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.contains("drive-menu"))
+        .filter_map(|e| e.text)
+        .collect();
     assert!(
-        rt.find("drive-menu-item4").is_some(),
+        !labels.iter().any(|label| label.starts_with("Open “")
+            || label.starts_with("Mount “")
+            || label == "Open"),
+        "no Open or Mount heads the drive menu: {labels:?}"
+    );
+    assert!(rt.find("drive-menu-item2").is_some(), "Eject is offered");
+    assert!(
+        rt.find("drive-menu-item3").is_some(),
         "Open Terminal Here is offered"
     );
     assert!(
-        !menu_item_disabled(&rt, "drive-menu-item3"),
+        !menu_item_disabled(&rt, "drive-menu-item2"),
         "a mounted drive's Eject is enabled"
     );
     assert!(
-        !menu_item_disabled(&rt, "drive-menu-item4"),
+        !menu_item_disabled(&rt, "drive-menu-item3"),
         "and its terminal is enabled"
     );
 
-    click(&mut rt, "drive-menu-item4");
+    click(&mut rt, "drive-menu-item3");
     assert!(rt.state.drive_menu.is_none(), "picking an item closes it");
     assert!(
         rt.state.term.is_open(),
@@ -354,7 +376,77 @@ fn right_clicking_a_mounted_drive_offers_open_show_eject_and_a_terminal() {
 }
 
 #[test]
-fn right_clicking_an_unmounted_drive_omits_eject_and_its_terminal() {
+fn a_drive_menu_closes_when_its_drive_loses_its_mountpoint() {
+    let dir = fixture();
+    let alpha = dir.path().join("alpha");
+    let mut app = app(&dir);
+    app.drives = Drives::fixed(vec![mounted_drive("stick", alpha)]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    right_click(&mut rt, "drive-volume:stick");
+    assert!(rt.state.drive_menu.is_some(), "the drive menu opens");
+    assert!(
+        rt.find("drive-menu-item2").is_some(),
+        "Eject is offered while the drive is mounted"
+    );
+    assert!(
+        rt.find("drive-menu-item3").is_some(),
+        "Open Terminal Here is offered while the drive is mounted"
+    );
+
+    // The probe now finds the drive unmounted: Eject and Open Terminal Here no longer have a
+    // mountpoint to act on, so the menu closes instead of keeping them up.
+    rt.state.drives = Drives::fixed(vec![unmounted_drive("stick")]);
+    rt.frame(0.1);
+    assert!(
+        rt.state.drive_menu.is_none(),
+        "the drive menu closes when the drive loses its mountpoint"
+    );
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.path.contains("drive-menu") && !e.exiting),
+        "and no stale drive menu is drawn"
+    );
+
+    // Remounted at another folder: the drive is still mounted, so its menu stays open with
+    // both actions available.
+    rt.state.drives = Drives::fixed(vec![mounted_drive("stick", dir.path().join("second"))]);
+    right_click(&mut rt, "drive-volume:stick");
+    assert!(rt.state.drive_menu.is_some(), "the drive menu reopens");
+    rt.state.drives = Drives::fixed(vec![mounted_drive("stick", dir.path().join("alpha"))]);
+    rt.frame(0.1);
+    assert!(
+        rt.state.drive_menu.is_some(),
+        "a mounted drive keeps its menu when its mountpoint moves"
+    );
+    assert!(
+        !menu_item_disabled(&rt, "drive-menu-item2"),
+        "a mounted drive's Eject stays enabled"
+    );
+    assert!(
+        !menu_item_disabled(&rt, "drive-menu-item3"),
+        "a mounted drive's terminal stays enabled"
+    );
+
+    // The drive disappears from the list altogether: its menu closes too.
+    rt.state.drives = Drives::fixed(Vec::new());
+    rt.frame(0.1);
+    assert!(
+        rt.state.drive_menu.is_none(),
+        "the drive menu closes when the drive is gone"
+    );
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.path.contains("drive-menu") && !e.exiting),
+        "and no stale drive menu is drawn after the drive is gone"
+    );
+}
+
+#[test]
+fn right_clicking_an_unmounted_drive_opens_no_menu() {
     let dir = fixture();
     let mut app = app(&dir);
     app.drives = Drives::fixed(vec![unmounted_drive("stick")]);
@@ -362,29 +454,18 @@ fn right_clicking_an_unmounted_drive_omits_eject_and_its_terminal() {
     rt.frame(0.0);
 
     right_click(&mut rt, "drive-volume:stick");
-    assert!(rt.state.drive_menu.is_some(), "the drive menu opens");
     assert!(
-        rt.find("drive-menu-item2").is_none(),
-        "no separator, Eject or terminal follows an unmounted drive: Mount is the offer"
+        rt.state.drive_menu.is_none(),
+        "an unmounted drive gets no menu: pressing its row mounts it"
     );
     assert!(
-        !menu_item_disabled(&rt, "drive-menu-item0"),
-        "but Mount is offered"
-    );
-
-    click(&mut rt, "drive-menu-item0");
-    assert!(rt.state.drive_menu.is_none(), "picking closes the menu");
-    assert!(
-        rt.state
-            .drives
-            .find("volume:stick")
-            .is_some_and(Drive::is_mounted),
-        "the menu mounted the drive"
+        !rt.elements().iter().any(|e| e.path.contains("drive-menu")),
+        "and no drive menu is drawn"
     );
 }
 
 #[test]
-fn a_pickers_drive_menu_leaves_out_eject_and_the_terminal() {
+fn a_pickers_drive_row_opens_no_menu() {
     let dir = fixture();
     let mut app = app(&dir);
     app.drives = Drives::fixed(vec![mounted_drive("stick", dir.path().join("alpha"))]);
@@ -397,15 +478,47 @@ fn a_pickers_drive_menu_leaves_out_eject_and_the_terminal() {
     rt.frame(0.0);
 
     right_click(&mut rt, "drive-volume:stick");
-    assert!(rt.state.drive_menu.is_some(), "the drive menu opens");
-    assert!(rt.find("drive-menu-item0").is_some(), "Open is offered");
     assert!(
-        rt.find("drive-menu-item1").is_some(),
-        "Show in Folder is offered"
+        rt.state.drive_menu.is_none(),
+        "a picker offers no drive menu"
     );
     assert!(
-        rt.find("drive-menu-item2").is_none(),
-        "no separator, Eject or terminal follows in a picker: they change the machine"
+        !rt.elements().iter().any(|e| e.path.contains("drive-menu")),
+        "and draws no drive menu"
+    );
+}
+
+#[test]
+fn a_pickers_place_row_opens_no_menu() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let alpha_id = format!("folder:{}", alpha.display());
+    let file = state.path().join("places.kdl");
+    write_places(
+        &file,
+        &[(alpha_id.clone(), alpha.display().to_string())],
+        "",
+    );
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    app.pick = Some(crate::app::pick::Pick::new(
+        &crate::app::pick::parse(&["--pick".to_owned()])
+            .unwrap()
+            .unwrap(),
+    ));
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    right_click(&mut rt, &format!("place-{alpha_id}"));
+    assert!(
+        rt.state.place_menu.is_none(),
+        "a picker offers no menu on its sidebar places"
+    );
+    assert!(
+        !rt.elements().iter().any(|e| e.path.contains("place-menu")),
+        "and draws no place menu"
     );
 }
 
@@ -430,19 +543,19 @@ fn a_volume_places_menu_ejects_it_and_refuses_to_rename_it_on_disk() {
     right_click(&mut rt, key);
     assert!(rt.state.place_menu.is_some(), "the place menu opens");
     assert!(
-        rt.find("place-menu-item2").is_some(),
+        rt.find("place-menu-item1").is_some(),
         "Eject is offered for the volume"
     );
     assert!(
-        !menu_item_disabled(&rt, "place-menu-item2"),
+        !menu_item_disabled(&rt, "place-menu-item1"),
         "and is enabled while mounted"
     );
     assert!(
-        menu_item_disabled(&rt, "place-menu-item5"),
+        menu_item_disabled(&rt, "place-menu-item4"),
         "Rename on Disk is disabled for a volume"
     );
 
-    click(&mut rt, "place-menu-item2");
+    click(&mut rt, "place-menu-item1");
     assert!(rt.state.place_menu.is_none(), "picking closes the menu");
     assert!(
         rt.state
