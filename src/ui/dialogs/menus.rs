@@ -2,7 +2,7 @@ use crate::app::App;
 use crate::icons;
 use crate::keybinds::Action;
 use rune::{El, PointerPress, el};
-use rune_kit::{Kit, MenuEntry, MenuItem, context_menu, glyphs};
+use rune_kit::{Kit, MenuItem, context_menu, glyphs};
 use rune_theme_opencode as theme;
 
 pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
@@ -12,18 +12,10 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let Some(place) = s.places.get(&open.id) else {
         return;
     };
-    // A picker opens and reveals, and changes nothing: a sidebar place is not renamed or taken
-    // out of the browser's sidebar from inside a dialog.
-    let picker = s.pick.is_some();
     let name = place.name.clone();
     // A volume opens at its drive's mountpoint, and its mount state comes from the drive
-    // list: known-but-unmounted has nothing to open or reveal, only to mount.
+    // list: an unmounted volume has nothing to reveal until its row is clicked to mount it.
     let live = s.place_live_path(place);
-    let icon = if crate::vfs::is_dir(&live) {
-        &glyphs::FOLDER_OPEN
-    } else {
-        &glyphs::FILE
-    };
     let drive = if place.is_volume() {
         s.drives.find(&place.id)
     } else {
@@ -34,75 +26,57 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
         Some(_) => mounted.is_some_and(|path| path.parent().is_some()),
         None => live.parent().is_some(),
     };
-    let open_disabled = drive.is_some() && mounted.is_none();
     let busy = drive.is_some_and(|drive| s.drives.busy(&drive.id).is_some());
     let mut menu = context_menu("place-menu", el(), Some(open.press))
         .label("Sidebar place actions")
         .min_width(220.0)
-        .item(
-            MenuItem::new(format!("Open “{name}”"))
-                .icon(icon)
-                .disabled(open_disabled)
-                .on_select(|s: &mut App| s.open_menu_place()),
-        )
         .item(
             MenuItem::new("Show in Folder")
                 .icon(&glyphs::FOLDER)
                 .disabled(!can_reveal)
                 .on_select(|s: &mut App| s.reveal_menu_place()),
         );
-    if !picker && drive.is_some() {
-        menu = if mounted.is_some() {
-            menu.item(
-                MenuItem::new(format!("Eject “{name}”"))
-                    .icon(&icons::EJECT)
-                    .disabled(busy)
-                    .on_select(|s: &mut App| s.eject_menu_place()),
-            )
-        } else {
-            menu.item(
-                MenuItem::new(format!("Mount “{name}”"))
-                    .icon(&icons::DRIVE)
-                    .disabled(busy)
-                    .on_select(|s: &mut App| s.mount_menu_place()),
-            )
-        };
+    if mounted.is_some() {
+        menu = menu.item(
+            MenuItem::new(format!("Eject “{name}”"))
+                .icon(&icons::EJECT)
+                .disabled(busy)
+                .on_select(|s: &mut App| s.eject_menu_place()),
+        );
     }
-    if !picker {
-        menu = menu
-            .separator()
-            .item(
-                MenuItem::new("Edit Name…")
-                    .icon(&theme::icons::EDIT)
-                    .on_select(|s: &mut App| s.begin_menu_place_rename()),
-            )
-            .item(
-                MenuItem::new("Rename on Disk…")
-                    .icon(&glyphs::FOLDER)
-                    // The home folder itself is not renamed from a sidebar menu: a misclick
-                    // there renames the folder everything else lives under. A volume's
-                    // folder belongs to its drive, and the temp folder to the system.
-                    .disabled(
-                        place.is_volume()
-                            || place.id == "temp"
-                            || place.path.file_name().is_none()
-                            || crate::app::is_home_path(&place.path),
-                    )
-                    .on_select(|s: &mut App| s.begin_menu_place_rename_on_disk()),
-            )
-            .item(
-                MenuItem::new("Remove from Sidebar")
-                    .icon(&theme::icons::TRASH)
-                    .on_select(|s: &mut App| s.remove_menu_place()),
-            );
-    }
+    menu = menu
+        .separator()
+        .item(
+            MenuItem::new("Edit Name…")
+                .icon(&theme::icons::EDIT)
+                .on_select(|s: &mut App| s.begin_menu_place_rename()),
+        )
+        .item(
+            MenuItem::new("Rename on Disk…")
+                .icon(&glyphs::FOLDER)
+                // The home folder itself is not renamed from a sidebar menu: a misclick
+                // there renames the folder everything else lives under. A volume's
+                // folder belongs to its drive, and the temp folder to the system.
+                .disabled(
+                    place.is_volume()
+                        || place.id == "temp"
+                        || place.path.file_name().is_none()
+                        || crate::app::is_home_path(&place.path),
+                )
+                .on_select(|s: &mut App| s.begin_menu_place_rename_on_disk()),
+        )
+        .item(
+            MenuItem::new("Remove from Sidebar")
+                .icon(&theme::icons::TRASH)
+                .on_select(|s: &mut App| s.remove_menu_place()),
+        );
     menu.on_close(|s: &mut App| s.close_place_menu())
         .build(k, layers);
 }
 
-/// The menu behind a right click on a drive row: open or mount it, show its folder, eject
-/// it, or start a shell there. A picker only opens and reveals, as the place menu does:
-/// mounting and ejecting change the machine, so they stay out of the dialog.
+/// The menu behind a right click on a mounted drive row: show its folder, eject it, or
+/// start a shell there. An unmounted drive gets no menu — pressing its row mounts it — and
+/// a picker gets no drive menu either.
 pub(crate) fn drive_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let Some(open) = &s.drive_menu else {
         return;
@@ -110,56 +84,40 @@ pub(crate) fn drive_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let Some(drive) = s.drives.find(&open.id) else {
         return;
     };
-    let picker = s.pick.is_some();
+    // A drive that lost its mountpoint has no menu to offer: `close_stale_drive_menu` drops
+    // the open menu once the probe sees the change, and this guard keeps a stale one from
+    // drawing in between. Both Eject and Open Terminal Here need a live mountpoint.
+    if !drive.is_mounted() {
+        return;
+    }
     let name = drive.name.clone();
-    let mounted = drive.is_mounted();
     let busy = s.drives.busy(&drive.id).is_some();
     let can_reveal = drive
         .mountpoint
         .as_deref()
         .is_some_and(|path| path.parent().is_some());
-    let mut menu = context_menu("drive-menu", el(), Some(open.press))
+    let menu = context_menu("drive-menu", el(), Some(open.press))
         .label("Drive actions")
         .min_width(220.0)
-        .item(
-            MenuItem::new(if mounted {
-                format!("Open “{name}”")
-            } else {
-                format!("Mount “{name}”")
-            })
-            .icon(if mounted {
-                &glyphs::FOLDER_OPEN
-            } else {
-                &icons::DRIVE
-            })
-            // In a picker an unmounted drive stays shut: mounting is a change, not a look.
-            .disabled(busy || (picker && !mounted))
-            .on_select(|s: &mut App| s.open_menu_drive()),
-        )
         .item(
             MenuItem::new("Show in Folder")
                 .icon(&glyphs::FOLDER)
                 .disabled(!can_reveal)
                 .on_select(|s: &mut App| s.reveal_menu_drive()),
+        )
+        .separator()
+        .item(
+            MenuItem::new(format!("Eject “{name}”"))
+                .icon(&icons::EJECT)
+                .disabled(busy)
+                .on_select(|s: &mut App| s.eject_menu_drive()),
+        )
+        .item(
+            MenuItem::new("Open Terminal Here")
+                .icon(&icons::TERMINAL)
+                .disabled(busy)
+                .on_select(|s: &mut App| s.open_terminal_menu_drive()),
         );
-    // An unmounted drive has Mount above and nothing to eject or open a shell in, so the
-    // pair stands only while it is mounted, as the place menu pairs mount and eject.
-    if !picker && mounted {
-        menu = menu
-            .separator()
-            .item(
-                MenuItem::new(format!("Eject “{name}”"))
-                    .icon(&icons::EJECT)
-                    .disabled(busy)
-                    .on_select(|s: &mut App| s.eject_menu_drive()),
-            )
-            .item(
-                MenuItem::new("Open Terminal Here")
-                    .icon(&icons::TERMINAL)
-                    .disabled(busy)
-                    .on_select(|s: &mut App| s.open_terminal_menu_drive()),
-            );
-    }
     menu.on_close(|s: &mut App| s.close_drive_menu())
         .build(k, layers);
 }
@@ -173,7 +131,7 @@ pub(crate) fn header_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     };
     let column = |on: bool, label: &str| MenuItem::new(label).checked(on);
     context_menu("header-menu", el(), Some(at))
-        .label("Column options")
+        .label("View Options")
         .min_width(200.0)
         .item(
             column(s.config.show_kind, "Kind Column").on_select(|s: &mut App| {
@@ -306,15 +264,6 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                         s.close_empty_menu();
                         s.add_current_place();
                     }),
-            )
-            .item(
-                MenuItem::new("Settings")
-                    .icon(&theme::icons::SETTINGS_GEAR)
-                    .shortcut(s.keybinds.menu_label(Action::OpenSettings))
-                    .on_select(|s: &mut App| {
-                        s.close_empty_menu();
-                        s.open_settings();
-                    }),
             );
     }
     menu.on_close(|s: &mut App| s.close_empty_menu())
@@ -343,13 +292,8 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
     } else {
         None
     };
-    let hidden = s
-        .listing
-        .focused()
-        .and_then(|id| s.listing.find(id))
-        .is_some_and(|entry| s.entry_hidden(entry));
-    // A picker changes nothing on disk: opening, revealing and copying stay, while renaming,
-    // moving, trashing, pasting and the rules that write the config are left out.
+    // A picker changes nothing on disk: opening and copying stay, while renaming,
+    // moving, trashing and pasting are left out.
     let picker = s.pick.is_some();
     let mut menu = context_menu("row-menu", el(), Some(at))
         .label("File actions")
@@ -362,20 +306,6 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                     s.open_selected();
                 }),
         );
-    // A browser tab has no file manager to reveal in: the item stays out, like the
-    // System Icons switch stays out of the web build's settings.
-    if !cfg!(target_arch = "wasm32") {
-        menu = menu.item(
-            MenuItem::new("Reveal in File Manager")
-                .icon(&glyphs::FOLDER_OPEN)
-                .shortcut(s.keybinds.menu_label(Action::Reveal))
-                .disabled(count == 0 || archived)
-                .on_select(|s: &mut App| {
-                    s.close_menu();
-                    s.reveal_selected();
-                }),
-        );
-    }
     if !picker {
         // A picker draws no terminal pane, so a shell started here would run where nobody can
         // see it. The browser keeps it above the first separator, where it always was.
@@ -497,19 +427,6 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                         s.duplicate_selection();
                     }),
             );
-        // A browser tab has no filesystem aliases to make, so the item stays out there.
-        if !cfg!(target_arch = "wasm32") {
-            menu = menu.item(
-                MenuItem::new("Make Alias")
-                    .icon(&icons::LINK)
-                    .disabled(archived)
-                    .shortcut(s.keybinds.menu_label(Action::MakeAlias))
-                    .on_select(|s: &mut App| {
-                        s.close_menu();
-                        s.make_aliases();
-                    }),
-            );
-        }
         // Inside an archive the one write on offer is out of it: Extract stands where the
         // disabled mutations are, so the menu still answers "how do I change this?" — by
         // taking a copy out.
@@ -525,78 +442,16 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
             );
         }
     }
-    menu = menu
-        .item(
-            MenuItem::new("Copy Name")
-                .icon(&icons::CLIPBOARD)
-                .shortcut(s.keybinds.menu_label(Action::CopyName))
-                .disabled(count == 0)
-                .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
-                    s.close_menu();
-                    s.copy_names(tx);
-                }),
-        )
-        .item(
-            MenuItem::new("Copy Path")
-                .icon(&icons::CLIPBOARD)
-                .shortcut(s.keybinds.menu_label(Action::CopyPath))
-                .disabled(count == 0)
-                .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
-                    s.close_menu();
-                    s.copy_paths(tx);
-                }),
-        );
-    if !picker {
-        menu = menu.separator().item(
-            MenuItem::new("Rules")
-                .icon(&theme::icons::EDIT)
-                .submenu(
-                    vec![
-                        MenuEntry::item(
-                            MenuItem::new("Save This Layout as a Rule")
-                                .icon(&theme::icons::EDIT)
-                                .disabled(s.rules_read_only())
-                                .shortcut(s.keybinds.menu_label(Action::SaveLayoutRule))
-                                .on_select(|s: &mut App| {
-                                    s.close_menu();
-                                    s.save_layout_rule();
-                                }),
-                        ),
-                        MenuEntry::item(
-                            MenuItem::new("Show All Rules")
-                                .icon(&glyphs::KEYBOARD)
-                                .shortcut(s.keybinds.menu_label(Action::PickRule))
-                                .on_select(|s: &mut App| {
-                                    s.close_menu();
-                                    s.open_rule_picker();
-                                }),
-                        ),
-                        MenuEntry::item(
-                            MenuItem::new(if hidden {
-                                "Always Show This Entry"
-                            } else {
-                                "Always Hide This Entry"
-                            })
-                            .icon(k.glyph.eye)
-                            .disabled(s.rules_read_only())
-                            .shortcut(s.keybinds.menu_label(if hidden {
-                                Action::ShowEntry
-                            } else {
-                                Action::HideEntry
-                            }))
-                            .on_select(move |s: &mut App| {
-                                s.close_menu();
-                                s.pin_entry(!hidden);
-                            }),
-                        ),
-                    ],
-                    s.menu_rules,
-                )
-                .on_select(|s: &mut App| {
-                    s.toggle_menu_rules();
-                }),
-        );
-    }
+    menu = menu.item(
+        MenuItem::new("Copy Path")
+            .icon(&icons::CLIPBOARD)
+            .shortcut(s.keybinds.menu_label(Action::CopyPath))
+            .disabled(count == 0)
+            .on_select_tx(|s: &mut App, tx: &mut rune::Tx| {
+                s.close_menu();
+                s.copy_paths(tx);
+            }),
+    );
     // One folder chosen: make a folder in it, or remember it in the sidebar — the two things
     // a folder row is most often right-clicked for, neither of which the menu offered (the
     // empty-space menu has both, for the folder on screen). They stand last so every other

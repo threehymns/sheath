@@ -4,8 +4,8 @@ use crate::icons;
 use crate::keybinds::Action;
 use chrono::{DateTime, Local};
 use rune::{
-    Align, Cursor, Drag, El, GrowthSpec, Key, Orientation, Phase, Spring, SurfaceFit, Transition,
-    Tx, col, el, icon, memo, row, text,
+    Align, Cursor, Drag, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec, Spring, SurfaceFit,
+    Transition, Tx, col, el, icon, memo, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SortDir, TableStyle, file_icon, glyphs};
 use std::borrow::Cow;
@@ -84,12 +84,21 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
             .h_full()
             .min_h(0.0),
     );
-    table.child(file_header(s, k, &style)).child(scroll::area(
-        s,
-        FILES,
-        viewport,
-        file_rows(s, k, style),
-    ))
+    let scroll = s.files_scroll();
+    table.child(file_header(s, k, &style)).child(
+        viewport
+            .key(FILES)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .on_scroll_offset(move |at| scroll.set(at))
+            .on_layout_tx(|s: &mut App, rect, tx: &mut Tx| {
+                if !s.record_view(rect) {
+                    tx.live_only();
+                }
+            })
+            .child(file_rows(s, k, style)),
+    )
 }
 
 fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
@@ -103,6 +112,9 @@ fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
         .h(style.header_height)
         .center_y()
         .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.open_header_menu(press))
+        // The header sits beside the viewport: a wheel or an edge drag over it belongs to
+        // the list underneath, as the dropped files it already takes do.
+        .wheel_scrolls(FILES)
         .child(
             el().key("header-rule")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))

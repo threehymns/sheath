@@ -191,7 +191,7 @@ fn returning_to_a_cleared_size_resolves_as_a_fresh_atlas() {
             cluster_pixels(&fresh, "\u{10fffe}", a, bold),
             "an unassigned cluster bold={bold} resolves as fresh"
         );
-        for byte in [b'M', b'!', b'a', b'b', b' '] {
+        for byte in *b"M!ab " {
             assert_eq!(
                 ascii_pixels(&cycled, byte, a, bold),
                 ascii_pixels(&fresh, byte, a, bold),

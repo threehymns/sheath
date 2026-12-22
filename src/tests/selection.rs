@@ -12,7 +12,7 @@ fn clicking_selects_a_row_and_double_clicking_enters_the_folder() {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(0.1);
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:alpha"));
+    assert_eq!(rt.state.listing.focused(), Some("f:alpha"));
     assert_eq!(rt.state.cwd, dir.path());
 
     rt.pointer_down(x, y);
@@ -149,7 +149,7 @@ fn arrow_keys_walk_the_rows_when_nothing_has_focus() {
         mods: Mods::default(),
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:alpha"));
+    assert_eq!(rt.state.listing.focused(), Some("f:alpha"));
 
     rt.state.navigate(dir.path().join("alpha"));
     rt.frame(0.1);
@@ -200,7 +200,7 @@ fn command_clicking_toggles_a_row_in_and_out_of_the_selection() {
         "Cmd-click again takes it back out"
     );
     assert_eq!(
-        rt.state.listing.focused().as_deref(),
+        rt.state.listing.focused(),
         Some("f:file2.txt"),
         "the inspector follows a row that is still selected"
     );
@@ -305,46 +305,6 @@ fn shift_arrow_extends_the_selection() {
         rt.state.selection_len(),
         1,
         "a plain arrow collapses back to one row"
-    );
-}
-
-#[test]
-fn revealing_inside_an_archive_names_the_archive_file() {
-    use std::io::Write as _;
-
-    let dir = fixture();
-    let archive = dir.path().join("bundle.zip");
-    {
-        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
-        writer
-            .start_file("readme.txt", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(b"hello\n").unwrap();
-        writer.finish().unwrap();
-    }
-    let mut archived = app(&dir);
-    archived.open_archive(archive.clone());
-    archived.select_id("f:readme.txt");
-    let inner_path = archived
-        .selected_entry()
-        .expect("the archived row is chosen")
-        .path
-        .clone();
-
-    assert!(archived.in_archive());
-    assert_eq!(
-        archived.reveal_target(&inner_path),
-        archive,
-        "Reveal would show the archive file itself, not the path through it that \
-         names nothing on disk"
-    );
-
-    let plain = app(&dir);
-    let file = dir.path().join("notes.md");
-    assert_eq!(
-        plain.reveal_target(&file),
-        file,
-        "outside an archive Reveal still names the row itself"
     );
 }
 

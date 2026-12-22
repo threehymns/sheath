@@ -433,15 +433,10 @@ impl Rules {
             .rposition(|rule| rule.applies_to_entry(entry))
     }
 
-    /// Whether any rule is about entries, so a filter can skip the rows' paths entirely when
-    /// none is.
-    pub fn has_entries(&self) -> bool {
-        self.rules.iter().any(|rule| rule.kind == Kind::Entry)
-    }
-
-    /// That question plus whether any entry matcher reads a row's path, in one scan: a filter
-    /// over thousands of rows asks once per pass instead of once per row, and a rule set with
-    /// no path pattern never turns a row's path into a string at all.
+    /// Whether any rule is about entries, plus whether any entry matcher reads a row's path,
+    /// in one scan: a filter over thousands of rows asks once per pass instead of once per
+    /// row, and a rule set with no path pattern never turns a row's path into a string at
+    /// all.
     pub fn entry_flags(&self) -> (bool, bool) {
         let mut has_entries = false;
         let mut needs_path = false;

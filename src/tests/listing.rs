@@ -462,6 +462,71 @@ fn a_search_counts_the_parked_folder_under_a_path_rule() {
 }
 
 #[test]
+fn repeated_id_lookups_stay_exact_as_the_rows_change() {
+    let names: Vec<String> = (0..200).map(|i| format!("file{i:03}.txt")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut listing = listing(&refs);
+    let ids: Vec<String> = (0..listing.len())
+        .filter_map(|index| listing.row_id(index).map(str::to_owned))
+        .collect();
+    let lookups = |listing: &Listing| {
+        for id in &ids {
+            assert_eq!(
+                listing.find(id).map(|entry| entry.id.as_str()),
+                Some(id.as_str()),
+                "`{id}` resolves to its own row"
+            );
+        }
+    };
+    // Enough repeated passes to cross the point where the id table is built.
+    for _ in 0..40 {
+        lookups(&listing);
+    }
+    assert!(listing.find("f:missing").is_none());
+
+    // A sort changes the row order; the table must not keep an old row's index.
+    listing.sort(&("name".to_owned(), rune_kit::SortDir::Descending), false);
+    for _ in 0..40 {
+        lookups(&listing);
+    }
+    // A worker permutation reorders the rows the same way.
+    let reversed: Vec<usize> = (0..listing.rows().len()).rev().collect();
+    assert!(listing.reorder_rows(&reversed));
+    for _ in 0..40 {
+        lookups(&listing);
+    }
+
+    // A recursive search parks the folder rows and puts its hits in `rows`; clearing the
+    // query restores the parked rows, and every phase resolves its own rows only.
+    listing.apply(
+        "file1",
+        Some(found(&["file100.txt"], false)),
+        &Rules::default(),
+        false,
+    );
+    assert!(listing.find("f:file100.txt").is_some());
+    assert!(
+        listing.find("f:file000.txt").is_none(),
+        "a search row replaces the parked folder row"
+    );
+    listing.apply("", None, &Rules::default(), false);
+    for _ in 0..40 {
+        lookups(&listing);
+    }
+
+    // A new read replaces every row: the old ids stop resolving and the new ones do.
+    listing.adopt(rows(&["alpha", "bravo"]));
+    assert!(
+        listing.find("f:file000.txt").is_none(),
+        "the replaced read's ids are gone"
+    );
+    assert_eq!(
+        listing.find("f:bravo").map(|entry| entry.name.as_str()),
+        Some("bravo")
+    );
+}
+
+#[test]
 fn the_version_changes_with_the_rows_not_the_selection() {
     let mut listing = listing(&["alpha", "bravo"]);
     let before = listing.version();

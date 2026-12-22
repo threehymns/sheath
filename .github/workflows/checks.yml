@@ -1,0 +1,29 @@
+# Runs the cheap formatting check on every push. Native check, clippy and test steps stay in
+# `scripts/gate`: the workspace's `avar` crate builds rune-tty with its Ghostty engine, which
+# needs Zig 0.17 on PATH, and hosted runners do not provide it.
+name: Checks
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install rustfmt
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update --component rustfmt
+          rustc --version
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check

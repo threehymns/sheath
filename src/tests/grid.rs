@@ -2,7 +2,7 @@ use super::helpers::*;
 use crate::app::{
     App, GRID_ROW_HEIGHT, GRID_TOP_MARGIN, Layout, TILE_GAP, TILE_HEIGHT, TILE_WIDTH,
 };
-use rune::{Key, KeyEvent, Mods};
+use rune::{Key, KeyEvent, Mods, PhysicalInput, WheelEvent};
 use rune_kit::SortDir;
 use std::fs;
 
@@ -63,7 +63,7 @@ fn clicking_a_tile_selects_it() {
     rt.frame(0.1);
 
     click(&mut rt, "f:notes.md");
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.listing.focused(), Some("f:notes.md"));
     assert_eq!(rt.state.selection_len(), 1);
     assert_eq!(rt.state.cwd, dir.path(), "a single click doesn't open it");
 }
@@ -85,17 +85,17 @@ fn arrow_keys_walk_the_grid_by_tile_and_by_row() {
 
     click(&mut rt, "f:file00.txt");
     key(&mut rt, Key::Home, Mods::default());
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:file00.txt"));
+    assert_eq!(rt.state.listing.focused(), Some("f:file00.txt"));
 
     for _ in 0..2 {
         key(&mut rt, Key::Right, Mods::default());
     }
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:file02.txt"));
+    assert_eq!(rt.state.listing.focused(), Some("f:file02.txt"));
 
     key(&mut rt, Key::Down, Mods::default());
     let below = (2 + columns).min(23);
     assert_eq!(
-        rt.state.listing.focused().as_deref(),
+        rt.state.listing.focused(),
         Some(format!("f:file{below:02}.txt").as_str()),
         "Down moves a grid row, not a list row"
     );
@@ -441,6 +441,60 @@ fn the_band_under_the_sort_bar_is_empty_space_and_the_card_starts_at_its_edge() 
 }
 
 #[test]
+fn a_grid_marquee_over_the_sort_toolbar_scrolls_the_tiles() {
+    let dir = long_folder(60);
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    click(&mut rt, "toggle-layout");
+    rt.frame(0.1);
+
+    let (x, y) = rt.find("files-table").expect("the grid viewport");
+    for _ in 0..3 {
+        rt.wheel_event(WheelEvent::new(0.0, -120.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        scroll_offset(&rt) > 100.0,
+        "the grid scrolled down first: {}",
+        scroll_offset(&rt)
+    );
+
+    let [gx, gy, _, _] = rt.presented("files-table").expect("the viewport").0;
+    rt.physical_input(PhysicalInput::Modifiers(Mods {
+        alt: true,
+        ..Mods::default()
+    }));
+    rt.pointer_down(gx + 40.0, gy + 50.0);
+    rt.frame(0.05);
+    rt.pointer_move(gx + 100.0, gy + 80.0);
+    rt.frame(0.05);
+    assert!(
+        rt.state.marquee.is_some(),
+        "Option starts a box over the tiles"
+    );
+
+    let [_, ty, _, th] = rt.presented("grid-toolbar").expect("the toolbar").0;
+    rt.pointer_move(gx + 40.0, ty + th * 0.5);
+    rt.frame(0.05);
+    let before = scroll_offset(&rt);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        scroll_offset(&rt) < before - 10.0,
+        "the box's edge over the toolbar scrolled the tiles up: {before} -> {}",
+        scroll_offset(&rt)
+    );
+
+    rt.pointer_up(gx + 40.0, ty + th * 0.5);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(0.1);
+}
+
+#[test]
 fn the_grid_choice_is_remembered_for_the_folder() {
     let dir = fixture();
     let (app, _path) = app_in_config_dir(&dir);
@@ -457,7 +511,7 @@ fn the_grid_choice_is_remembered_for_the_folder() {
 }
 
 #[test]
-fn grid_arrows_clamp_to_the_visual_row_and_column() {
+fn grid_arrows_walk_across_row_edges_and_keep_their_column() {
     let dir = long_folder(24);
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
@@ -500,9 +554,30 @@ fn grid_arrows_clamp_to_the_visual_row_and_column() {
     key(&mut rt, Key::Right);
     assert_eq!(
         focused(&rt),
-        format!("{:02}", columns - 1),
-        "Right at the row's end stays in the row instead of wrapping below"
+        format!("{:02}", columns),
+        "Right at the row's end moves to the next row's first tile"
     );
+    key(&mut rt, Key::Left);
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", columns - 1),
+        "Left at the row's start moves back to the previous row's last tile"
+    );
+    rt.key(KeyEvent {
+        key: Key::Right,
+        mods: shift(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(focused(&rt), format!("{:02}", columns));
+    assert_eq!(
+        rt.state.selected_ids(),
+        [
+            format!("f:file{:02}.txt", columns - 1),
+            format!("f:file{:02}.txt", columns),
+        ],
+        "Shift+Right across a row edge extends the range to the next row's first tile"
+    );
+    key(&mut rt, Key::Left);
 
     key(&mut rt, Key::Down);
     assert_eq!(
@@ -521,8 +596,23 @@ fn grid_arrows_clamp_to_the_visual_row_and_column() {
     key(&mut rt, Key::Left);
     assert_eq!(
         focused(&rt),
-        format!("{:02}", columns),
-        "Left at the row's start stays in the row instead of wrapping above"
+        format!("{:02}", columns - 1),
+        "Left at the row's start wraps to the previous row's last tile"
+    );
+
+    key(&mut rt, Key::Home);
+    key(&mut rt, Key::Left);
+    assert_eq!(
+        focused(&rt),
+        "00",
+        "Left at the listing's first tile stays put"
+    );
+    key(&mut rt, Key::End);
+    key(&mut rt, Key::Right);
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", len - 1),
+        "Right at the listing's last tile stays put"
     );
 
     // The last row may be short: Down from the row above it, past its final tile's
@@ -542,6 +632,14 @@ fn grid_arrows_clamp_to_the_visual_row_and_column() {
         focused(&rt),
         format!("{:02}", last - columns),
         "Up keeps the column of the tile it came from"
+    );
+
+    click(&mut rt, &format!("f:file{last_row_start:02}.txt"));
+    key(&mut rt, Key::Left);
+    assert_eq!(
+        focused(&rt),
+        format!("{:02}", last_row_start - 1),
+        "Left at the short last row's start returns to the previous row's last tile"
     );
 }
 
