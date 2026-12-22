@@ -219,6 +219,82 @@ class Limit(GObject.GObject, Nautilus.MenuProvider):
 }
 
 #[test]
+fn a_failed_scoped_thread_start_does_not_double_count_the_retry() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("nautilus-retry-thread.py"),
+        r#"
+import os
+import threading
+import time
+from gi.repository import Nautilus, GObject
+
+here = os.path.dirname(__file__)
+
+class Retry(GObject.GObject, Nautilus.MenuProvider):
+    def __init__(self):
+        self.listed = 0
+
+    def get_file_items(self, *args):
+        self.listed += 1
+        if self.listed > 1:
+            time.sleep(3.2)
+        item = Nautilus.MenuItem(name="Retry::item", label="Retry")
+        item.connect("activate", self.activate)
+        return [item]
+
+    def activate(self, item):
+        real = threading._start_new_thread
+        failed = [False]
+
+        def fail_once(*args):
+            if not failed[0]:
+                failed[0] = True
+                raise RuntimeError("native start refused")
+            return real(*args)
+
+        threading._start_new_thread = fail_once
+        child = threading.Thread(target=self.finish, daemon=True)
+        try:
+            child.start()
+        except RuntimeError:
+            pass
+        finally:
+            threading._start_new_thread = real
+        child.start()
+        child.join()
+        marker = os.path.join(here, "marker")
+        with open(marker, "w") as handle:
+            handle.write("parent\n")
+
+    def finish(self):
+        time.sleep(4.0)
+"#,
+    )
+    .unwrap();
+    let target = dir.path().join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let host = Host::new(vec![dir.path().to_path_buf()]);
+    let items = host.files(std::slice::from_ref(&target)).unwrap();
+    let ask = Ask::Files {
+        targets: vec![target.clone()],
+        folder: dir.path().to_path_buf(),
+    };
+    host.activate(&items[0], &ask)
+        .expect("the host accepts the action");
+    let error = host.files(std::slice::from_ref(&target)).unwrap_err();
+    assert!(error.contains("took too long"), "{error}");
+    wait_for_text(
+        &dir.path().join("marker"),
+        "parent\n",
+        "the retried child thread took the parent callback's active count",
+    );
+}
+
+#[test]
 fn a_timeout_keeps_a_child_thread_of_an_accepted_callback_alive() {
     if python().is_none() {
         return;

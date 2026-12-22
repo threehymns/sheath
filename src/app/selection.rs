@@ -399,7 +399,7 @@ impl App {
                 .iter()
                 .filter_map(|id| self.entry_snapshot(id).map(|(path, _, _)| path))
                 .collect();
-            self.nautilus.preload(&targets, &self.cwd);
+            redraw |= self.nautilus.preload(&targets, &self.cwd);
             self.nautilus_columns.preload();
             self.preload_nautilus_attributes();
         } else {
