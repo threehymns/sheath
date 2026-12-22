@@ -15,6 +15,7 @@ mod notice;
 mod perf;
 mod perf_drop;
 mod perf_find;
+mod perf_listing_version;
 mod perf_lookup;
 mod perf_preview;
 mod perf_rules_glob;
