@@ -878,6 +878,40 @@ pub(super) fn rename_or_copy_checked(
     move_entry(from, to, expect, no_replace)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_CROSS_DEVICE_REMOVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_before_cross_device_remove() {
+    if let Some(hook) = BEFORE_CROSS_DEVICE_REMOVE.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn rename_or_copy_checked_before_remove(
+    from: &Path,
+    to: &Path,
+    expect: SourceStamp,
+    no_replace: bool,
+    before_remove: impl FnOnce() + 'static,
+) -> io::Result<()> {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            BEFORE_CROSS_DEVICE_REMOVE.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    BEFORE_CROSS_DEVICE_REMOVE.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(before_remove));
+    });
+    let _clear = Clear;
+    move_entry(from, to, expect, no_replace)
+}
+
 fn move_entry(from: &Path, to: &Path, expect: SourceStamp, no_replace: bool) -> io::Result<()> {
     if !stamp_matches(expect, from) {
         return Err(stale_source());
@@ -903,6 +937,8 @@ fn move_entry(from: &Path, to: &Path, expect: SourceStamp, no_replace: bool) -> 
                 None
             };
             copy_entry(from, to)?;
+            #[cfg(test)]
+            run_before_cross_device_remove();
             // The copy read whatever the path named when it opened it, and the removal
             // below deletes by path: recheck, so a replacement that took the path while
             // the copy ran is left standing beside the copy (the caller hears the move

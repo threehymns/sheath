@@ -1,11 +1,9 @@
 //! Wave-3 regression tests: copied-version removal, destination stamps, offer
 //! tokens, and outstanding-scan banner protection.
 
-use super::*;
 use crate::keybinds::Action;
 use crate::settings::Settings;
 use rune::Tx;
-use std::path::{Path, PathBuf};
 
 use super::tests::tree;
 #[cfg(all(unix, target_os = "linux"))]
@@ -14,6 +12,10 @@ use super::tests_wave2::different_devices;
 #[cfg(all(unix, target_os = "linux"))]
 #[test]
 fn a_cross_volume_cut_does_not_remove_a_file_rewritten_after_copying() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
     let dir = tempfile::tempdir().unwrap();
     let dest_root = dir.path().join("dest");
     std::fs::create_dir(&dest_root).unwrap();
@@ -22,39 +24,50 @@ fn a_cross_volume_cut_does_not_remove_a_file_rewritten_after_copying() {
     };
     let tree = src_dir.path().join("tree");
     std::fs::create_dir(&tree).unwrap();
-    std::fs::write(tree.join("file1.txt"), "v1-original").unwrap();
-    if std::fs::write(tree.join("file2.bin"), vec![0u8; 16 << 20]).is_err() {
-        return;
-    }
+    let src_file = tree.join("file1.txt");
+    std::fs::write(&src_file, "v1-original").unwrap();
     let dest_tree = dest_root.join("tree");
     if !different_devices(&tree, &dest_root) {
         return;
     }
 
-    let writer_tree = tree.clone();
-    let writer_dest = dest_tree.clone();
-    let writer = std::thread::spawn(move || {
-        for _ in 0..20_000_000 {
-            if writer_dest.join("file2.bin").exists() {
-                break;
-            }
-            std::hint::spin_loop();
-        }
-        // Rewrite the already-copied sibling in place (same entry, new bytes).
-        std::fs::write(writer_tree.join("file1.txt"), "v2-modified").is_ok()
-    });
-    let result = crate::app::files::rename_or_copy_checked(&tree, &dest_tree, None, true);
-    assert!(writer.join().unwrap(), "the rewrite landed during the copy");
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_ran_clone = Arc::clone(&hook_ran);
+    let hook_src = src_file.clone();
+    let hook_dest = dest_tree.join("file1.txt");
+    let result = crate::app::files::rename_or_copy_checked_before_remove(
+        &tree,
+        &dest_tree,
+        None,
+        true,
+        move || {
+            assert_eq!(
+                std::fs::read_to_string(&hook_dest).unwrap(),
+                "v1-original",
+                "file1.txt was copied before removal started"
+            );
+            // Advance past coarse filesystem mtime granularity so a same-length
+            // in-place rewrite records a new modified timestamp.
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(&hook_src, "v2-modified").unwrap();
+            hook_ran_clone.store(true, Ordering::SeqCst);
+        },
+    );
+    assert!(
+        hook_ran.load(Ordering::SeqCst),
+        "the rewrite ran between copy and removal"
+    );
 
     assert!(result.is_err(), "the move reports its incompleteness");
     assert_eq!(
-        std::fs::read_to_string(tree.join("file1.txt")).unwrap(),
+        std::fs::read_to_string(&src_file).unwrap(),
         "v2-modified",
         "the rewritten source was not removed"
     );
-    assert!(
-        dest_tree.join("file1.txt").exists(),
-        "the completed destination copy stands"
+    assert_eq!(
+        std::fs::read_to_string(dest_tree.join("file1.txt")).unwrap(),
+        "v1-original",
+        "the completed destination copy still holds the original bytes"
     );
 }
 
