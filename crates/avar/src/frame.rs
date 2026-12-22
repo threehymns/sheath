@@ -27,7 +27,6 @@ pub fn view(s: &Window, cx: &mut Cx<Window>) -> El {
     let k = theme::kit(cx.system_dark());
     s.dark.set(cx.system_dark());
     s.scale.set(cx.env().scale.max(1.0));
-    s.areas.begin_view();
     // The build-time clock only feeds the stats report, so it runs only when that is on.
     let at = s.stats_on.then(Instant::now);
     // The tab on screen is one layout of blocks: its own tree, its own shells. A tab with no

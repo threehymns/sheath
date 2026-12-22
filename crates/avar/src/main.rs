@@ -33,14 +33,13 @@ use action::{Action, routed_action};
 use actions::{Keybinds, Outcome, Recorder, default_shortcut};
 use actions_ui::{KeybindHost, Palette, PaletteHost};
 use motion::{TabDirection, TabTiming, TabTransition};
-use rune::{El, Key, KeyEvent, PhysicalInput, Shortcut, ShortcutError, Tx, WakeKey, Waker, col};
+use rune::{Key, KeyEvent, PhysicalInput, Shortcut, ShortcutError, Tx, WakeKey, Waker};
 
 /// The blink timer's replaceable wake token: re-asking each poll replaces the one
 /// pending entry instead of stacking one per frame.
 const BLINK_WAKE: WakeKey = WakeKey::new(1);
 use rune_kit::shell::PaneState;
 use rune_theme_opencode as theme;
-use scroll::Host;
 use settings::{Pick, SettingsTab};
 use tabs::Tabs;
 
@@ -88,10 +87,6 @@ pub struct Window {
     settings: Option<SettingsTab>,
     /// The appearance page's open dropdown, if one is.
     pick: Option<Pick>,
-    /// The scroll areas the palette and the editor build, and the physics for them.
-    areas: scroll::Areas,
-    /// Scratch for the areas one poll steps, refilled in place instead of allocated per poll.
-    known_areas: Vec<&'static str>,
     /// Whether `AVAR_TERM_STATS` was set when the window started, read once there: checking
     /// the environment on every poll would cost more than the idle frames it gates, and a
     /// diagnostic variable set mid-session taking effect is not worth that.
@@ -160,8 +155,6 @@ impl Window {
             tab_direction,
             settings: None,
             pick: None,
-            areas: scroll::Areas::default(),
-            known_areas: Vec::new(),
             stats_on: std::env::var_os("AVAR_TERM_STATS").is_some(),
             frames: 0,
             parsed: 0,
@@ -274,13 +267,13 @@ pub fn setup(s: &mut Window, wake: Waker) {
 
 /// Drains every pane's PTY and rebuilds the frame when it changed. Runs in the frame's poll, so
 /// the waker a reader thread holds only has to ask for the next frame.
-pub fn poll(s: &mut Window, t: f64, tx: &mut Tx) -> bool {
+pub fn poll(s: &mut Window, _t: f64, tx: &mut Tx) -> bool {
     let dark = s.dark.get();
     let mono = theme::kit(dark).ty.mono;
     // Every tab's shells keep running, on screen or not: a build in a background tab is still a
     // build. The tabs close whatever ended, and the window is its last tab, so the window closes
     // when that one's shell ends, the way Ghostty's window does when its command ends.
-    let (mut redraw, blink) = s.tabs.poll(mono, s.scale.get(), s.wake.as_ref(), dark, tx);
+    let (redraw, blink) = s.tabs.poll(mono, s.scale.get(), s.wake.as_ref(), dark, tx);
     if s.tabs.is_empty() {
         // The window is over: every shell it held has ended, and the window is its last tab.
         // Quit through Rune instead of ending the process here: its quit path cancels and
@@ -294,14 +287,6 @@ pub fn poll(s: &mut Window, t: f64, tx: &mut Tx) -> bool {
         tx.wake_after_key(BLINK_WAKE, wait);
     } else {
         tx.cancel_wake(BLINK_WAKE);
-    }
-    // The palette's and the editor's wheels: the same physics the app's list shares, with no
-    // drag push, because nothing here is a draggable list.
-    s.areas.known_into(&mut s.known_areas);
-    for &key in &s.known_areas {
-        s.areas.begin_frame(key, t);
-        let limits = s.scroll_limits(key);
-        redraw |= s.areas.step_key(key, limits, 0.0, tx).redraw;
     }
     if s.stats_on {
         s.frames += 1;
@@ -402,24 +387,6 @@ impl PaletteHost<Action> for Window {
     fn palette_close(&mut self) {
         self.palette = None;
     }
-
-    fn palette_scroll(&self, content: El) -> El {
-        // The margin is what keeps three rows visible around the highlight while it walks the
-        // list; without it the selected row can sit under the panel's edge.
-        scroll::area(
-            self,
-            "command-scroll",
-            col()
-                .w_full()
-                .max_h(380.0)
-                .scroll_edge_fade(12.0)
-                .scroll_margin(
-                    actions_ui::palette::CLEARANCE_ROWS
-                        * (actions_ui::palette::ROW_HEIGHT + actions_ui::palette::ROW_GAP),
-                ),
-            content,
-        )
-    }
 }
 
 impl KeybindHost<Action> for Window {
@@ -449,31 +416,6 @@ impl KeybindHost<Action> for Window {
 
     fn keybinds_error(&self) -> Option<String> {
         self.store.error().map(str::to_owned)
-    }
-}
-
-impl scroll::Host for Window {
-    fn areas(&self) -> &scroll::Areas {
-        &self.areas
-    }
-
-    fn areas_mut(&mut self) -> &mut scroll::Areas {
-        &mut self.areas
-    }
-
-    fn scroll_limits(&self, key: &'static str) -> scroll::Limits {
-        scroll::Limits {
-            max: self.areas.offset_cell(key).get().max[1].max(0.0),
-            inertia: true,
-            bounce: true,
-        }
-    }
-
-    /// A viewport's rect is recorded so drags know what they are over; nothing here reads the
-    /// size back, so a repeat never forces a rebuild.
-    fn record_area(&mut self, key: &'static str, rect: [f32; 4]) -> bool {
-        self.areas.set_region(key, rect);
-        false
     }
 }
 

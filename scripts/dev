@@ -2,7 +2,7 @@
 # Run Rune's hot-reload launcher from the Rune checkout Cargo already fetched.
 #
 # The app declares `hot = ["rune/hot"]`; edits to function bodies in --patch files
-# patch into the running window. See "Live editing" in README.md.
+# patch into the running window.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

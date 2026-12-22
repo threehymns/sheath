@@ -3,7 +3,7 @@
 //! the field the keyboard back.
 
 use crate::app::App;
-use rune::{Cursor, El, col, el, row, text};
+use rune::{Cursor, DragAutoScroll, El, ScrollSpec, col, el, row, text};
 use rune_kit::Kit;
 
 pub(super) fn panel(s: &App, k: &Kit) -> El {
@@ -54,12 +54,16 @@ pub(super) fn panel(s: &App, k: &Kit) -> El {
         }
         list = list.child(line);
     }
-    let list = scroll::area(
-        s,
-        "pick-suggest-scroll",
-        col().w_full().max_h(232.0).scroll_edge_fade(8.0),
-        list,
-    );
+    let list = col()
+        .key("pick-suggest-scroll")
+        .w_full()
+        .max_h(232.0)
+        .scroll_edge_fade(8.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
+        .child(list);
     col()
         .w(440.0)
         .radius(10.0)

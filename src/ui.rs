@@ -45,7 +45,6 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = theme::kit(cx.system_dark());
     s.dark.set(cx.system_dark());
     s.scale.set(cx.env().scale.max(1.0));
-    s.begin_view();
     // The picker's filter sheet is a layer, so the list starts before the body.
     let mut layers = Vec::new();
     let slot = col()

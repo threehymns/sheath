@@ -3,7 +3,8 @@ use crate::app::{
 };
 use chrono::{DateTime, Local};
 use rune::{
-    Align, Cursor, El, GrowthSpec, Spring, SurfaceFit, Transition, Tx, col, el, memo, row, text,
+    Align, Cursor, El, GrowthSpec, ScrollSpec, Spring, SurfaceFit, Transition, Tx, col, el, memo,
+    row, text,
 };
 use rune_kit::{Kit, SortDir, file_icon, glyphs};
 use std::borrow::Cow;
@@ -24,35 +25,43 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
     // One clock reading serves every tile's accessible date, as it does every list row.
     let now = crate::clock::now();
     let grid = folder_entrance(cut, col().key("file-grid").w_full().h_full().min_h(0.0));
-    grid.child(grid_toolbar(s, k).transition(mount(cut)))
-        .child(scroll::area(
-            s,
-            FILES,
-            col()
-                .role("grid")
-                .label("Files")
-                .row_count(rows)
-                .column_count(columns)
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .focusable(true)
-                .no_focus_ring()
-                .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
-                // As the list's viewport does: a press in the grid takes the keyboard
-                // from the terminal, so typed-ahead keys jump between tiles here instead
-                // of going to the shell.
-                .on_press(|s: &mut App| s.term.set_focus(false))
-                .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
-                .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
-                // Files dropped from another app land in the folder on screen; a folder
-                // tile is the innermost target and takes its own drops first.
-                .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
-                .accepts_drag(|s: &App, _| s.ext_drag_ok())
-                .drop_feedback(|s: &App, info| {
-                    s.ext_drop_feedback(info, &s.cwd, &s.cwd.display().to_string(), false)
-                })
-                .transition(mount(cut)),
+    let scroll = s.files_scroll();
+    let viewport = col()
+        .role("grid")
+        .label("Files")
+        .row_count(rows)
+        .column_count(columns)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .focusable(true)
+        .no_focus_ring()
+        .on_key(|s: &mut App, event, tx| crate::app::viewport_key(s, event, tx))
+        // As the list's viewport does: a press in the grid takes the keyboard
+        // from the terminal, so typed-ahead keys jump between tiles here instead
+        // of going to the shell.
+        .on_press(|s: &mut App| s.term.set_focus(false))
+        .on_drag(|s: &mut App, drag, tx| crate::app::list_drag(s, drag, tx))
+        .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.row_menu_at(press))
+        // Files dropped from another app land in the folder on screen; a folder
+        // tile is the innermost target and takes its own drops first.
+        .on_drop_files(|s: &mut App, files, tx| s.drop_files_into_cwd(files, tx))
+        .accepts_drag(|s: &App, _| s.ext_drag_ok())
+        .drop_feedback(|s: &App, info| {
+            s.ext_drop_feedback(info, &s.cwd, &s.cwd.display().to_string(), false)
+        })
+        .transition(mount(cut))
+        .key(FILES)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_scroll_offset(move |at| scroll.set(at))
+        .on_layout_tx(|s: &mut App, rect, tx: &mut Tx| {
+            if !s.record_view(rect) {
+                tx.live_only();
+            }
+        })
+        .child(
             col()
                 .key("file-grid-rows")
                 // The tiles are the grid's own cells; this wrapper is only the scroller's
@@ -83,7 +92,9 @@ pub(super) fn file_grid(s: &App, k: &'static Kit, cut: bool) -> El {
                 // make Rune compare every row's key to find that none moved, which on a
                 // large folder costs more than drawing the tile that changed.
                 .virtual_rows_version((s.keys_version(), columns)),
-        ))
+        );
+    grid.child(grid_toolbar(s, k).transition(mount(cut)))
+        .child(viewport)
 }
 
 fn grid_toolbar(s: &App, k: &'static Kit) -> El {
@@ -102,6 +113,9 @@ fn grid_toolbar(s: &App, k: &'static Kit) -> El {
         .center_y()
         // The list header's menu, so columns can be re-shown from the grid too.
         .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.open_header_menu(press))
+        // The toolbar sits beside the viewport: a wheel or an edge drag over it belongs to
+        // the grid underneath.
+        .wheel_scrolls(FILES)
         .child(
             el().key("grid-toolbar-rule")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))
