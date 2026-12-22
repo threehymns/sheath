@@ -261,7 +261,8 @@ impl SettingsGroup {
             | Setting::GridLayout
             | Setting::ZebraStripes
             | Setting::ShowThumbnails
-            | Setting::SystemIcons => SettingsGroup::Browser,
+            | Setting::SystemIcons
+            | Setting::Nautilus => SettingsGroup::Browser,
             Setting::FoldersFirst | Setting::ConfirmTrash | Setting::ConfirmDelete => {
                 SettingsGroup::Behavior
             }
@@ -310,6 +311,7 @@ fn setting_label(setting: Setting) -> &'static str {
         Setting::ZebraStripes => "Zebra stripes",
         Setting::ShowThumbnails => "Show thumbnails",
         Setting::SystemIcons => "System icons",
+        Setting::Nautilus => "Nautilus extensions and Scripts",
         Setting::FoldersFirst => "Folders first",
         Setting::ConfirmTrash => "Confirm before trashing",
         Setting::ConfirmDelete => "Confirm before deleting",
@@ -333,6 +335,9 @@ fn setting_help(setting: Setting) -> Option<&'static str> {
             Some("Show a small picture for each image, in the list and the grid.")
         }
         Setting::SystemIcons => Some("Use your desktop’s icons for folders and files."),
+        Setting::Nautilus => {
+            Some("Offer the menu items of your GNOME Files extensions, and run your Scripts.")
+        }
         Setting::FoldersFirst => Some("Keep folders above files in the list and the grid."),
         Setting::ConfirmTrash => Some("Ask before moving items to the Trash."),
         Setting::ConfirmDelete => {
@@ -352,6 +357,7 @@ fn setting_icon(setting: Setting, k: &Kit) -> &'static Icon {
         Setting::ZebraStripes => &icons::LIST,
         Setting::ShowThumbnails => &icons::PICTURES,
         Setting::SystemIcons => &glyphs::FOLDER,
+        Setting::Nautilus => &icons::EXTENSION,
         Setting::FoldersFirst => &icons::LIST,
         Setting::ConfirmTrash => &theme::icons::TRASH,
         Setting::ConfirmDelete => &theme::icons::WARNING,
@@ -361,8 +367,12 @@ fn setting_icon(setting: Setting, k: &Kit) -> &'static Icon {
     }
 }
 
-/// A browser tab has no desktop icon theme, so that switch stays out of the web build.
+/// A browser tab has no desktop icon theme, and only Linux has Nautilus, so those switches stay
+/// out of the builds that cannot honour them.
 fn available(setting: Setting) -> bool {
+    if setting == Setting::Nautilus {
+        return crate::nautilus::supported();
+    }
     !(cfg!(target_arch = "wasm32") && setting == Setting::SystemIcons)
 }
 

@@ -425,6 +425,13 @@ impl App {
                 self.apply_filter();
                 self.reveal_focused();
             }
+            Setting::Nautilus => {
+                if on {
+                    self.check_nautilus();
+                } else {
+                    self.nautilus.stop();
+                }
+            }
             Setting::ConfirmTrash
             | Setting::ConfirmDelete
             | Setting::ShowKind

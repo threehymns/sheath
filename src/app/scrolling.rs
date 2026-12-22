@@ -19,6 +19,7 @@ pub(super) const WATCH_WAKE: WakeKey = WakeKey::new(2);
 pub(super) const TOAST_WAKE: WakeKey = WakeKey::new(3);
 pub(super) const DRAG_EDGE_WAKE: WakeKey = WakeKey::new(4);
 pub(super) const SETTLE_WAKE: WakeKey = WakeKey::new(6);
+pub(super) const NAUTILUS_RETRY_WAKE: WakeKey = WakeKey::new(7);
 
 pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
     let redraw = s.poll(t, tx);
@@ -242,6 +243,7 @@ impl App {
         redraw |= self.land_thumbs();
         self.request_thumbs();
         redraw |= self.land_folder_size(tx);
+        redraw |= self.poll_nautilus(tx);
         let drive_poll = self.drives.poll();
         redraw |= drive_poll.changed;
         if drive_poll.cleared {

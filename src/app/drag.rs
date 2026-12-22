@@ -13,6 +13,9 @@ const NAME_HANDLE_SLOP: f32 = 6.0;
 // Narrowest a name handle gets, in points, so a short name stays grabbable.
 const NAME_HANDLE_MIN: f32 = 88.0;
 
+// Narrowest the name cell stays when the columns overflow, matching the table's 200-point cell.
+const NAME_CELL_MIN: f32 = 200.0;
+
 /// What a drop does with the dragged items: a rename where the volumes allow, a copy where
 /// they do not or the user's modifier says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,7 +92,11 @@ impl App {
         let Some(entry) = self.listing.row(index) else {
             return false;
         };
-        let cell_right = self.rows_view[0] + self.rows_view[2] - self.size_width - self.date_width;
+        let cell_right = (self.rows_view[0] + self.rows_view[2]
+            - self.size_width
+            - self.date_width
+            - self.extension_columns_width())
+        .max(self.rows_view[0] + NAME_CELL_MIN);
         let widest = (self.rows_view[0] + NAME_HANDLE_MIN).min(cell_right);
         match self.name_at.get(&entry.id) {
             Some(&right) => at.0 <= (right + NAME_HANDLE_SLOP).max(widest).min(cell_right),

@@ -266,6 +266,12 @@ pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
                     }),
             );
     }
+    if !picker && !archived && s.config.nautilus_extensions && !s.nautilus.items().is_empty() {
+        menu = menu.separator();
+        for item in s.nautilus.items() {
+            menu = menu.item(super::nautilus_menu::nautilus_item(s, item, true));
+        }
+    }
     menu.on_close(|s: &mut App| s.close_empty_menu())
         .build(k, layers);
 }
@@ -481,6 +487,12 @@ pub(crate) fn row_menu(s: &App, k: &Kit, at: PointerPress, layers: &mut Vec<El>)
                         );
                     }),
             );
+    }
+    if !picker && !archived && s.config.nautilus_extensions && !s.nautilus.items().is_empty() {
+        menu = menu.separator();
+        for item in s.nautilus.items() {
+            menu = menu.item(super::nautilus_menu::nautilus_item(s, item, false));
+        }
     }
     menu.on_close(|s: &mut App| s.close_menu()).build(k, layers);
 }
