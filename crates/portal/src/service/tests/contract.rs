@@ -1,6 +1,3 @@
-//! The portal's contract over a real session bus: a picker script stands in for the dialog, and
-//! every answer the frontend reads is the one the protocol promises.
-
 use super::super::{INTERFACE, PATH};
 use super::{TestBus, call, connect, filter_value, handle, script, serve};
 use crate::spec;
@@ -8,10 +5,12 @@ use std::collections::HashMap;
 use std::time::Duration;
 use zbus::zvariant::{Array, OwnedValue, Structure, Value};
 
-/// The `choices` option as a frontend sends it: each row is an id, a label, a combo's values
-/// and the value selected first. No values is the protocol's boolean check button.
-fn choices_value(rows: &[(&str, &str, &[(&str, &str)], &str)]) -> OwnedValue {
-    let rows: Vec<(String, String, Vec<(String, String)>, String)> = rows
+type ChoiceRow<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
+
+type OwnedChoiceRow = (String, String, Vec<(String, String)>, String);
+
+fn choices_value(rows: &[ChoiceRow<'_>]) -> OwnedValue {
+    let rows: Vec<OwnedChoiceRow> = rows
         .iter()
         .map(|(id, label, values, selected)| {
             (
@@ -28,9 +27,6 @@ fn choices_value(rows: &[(&str, &str, &[(&str, &str)], &str)]) -> OwnedValue {
     OwnedValue::try_from(Value::Array(Array::from(rows))).unwrap()
 }
 
-/// A picker script that writes `report` to the private report file and prints `path`. `%b`
-/// reads a `\n` or `\t` escape too and leaves real characters alone; a report holding a
-/// single quote would need a script of its own.
 fn reporting_script(report: &str, path: &str) -> String {
     format!(
         "#!/bin/sh\n\
@@ -51,7 +47,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
     };
     let dir = tempfile::tempdir().unwrap();
 
-    // An ordinary OpenFile answers the picker's chosen path.
     {
         let picker = script(
             dir.path(),
@@ -66,7 +61,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert_eq!(uris, ["file:///tmp/chosen.txt"]);
     }
 
-    // Close cancels the pending dialog and leaves no results behind.
     {
         let picker = script(dir.path(), "close.sh", "#!/bin/sh\nexec sleep 30\n");
         let connection = connect(&bus);
@@ -108,8 +102,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert!(results.is_empty());
     }
 
-    // The filter the picker settled on comes back as the filter the app sent, not the
-    // picker's widened copy of it.
     {
         let picker = script(
             dir.path(),
@@ -143,8 +135,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert_eq!(chosen.1, vec![(0, "*.pdf".to_owned())]);
     }
 
-    // A `current_filter` sent without a `filters` list is the one filter the request offers,
-    // and the answer names that filter as the frontend sent it.
     {
         let picker = script(
             dir.path(),
@@ -173,8 +163,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         );
     }
 
-    // A request's choices come back as the protocol's pairs: one id and one selected value
-    // for every control the frontend offered.
     {
         let picker = script(
             dir.path(),
@@ -213,8 +201,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         );
     }
 
-    // A request that asked for choices cannot succeed without them: a picker that answers a
-    // path and leaves the report empty is a failure, not a choice with its values missing.
     {
         let picker = script(
             dir.path(),
@@ -246,7 +232,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         );
     }
 
-    // A report that lost one of the request's controls is the same omission.
     {
         let picker = script(
             dir.path(),
@@ -274,7 +259,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert!(results.is_empty());
     }
 
-    // A report that names a control the request did not ask about is no answer either.
     {
         let picker = script(
             dir.path(),
@@ -303,7 +287,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert!(results.is_empty());
     }
 
-    // SaveFiles answers its choices the same way, beside the joined names.
     {
         let folder = tempfile::tempdir().unwrap();
         let picker = script(
@@ -344,7 +327,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert_eq!(choices, [("encoding".to_owned(), "utf8".to_owned())]);
     }
 
-    // A report file the picker removed is the same as one it never wrote.
     {
         let picker = script(
             dir.path(),
@@ -375,8 +357,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert!(results.is_empty());
     }
 
-    // A request without choices keeps its old answer: a report the picker did not write only
-    // leaves out the filter, never the paths.
     {
         let picker = script(
             dir.path(),
@@ -409,8 +389,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         );
     }
 
-    // A SaveFiles request the user cancels answers cancelled, not failed for the folder it
-    // never chose.
     {
         let picker = script(dir.path(), "savefiles-cancel.sh", "#!/bin/sh\nexit 1\n");
         let connection = connect(&bus);
@@ -430,8 +408,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert!(results.is_empty());
     }
 
-    // SaveFiles joins each NUL-terminated name onto the chosen folder and numbers a name
-    // that is already there rather than overwriting it.
     {
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("a.txt"), b"already here").unwrap();

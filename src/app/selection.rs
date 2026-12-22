@@ -48,7 +48,7 @@ impl App {
     }
 
     /// A finished walk, if the folder it measured is still the one chosen.
-    pub(crate) fn land_folder_size(&mut self) -> bool {
+    pub(crate) fn land_folder_size(&mut self, tx: &mut Tx) -> bool {
         let Some(total) = self.sizer.take() else {
             return false;
         };
@@ -59,6 +59,22 @@ impl App {
             return false;
         }
         self.folder_size = Some((total.bytes, total.items));
+        // Say the size once, at the landing: the inspector's text changing is the only
+        // sign otherwise, and `take` spends the walk so this cannot repeat per frame.
+        // The words mirror the inspector's row, floor included.
+        if let Some(entry) = self.selected_entry() {
+            let name = entry.name.clone();
+            let size = crate::format::size(total.bytes);
+            let size = if self.folder_size_incomplete() {
+                format!("at least {size}")
+            } else {
+                size
+            };
+            tx.announce(
+                format!("{name} size ready: {size} · {} items", total.items),
+                rune::LiveRegion::Polite,
+            );
+        }
         true
     }
 
@@ -66,7 +82,7 @@ impl App {
     #[cfg(test)]
     pub(crate) fn settle_size(&mut self) -> bool {
         self.wait_out(|| self.sizer.is_pending(), "the folder's size");
-        self.land_folder_size()
+        self.land_folder_size(&mut Tx::default())
     }
 
     /// Waits for a background answer, for the tests that read it in the same test. A worker that
@@ -293,10 +309,12 @@ impl App {
         self.listing.selection_stats()
     }
 
+    #[cfg(test)]
     pub fn selection_folders(&self) -> usize {
         self.selection_stats().0
     }
 
+    #[cfg(test)]
     pub fn selection_size(&self) -> u64 {
         self.selection_stats().1
     }
@@ -428,36 +446,30 @@ impl App {
         }
     }
 
-    /// Moves the focused tile by visual rows and columns in the grid. Left and Right stay
-    /// in their row rather than wrapping to the row above or below; Up and Down — and
-    /// paging, which moves whole rows — keep their column, settling on the nearest tile
-    /// that exists in the row they land in, because the last row may be short and there
-    /// is no tile past its end to clamp straight to.
-    pub fn move_selection_grid(&mut self, drow: isize, dcol: isize, mods: Mods, tx: &mut Tx) {
+    /// Moves the focused tile by whole rows in the grid. Up and Down — and paging, which
+    /// moves whole pages of rows — keep their column, settling on the nearest tile that
+    /// exists in the row they land in, because the last row may be short. Left and Right
+    /// use the list's tile-by-tile move, which crosses row edges instead of clamping.
+    pub fn move_selection_grid(&mut self, drow: isize, mods: Mods, tx: &mut Tx) {
         if self.listing.is_empty() {
             return;
         }
         let columns = self.grid_columns().max(1) as isize;
         let len = self.listing.len() as isize;
         let Some(index) = self.selected_index() else {
-            // Nothing focused yet: moving down or right lands on the first tile, moving
-            // up or left on the last, as a list's first arrow key does.
-            let index = if drow < 0 || (drow == 0 && dcol < 0) {
-                (len - 1) as usize
-            } else {
-                0
-            };
+            // Nothing focused yet: moving down lands on the first tile, moving up on the
+            // last, as a list's first arrow key does.
+            let index = if drow < 0 { (len - 1) as usize } else { 0 };
             self.select_visible(index, mods, tx);
             return;
         };
         let index = index as isize;
         let last_row = (len - 1) / columns;
         let row = (index / columns + drow).clamp(0, last_row);
-        let col = (index % columns + dcol).clamp(0, columns - 1);
         let start = row * columns;
         let in_row = columns.min(len - start);
-        let index = (start + col.min(in_row - 1)) as usize;
-        self.select_visible(index, mods, tx);
+        let col = (index % columns).min(in_row - 1);
+        self.select_visible((start + col) as usize, mods, tx);
     }
 
     pub fn select_edge(&mut self, last: bool, mods: Mods, tx: &mut Tx) {
@@ -535,40 +547,9 @@ impl App {
         self.open_id(id);
     }
 
-    /// Where Reveal points: inside an archive a row's path names nothing on disk, so the
-    /// archive file itself is revealed (the path Copy Path carries for the row) instead of
-    /// the fabricated path through it.
-    pub(crate) fn reveal_target(&self, path: &Path) -> PathBuf {
-        if self.in_archive() {
-            self.copied_path(path)
-        } else {
-            path.to_path_buf()
-        }
-    }
-
-    pub fn reveal_selected(&mut self) {
-        let Some(id) = self.listing.focused().map(str::to_owned) else {
-            return;
-        };
-        let Some((path, _, _)) = self.entry_snapshot(&id) else {
-            return;
-        };
-        if self.in_archive() {
-            let target = self.reveal_target(&path);
-            if let Err(err) = super::paths::reveal_external(&target) {
-                self.error = Some(err);
-            }
-            return;
-        }
-        if let Err(err) = super::paths::reveal_external(&path) {
-            self.error = Some(err);
-        }
-    }
-
     pub fn open_row_menu(&mut self, index: usize, at: PointerPress) {
         let Some(id) = self.listing.row_id(index).map(str::to_owned) else {
             self.menu = None;
-            self.menu_rules = false;
             return;
         };
         if !(self.listing.selection_len() > 1 && self.listing.is_selected(&id)) {
@@ -579,7 +560,6 @@ impl App {
         }
         self.sync_focus();
         self.menu = Some(at);
-        self.menu_rules = false;
     }
 
     pub fn row_menu_at(&mut self, at: PointerPress) {
@@ -596,12 +576,10 @@ impl App {
             // The space past the last row belongs to the folder, not to a row.
             None if inside => {
                 self.menu = None;
-                self.menu_rules = false;
                 self.empty_menu = Some(at);
             }
             None => {
                 self.menu = None;
-                self.menu_rules = false;
                 self.empty_menu = None;
             }
         }
@@ -609,11 +587,6 @@ impl App {
 
     pub fn close_menu(&mut self) {
         self.menu = None;
-        self.menu_rules = false;
-    }
-
-    pub fn toggle_menu_rules(&mut self) {
-        self.menu_rules = !self.menu_rules;
     }
 
     pub fn close_empty_menu(&mut self) {

@@ -260,7 +260,7 @@ impl App {
     /// The rows the thumbnail window covers: the viewport's slice of the list or grid, plus
     /// overscan. Before the first layout sized the viewport, one page is asked for.
     fn thumb_window(&self) -> (usize, usize) {
-        let offset = self.told_offset();
+        let offset = self.list_scroll();
         let height = self.rows_view[3];
         if self.is_grid() {
             let columns = self.grid_columns().max(1);

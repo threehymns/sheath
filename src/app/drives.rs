@@ -11,8 +11,8 @@ impl App {
     /// and the window must not wait for it.
     pub fn open_drive(&mut self, id: &str) {
         // A picker reads drives but never mounts or unmounts one: its row press on an
-        // unmounted drive does nothing (the menus hide the mount/eject items there, and
-        // this closes the row-press bypass). A mounted drive still opens, as reading it.
+        // unmounted drive does nothing (a picker offers no drive menu, and this closes the
+        // row-press bypass). A mounted drive still opens, as reading it.
         if self.pick.is_some()
             && self
                 .drives

@@ -1,4 +1,5 @@
 mod a11y;
+mod a11y_dialogs;
 mod archive;
 mod browse;
 mod commands;
@@ -12,7 +13,9 @@ mod marquee;
 mod menu;
 mod notice;
 mod perf;
+mod perf_drop;
 mod perf_find;
+mod perf_lookup;
 mod perf_pick;
 mod perf_preview;
 mod perf_rules_glob;

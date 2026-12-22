@@ -327,7 +327,7 @@ fn a_file_place_opens_its_folder_with_the_file_selected() {
         "the place opened the folder holding the file"
     );
     assert_eq!(
-        rt.state.listing.focused().as_deref(),
+        rt.state.listing.focused(),
         Some("f:notes.md"),
         "the file is selected"
     );
@@ -632,7 +632,7 @@ fn a_focused_drive_row_opens_its_menu_from_the_keyboard() {
         rt.state.drive_menu.is_some(),
         "the ContextMenu key opens the drive menu on the focused row"
     );
-    assert!(rt.find("drive-menu-item3").is_some(), "Eject is offered");
+    assert!(rt.find("drive-menu-item2").is_some(), "Eject is offered");
 }
 
 #[test]

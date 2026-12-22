@@ -6,7 +6,7 @@ mod suggest;
 
 use crate::app::App;
 use crate::app::pick::Mode;
-use rune::{AutoComplete, Cursor, El, HasPopup, col, el, row, text};
+use rune::{AutoComplete, Cursor, DragAutoScroll, El, HasPopup, ScrollSpec, col, el, row, text};
 use rune_kit::headless::Popover;
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, Switch, TextInput, scrim};
 
@@ -298,16 +298,17 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     ));
     // A request can carry a long list of types, and the sheet must not grow past the window:
     // it scrolls, with a row of clearance around the highlight the keyboard walks.
-    let list = scroll::area(
-        s,
-        "pick-menu-scroll",
-        col()
-            .w_full()
-            .max_h(320.0)
-            .scroll_edge_fade(10.0)
-            .scroll_margin(36.0),
-        list,
-    );
+    let list = col()
+        .key("pick-menu-scroll")
+        .w_full()
+        .max_h(320.0)
+        .scroll_edge_fade(10.0)
+        .scroll_margin(36.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
+        .child(list);
     let panel = col()
         .key("pick-menu")
         .role("dialog")
@@ -396,16 +397,17 @@ fn choice_menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         }
         list = list.child(line);
     }
-    let list = scroll::area(
-        s,
-        "pick-choice-scroll",
-        col()
-            .w_full()
-            .max_h(320.0)
-            .scroll_edge_fade(10.0)
-            .scroll_margin(36.0),
-        list,
-    );
+    let list = col()
+        .key("pick-choice-scroll")
+        .w_full()
+        .max_h(320.0)
+        .scroll_edge_fade(10.0)
+        .scroll_margin(36.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
+        .child(list);
     let panel = col()
         .key("pick-choice-menu")
         .role("dialog")

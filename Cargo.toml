@@ -17,7 +17,6 @@ members = [
     "crates/chrome",
     "crates/portal",
     "crates/rune-tty",
-    "crates/scroll",
 ]
 resolver = "3"
 
@@ -41,13 +40,11 @@ overflow-checks = false
 # a member only ever names features (`avar` names `ghostty`), never overrides an inherited
 # `default-features`, which older Cargo releases reject for edition-2024 workspaces.
 rune-tty = { path = "crates/rune-tty", version = "0.1.0", default-features = false }
-# The app's shared UI and keymap crates. Each one has a README stating its scope; `tests/scope.rs`
-# in each fails when it grows past that scope.
+# The app's shared UI and keymap crates.
 actions = { path = "crates/actions", version = "0.1.0" }
 actions-kdl = { path = "crates/actions-kdl", version = "0.1.0" }
 actions-ui = { path = "crates/actions-ui", version = "0.1.0" }
 chrome = { path = "crates/chrome", version = "0.1.0" }
-scroll = { path = "crates/scroll", version = "0.1.0" }
 # Pinned to Rune's dev head: apps pin dev revs, as the framework's guidance recommends. One pin
 # for the whole workspace, so the pane and the app are never built against two different Runes.
 rune = { git = "https://github.com/anomalyco/rune", rev = "235bd0b1f95ba84b9982e5062fdf6c3ab01f4557", default-features = false }
@@ -94,12 +91,12 @@ wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "235bd0b1f95ba84b9
 naga = { git = "https://github.com/anomalyco/rune", rev = "235bd0b1f95ba84b9982e5062fdf6c3ab01f4557" }
 
 [features]
-# Opt-in Rust hot-patching for desktop development; see "Live editing" in README.md.
+# Opt-in Rust hot-patching for desktop development.
 hot = ["rune/hot"]
 # Opt-in Rune developer tooling in release builds: without it Rune lists no
 # command-line flags, Sheath's own classifier refuses every one as unknown, and an
 # explicit headless run fails without tooling. Off by default, so the shipped binary
-# is unchanged; debug builds always have tooling. See "Headless perf runs" in README.md.
+# is unchanged; debug builds always have tooling.
 tooling = ["rune/tooling"]
 # Headless frame instrumentation on top of `tooling` (Rune's `frame-profile` already
 # implies it): a `--script` run prints the frame-cpu summary and the
@@ -124,11 +121,10 @@ actions.workspace = true
 actions-kdl.workspace = true
 actions-ui.workspace = true
 chrome.workspace = true
-scroll.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 kdl.workspace = true
 # Rune's defaults bundle Inter and IBM Plex Mono as fallback faces; the app passes the theme's
-# own fonts, so those bytes would only sit in the module unused (1.4 MB on the web build).
+# own fonts, so those bytes would only sit in the module unused.
 # `svg` (resvg rasterizing) is a native-only feature: the web build previews pictures by URL
 # through the browser's own codecs, and its demo tree has no SVG, so resvg would only sit in the
 # wasm unused.
@@ -188,13 +184,6 @@ objc2-foundation.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# The blocking session-bus client behind Linux "reveal": one `ShowItems` call per click, made on
-# a helper thread so the async connection never has to run on the UI thread. Already in the tree
-# through the portal backend above; `blocking-api` exposes the blocking wrappers and pulls in
-# nothing the lockfile does not already carry.
-zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

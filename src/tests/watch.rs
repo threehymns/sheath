@@ -65,7 +65,6 @@ fn a_file_added_by_someone_else_lands_in_the_list() {
 fn a_file_added_above_the_view_leaves_the_rows_where_they_are() {
     let dir = long_folder(60);
     let mut app = app(&dir);
-    app.config.scroll_inertia = false;
     let wake: rune::Waker = std::sync::Arc::new(|| {});
     app.watch(wake);
     let mut rt = runtime(app);
@@ -583,5 +582,48 @@ fn clearing_a_search_keeps_the_recursive_watcher() {
     assert!(
         !shown(&rt, "notes-late.md"),
         "a deep change does not reach the plain listing"
+    );
+}
+
+#[test]
+fn visiting_several_folders_leaves_nothing_waking_the_idle_window() {
+    let first = fixture();
+    let other = tempfile::tempdir().unwrap();
+    let mut folders = vec![first.path().to_path_buf()];
+    for i in 0..6 {
+        let folder = other.path().join(format!("folder-{i}"));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(format!("note-{i}.txt")), "x").unwrap();
+        folders.push(folder);
+    }
+    let mut app = app(&first);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    assert!(
+        until(&mut rt, |state| state.watchers() == 1),
+        "the starting folder is watched"
+    );
+
+    for folder in folders.iter().skip(1) {
+        rt.state.navigate(folder.clone());
+        assert!(
+            until(&mut rt, |state| state.cwd.as_path() == folder.as_path()
+                && state.watchers() == 1),
+            "each visited folder gets its watcher"
+        );
+        // Let the watcher's reconcile read and its scan land before moving on.
+        for _ in 0..3 {
+            rt.frame(0.1);
+        }
+    }
+    for _ in 0..3 {
+        rt.frame(0.1);
+    }
+    let deadline = rt.wake_deadline();
+    assert!(
+        deadline.is_none(),
+        "an idle window after visiting several folders asked for a wake at {deadline:?}"
     );
 }
