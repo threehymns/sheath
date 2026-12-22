@@ -334,6 +334,64 @@ fn a_same_scripts_rescan_keeps_the_open_submenu() {
     assert!(menu.submenu_open(index));
 }
 
+#[test]
+fn dropping_stale_extensions_on_a_scripts_rescan_keeps_the_redraw() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let scripts_dir = root.path().join("scripts");
+    let view = root.path().join("view");
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    std::fs::create_dir_all(&view).unwrap();
+    let target = view.join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let script = scripts_dir.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let targets = [target];
+
+    for preload_first in [true, false] {
+        let host = std::sync::Arc::new(Host::new(Vec::new()));
+        let mut menu = Menu::with(host.clone());
+        menu.scripts = Some(scripts_dir.clone());
+        let ask = Ask::Files {
+            targets: targets.to_vec(),
+            folder: view.clone(),
+        };
+        menu.show_for_test(ask.clone());
+        let scripts = scripts::discover(&scripts_dir);
+        let at = scripts::snapshot_stamp();
+        menu.accept_answer(Answer::new(
+            ask,
+            Ok(vec![extension_item("Ext", "token-1")]),
+            scripts,
+            at,
+            host.generation(),
+        ))
+        .expect("the listing lands");
+        assert_eq!(menu.items().len(), 2);
+
+        menu.open_files(&targets, &view);
+        std::thread::sleep(Duration::from_millis(200));
+        host.stop();
+
+        let redraw = if preload_first {
+            let redraw = menu.preload(&targets, &view);
+            assert!(
+                !menu.land_scripts(),
+                "an unchanged Scripts rescan must not rebuild the menu"
+            );
+            redraw
+        } else {
+            menu.land_scripts()
+        };
+        assert!(!menu.scanning_scripts(), "the Scripts rescan was not ready");
+        assert!(redraw, "dropping stale extensions must request a redraw");
+        assert_eq!(menu.items().len(), 1, "only the Scripts remain");
+        assert_eq!(menu.items()[0].label, "Scripts");
+    }
+}
+
 fn extension_item(label: &str, token: &str) -> Item {
     Item {
         extension: std::path::PathBuf::from("/ext/action.py"),

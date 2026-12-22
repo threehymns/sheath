@@ -165,12 +165,12 @@ impl Menu {
 
     /// Keeps the items the window is about to offer ready before a menu asks for them. A menu
     /// that is already open asks for what it is showing, so polling cannot pull it away.
-    pub fn preload(&mut self, targets: &[PathBuf], folder: &Path) {
+    pub fn preload(&mut self, targets: &[PathBuf], folder: &Path) -> bool {
         if !supported() {
             self.stop();
-            return;
+            return false;
         }
-        self.drop_stale_extensions();
+        let dropped = self.drop_stale_extensions();
         let ask = match &self.shown {
             Some(shown) => shown.clone(),
             None if targets.is_empty() => Ask::Folder(folder.to_path_buf()),
@@ -180,6 +180,7 @@ impl Menu {
             },
         };
         self.request(ask);
+        dropped
     }
 
     /// Shows the items for these files, and the Scripts of the folder they are in, in the row
@@ -289,10 +290,14 @@ impl Menu {
     }
 
     /// Drops extension items listed by a host generation that is gone, keeping the Scripts.
-    fn drop_stale_extensions(&mut self) {
+    fn drop_stale_extensions(&mut self) -> bool {
         if self.loaded.is_some() && self.loaded_generation != self.host.generation() {
+            let removed = !self.base.is_empty();
             self.base.clear();
             self.rebuild_items();
+            removed
+        } else {
+            false
         }
     }
 
@@ -416,19 +421,19 @@ impl Menu {
     /// the window draws changed.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn land_scripts(&mut self) -> bool {
-        self.drop_stale_extensions();
+        let redraw = self.drop_stale_extensions();
         let Some(scan) = self.scan.take() else {
-            return false;
+            return redraw;
         };
         match scan.result.try_recv() {
             Ok((scripts, at)) => {
                 if self.loaded.as_ref() == Some(&scan.ask) {
                     if at < self.loaded_scripts_at {
-                        return false;
+                        return redraw;
                     }
                     self.loaded_scripts_at = at;
                     if scripts == self.script_items {
-                        return false;
+                        return redraw;
                     }
                     self.script_items = scripts;
                     self.rebuild_items();
@@ -443,13 +448,13 @@ impl Menu {
                 {
                     self.fresh_scripts = Some((scan.ask, scripts, at));
                 }
-                false
+                redraw
             }
             Err(TryRecvError::Empty) => {
                 self.scan = Some(scan);
-                false
+                redraw
             }
-            Err(TryRecvError::Disconnected) => false,
+            Err(TryRecvError::Disconnected) => redraw,
         }
     }
 

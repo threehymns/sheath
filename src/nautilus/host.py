@@ -199,6 +199,7 @@ def _start_thread_in_scope(thread):
         try:
             return _THREAD_START(thread)
         except Exception:
+            thread.run = run
             _callback_end()
             raise
     return _THREAD_START(thread)
