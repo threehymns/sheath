@@ -72,12 +72,65 @@ pub(super) struct Archive {
     // Per-folder counts derived from `items`, rebuilt whenever they are: how many
     // immediate children a folder holds, and the bytes and item count below it.
     stats: HashMap<String, DirStat>,
-    /// Whether `items` were just read by [`open`](Self::open) and no read has answered
-    /// from them yet: the read `show` runs right after opening would only parse the same
-    /// archive again, so that first read takes the items as they are. A re-read asked
-    /// for on purpose (Refresh, a watcher change) clears it through `mark_stale` first,
-    /// and every later read re-reads as it always did.
+    /// The file identity `items` were read from. Moving within the archive reuses
+    /// `items` only while the file on disk still has this identity; any change makes
+    /// the next navigation parse the archive again.
+    stamp: FileStamp,
+    /// Whether `items` were just read or validated by [`open`](Self::open) or
+    /// [`retarget`](Self::retarget) and no read has answered from them yet: the read
+    /// `show` runs right after navigation would only parse the same archive again, so
+    /// that first read takes the items as they are. A re-read asked for on purpose
+    /// (Refresh, a watcher change) clears it through `mark_stale` first, and every
+    /// later read re-reads as it always did.
     fresh: bool,
+    /// Whether an explicit Refresh or watcher change asked the next read to parse the
+    /// archive again, even if the file stamp happens to match.
+    stale: bool,
+}
+
+/// The file identity an `Archive`'s parsed items came from: size and modification time,
+/// plus the inode, device and change time on Unix so a replacement or an in-place rewrite
+/// that preserves the modification time is still seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    changed: i64,
+    #[cfg(unix)]
+    changed_nsec: i64,
+}
+
+fn file_stamp(file: &Path) -> Result<FileStamp, String> {
+    let metadata = std::fs::metadata(file).map_err(|err| err.to_string())?;
+    Ok(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        device: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev()
+        },
+        #[cfg(unix)]
+        inode: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino()
+        },
+        #[cfg(unix)]
+        changed: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ctime()
+        },
+        #[cfg(unix)]
+        changed_nsec: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ctime_nsec()
+        },
+    })
 }
 
 #[derive(Default)]
@@ -171,6 +224,7 @@ struct Item {
 
 impl Archive {
     pub(super) fn open(file: PathBuf, inner: String) -> Result<Archive, String> {
+        let stamp = file_stamp(&file)?;
         let items = read_items(&file)?;
         debug_assert_sorted(&items);
         let stats = dir_stats(&items);
@@ -180,7 +234,9 @@ impl Archive {
             inner,
             items,
             stats,
+            stamp,
             fresh: true,
+            stale: false,
         })
     }
 
@@ -191,14 +247,39 @@ impl Archive {
         self.file == file && self.inner == normalize(inner)
     }
 
+    /// Whether the parsed items can answer for `file` without reading it again: the
+    /// same archive file, not marked stale, and still the same file on disk.
+    pub(super) fn is_current(&self, file: &Path) -> Result<bool, String> {
+        // Lets the archive navigation benchmark measure the old re-parse path from
+        // the same binary; production builds do not carry this branch.
+        #[cfg(test)]
+        if std::env::var_os("SHEATH_ARCHIVE_NO_REUSE").is_some() {
+            return Ok(false);
+        }
+        if self.stale || self.file != file {
+            return Ok(false);
+        }
+        Ok(file_stamp(file)? == self.stamp)
+    }
+
+    /// Shows another folder inside this same parsed archive, keeping its items so the
+    /// read after `show` takes them instead of parsing the file again.
+    pub(super) fn retarget(&mut self, inner: &str) {
+        self.inner = normalize(inner);
+        self.fresh = true;
+    }
+
     /// Reads the archive again, keeping the folder on screen when it is still there. This is what
     /// Refresh does, so an archive that changed under the window shows its new entries.
     pub(super) fn refresh(&mut self) -> Result<(), String> {
-        self.fresh = false;
+        let stamp = file_stamp(&self.file)?;
         let items = read_items(&self.file)?;
         debug_assert_sorted(&items);
         self.stats = dir_stats(&items);
         self.items = items;
+        self.stamp = stamp;
+        self.fresh = false;
+        self.stale = false;
         self.drop_missing_inner();
         Ok(())
     }
@@ -207,6 +288,7 @@ impl Archive {
     /// explicit Refresh and a watcher change to the archive file ask for.
     pub(super) fn mark_stale(&mut self) {
         self.fresh = false;
+        self.stale = true;
     }
 
     /// The read `show` runs after opening, answered from the items `open` just read —
@@ -656,6 +738,29 @@ impl App {
         self.show_archive_location(Location::Archive { file, inner });
     }
 
+    /// Takes the archive for a showing of `file` at `inner`: the open archive itself
+    /// when it is this same, unchanged file, otherwise a fresh parse. A wrong-file or
+    /// corrupt archive returns an error and leaves any open archive in place.
+    pub(super) fn take_archive_for(&mut self, file: &Path, inner: &str) -> Result<Archive, String> {
+        if self
+            .archive
+            .as_ref()
+            .is_some_and(|archive| archive.is_showing(file, inner))
+        {
+            return Ok(self.archive.take().expect("just checked as present"));
+        }
+        let reuse = match self.archive.as_ref() {
+            Some(archive) => archive.is_current(file)?,
+            None => false,
+        };
+        if reuse {
+            let mut archive = self.archive.take().expect("just checked as present");
+            archive.retarget(inner);
+            return Ok(archive);
+        }
+        Archive::open(file.to_path_buf(), inner.to_owned())
+    }
+
     /// Shows an archive location only once it opens: the archive is parsed before the
     /// location is pushed, so a corrupt archive reports its error without entering the
     /// history (or truncating the forward steps) as if the window had gone there.
@@ -665,10 +770,10 @@ impl App {
             return;
         }
         if let Location::Archive { file, inner } = &location {
-            match Archive::open(file.clone(), inner.clone()) {
+            match self.take_archive_for(file, inner) {
                 // Parked in `self.archive` for `show` to take: the archive is parsed
                 // once for this navigation, not once to prove it opens and again to
-                // show it.
+                // show it. Moving inside an unchanged archive reuses the parsed items.
                 Ok(opened) => self.archive = Some(opened),
                 Err(error) => {
                     self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
@@ -1407,6 +1512,52 @@ mod tests {
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("sheath-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn a_stale_archive_is_parsed_again_even_when_its_file_stamp_matches() {
+        let zip_path = temp("stale-same-stamp.zip");
+        let write_zip = |name: &str| {
+            let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"x\n").unwrap();
+            writer.finish().unwrap();
+        };
+        write_zip("a.txt");
+        let modified = std::fs::metadata(&zip_path).unwrap().modified().unwrap();
+        let mut archive = Archive::open(zip_path.clone(), String::new()).unwrap();
+        assert!(archive.is_current(&zip_path).unwrap());
+
+        // Same file, same byte length, same modification time: only an explicit
+        // Refresh or a watcher mark can tell the archive its parsed rows are stale.
+        write_zip("b.txt");
+        File::open(&zip_path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(file_stamp(&zip_path).unwrap(), archive.stamp);
+        assert!(archive.is_current(&zip_path).unwrap());
+        archive.mark_stale();
+        assert!(
+            !archive.is_current(&zip_path).unwrap(),
+            "mark_stale refuses reuse even with an unchanged stamp"
+        );
+        archive.refresh().unwrap();
+        assert_eq!(
+            archive
+                .listing()
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["b.txt"]
+        );
+        assert!(
+            archive.is_current(&zip_path).unwrap(),
+            "refresh clears stale"
+        );
+        std::fs::remove_file(&zip_path).ok();
     }
 
     #[test]

@@ -1125,6 +1125,205 @@ fn refreshing_an_archive_shows_the_entries_it_changed_to() {
     assert_eq!(names(&app), ["a.txt", "b.txt"]);
 }
 
+#[test]
+fn navigating_inside_an_archive_keeps_its_rows_for_up_back_and_forward() {
+    let dir = fixture();
+    let archive = zip_with(
+        &dir,
+        "bundle.zip",
+        &[("alpha/a.txt", b"a\n"), ("beta/b.txt", b"b\n")],
+    );
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    assert_eq!(names(&app), ["alpha", "beta"]);
+
+    app.open_id("f:alpha");
+    assert_eq!(names(&app), ["a.txt"]);
+    app.up();
+    assert_eq!(names(&app), ["alpha", "beta"]);
+    app.back();
+    assert_eq!(names(&app), ["a.txt"], "Back returns to the folder inside");
+    app.forward();
+    assert_eq!(
+        names(&app),
+        ["alpha", "beta"],
+        "Forward returns to the root"
+    );
+}
+
+#[test]
+fn navigating_inside_an_archive_sees_contents_changed_on_disk() {
+    let dir = fixture();
+    let archive = zip_with(&dir, "bundle.zip", &[("alpha/a.txt", b"a\n")]);
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    assert_eq!(names(&app), ["alpha"]);
+
+    zip_with(
+        &dir,
+        "bundle.zip",
+        &[("alpha/a.txt", b"a\n"), ("alpha/b.txt", b"b\n")],
+    );
+    app.open_id("f:alpha");
+    assert_eq!(
+        names(&app),
+        ["a.txt", "b.txt"],
+        "a changed archive is parsed again instead of reusing old rows"
+    );
+}
+
+#[test]
+fn reuse_of_parsed_entries_does_not_cross_archive_files() {
+    let dir = fixture();
+    let first = zip_with(&dir, "first.zip", &[("alpha/a.txt", b"a\n")]);
+    let second = zip_with(&dir, "second.zip", &[("beta/b.txt", b"b\n")]);
+    let mut app = app(&dir);
+    app.open_archive(first);
+    assert_eq!(names(&app), ["alpha"]);
+
+    app.open_archive(second);
+    assert_eq!(names(&app), ["beta"], "another archive gets its own parse");
+}
+
+#[test]
+fn a_corrupt_replacement_is_refused_without_losing_the_open_archive() {
+    let dir = fixture();
+    let archive = zip_with(
+        &dir,
+        "bundle.zip",
+        &[("alpha/a.txt", b"a\n"), ("beta/b.txt", b"b\n")],
+    );
+    let mut app = app(&dir);
+    app.open_archive(archive.clone());
+    assert_eq!(names(&app), ["alpha", "beta"]);
+    assert!(!app.can_forward());
+
+    fs::write(&archive, b"no longer a zip").unwrap();
+    app.open_id("f:alpha");
+    let Some(error) = &app.error else {
+        panic!("the failed open is reported")
+    };
+    assert!(error.contains("Couldn’t open"), "{error}");
+    assert_eq!(
+        names(&app),
+        ["alpha", "beta"],
+        "the old root stays on screen"
+    );
+    assert!(!app.can_forward(), "the failure added no history step");
+
+    zip_with(&dir, "bundle.zip", &[("alpha/a.txt", b"a\n")]);
+    app.open_id("f:alpha");
+    assert_eq!(names(&app), ["a.txt"], "a restored archive opens again");
+}
+
+#[test]
+fn refreshing_inside_an_archive_shows_the_entries_it_changed_to() {
+    let dir = fixture();
+    let archive = zip_with(&dir, "bundle.zip", &[("alpha/a.txt", b"a\n")]);
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    app.open_id("f:alpha");
+    assert_eq!(names(&app), ["a.txt"]);
+
+    zip_with(
+        &dir,
+        "bundle.zip",
+        &[("alpha/a.txt", b"a\n"), ("alpha/b.txt", b"b\n")],
+    );
+    app.refresh();
+    assert_eq!(
+        names(&app),
+        ["a.txt", "b.txt"],
+        "Refresh forces a parse even inside a reused archive"
+    );
+}
+
+/// Manual benchmark: navigating inside a large archive whose folders are ordinary-sized,
+/// as most large archives are. Alternates `open_id`/`up` between two 100-entry folders in
+/// a 50k-entry ZIP, so the timed read is the archive parse and not a 25k-row listing.
+/// Run with `SHEATH_ARCHIVE_NO_REUSE=1` to measure the old re-parse path from the same binary.
+///
+/// ```sh
+/// cargo test --release perf_archive_navigation -- --ignored --nocapture --test-threads=1
+/// ```
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_archive_navigation_sparse() {
+    let dir = fixture();
+    let zip_path = dir.path().join("spread.zip");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        for folder in 0..500 {
+            for i in 0..100 {
+                writer
+                    .start_file(
+                        format!("folder{folder:03}/file{i:03}.txt"),
+                        zip::write::SimpleFileOptions::default(),
+                    )
+                    .unwrap();
+                writer.write_all(b"x").unwrap();
+            }
+        }
+        writer.finish().unwrap();
+    }
+    let mut app = app(&dir);
+    app.open_archive(zip_path);
+    assert!(app.in_archive(), "the sparse fixture opens as an archive");
+    let step = |app: &mut crate::app::App,
+                folder: &str,
+                open_samples: Option<&mut Vec<f64>>,
+                up_samples: Option<&mut Vec<f64>>| {
+        let at = std::time::Instant::now();
+        app.open_id(&format!("f:{folder}"));
+        if let Some(open_samples) = open_samples {
+            open_samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        std::hint::black_box(app.listing.len());
+        let at = std::time::Instant::now();
+        app.up();
+        if let Some(up_samples) = up_samples {
+            up_samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        std::hint::black_box(app.listing.len());
+    };
+    for _ in 0..3 {
+        step(&mut app, "folder000", None, None);
+        step(&mut app, "folder001", None, None);
+    }
+    assert_eq!(app.listing.len(), 500, "all folders sit at the root");
+    let mut open_samples = Vec::new();
+    let mut up_samples = Vec::new();
+    for _ in 0..20 {
+        step(
+            &mut app,
+            "folder000",
+            Some(&mut open_samples),
+            Some(&mut up_samples),
+        );
+        step(
+            &mut app,
+            "folder001",
+            Some(&mut open_samples),
+            Some(&mut up_samples),
+        );
+    }
+    let median_p95 = |samples: &mut [f64]| {
+        samples.sort_by(f64::total_cmp);
+        (
+            samples[samples.len() / 2],
+            samples[(samples.len() as f64 * 0.95) as usize],
+        )
+    };
+    let (open_median, open_p95) = median_p95(&mut open_samples);
+    let (up_median, up_p95) = median_p95(&mut up_samples);
+    eprintln!(
+        "perf_archive_navigation_sparse zip (50000 entries, 500 folders): \
+         open median {open_median:.3} ms, p95 {open_p95:.3} ms; \
+         up median {up_median:.3} ms, p95 {up_p95:.3} ms"
+    );
+    std::hint::black_box((open_median, up_median));
+}
+
 /// Manual benchmark: navigating inside an archive. Times alternating `open_id`/`up`
 /// navigations between two large folders in a 50k-entry ZIP and a 20k-entry tar.gz,
 /// each built once outside the timed region, so the cost of parsing the archive on
