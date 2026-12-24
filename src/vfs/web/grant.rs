@@ -48,7 +48,6 @@ type GrantWrites = Vec<(u32, String, bool, Vec<u8>)>;
 /// Every row below `from`, in path order, with the shared path it lands at.
 pub(super) fn push_to_grant(tree: &Tree, from: &Path, to: &Path) -> io::Result<GrantWrites> {
     let mut rows: Vec<(PathBuf, bool, Vec<u8>, bool)> = tree
-        .items
         .iter()
         .filter(|item| item.path == from || item.path.starts_with(from))
         .map(|item| {

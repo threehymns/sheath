@@ -1,10 +1,11 @@
 //! The tree the browser build's filesystem answers from.
 //!
-//! One flat list of items, found by path. The demo home is seeded here; a shared folder lands as
-//! its listing arrives, a mirrored repository as its tree arrives, and Sheath's own KDL files are
-//! put in place before the window opens.
+//! The demo home is seeded here; a shared folder lands as its listing arrives, a mirrored
+//! repository as its tree arrives, and Sheath's own KDL files are put in place before the window
+//! opens. Items live in stable slots, with a by-path index and a parent-to-children index, so
+//! finding a row and listing a folder do not scan the whole tree.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -29,7 +30,10 @@ pub(super) struct Item {
 }
 
 pub(super) struct Tree {
-    pub(super) items: Vec<Item>,
+    /// Stable slots, in insertion order; removed rows leave a hole until a bulk compaction.
+    items: Vec<Option<Item>>,
+    by_path: HashMap<PathBuf, usize>,
+    children: HashMap<PathBuf, Vec<usize>>,
     clock: u64,
     /// Shared folders the browser has listed, so a frame never asks twice.
     pub(super) listed: BTreeSet<PathBuf>,
@@ -53,26 +57,50 @@ pub(super) struct Repo {
 
 impl Tree {
     pub(super) fn find(&self, path: &Path) -> Option<&Item> {
-        self.items.iter().find(|item| item.path == path)
+        let index = *self.by_path.get(path)?;
+        self.items[index].as_ref()
     }
 
     pub(super) fn find_mut(&mut self, path: &Path) -> Option<&mut Item> {
-        self.items.iter_mut().find(|item| item.path == path)
+        let index = *self.by_path.get(path)?;
+        self.items[index].as_mut()
     }
 
     pub(super) fn children(&self, path: &Path) -> Vec<&Item> {
         // Insertion order, unsorted: every caller sorts (display rows, search
         // results), only counts/sums, or only checks emptiness, so the old
         // by-full-path sort here was discarded work on every `read_dir`.
-        self.items
-            .iter()
-            .filter(|item| item.path != path && item.path.parent() == Some(path))
-            .collect()
+        self.children
+            .get(path)
+            .map(|indexes| {
+                indexes
+                    .iter()
+                    .filter_map(|&index| self.items[index].as_ref())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().flatten()
     }
 
     pub(super) fn stamp(&mut self) -> SystemTime {
         self.clock += 1;
         at(self.clock)
+    }
+
+    /// Adds an item whose path and parent have already been checked, keeping both indexes in
+    /// step. New rows always take a fresh slot, after every existing row.
+    pub(super) fn push_new(&mut self, item: Item) {
+        let path = item.path.clone();
+        let parent = path.parent().map(Path::to_path_buf);
+        let index = self.items.len();
+        self.items.push(Some(item));
+        self.by_path.insert(path, index);
+        if let Some(parent) = parent {
+            self.children.entry(parent).or_default().push(index);
+        }
     }
 
     pub(super) fn insert(
@@ -81,7 +109,27 @@ impl Tree {
         is_dir: bool,
         content: Vec<u8>,
     ) -> io::Result<()> {
-        if self.find(&path).is_some() {
+        self.insert_entry(path, is_dir, content, true)
+    }
+
+    /// Adds a file from a copy, preserving whether its bytes have been fetched.
+    pub(super) fn insert_file(
+        &mut self,
+        path: PathBuf,
+        content: Vec<u8>,
+        fetched: bool,
+    ) -> io::Result<()> {
+        self.insert_entry(path, false, content, fetched)
+    }
+
+    fn insert_entry(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        content: Vec<u8>,
+        fetched: bool,
+    ) -> io::Result<()> {
+        if self.by_path.contains_key(&path) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("{}: already exists", path.display()),
@@ -93,14 +141,14 @@ impl Tree {
         }
         let len = content.len() as u64;
         let modified = self.stamp();
-        self.items.push(Item {
+        self.push_new(Item {
             path,
             is_dir,
             len,
             content,
             modified,
             readonly: false,
-            fetched: true,
+            fetched,
         });
         Ok(())
     }
@@ -115,7 +163,7 @@ impl Tree {
                 item.len = len;
                 item.modified = modified;
             }
-            None => self.items.push(Item {
+            None => self.push_new(Item {
                 path,
                 is_dir: false,
                 len,
@@ -141,20 +189,29 @@ impl Tree {
                     format!("{}: already exists", to.display()),
                 ));
             }
-            self.items.retain(|item| item.path != to);
+            self.remove_path(to);
         }
         let parent = to.parent().ok_or_else(|| super::missing(to))?.to_path_buf();
         if !self.find(&parent).is_some_and(|item| item.is_dir) {
             return Err(super::missing(&parent));
         }
         let modified = self.stamp();
-        for item in &mut self.items {
-            if item.path == from || item.path.starts_with(from) {
-                let rest = item.path.strip_prefix(from).unwrap_or(Path::new(""));
-                item.path = to.join(rest);
-                item.modified = modified;
-            }
+        let moved: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                let item = slot.as_ref()?;
+                (item.path == from || item.path.starts_with(from)).then_some(index)
+            })
+            .collect();
+        for index in moved {
+            let item = self.items[index].as_mut().expect("indexed row is live");
+            let rest = item.path.strip_prefix(from).unwrap_or(Path::new(""));
+            item.path = to.join(rest);
+            item.modified = modified;
         }
+        self.rebuild_indexes();
         Ok(())
     }
 
@@ -192,7 +249,7 @@ impl Tree {
             return;
         }
         let fetched = info.dir || info.text.is_some();
-        self.items.push(Item {
+        self.push_new(Item {
             path,
             is_dir: info.dir,
             len: info.size,
@@ -206,44 +263,141 @@ impl Tree {
     /// Drops absent direct children (and below them) and their listings; a child now
     /// listed as a file keeps no descendants either.
     pub(super) fn prune_absent(&mut self, dir: &Path, seen: &[PathBuf]) {
-        let absent: Vec<PathBuf> = self
-            .items
-            .iter()
-            .filter(|item| item.path.parent() == Some(dir) && !seen.contains(&item.path))
-            .map(|item| item.path.clone())
-            .collect();
-        let turned_file: Vec<PathBuf> = self
-            .items
-            .iter()
-            .filter(|item| {
-                item.path.parent() == Some(dir) && seen.contains(&item.path) && !item.is_dir
-            })
-            .map(|item| item.path.clone())
-            .collect();
-        if absent.is_empty() && turned_file.is_empty() {
+        let seen_set: HashSet<&Path> = seen.iter().map(PathBuf::as_path).collect();
+        let children = self.children.get(dir).cloned().unwrap_or_default();
+        let mut absent = HashSet::new();
+        // Every non-folder direct child loses its listing mark, even an empty folder that
+        // has no descendant rows to remove. Only those with descendants need a subtree scan.
+        let mut turned = HashSet::new();
+        let mut turned_with_descendants = HashSet::new();
+        for index in children {
+            let Some(item) = self.items[index].as_ref() else {
+                continue;
+            };
+            if !seen_set.contains(item.path.as_path()) {
+                absent.insert(item.path.clone());
+            } else if !item.is_dir {
+                turned.insert(item.path.clone());
+                if self.children.contains_key(&item.path) {
+                    turned_with_descendants.insert(item.path.clone());
+                }
+            }
+        }
+        if !absent.is_empty() || !turned_with_descendants.is_empty() {
+            self.remove_matching(|item| {
+                let Some(root) = direct_child(dir, &item.path) else {
+                    return false;
+                };
+                absent.contains(&root)
+                    || (turned_with_descendants.contains(&root) && item.path != root)
+            });
+        }
+        if !absent.is_empty() || !turned.is_empty() {
+            let closed = |path: &Path| {
+                direct_child(dir, path)
+                    .is_some_and(|root| absent.contains(&root) || turned.contains(&root))
+            };
+            self.listed.retain(|path| !closed(path));
+        }
+    }
+
+    /// Removes one row and its indexes, returning whether it was present.
+    pub(super) fn remove_path(&mut self, path: &Path) -> bool {
+        let Some(&index) = self.by_path.get(path) else {
+            return false;
+        };
+        let item = self.items[index].take().expect("indexed row is live");
+        let parent = item.path.parent().map(Path::to_path_buf);
+        self.by_path.remove(path);
+        if let Some(parent) = parent
+            && let Some(siblings) = self.children.get_mut(&parent)
+        {
+            siblings.retain(|&sibling| sibling != index);
+            if siblings.is_empty() {
+                self.children.remove(&parent);
+            }
+        }
+        if self.items.len() > self.by_path.len().saturating_mul(2) + 64 {
+            self.compact();
+            self.rebuild_indexes();
+        }
+        true
+    }
+
+    /// Removes every row at or below `root`, or only rows strictly below it.
+    pub(super) fn remove_subtree(&mut self, root: &Path, include_root: bool) -> Vec<PathBuf> {
+        self.remove_matching(|item| {
+            if include_root {
+                item.path == root || item.path.starts_with(root)
+            } else {
+                item.path != root && item.path.starts_with(root)
+            }
+        })
+    }
+
+    fn remove_matching(&mut self, mut remove: impl FnMut(&Item) -> bool) -> Vec<PathBuf> {
+        let mut removed = Vec::new();
+        for slot in &mut self.items {
+            if let Some(item) = slot
+                && remove(item)
+            {
+                removed.push(item.path.clone());
+                *slot = None;
+            }
+        }
+        if !removed.is_empty() {
+            self.compact();
+            self.rebuild_indexes();
+        }
+        removed
+    }
+
+    /// Rebuilds both indexes from the live slots, preserving insertion order.
+    pub(super) fn rebuild_indexes(&mut self) {
+        let mut by_path = HashMap::new();
+        let mut children: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        for (index, slot) in self.items.iter().enumerate() {
+            let Some(item) = slot else {
+                continue;
+            };
+            if let Some(parent) = item.path.parent() {
+                children
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push(index);
+            }
+            by_path.insert(item.path.clone(), index);
+        }
+        self.by_path = by_path;
+        self.children = children;
+    }
+
+    fn compact(&mut self) {
+        let live = self.items.iter().flatten().count();
+        if self.items.len() <= live + 64 || self.items.len() <= live.saturating_mul(2) {
             return;
         }
-        self.items.retain(|item| {
-            !absent
-                .iter()
-                .any(|root| item.path == *root || item.path.starts_with(root))
-                && !turned_file
-                    .iter()
-                    .any(|root| item.path != *root && item.path.starts_with(root))
-        });
-        let gone = |path: &PathBuf| {
-            absent
-                .iter()
-                .chain(&turned_file)
-                .any(|root| path == root || path.starts_with(root))
-        };
-        self.listed.retain(|path| !gone(path));
+        let mut items = Vec::with_capacity(live);
+        for item in self.items.drain(..).flatten() {
+            items.push(Some(item));
+        }
+        self.items = items;
     }
+}
+
+/// The direct child of `dir` that contains `path`, or `None` for `dir` itself and rows
+/// outside it.
+fn direct_child(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(dir).ok()?;
+    let first = rel.components().next()?;
+    Some(dir.join(first.as_os_str()))
 }
 
 pub(super) fn seed() -> Tree {
     let mut tree = Tree {
         items: Vec::new(),
+        by_path: HashMap::new(),
+        children: HashMap::new(),
         clock: BASE,
         listed: BTreeSet::new(),
         pending: BTreeSet::new(),
@@ -269,7 +423,7 @@ pub(super) fn seed() -> Tree {
         ("/home/you/.local/state/sheath", true),
         ("/tmp", true),
     ] {
-        tree.items.push(Item {
+        tree.push_new(Item {
             path: PathBuf::from(path),
             is_dir,
             len: 0,
@@ -305,7 +459,7 @@ pub(super) fn seed() -> Tree {
         ),
     ] {
         let len = contents.len() as u64;
-        tree.items.push(Item {
+        tree.push_new(Item {
             path: PathBuf::from(path),
             is_dir: false,
             len,
@@ -316,9 +470,8 @@ pub(super) fn seed() -> Tree {
         });
     }
     debug_assert!(
-        tree.items.iter().all(|item| item.path == Path::new("/")
+        tree.iter().all(|item| item.path == Path::new("/")
             || tree
-                .items
                 .iter()
                 .any(|parent| parent.is_dir && Some(parent.path.as_path()) == item.path.parent())),
         "every seeded item has its folder"
@@ -336,7 +489,7 @@ pub(super) fn ensure_dir(tree: &mut Tree, dir: &Path) {
     }
     if tree.find(dir).is_none() {
         let modified = tree.stamp();
-        tree.items.push(Item {
+        tree.push_new(Item {
             path: dir.to_path_buf(),
             is_dir: true,
             len: 0,
@@ -349,204 +502,5 @@ pub(super) fn ensure_dir(tree: &mut Tree, dir: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::browser::EntryInfo;
-    use super::*;
-
-    fn tree_with_fetched_file() -> Tree {
-        let mut tree = seed();
-        tree.items.push(Item {
-            path: PathBuf::from("/granted/notes.txt"),
-            is_dir: false,
-            len: 3,
-            content: b"old".to_vec(),
-            modified: at(1_700_000_000),
-            readonly: false,
-            fetched: true,
-        });
-        tree
-    }
-
-    fn entry(modified_seconds: u64, text: Option<&str>) -> EntryInfo {
-        EntryInfo {
-            name: "notes.txt".to_owned(),
-            dir: false,
-            size: 3,
-            modified: Some((modified_seconds * 1000) as f64),
-            text: text.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn relisting_with_a_new_modified_time_drops_fetched_bytes() {
-        let mut tree = tree_with_fetched_file();
-        tree.land(Path::new("/granted"), entry(1_700_000_060, None));
-        let item = tree
-            .find(Path::new("/granted/notes.txt"))
-            .expect("row survives");
-        assert!(!item.fetched);
-        assert!(item.content.is_empty());
-        assert_eq!(item.modified, at(1_700_000_060));
-    }
-
-    #[test]
-    fn relisting_with_the_same_modified_time_keeps_fetched_bytes() {
-        let mut tree = tree_with_fetched_file();
-        tree.land(Path::new("/granted"), entry(1_700_000_000, None));
-        let item = tree
-            .find(Path::new("/granted/notes.txt"))
-            .expect("row survives");
-        assert!(item.fetched);
-        assert_eq!(item.content, b"old");
-    }
-
-    #[test]
-    fn relisting_with_text_keeps_the_new_bytes_despite_a_new_modified_time() {
-        let mut tree = tree_with_fetched_file();
-        tree.land(Path::new("/granted"), entry(1_700_000_060, Some("new")));
-        let item = tree
-            .find(Path::new("/granted/notes.txt"))
-            .expect("row survives");
-        assert!(item.fetched);
-        assert_eq!(item.content, b"new");
-    }
-
-    fn bench_item(path: PathBuf, is_dir: bool, len: u64) -> Item {
-        Item {
-            path,
-            is_dir,
-            len,
-            content: Vec::new(),
-            modified: at(BASE),
-            readonly: false,
-            fetched: true,
-        }
-    }
-
-    /// Perf bench (ignored; no wasm test runner in repo — CI only
-    /// compile-checks it with `cargo check --target wasm32-unknown-unknown
-    /// --tests`). Times the navigation loop (`read_dir` + per-row
-    /// `metadata()`, as `Entry::read` does) and a `folder_size`-style subtree
-    /// walk (`file_type()` then `metadata()` per file, as `app/size.rs` does)
-    /// over a fixture adding ~20_000 items to the seeded tree: one folder of
-    /// k=1_000 rows (`/perfbench`) and 19 filler folders of 1_000 files under
-    /// `/perffiller` (19_000 files) for the subtree walk. Prints the median
-    /// of 5 reps.
-    ///
-    /// Deterministic operation counts this bench exists to eliminate (per
-    /// navigation of the k-row folder in an N-item tree; formula first, then
-    /// this fixture at N≈20_000, k=1_000):
-    /// - linear `find`s from per-row `metadata()`: k → 0 (fixture: 1_000 → 0),
-    ///   i.e. ~k·N/2 compares on average, ~k·N at the tree end → 0
-    ///   (fixture at tree end, filler first: ~19_500_000 → 0);
-    /// - `normalize` allocations from per-row `metadata()`: ≥k → 0
-    ///   (fixture: ≥1_000 → 0);
-    /// - discarded `children()` sort compares: ~k·log2(k) → 0 per `read_dir`
-    ///   (fixture: ~10_000 → 0), paid again per subfolder in the subtree walk;
-    /// - `folder_size` subtree: 2 `find`s per file (`file_type()` + `metadata()`)
-    ///   → 0 (fixture subtree: 38_000 → 0 finds over 19_000 files).
-    /// `children()` still scans all N items per `read_dir` (no index yet);
-    /// those parent compares remain after the fix and are not counted above.
-    #[test]
-    #[ignore = "perf bench: wasm-only tree, no wasm test runner in repo"]
-    fn perf_read_dir_metadata_and_folder_size() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        const K: usize = 1_000;
-        const FILLER_DIRS: usize = 19;
-        const REPS: usize = 5;
-
-        // Filler first, so `/perfbench` rows sit at the tree end (see counts above).
-        super::super::with(|tree| {
-            tree.items
-                .push(bench_item(PathBuf::from("/perffiller"), true, 0));
-            for j in 0..FILLER_DIRS {
-                tree.items.push(bench_item(
-                    PathBuf::from(format!("/perffiller/sub{j:02}")),
-                    true,
-                    0,
-                ));
-                for i in 0..K {
-                    tree.items.push(bench_item(
-                        PathBuf::from(format!("/perffiller/sub{j:02}/file{i:04}.txt")),
-                        false,
-                        i as u64,
-                    ));
-                }
-            }
-            tree.items
-                .push(bench_item(PathBuf::from("/perfbench"), true, 0));
-            for i in 0..K {
-                tree.items.push(bench_item(
-                    PathBuf::from(format!("/perfbench/file{i:04}.txt")),
-                    false,
-                    i as u64,
-                ));
-            }
-        });
-
-        let median = |mut durations: Vec<std::time::Duration>| {
-            durations.sort();
-            durations[REPS / 2]
-        };
-
-        let navigation = || {
-            let mut total_len = 0u64;
-            let read =
-                super::super::read::read_dir(Path::new("/perfbench")).expect("bench folder lists");
-            for entry in read.flatten() {
-                total_len += entry.metadata().expect("row metadata").len();
-            }
-            total_len
-        };
-        assert_eq!(navigation(), 499_500, "warmup: every bench row counted");
-        let mut durations = Vec::new();
-        for _ in 0..REPS {
-            let started = Instant::now();
-            let total_len = navigation();
-            durations.push(started.elapsed());
-            black_box(total_len);
-        }
-        println!(
-            "perf web navigation read_dir+metadata median: {:?} (k={K}, reps={REPS})",
-            median(durations)
-        );
-
-        let subtree = || {
-            let mut bytes = 0u64;
-            let mut items = 0usize;
-            let mut stack = vec![PathBuf::from("/perffiller")];
-            while let Some(dir) = stack.pop() {
-                let read = super::super::read::read_dir(&dir).expect("filler folder lists");
-                for entry in read.flatten() {
-                    items += 1;
-                    let file_type = entry.file_type().expect("row file type");
-                    if file_type.is_dir() {
-                        stack.push(entry.path());
-                    } else if file_type.is_file() {
-                        bytes += entry.metadata().expect("row metadata").len();
-                    }
-                }
-            }
-            (bytes, items)
-        };
-        assert_eq!(
-            subtree(),
-            (9_490_500, 19_019),
-            "warmup: whole fixture walked"
-        );
-        let mut durations = Vec::new();
-        for _ in 0..REPS {
-            let started = Instant::now();
-            let walked = subtree();
-            durations.push(started.elapsed());
-            black_box(walked);
-        }
-        println!(
-            "perf web folder_size subtree median: {:?} (files={}, reps={REPS})",
-            median(durations),
-            FILLER_DIRS * K
-        );
-    }
-}
+#[path = "tree_tests.rs"]
+mod tests;
