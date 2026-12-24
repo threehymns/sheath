@@ -135,6 +135,11 @@ pub(super) fn settle(rt: &mut Runtime<App>, frames: usize) {
     }
 }
 
+pub(super) fn selected_search_index(rt: &Runtime<App>) -> Option<usize> {
+    let hits = rt.state.settings_search_hits();
+    rt.state.settings_search_selected(&hits)
+}
+
 pub(super) fn focused_key(rt: &Runtime<App>) -> Option<String> {
     let tree = rt.accessibility_tree();
     tree.nodes.iter().find_map(|(id, node)| {

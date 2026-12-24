@@ -253,6 +253,117 @@ fn a_rule_jump_follows_a_chosen_rule_across_a_reorder_of_its_duplicate_name() {
 }
 
 #[test]
+fn a_config_reload_keeps_the_highlight_on_the_chosen_rule() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"alpha\" {\n    match path=\"/a\"\n    layout grid\n}\n\n\
+         folder-rule \"alpha\" {\n    match path=\"/b\"\n    layout list\n}\n",
+    )
+    .unwrap();
+    let (app, _) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    open_settings(&mut rt);
+
+    find_shortcut(&mut rt);
+    type_text(&mut rt, "alpha");
+    let hits = rt.state.settings_search_hits();
+    assert_eq!(hits.len(), 2, "both rules match");
+    key(&mut rt, plain(Key::Down));
+    assert_eq!(
+        selected_search_index(&rt),
+        Some(1),
+        "the second rule is highlighted"
+    );
+
+    // A config reload swaps the two rules named "alpha": the highlighted rule slides
+    // into the first place, and the tied results swap under it.
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"alpha\" {\n    match path=\"/b\"\n    layout list\n}\n\n\
+         folder-rule \"alpha\" {\n    match path=\"/a\"\n    layout grid\n}\n",
+    )
+    .unwrap();
+    rt.state.store = crate::config::Store::at(dir.path().to_path_buf());
+    rt.state.apply_config();
+
+    assert_eq!(
+        selected_search_index(&rt),
+        Some(0),
+        "the highlight follows the chosen rule to its new place"
+    );
+    key(&mut rt, plain(Key::Enter));
+    settle(&mut rt, 25);
+    assert_eq!(rt.state.settings, Some(SettingsTab::Rules));
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("rule-alpha-0"),
+        "Enter opens the highlighted rule, not the other rule with its name"
+    );
+    assert!(
+        rt.state
+            .settings_search
+            .pulse(SettingsTarget::Rule(0))
+            .is_some(),
+        "the chosen rule pulses at its new place"
+    );
+}
+
+#[test]
+fn a_config_reload_clears_the_highlight_when_its_rule_is_gone() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"alpha\" {\n    match path=\"/a\"\n    layout grid\n}\n\n\
+         folder-rule \"beta\" {\n    match path=\"/b\"\n    layout list\n}\n",
+    )
+    .unwrap();
+    let (app, _) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    open_settings(&mut rt);
+
+    find_shortcut(&mut rt);
+    type_text(&mut rt, "folder-rule");
+    let hits = rt.state.settings_search_hits();
+    assert_eq!(hits[0].target, SettingsTarget::FolderRules);
+    assert_eq!(hits[1].target, SettingsTarget::Rule(0));
+    key(&mut rt, plain(Key::Down));
+    assert_eq!(
+        selected_search_index(&rt),
+        Some(1),
+        "the alpha rule is highlighted"
+    );
+
+    // A config reload removes the highlighted rule while other results stay listed.
+    fs::write(
+        dir.path().join("config.kdl"),
+        "folder-rule \"beta\" {\n    match path=\"/b\"\n    layout list\n}\n",
+    )
+    .unwrap();
+    rt.state.store = crate::config::Store::at(dir.path().to_path_buf());
+    rt.state.apply_config();
+
+    assert!(
+        !rt.state.settings_search_hits().is_empty(),
+        "the other results stay up"
+    );
+    assert_eq!(
+        selected_search_index(&rt),
+        None,
+        "no other result takes the highlight"
+    );
+    key(&mut rt, plain(Key::Enter));
+    settle(&mut rt, 25);
+    assert_eq!(
+        rt.state.settings,
+        Some(SettingsTab::General),
+        "Enter with no highlighted result does not jump"
+    );
+    assert_eq!(rt.state.settings_search.query_text(), "folder-rule");
+    assert_eq!(focused_label(&rt).as_deref(), Some("Search settings"));
+}
+
+#[test]
 fn a_config_reload_clears_a_landed_rule_pulse() {
     let dir = fixture();
     fs::write(

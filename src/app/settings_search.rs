@@ -22,23 +22,34 @@ struct PendingReveal {
     target: SettingsTarget,
     /// The chosen rule when a rule was picked, so a rule list reloaded before the reveal
     /// lands still resolves to that rule, or to nothing when it is gone.
-    rule: Option<PendingRule>,
+    rule: Option<RuleChoice>,
     wait: u8,
 }
 
-/// A chosen rule as the pending reveal remembers it: where it sat, and the rule itself as
-/// KDL so duplicate-named rules stay apart. The row key cannot tell them apart for long:
-/// it numbers same-named rules by place, so a reload hands the chosen key to whichever
-/// copy slides into that place.
-struct PendingRule {
+/// A chosen rule as a jump or a highlighted result remembers it: where it sat, and the
+/// rule itself as KDL so duplicate-named rules stay apart. The row key cannot tell them
+/// apart for long: it numbers same-named rules by place, so a reload hands the chosen key
+/// to whichever copy slides into that place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RuleChoice {
     index: usize,
     body: String,
+}
+
+/// The highlighted result, remembered by what it opens rather than its rank in the list.
+/// A config reload can reorder tied results; a rank would stay put and point at another
+/// target. A rule carries its content as well, so a rule that moved, shares a name with
+/// another rule, or is gone is still told apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectedResult {
+    target: SettingsTarget,
+    rule: Option<RuleChoice>,
 }
 
 #[derive(Default)]
 pub struct SettingsSearch {
     pub query: TextEdit,
-    pub selected: usize,
+    selected: Option<SelectedResult>,
     target: Option<SettingsTarget>,
     reveal: Option<PendingReveal>,
     flash_started: Option<f64>,
@@ -87,7 +98,7 @@ impl SettingsSearch {
     pub(super) fn reset(&mut self) {
         self.query.clear();
         self.query.focused = false;
-        self.selected = 0;
+        self.selected = None;
         self.target = None;
         self.reveal = None;
         self.flash_started = None;
@@ -112,11 +123,56 @@ impl App {
         )
     }
 
-    pub fn settings_search_selected(&self, len: usize) -> usize {
-        if len == 0 {
-            0
-        } else {
-            self.settings_search.selected.min(len - 1)
+    /// The rank of the highlighted result in `hits`, or None when no result is
+    /// highlighted: the query is empty, or a reload removed the highlighted rule.
+    pub fn settings_search_selected(&self, hits: &[SettingsSearchHit]) -> Option<usize> {
+        let selected = self.settings_search.selected.as_ref()?;
+        let target = match &selected.rule {
+            Some(rule) => SettingsTarget::Rule(self.rule_at(rule)?),
+            None => selected.target,
+        };
+        hits.iter().position(|hit| hit.target == target)
+    }
+
+    /// Highlights the result that opens `target`, remembered by the target rather than
+    /// its rank so a reload keeps the highlight on it or drops it.
+    pub fn select_settings_result(&mut self, target: SettingsTarget) {
+        let rule = self.rule_choice(target);
+        self.settings_search.selected = Some(SelectedResult { target, rule });
+    }
+
+    /// Highlights the first result of the current query, if there is one.
+    fn select_first_settings_result(&mut self) {
+        let target = self.settings_search_hits().first().map(|hit| hit.target);
+        match target {
+            Some(target) => self.select_settings_result(target),
+            None => self.settings_search.selected = None,
+        }
+    }
+
+    /// Keeps the highlighted result on its target after the rule list changes, or clears
+    /// the highlight when that target is gone or cannot be told from another rule.
+    pub(super) fn reconcile_settings_selection(&mut self) {
+        if self.settings_search.selected.is_none() {
+            return;
+        }
+        let hits = self.settings_search_hits();
+        match self.settings_search_selected(&hits) {
+            Some(index) => {
+                let target = hits[index].target;
+                self.select_settings_result(target);
+            }
+            None => self.settings_search.selected = None,
+        }
+    }
+
+    fn rule_choice(&self, target: SettingsTarget) -> Option<RuleChoice> {
+        match target {
+            SettingsTarget::Rule(index) => self.rules.rules.get(index).map(|rule| RuleChoice {
+                index,
+                body: rule.to_kdl(),
+            }),
+            _ => None,
         }
     }
 
@@ -125,17 +181,17 @@ impl App {
     }
 
     pub fn settings_search_changed(&mut self, tx: &mut Tx) {
-        self.settings_search.selected = 0;
         // The edited query replaces the chosen result, so a jump still owed to the old
         // query must not land.
         self.settings_search.reveal = None;
+        self.select_first_settings_result();
         tx.scroll_to_y("settings-search-scroll", 0.0);
     }
 
     pub fn clear_settings_query(&mut self) {
         self.settings_search.query.clear();
         self.settings_search.query.focused = true;
-        self.settings_search.selected = 0;
+        self.settings_search.selected = None;
         self.settings_search.reveal = None;
     }
 
@@ -161,10 +217,15 @@ impl App {
             return;
         }
         let len = hits.len();
-        let current = self.settings_search_selected(len) as isize;
-        let next = (current + delta).rem_euclid(len as isize) as usize;
-        self.settings_search.selected = next;
-        tx.scroll_into_view_in("settings-search-scroll", hits[next].target.row_key());
+        let next = match self.settings_search_selected(&hits) {
+            Some(current) => (current as isize + delta).rem_euclid(len as isize) as usize,
+            // The highlight was cleared: Down starts at the first result and Up at the last.
+            None if delta < 0 => len - 1,
+            None => 0,
+        };
+        let target = hits[next].target;
+        self.select_settings_result(target);
+        tx.scroll_into_view_in("settings-search-scroll", target.row_key());
     }
 
     /// Opens a result's page and target. Returns false when a dirty rule draft guards
@@ -188,13 +249,7 @@ impl App {
             self.close_rule_edit();
         }
         self.open_tab(target.tab());
-        let rule = match target {
-            SettingsTarget::Rule(index) => self.rules.rules.get(index).map(|rule| PendingRule {
-                index,
-                body: rule.to_kdl(),
-            }),
-            _ => None,
-        };
+        let rule = self.rule_choice(target);
         self.settings_search.target = None;
         self.settings_search.flash_started = None;
         self.settings_search.reveal = Some(PendingReveal {
@@ -231,10 +286,9 @@ impl App {
             Key::Enter => {
                 if !tx.key_repeat() {
                     let hits = self.settings_search_hits();
-                    if !hits.is_empty() {
-                        let index = self.settings_search_selected(hits.len());
-                        self.settings_search.selected = index;
+                    if let Some(index) = self.settings_search_selected(&hits) {
                         let target = hits[index].target;
+                        self.select_settings_result(target);
                         self.open_settings_result(target);
                     }
                 }
@@ -346,25 +400,25 @@ impl App {
         redraw
     }
 
-    /// The index of the rule a pending reveal chose. A rule still at its old place with
-    /// the same content resolves there, identical neighbours included. Otherwise one rule
-    /// with that content must remain: several copies cannot be told apart, so none is
+    /// The index of the rule a remembered choice points at. A rule still at its old place
+    /// with the same content resolves there, identical neighbours included. Otherwise one
+    /// rule with that content must remain: several copies cannot be told apart, so none is
     /// picked in place of a rule that is gone.
-    fn rule_at(&self, pending: &PendingRule) -> Option<usize> {
+    fn rule_at(&self, choice: &RuleChoice) -> Option<usize> {
         let rules = &self.rules.rules;
         if rules
-            .get(pending.index)
-            .is_some_and(|rule| rule.to_kdl() == pending.body)
+            .get(choice.index)
+            .is_some_and(|rule| rule.to_kdl() == choice.body)
         {
-            return Some(pending.index);
+            return Some(choice.index);
         }
-        let mut matches = rules
+        let mut rules = rules
             .iter()
             .enumerate()
-            .filter(|(_, rule)| rule.to_kdl() == pending.body)
+            .filter(|(_, rule)| rule.to_kdl() == choice.body)
             .map(|(index, _)| index);
-        let index = matches.next()?;
-        matches.next().is_none().then_some(index)
+        let index = rules.next()?;
+        rules.next().is_none().then_some(index)
     }
 }
 
