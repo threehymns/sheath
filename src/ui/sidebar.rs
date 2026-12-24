@@ -1,68 +1,83 @@
 use crate::app::App;
+use crate::app::PlaceProbe;
 use crate::drives::{Drive, DriveAction};
 use crate::keybinds::Action;
 use crate::places::{Place, Section};
-use rune::{El, Tx, el, icon};
+use rune::{El, Tx, el, icon, memo};
 use rune_kit::shell::Reorder;
 use rune_kit::{
     ControlSize, IconButton, IconButtonVariant, Kit, Sidebar, SidebarRow, SidebarSection, Spinner,
 };
 use rune_theme_opencode as theme;
-use std::path::{Path, PathBuf};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
 
-/// What one sidebar build learned about a place from a single stat of where it opens now:
-/// whether its row shows, and the folder it opens (itself when it is a folder, else the
-/// folder holding it, so a file place opens its folder).
-struct PlaceProbe {
-    visible: bool,
-    live: PathBuf,
-    folder: PathBuf,
-}
-
-/// Probes one place once: the one `metadata` of its live path answers both questions the
-/// build asks of every row — [`Place::is_available_on`]'s stored-path existence (the live
-/// path is the stored path whenever that fallback applies: a listed volume is visible
-/// whatever the stat says, and an unlisted or unmounted one opens where it is stored) and
-/// the folder a file place opens. Nothing is kept past this build, so a folder recreated
-/// while the app runs brings its builtin's row back on the next frame, as it always has.
-fn probe_place(s: &App, place: &Place) -> PlaceProbe {
-    let live = s.place_live_path(place);
-    if place.hidden {
-        // A hidden place is never drawn nor a current candidate, so it needs no stat and
-        // its folder is never read.
-        return PlaceProbe {
-            visible: false,
-            live: live.clone(),
-            folder: live,
+/// A hash of everything the sidebar closure reads that can change: the folder on screen (which
+/// row is current), the cached probe generation, every place and drive field painted in a row,
+/// the theme and scale, the picker's presence, the settings shortcut, drop highlights and the
+/// in-progress rename text. A commit that changes none of these reuses the built subtree,
+/// probes included; a change to any of them builds it again.
+fn sidebar_version(s: &App) -> u64 {
+    let mut hash = DefaultHasher::new();
+    s.cwd.hash(&mut hash);
+    s.dark.get().hash(&mut hash);
+    s.scale.get().to_bits().hash(&mut hash);
+    s.pick.is_some().hash(&mut hash);
+    s.keybinds.accelerator(Action::OpenSettings).hash(&mut hash);
+    s.place_probe_epoch().hash(&mut hash);
+    s.drop_place().hash(&mut hash);
+    s.ext_drop_place.as_deref().hash(&mut hash);
+    s.drop_drive().hash(&mut hash);
+    s.ext_drop_drive.as_deref().hash(&mut hash);
+    for drag in [&s.favourites_drag, &s.locations_drag] {
+        drag.dragging().hash(&mut hash);
+        drag.target().hash(&mut hash);
+        drag.offset().map(f32::to_bits).hash(&mut hash);
+        drag.pitch().map(f32::to_bits).hash(&mut hash);
+    }
+    if let Some(rename) = &s.place_rename {
+        Some(&rename.id).hash(&mut hash);
+        // TextEdit hashes everything the field draws, including IME composition and selection.
+        rename.edit.hash(&mut hash);
+    } else {
+        None::<&str>.hash(&mut hash);
+    }
+    for section in Section::ALL {
+        section.key().hash(&mut hash);
+        for place in s.places.places(section) {
+            place.id.hash(&mut hash);
+            place.name.hash(&mut hash);
+            place.path.hash(&mut hash);
+            place.hidden.hash(&mut hash);
+            let icon = place.icon as *const _ as usize;
+            icon.hash(&mut hash);
+        }
+    }
+    for drive in s.drives.drives() {
+        drive.id.hash(&mut hash);
+        drive.name.hash(&mut hash);
+        drive.device.hash(&mut hash);
+        drive.mountpoint.hash(&mut hash);
+        let busy = match s.drives.busy(&drive.id) {
+            None => 0u8,
+            Some(DriveAction::Mount) => 1,
+            Some(DriveAction::Unmount) => 2,
         };
+        busy.hash(&mut hash);
     }
-    let meta = crate::vfs::metadata(&live);
-    let folder = match &meta {
-        Ok(meta) if meta.is_dir() => live.clone(),
-        _ => live
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| live.clone()),
-    };
-    let visible = (place.is_volume() && s.drives.find(&place.id).is_some()) || meta.is_ok();
-    PlaceProbe {
-        visible,
-        live,
-        folder,
-    }
+    hash.finish()
 }
 
 pub(super) fn sidebar(s: &App, k: &'static Kit) -> El {
-    // One probe per place for the whole build, across both sections: the sections used to
-    // re-ask visibility and the opening folder of every place between them, several stats
-    // per place per frame.
-    let probed: [Vec<PlaceProbe>; 2] = std::array::from_fn(|index| {
-        s.places
-            .places(Section::ALL[index])
-            .iter()
-            .map(|place| probe_place(s, place))
-            .collect()
-    });
+    memo("sidebar", sidebar_version(s), || sidebar_body(s, k))
+}
+
+fn sidebar_body(s: &App, k: &'static Kit) -> El {
+    // One cached probe per place for the whole build, across both sections. The probes refresh
+    // in `poll` (synchronously only when places or drives changed, otherwise on the worker),
+    // so a frame reads the last answer and does no filesystem work.
+    let probed = s.place_probes();
     // Every shown place competes, across both sections: a place is current when the folder on
     // screen is inside it and no other place is a closer ancestor of that folder. A volume
     // competes at its drive's mountpoint, not its stored path (the probe's folder).

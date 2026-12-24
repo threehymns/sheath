@@ -2,6 +2,19 @@ use super::helpers::*;
 use crate::drives::{Drive, Drives};
 use crate::places::{Places, Section};
 use std::fs;
+use std::time::Duration;
+
+/// Runs frames until `done` holds, sleeping briefly between them so a worker's probe answer
+/// can land. Returns whether the condition held before the timeout.
+fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..5_000 {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
 
 #[test]
 fn dragging_a_place_down_moves_it_and_writes_the_file() {
@@ -374,6 +387,77 @@ fn the_sidebar_takes_the_folder_on_screen_as_a_place() {
         .filter(|place| place.path == dir.path().join("alpha"))
         .count();
     assert_eq!(count, 1, "adding it twice leaves one row");
+}
+
+#[test]
+fn a_place_appears_and_disappears_as_its_folder_is_created_and_removed() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let spot = dir.path().join("ephemeral");
+    let id = format!("folder:{}", spot.display());
+    let key = format!("place-{id}");
+    let file = state.path().join("places.kdl");
+    write_places(&file, &[(id.clone(), spot.display().to_string())], "");
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    assert!(
+        rt.find(&key).is_none(),
+        "a place whose folder does not exist is not drawn"
+    );
+
+    fs::create_dir(&spot).unwrap();
+    rt.state.reload();
+    rt.state.settle_scan();
+    assert!(
+        wait_for(|| {
+            rt.state.settle_scan();
+            rt.invalidate();
+            rt.frame(0.0);
+            rt.find(&key).is_some()
+        }),
+        "creating the folder brings its place row back"
+    );
+
+    // Unchanged frames reuse the built sidebar and its cached probes; no new probe epoch.
+    let epoch = rt.state.place_probe_epoch();
+    for _ in 0..20 {
+        rt.invalidate();
+        rt.frame(0.0);
+    }
+    assert_eq!(
+        rt.state.place_probe_epoch(),
+        epoch,
+        "forced redraws with unchanged sidebar inputs do not re-probe places"
+    );
+
+    fs::remove_dir_all(&spot).unwrap();
+    rt.state.reload();
+    rt.state.settle_scan();
+    assert!(
+        wait_for(|| {
+            rt.state.settle_scan();
+            rt.invalidate();
+            rt.frame(0.0);
+            rt.find(&key).is_none()
+        }),
+        "removing the folder removes its place row"
+    );
+
+    fs::create_dir(&spot).unwrap();
+    rt.state.reload();
+    rt.state.settle_scan();
+    assert!(
+        wait_for(|| {
+            rt.state.settle_scan();
+            rt.invalidate();
+            rt.frame(0.0);
+            rt.find(&key).is_some()
+        }),
+        "recreating the folder brings its place row back again"
+    );
 }
 
 #[test]
