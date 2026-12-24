@@ -1,3 +1,4 @@
+use crate::app::Layout;
 use crate::rules::{EntryRef, Matcher, Rules, glob, path_match};
 
 // The recursive matcher the compiled glob replaced, kept as the oracle its semantics are
@@ -179,6 +180,34 @@ fn a_parsed_matcher_matches_its_compiled_form_and_a_edited_one_recompiles() {
     rules.rules[0].matches[0].name = Some("*.txt".to_owned());
     assert_eq!(rules.hidden(&entry("a.txt")), Some(true));
     assert_eq!(rules.hidden(&entry("a.log")), None);
+}
+
+#[test]
+fn a_tilde_path_rule_matches_the_home_folder() {
+    let Some(home) = crate::app::home_dir() else {
+        return;
+    };
+    let doc: kdl::KdlDocument =
+        "folder-rule \"home tree\" {\n    match path=\"~/sheath-tilde-rule-test/**\"\n    layout grid\n}\n"
+            .parse()
+            .expect("the test's KDL parses");
+    let rules = Rules::parse(&doc).expect("the test's rules parse");
+    let folder = home.join("sheath-tilde-rule-test");
+    assert_eq!(
+        rules.resolve(&folder, 0).layout,
+        Some(Layout::Grid),
+        "the tilde rule covers its own folder"
+    );
+    assert_eq!(
+        rules.resolve(&folder.join("nested"), 0).layout,
+        Some(Layout::Grid),
+        "and everything below it"
+    );
+    assert_eq!(
+        rules.resolve(&home.join("sheath-other"), 0).layout,
+        None,
+        "a sibling folder is not covered"
+    );
 }
 
 #[test]
