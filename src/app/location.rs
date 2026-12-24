@@ -145,41 +145,33 @@ impl App {
         let archive = match &location {
             Location::Folder(_) => None,
             Location::Archive { file, inner } => {
-                // An archive `show_archive_location` just opened for this step is
-                // parked in `self.archive`: take it instead of parsing the file a
-                // second time for the same showing.
-                if self
-                    .archive
-                    .as_ref()
-                    .is_some_and(|opened| opened.is_showing(file, inner))
-                {
-                    self.archive.take()
-                } else {
-                    match super::archive::Archive::open(file.clone(), inner.clone()) {
-                        Ok(archive) => Some(archive),
-                        Err(error) => {
-                            self.error =
-                                Some(format!("Couldn’t open “{}”: {error}", file.display()));
-                            // The location failed to open, so it is no step of the window's
-                            // walk: drop it from the history and leave the cursor on the
-                            // location still on screen, wherever that now sits.
-                            if self.history.get(self.at) == Some(&location) {
-                                self.history.remove(self.at);
-                                let nearest = self
-                                    .history
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, step)| **step == shown)
-                                    .min_by_key(|(index, _)| index.abs_diff(self.at))
-                                    .map(|(index, _)| index);
-                                self.at = match nearest {
-                                    Some(index) => index,
-                                    None if self.history.is_empty() => 0,
-                                    None => self.at.min(self.history.len() - 1),
-                                };
-                            }
-                            return;
+                // An archive `show_archive_location` just opened or retargeted for
+                // this step is parked in `self.archive`: take it instead of parsing
+                // the file again. Back and Forward reach here directly, so they also
+                // reuse the open archive when it still names the same unchanged file.
+                match self.take_archive_for(file, inner) {
+                    Ok(archive) => Some(archive),
+                    Err(error) => {
+                        self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                        // The location failed to open, so it is no step of the window's
+                        // walk: drop it from the history and leave the cursor on the
+                        // location still on screen, wherever that now sits.
+                        if self.history.get(self.at) == Some(&location) {
+                            self.history.remove(self.at);
+                            let nearest = self
+                                .history
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, step)| **step == shown)
+                                .min_by_key(|(index, _)| index.abs_diff(self.at))
+                                .map(|(index, _)| index);
+                            self.at = match nearest {
+                                Some(index) => index,
+                                None if self.history.is_empty() => 0,
+                                None => self.at.min(self.history.len() - 1),
+                            };
                         }
+                        return;
                     }
                 }
             }
