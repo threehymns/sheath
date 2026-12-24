@@ -8,8 +8,28 @@
 //! separator at every split point, so a multi-star pattern against a long non-matching name
 //! (or path) cost combinatorial time on the thread applying the rules.
 
+use std::path::{Path, PathBuf};
+
 pub fn quote(text: &str) -> String {
     kdl::KdlValue::String(text.to_owned()).to_string()
+}
+
+/// One home-folder lookup shared across a rule parse. It resolves only when a tilde pattern
+/// needs it, so a config with no `~` patterns pays no filesystem stat.
+pub(crate) struct HomeLookup {
+    resolved: Option<Option<PathBuf>>,
+}
+
+impl HomeLookup {
+    pub(crate) fn new() -> Self {
+        Self { resolved: None }
+    }
+
+    pub(crate) fn resolve(&mut self) -> Option<&Path> {
+        self.resolved
+            .get_or_insert_with(crate::app::home_dir)
+            .as_deref()
+    }
 }
 
 pub fn glob(pattern: &str, text: &str) -> bool {
@@ -234,6 +254,15 @@ pub(crate) struct CompiledPathGlob {
 impl CompiledPathGlob {
     pub(crate) fn compile(pattern: &str) -> Self {
         let expanded = expand_home(pattern).replace('\\', "/");
+        Self::from_expanded(pattern, expanded)
+    }
+
+    pub(crate) fn compile_with_home(pattern: &str, home: Option<&Path>) -> Self {
+        let expanded = expand_home_with(pattern, home).replace('\\', "/");
+        Self::from_expanded(pattern, expanded)
+    }
+
+    fn from_expanded(pattern: &str, expanded: String) -> Self {
         let base = expanded.strip_suffix("/**").map(CompiledGlob::compile);
         Self {
             source: pattern.to_owned(),
@@ -264,14 +293,69 @@ pub fn path_match(pattern: &str, path: &str) -> bool {
 }
 
 pub fn expand_home(pattern: &str) -> String {
+    if !pattern.starts_with('~') {
+        return pattern.to_owned();
+    }
+    expand_home_with(pattern, crate::app::home_dir().as_deref())
+}
+
+pub(crate) fn expand_home_with(pattern: &str, home: Option<&Path>) -> String {
     let Some(rest) = pattern.strip_prefix('~') else {
         return pattern.to_owned();
     };
-    let Some(home) = crate::app::home_dir() else {
+    let Some(home) = home else {
         return pattern.to_owned();
     };
     format!(
         "{}{rest}",
         home.to_string_lossy().trim_end_matches(['/', '\\'])
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompiledPathGlob, expand_home_with};
+    use std::path::Path;
+
+    #[test]
+    fn explicit_home_expands_tilde_without_reading_the_environment() {
+        let home = Path::new("/home/alice/");
+        assert_eq!(expand_home_with("~/notes", Some(home)), "/home/alice/notes");
+        assert_eq!(
+            expand_home_with("~\\notes", Some(home)),
+            "/home/alice\\notes"
+        );
+        assert_eq!(
+            expand_home_with("/absolute/path", Some(home)),
+            "/absolute/path",
+            "a pattern without a tilde is untouched"
+        );
+        assert_eq!(
+            expand_home_with("~/notes", None),
+            "~/notes",
+            "no home leaves the tilde pattern as written"
+        );
+    }
+
+    #[test]
+    fn a_path_compiled_with_an_explicit_home_matches_like_the_expanded_pattern() {
+        let home = Path::new("/home/alice");
+        let compiled = CompiledPathGlob::compile_with_home("~/work/**", Some(home));
+        assert!(compiled.matches("/home/alice/work"));
+        assert!(compiled.matches("/home/alice/work/projects/deep"));
+        assert!(!compiled.matches("/home/alice/workshop"));
+        assert!(!compiled.matches("/home/bob/work"));
+
+        let folded = CompiledPathGlob::compile_with_home("~\\work\\**", Some(home));
+        assert!(folded.matches("/home/alice/work\\"));
+        assert!(folded.matches("/home/alice/work/a/b"));
+    }
+
+    #[test]
+    fn a_path_compiled_without_a_home_keeps_the_tilde_literal() {
+        let compiled = CompiledPathGlob::compile_with_home("~/work/**", None);
+        assert!(compiled.matches("~/work"));
+        assert!(compiled.matches("~/work/deep"));
+        assert!(!compiled.matches("/home/alice/work"));
+    }
 }

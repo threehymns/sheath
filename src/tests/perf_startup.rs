@@ -10,8 +10,10 @@
 //! ```
 
 use crate::places::{Places, Section};
+use crate::rules::{Rules, quote};
 use crate::session::Session;
 use std::hint::black_box;
+use std::path::Path;
 use std::time::Instant;
 
 fn median_ms(samples: &mut [f64]) -> f64 {
@@ -120,4 +122,52 @@ fn perf_places_load() {
          ({:.0} ns/load)",
         median * 1e6 / CALLS as f64
     );
+}
+
+fn tilde_rules_doc(home: Option<&Path>, count: usize) -> kdl::KdlDocument {
+    let mut text = String::new();
+    for i in 0..count {
+        let pattern = match home {
+            Some(home) => quote(&format!("{}/bench-{i}/**", home.display())),
+            None => quote(&format!("~/bench-{i}/**")),
+        };
+        text.push_str(&format!(
+            "folder-rule \"bench-{i}\" {{ match path={pattern} layout grid }}\n"
+        ));
+    }
+    text.parse().expect("the benchmark rules parse")
+}
+
+// Every `~/...` rule used to resolve and stat home at compile time, so a config with N tilde
+// rules paid N sequential stats before the first frame. A parse now resolves home once when
+// the first tilde rule needs it. Compare tilde rules against the same count of absolute rules;
+// without slow metadata the ratio measures the repeated home stat, and under a slow-stat
+// preload the absolute column keeps the KDL/compile cost while the tilde column shows how many
+// round trips the parse still makes.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_startup_tilde_rules() {
+    let Some(home) = crate::app::home_dir() else {
+        eprintln!("perf_startup_tilde_rules: no home folder, skipping");
+        return;
+    };
+    for count in [100usize, 1_000, 5_000] {
+        for (label, home) in [("absolute", Some(home.as_path())), ("tilde", None)] {
+            let doc = tilde_rules_doc(home, count);
+            for _ in 0..3 {
+                black_box(Rules::parse(&doc).expect("the benchmark rules parse"));
+            }
+            let reps = if count >= 5_000 { 7 } else { 15 };
+            let mut samples = Vec::with_capacity(reps);
+            for _ in 0..reps {
+                let at = Instant::now();
+                black_box(Rules::parse(&doc).expect("the benchmark rules parse"));
+                samples.push(at.elapsed().as_secs_f64() * 1e3);
+            }
+            eprintln!(
+                "perf_startup_tilde_rules {label:<8} {count:>5} rules: median {:.3} ms (reps={reps})",
+                median_ms(&mut samples)
+            );
+        }
+    }
 }
