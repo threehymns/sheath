@@ -160,12 +160,12 @@ fn escape_clears_before_closing_and_blank_queries_show_tabs() {
     let empty = node(&tree, "settings-search-empty");
     assert_eq!(empty.role(), Role::Status);
     assert_eq!(empty.label(), Some("No settings found"));
-    let selected_before = rt.state.settings_search.selected;
+    let selected_before = selected_search_index(&rt);
     key(&mut rt, plain(Key::Down));
     key(&mut rt, plain(Key::Enter));
     assert_eq!(rt.state.settings, Some(SettingsTab::General));
     assert_eq!(rt.state.settings_search.query_text(), "zzzz");
-    assert_eq!(rt.state.settings_search.selected, selected_before);
+    assert_eq!(selected_search_index(&rt), selected_before);
 }
 
 #[test]
@@ -187,8 +187,8 @@ fn arrows_wrap_scroll_and_enter_opens_the_active_result() {
 
     key(&mut rt, plain(Key::Up));
     assert_eq!(
-        rt.state.settings_search.selected,
-        hits.len() - 1,
+        selected_search_index(&rt),
+        Some(hits.len() - 1),
         "Up wraps to last"
     );
     settle(&mut rt, 25);
@@ -198,11 +198,11 @@ fn arrows_wrap_scroll_and_enter_opens_the_active_result() {
     );
 
     key(&mut rt, plain(Key::Down));
-    assert_eq!(rt.state.settings_search.selected, 0, "Down wraps to first");
+    assert_eq!(selected_search_index(&rt), Some(0), "Down wraps to first");
     key(&mut rt, plain(Key::Down));
-    assert_eq!(rt.state.settings_search.selected, 1);
+    assert_eq!(selected_search_index(&rt), Some(1));
     key(&mut rt, plain(Key::Up));
-    assert_eq!(rt.state.settings_search.selected, 0);
+    assert_eq!(selected_search_index(&rt), Some(0));
 
     key(&mut rt, plain(Key::Escape));
     type_text(&mut rt, "grid");

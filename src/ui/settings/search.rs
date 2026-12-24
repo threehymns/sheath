@@ -8,8 +8,10 @@ use rune_theme_opencode as theme;
 
 pub(super) fn search_field(s: &App, k: &Kit, hits: &[SettingsSearchHit]) -> El {
     let searching = s.settings_search.has_query();
-    let selected = s.settings_search_selected(hits.len());
-    let active = (!hits.is_empty()).then(|| hits[selected].target.row_key());
+    let active = s
+        .settings_search_selected(hits)
+        .and_then(|index| hits.get(index))
+        .map(|hit| hit.target.row_key());
     let mut field = TextInput::new(&s.settings_search.query)
         .placeholder("Search settings")
         .label("Search settings")
@@ -71,7 +73,7 @@ pub(super) fn search_results(s: &App, k: &Kit, hits: &[SettingsSearchHit]) -> El
                     .color(k.c.text_faint),
             );
     }
-    let selected = s.settings_search_selected(hits.len());
+    let selected = s.settings_search_selected(hits);
     let mut list = col()
         .key("settings-search-list")
         .role("listbox")
@@ -79,7 +81,7 @@ pub(super) fn search_results(s: &App, k: &Kit, hits: &[SettingsSearchHit]) -> El
         .w_full()
         .gap(2.0);
     for (index, hit) in hits.iter().enumerate() {
-        list = list.child(search_result_row(k, hit, index, index == selected));
+        list = list.child(search_result_row(k, hit, selected == Some(index)));
     }
     col()
         .key("settings-search-scroll")
@@ -93,7 +95,7 @@ pub(super) fn search_results(s: &App, k: &Kit, hits: &[SettingsSearchHit]) -> El
         .child(list)
 }
 
-fn search_result_row(k: &Kit, hit: &SettingsSearchHit, index: usize, active: bool) -> El {
+fn search_result_row(k: &Kit, hit: &SettingsSearchHit, active: bool) -> El {
     let target = hit.target;
     let mut line = row()
         .key(target.row_key())
@@ -110,12 +112,12 @@ fn search_result_row(k: &Kit, hit: &SettingsSearchHit, index: usize, active: boo
         .cursor(Cursor::Pointer)
         .hover(k.c.hover)
         .on_hover_change(move |s: &mut App, inside, _: &mut Tx| {
-            if inside && s.settings_search.selected != index {
-                s.settings_search.selected = index;
+            if inside {
+                s.select_settings_result(target);
             }
         })
         .on_press(move |s: &mut App| {
-            s.settings_search.selected = index;
+            s.select_settings_result(target);
             s.open_settings_result(target);
         })
         .child(icon(hit_icon(target, k), 16.0).color(if active {
