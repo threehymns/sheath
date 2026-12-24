@@ -202,11 +202,12 @@ fn suggestions(
     };
     let base_folded = base.to_lowercase();
     let filter = filters.get(filter_at);
-    // Each name keeps whether it matched with the typed case; the final sort reads that beside
-    // the folder flag, so a folder that only matched without case still comes before a file
-    // that matched exactly.
-    let mut list: Vec<(bool, &CachedName, Suggestion)> = Vec::new();
-    for cached in listed {
+    // Keep only the best eight candidates and their cached names: the sort key is the folder
+    // flag, the typed-case match, the lowercase name, and the folder listing order for ties.
+    // Building a Suggestion per match only to discard all but eight made every keystroke pay
+    // for two heap strings per matching name on top of the full sort.
+    let mut winners: Vec<Candidate<'_>> = Vec::with_capacity(LIMIT);
+    for (index, cached) in listed.iter().enumerate() {
         let name = &cached.name;
         if name.as_str() == base {
             continue;
@@ -224,20 +225,50 @@ fn suggestions(
         if !mode_takes(mode, filter, name, is_dir) {
             continue;
         }
-        let suggestion = Suggestion {
-            text: completed_text(dir_text, name, is_dir, sep),
-            name: name.clone(),
+        let candidate = Candidate {
             dir: is_dir,
+            starts,
+            index,
+            cached,
         };
-        list.push((starts, cached, suggestion));
+        if winners.len() == LIMIT && !precedes(&candidate, &winners[LIMIT - 1]) {
+            continue;
+        }
+        let at = winners.partition_point(|held| !precedes(&candidate, held));
+        winners.insert(at, candidate);
+        if winners.len() > LIMIT {
+            winners.pop();
+        }
     }
-    list.sort_by(|a, b| {
-        (!a.2.dir, !a.0, a.1.lower.as_str()).cmp(&(!b.2.dir, !b.0, b.1.lower.as_str()))
-    });
-    list.truncate(LIMIT);
-    list.into_iter()
-        .map(|(_, _, suggestion)| suggestion)
+    winners
+        .into_iter()
+        .map(|winner| {
+            let name = &winner.cached.name;
+            Suggestion {
+                text: completed_text(dir_text, name, winner.dir, sep),
+                name: name.clone(),
+                dir: winner.dir,
+            }
+        })
         .collect()
+}
+
+/// One completion still in the running, borrowing its cached name until the final eight are
+/// known. `index` keeps equal keys in their folder listing order, as the stable full sort did.
+struct Candidate<'a> {
+    dir: bool,
+    starts: bool,
+    index: usize,
+    cached: &'a CachedName,
+}
+
+fn precedes(a: &Candidate<'_>, b: &Candidate<'_>) -> bool {
+    (!a.dir, !a.starts, a.cached.lower.as_str(), a.index).cmp(&(
+        !b.dir,
+        !b.starts,
+        b.cached.lower.as_str(),
+        b.index,
+    )) == std::cmp::Ordering::Less
 }
 
 /// A name the mode answers with. Folders always complete so a picker can be navigated, and a Save
@@ -286,3 +317,7 @@ fn completed_text(dir_text: &str, name: &str, is_dir: bool, sep: char) -> String
     }
     text
 }
+
+#[cfg(test)]
+#[path = "suggest_tests.rs"]
+mod tests;
