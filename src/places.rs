@@ -517,7 +517,51 @@ fn stored(node: &KdlNode) -> (Vec<Stored>, usize) {
     (places, skipped)
 }
 
+const HEADER: &str = "// The sidebar's places, in the order they are shown. Sheath owns this file:\n\
+                      // a place is its id, and `path` and `name` override what the app derives.\n";
+
 fn render(places: &Places) -> String {
+    // Unknown nodes keep their original formatting through the KDL formatter; files the app
+    // owns (the common case) are written directly without building or formatting a document.
+    if !places.extra.is_empty() {
+        return render_document(places);
+    }
+    let mut out = String::with_capacity(
+        HEADER.len()
+            + places.favourites.len().saturating_mul(64)
+            + places.locations.len().saturating_mul(64)
+            + 64,
+    );
+    out.push_str(HEADER);
+    for section in Section::ALL {
+        out.push_str(section.key());
+        out.push_str(" {\n");
+        for place in section.list(places) {
+            out.push_str("    place ");
+            write_kdl_string(&mut out, &place.id);
+            let builtin = builtin(&place.id);
+            let derived_path = builtin.and_then(|builtin| builtin.path());
+            if derived_path.as_deref() != Some(place.path.as_path()) {
+                out.push_str(" path=");
+                write_kdl_string(&mut out, &place.path.to_string_lossy());
+            }
+            if builtin.is_none_or(|builtin| builtin.name != place.name.as_str()) {
+                out.push_str(" name=");
+                write_kdl_string(&mut out, &place.name);
+            }
+            if place.hidden {
+                out.push_str(" hidden=#true");
+            }
+            out.push('\n');
+        }
+        out.push_str("}\n");
+    }
+    out
+}
+
+/// The original KDL-document formatter, kept for `extra` nodes (whose formatting must stay
+/// untouched) and as the parity reference in tests.
+fn render_document(places: &Places) -> String {
     let mut doc = KdlDocument::new();
     for node in &places.extra {
         doc.nodes_mut().push(node.clone());
@@ -532,10 +576,80 @@ fn render(places: &Places) -> String {
         doc.nodes_mut().push(node);
     }
     doc.autoformat();
-    format!(
-        "// The sidebar's places, in the order they are shown. Sheath owns this file:\n\
-         // a place is its id, and `path` and `name` override what the app derives.\n\
-         {doc}"
+    format!("{HEADER}{doc}")
+}
+
+/// Writes a KDL string value exactly as `KdlValue`'s display does: a plain identifier stays
+/// bare, and anything else is quoted with KDL's single-line escapes.
+fn write_kdl_string(out: &mut String, value: &str) {
+    if !value.is_empty() && is_plain_ident(value) {
+        out.push_str(value);
+        return;
+    }
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+/// Mirrors kdl's identifier test so plain values match the formatter's bare output.
+fn is_plain_ident(ident: &str) -> bool {
+    if ident.is_empty()
+        || ident.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        || req_prefix_digit(ident)
+        || matches!(ident, "inf" | "-inf" | "nan" | "true" | "false" | "null")
+    {
+        return false;
+    }
+    !ident.chars().any(is_disallowed_ident_char)
+}
+
+fn req_prefix_digit(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    matches!(chars.next(), Some('.' | '-' | '+'))
+        && chars.next().is_some_and(|ch| ch.is_ascii_digit())
+}
+
+fn is_disallowed_ident_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\\' | '/' | '(' | ')' | '{' | '}' | '[' | ']' | ';' | '"' | '#' | '='
+    ) || matches!(
+        ch,
+        '\u{000D}' | '\u{000A}' | '\u{0085}' | '\u{000B}' | '\u{000C}' | '\u{2028}' | '\u{2029}'
+    ) || is_unicode_space(ch)
+        || is_disallowed_unicode(ch)
+}
+
+fn is_unicode_space(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}' | '\u{0020}' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+fn is_disallowed_unicode(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -574,6 +688,141 @@ fn place_node(place: &Place) -> KdlNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn place(id: &str, name: &str, path: &str, hidden: bool) -> Place {
+        Place {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            icon: icon_for(id),
+            path: PathBuf::from(path),
+            hidden,
+        }
+    }
+
+    #[test]
+    fn direct_render_matches_the_kdl_formatter_and_round_trips() {
+        let places = Places {
+            favourites: vec![
+                place(
+                    "folder:/tmp/quote\\\"slash",
+                    "line\nbreak\t\"quoted\" \\ slash café [x] = y #; 1",
+                    "/tmp/a b/\"q\"/back\\slash\nline\t–café",
+                    false,
+                ),
+                place("folder:/tmp/plain", "true", "/tmp/plain", true),
+                place("folder:/tmp/numeric", "123", "/tmp/numeric", false),
+                place("folder:/tmp/signed", "-1", "/tmp/signed", false),
+                place("folder:/tmp/home", "home", "/tmp/home", false),
+            ],
+            locations: vec![place(
+                "volume:1A2B-3C4D",
+                "Backup \u{00A0} drive",
+                "/run/media/backup",
+                false,
+            )],
+            ..Places::default()
+        };
+        let rendered = render(&places);
+        assert_eq!(
+            rendered,
+            render_document(&places),
+            "the direct writer matches the KDL formatter byte for byte"
+        );
+        let parsed = parse(&rendered).expect("rendered places parse back");
+        assert_eq!(parsed.skipped, 0);
+        assert_eq!(parsed.favourites.len(), places.favourites.len());
+        assert_eq!(parsed.locations.len(), places.locations.len());
+        for (stored, original) in parsed.favourites.iter().zip(places.favourites.iter()) {
+            assert_eq!(stored.id, original.id);
+            assert_eq!(stored.path.as_deref(), Some(original.path.as_path()));
+            assert_eq!(stored.name.as_deref(), Some(original.name.as_str()));
+            assert_eq!(stored.hidden, original.hidden);
+        }
+        for (stored, original) in parsed.locations.iter().zip(places.locations.iter()) {
+            assert_eq!(stored.id, original.id);
+            assert_eq!(stored.path.as_deref(), Some(original.path.as_path()));
+            assert_eq!(stored.name.as_deref(), Some(original.name.as_str()));
+            assert_eq!(stored.hidden, original.hidden);
+        }
+    }
+
+    #[test]
+    fn builtin_place_omits_derived_fields_like_before() {
+        let Some(root) = builtin("root") else {
+            return;
+        };
+        let Some(path) = root.path() else {
+            return;
+        };
+        let mut places = Places::default();
+        places.favourites.push(Place {
+            id: "root".to_owned(),
+            name: root.name.to_owned(),
+            icon: root.icon,
+            path,
+            hidden: false,
+        });
+        let rendered = render(&places);
+        assert_eq!(rendered, render_document(&places));
+        let parsed = parse(&rendered).expect("builtin place parses back");
+        assert!(parsed.favourites[0].path.is_none());
+        assert!(parsed.favourites[0].name.is_none());
+    }
+
+    #[test]
+    fn extra_nodes_keep_the_original_formatter() {
+        let mut places = Places {
+            favourites: vec![place("folder:/tmp/alpha", "alpha", "/tmp/alpha", false)],
+            ..Places::default()
+        };
+        let extra: KdlDocument = "custom \"node\" {\n    nested 1\n}\n".parse().unwrap();
+        places.extra = extra.nodes().to_vec();
+        assert_eq!(render(&places), render_document(&places));
+        let rendered = render(&places);
+        assert!(rendered.contains("custom"));
+        assert!(rendered.contains("nested 1"));
+    }
+
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_places_render() {
+        for count in [1_000usize, 5_000, 10_000] {
+            let mut places = Places::default();
+            for index in 0..count {
+                let place = place(
+                    &format!("folder:/home/you/projects/project-{index}/subfolder"),
+                    &format!("Project {index}"),
+                    &format!("/home/you/projects/project-{index}/subfolder"),
+                    index % 7 == 0,
+                );
+                if index % 2 == 0 {
+                    places.favourites.push(place);
+                } else {
+                    places.locations.push(place);
+                }
+            }
+            let median = |mut samples: Vec<f64>| {
+                samples.sort_by(f64::total_cmp);
+                samples[samples.len() / 2]
+            };
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for _ in 0..5 {
+                let at = std::time::Instant::now();
+                std::hint::black_box(render_document(&places));
+                old.push(at.elapsed().as_secs_f64() * 1e3);
+                let at = std::time::Instant::now();
+                std::hint::black_box(render(&places));
+                new.push(at.elapsed().as_secs_f64() * 1e3);
+            }
+            let old = median(old);
+            let new = median(new);
+            println!(
+                "perf_places_render {count} places: old {old:.4} ms, direct {new:.4} ms ({:.1}x)",
+                old / new
+            );
+        }
+    }
 
     #[test]
     fn duplicate_blocks_merge_and_wrong_typed_entries_are_reported_skipped() {
