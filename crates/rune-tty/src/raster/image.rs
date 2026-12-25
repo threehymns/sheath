@@ -71,9 +71,9 @@ fn taps(axis: Axis) -> Vec<Tap> {
         .collect()
 }
 
-/// Draws one placement. `top` is the overscan row the raster carries above the viewport, since
-/// placement rows are counted from the viewport's own top; `clip_top`/`clip_bottom` limit the
-/// rows painted, which is what repainting a single band of the grid asks for.
+/// Draws one placement. Placement rows are counted from the viewport's own top, so the raster's
+/// overscan row (`canvas.line_px`) shifts them down; `clip` limits the rows painted to a
+/// `(top, bottom)` range, which is what repainting a single band of the grid asks for.
 pub fn paint_image(
     dst: &mut [u8],
     canvas: Canvas,

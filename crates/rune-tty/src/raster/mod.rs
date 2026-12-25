@@ -31,7 +31,6 @@ mod tests;
 use std::cell::RefCell;
 
 use rune::Pixels;
-use rune::color::srgb_encode;
 
 use crate::grid::{Frame, Line, Placement};
 
@@ -47,8 +46,8 @@ pub struct Palette {
 
 /// A colour as sRGB bytes, the way the texture holds pixels.
 pub fn rgb(color: rune::Color) -> [u8; 3] {
-    let byte = |value: f32| (srgb_encode(value) * 255.0).round().clamp(0.0, 255.0) as u8;
-    [byte(color.r), byte(color.g), byte(color.b)]
+    let color = crate::rgb(color);
+    [color.r, color.g, color.b]
 }
 
 /// What the cached image was made in. A view build that changed nothing about the grid (a moved
