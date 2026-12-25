@@ -7,7 +7,7 @@
 use super::Entry;
 pub(crate) use super::scan::sort_rows;
 use super::scan::{Found, contains_folded};
-use crate::rules::{EntryRef, Rules};
+use crate::rules::{EntryPlan, EntryRef, Rules};
 use rune_kit::SortDir;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -239,14 +239,15 @@ impl Listing {
             self.truncated = false;
         }
         let searching = self.parked.is_some();
-        let (has_entries, needs_path) = rules.entry_flags();
+        let plan = rules.entry_plan();
+        let needs_path = plan.needs_path();
         let mut order = Vec::with_capacity(self.rows.len());
         // The folder count is the unhidden rows, counted in this same pass: a second walk
         // would re-run every row's rule checks for a number already known here. While
         // searching the count is the parked folder's, which this pass never sees.
         let mut unhidden = 0;
         for (index, entry) in self.rows.iter().enumerate() {
-            if Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path) {
+            if Self::hidden_with(entry, rules, &plan, show_hidden, needs_path) {
                 continue;
             }
             unhidden += 1;
@@ -259,8 +260,8 @@ impl Listing {
             Self::count_unhidden_rows(
                 self.parked.as_deref().unwrap_or(&[]),
                 rules,
+                &plan,
                 show_hidden,
-                has_entries,
                 needs_path,
             )
         } else {
@@ -273,12 +274,12 @@ impl Listing {
     fn count_unhidden_rows(
         rows: &[Entry],
         rules: &Rules,
+        plan: &EntryPlan,
         show_hidden: bool,
-        has_entries: bool,
         needs_path: bool,
     ) -> usize {
         rows.iter()
-            .filter(|entry| !Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path))
+            .filter(|entry| !Self::hidden_with(entry, rules, plan, show_hidden, needs_path))
             .count()
     }
 
@@ -561,24 +562,27 @@ impl Listing {
         }
     }
 
-    // `has_entries`/`needs_path` are the caller's once-per-pass `entry_flags`: asking per row
-    // would rescan every rule for every row. With no entry rules a row hides nothing by rule,
-    // and with no path pattern no matcher reads the path, so the empty path stands in for it
-    // and the row's path is never turned into a string.
+    // `plan`/`needs_path` are the caller's once-per-pass entry plan: asking per row would
+    // rescan every rule for every row. With no active entry rules a row hides nothing by
+    // rule, and with no path pattern no matcher reads the path, so the empty path stands in
+    // for it and the row's path is never turned into a string.
     fn hidden_with(
         entry: &Entry,
         rules: &Rules,
+        plan: &EntryPlan,
         show_hidden: bool,
-        has_entries: bool,
         needs_path: bool,
     ) -> bool {
-        if has_entries {
+        if plan.has_entries() {
             let path = needs_path.then(|| entry.path.to_string_lossy());
-            if let Some(hidden) = rules.hidden(&EntryRef {
-                path: path.as_deref().unwrap_or(""),
-                name: &entry.name,
-                is_dir: entry.is_dir,
-            }) {
+            if let Some(hidden) = plan.hidden(
+                rules,
+                &EntryRef {
+                    path: path.as_deref().unwrap_or(""),
+                    name: &entry.name,
+                    is_dir: entry.is_dir,
+                },
+            ) {
                 return hidden;
             }
         }

@@ -1,12 +1,13 @@
 use crate::app::Layout;
 use kdl::{KdlDocument, KdlNode};
 use rune_kit::SortDir;
+use std::collections::HashMap;
 use std::path::Path;
 
 mod pattern;
 mod prop;
 
-pub(crate) use pattern::{CompiledGlob, CompiledPathGlob};
+pub(crate) use pattern::{CompiledGlob, CompiledPathGlob, normalized_path};
 pub use pattern::{glob, path_match, quote};
 pub use prop::{Prop, PropId, Props};
 
@@ -379,6 +380,73 @@ fn merge<T: Copy>(slot: &mut Option<T>, prop: Prop<T>) {
     }
 }
 
+/// The entry-rule work for one listing pass: exact literal path rules indexed by their
+/// normalized path, and every other entry rule in its original order as fallback. Built
+/// per pass and never cached on `Rules`, so in-place rule edits cannot leave it stale.
+#[derive(Default)]
+pub(crate) struct EntryPlan {
+    exact: HashMap<String, Vec<usize>>,
+    fallback: Vec<usize>,
+    has_entries: bool,
+    needs_path: bool,
+}
+
+impl EntryPlan {
+    pub(crate) fn has_entries(&self) -> bool {
+        self.has_entries
+    }
+
+    pub(crate) fn needs_path(&self) -> bool {
+        self.needs_path
+    }
+
+    pub(crate) fn hidden(&self, rules: &Rules, entry: &EntryRef<'_>) -> Option<bool> {
+        if !self.has_entries {
+            return None;
+        }
+        let exact = if self.exact.is_empty() {
+            &[][..]
+        } else {
+            let key = normalized_path(entry.path);
+            self.exact.get(key.as_ref()).map_or(&[][..], Vec::as_slice)
+        };
+        let mut hidden = None;
+        let (mut exact_at, mut fallback_at) = (0, 0);
+        // Exact candidates and fallback indices are disjoint and each list is in rule order,
+        // so one merge walks both in the original order without allocating.
+        while exact_at < exact.len() || fallback_at < self.fallback.len() {
+            let index = if fallback_at >= self.fallback.len()
+                || (exact_at < exact.len() && exact[exact_at] < self.fallback[fallback_at])
+            {
+                let index = exact[exact_at];
+                exact_at += 1;
+                index
+            } else {
+                let index = self.fallback[fallback_at];
+                fallback_at += 1;
+                index
+            };
+            let rule = &rules.rules[index];
+            if rule.applies_to_entry(entry) {
+                merge(&mut hidden, rule.props.hidden);
+            }
+        }
+        hidden
+    }
+}
+
+fn exact_matcher_key(matcher: &Matcher) -> Option<String> {
+    if matcher.name.is_some()
+        || matcher.kind.is_some()
+        || matcher.extension.is_some()
+        || matcher.min_items.is_some()
+        || matcher.max_items.is_some()
+    {
+        return None;
+    }
+    pattern::exact_literal_path(matcher.path.as_deref()?)
+}
+
 impl Rules {
     pub fn parse(doc: &KdlDocument) -> Result<Rules, String> {
         let mut rules = Vec::new();
@@ -433,30 +501,45 @@ impl Rules {
             .rposition(|rule| rule.applies_to_entry(entry))
     }
 
-    /// Whether any rule is about entries, plus whether any entry matcher reads a row's path,
-    /// in one scan: a filter over thousands of rows asks once per pass instead of once per
-    /// row, and a rule set with no path pattern never turns a row's path into a string at
-    /// all.
-    pub fn entry_flags(&self) -> (bool, bool) {
-        let mut has_entries = false;
-        let mut needs_path = false;
-        for rule in &self.rules {
-            if rule.kind != Kind::Entry {
+    /// Build the per-pass entry-rule plan. Rules whose hidden property is unset cannot change
+    /// `hidden`, so they are left out; exact literal path rules go into the path index and
+    /// every other active entry rule is scanned in order as fallback.
+    pub(crate) fn entry_plan(&self) -> EntryPlan {
+        let mut plan = EntryPlan::default();
+        for (index, rule) in self.rules.iter().enumerate() {
+            if rule.kind != Kind::Entry || rule.props.hidden == Prop::Unset {
                 continue;
             }
-            has_entries = true;
-            needs_path |= rule
+            plan.has_entries = true;
+            plan.needs_path |= rule
                 .matches
                 .iter()
                 .chain(&rule.excludes)
                 .any(|matcher| matcher.path.is_some());
-            if needs_path {
-                return (true, true);
+            let keys: Option<Vec<String>> = if rule.excludes.is_empty() && !rule.matches.is_empty()
+            {
+                rule.matches.iter().map(exact_matcher_key).collect()
+            } else {
+                None
+            };
+            match keys {
+                Some(keys) => {
+                    for key in keys {
+                        let indices = plan.exact.entry(key).or_default();
+                        if indices.last() != Some(&index) {
+                            indices.push(index);
+                        }
+                    }
+                }
+                None => plan.fallback.push(index),
             }
         }
-        (has_entries, needs_path)
+        plan
     }
 
+    /// The linear reference: kept as the oracle the per-pass plan is checked against in
+    /// tests.
+    #[cfg(test)]
     pub fn hidden(&self, entry: &EntryRef<'_>) -> Option<bool> {
         let mut hidden = None;
         for rule in &self.rules {

@@ -247,16 +247,41 @@ impl CompiledPathGlob {
     }
 
     pub(crate) fn matches(&self, path: &str) -> bool {
-        let path = path.replace('\\', "/");
-        let path = path.trim_end_matches('/');
-        let path = if path.is_empty() { "/" } else { path };
-        let hits = self.glob.matches(path.as_bytes());
-        let base_hits = self
-            .base
-            .as_ref()
-            .is_some_and(|base| base.matches(path.as_bytes()));
+        let path = normalized_path(path);
+        let bytes = path.as_bytes();
+        let hits = self.glob.matches(bytes);
+        let base_hits = self.base.as_ref().is_some_and(|base| base.matches(bytes));
         hits || base_hits
     }
+}
+
+/// A path as `CompiledPathGlob` compares it: backslashes folded, trailing slashes dropped,
+/// and an empty path standing for the root. Borrows the input when it is already in that form.
+pub(crate) fn normalized_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.is_empty() && !path.contains('\\') && !path.ends_with('/') {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let folded = path.replace('\\', "/");
+    let trimmed = folded.trim_end_matches('/');
+    if trimmed.is_empty() {
+        std::borrow::Cow::Borrowed("/")
+    } else {
+        std::borrow::Cow::Owned(trimmed.to_owned())
+    }
+}
+
+/// The normalized path an exact literal matcher can match, if its pattern has no wildcard and
+/// is already in normalized form. Patterns with a wildcard, a non-root trailing slash, or an
+/// empty body are left to the ordinary matcher.
+pub(crate) fn exact_literal_path(pattern: &str) -> Option<String> {
+    let expanded = expand_home(pattern).replace('\\', "/");
+    if expanded.is_empty() || expanded.bytes().any(|byte| byte == b'*' || byte == b'?') {
+        return None;
+    }
+    if expanded.len() > 1 && expanded.ends_with('/') {
+        return None;
+    }
+    Some(expanded)
 }
 
 pub fn path_match(pattern: &str, path: &str) -> bool {
