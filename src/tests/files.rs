@@ -185,6 +185,15 @@ fn copy_path_for_an_archive_entry_is_the_archive_itself() {
         archive,
         "Copy Path carries the archive, the real path the entry lives at"
     );
+    let mut rt = runtime(app);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.update(|app, tx| app.copy_paths(tx));
+    assert_eq!(
+        clipboard.text().map(|t| t.to_string()),
+        Some(crate::app::App::short_path(&archive)),
+        "Copy Path copies the archive for an archive entry"
+    );
     let entry_path = plain
         .selected_entry()
         .expect("the file is selected")
