@@ -63,7 +63,7 @@ pub(super) fn rule_picker_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
             .on_press(move |s: &mut App| s.choose_rule(index))
             .child(labels)
             .child(
-                text(rule.kind_label())
+                text(rule.kind.label())
                     .font(k.ty.caption())
                     .color(k.c.text_muted),
             );

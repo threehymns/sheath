@@ -279,10 +279,6 @@ impl Rule {
         }
     }
 
-    pub fn kind_label(&self) -> &'static str {
-        self.kind.label()
-    }
-
     pub fn details(&self) -> String {
         let mut parts = Vec::new();
         for matcher in &self.matches {
