@@ -1,7 +1,7 @@
 //! The resource table (`resources.arsc`). The manifest names the launcher icon by resource id,
 //! and this maps that id to the file path that carries it, whatever the file is called.
 
-use super::axml::{Pool, u16_at, u32_at};
+use super::axml::{Pool, color, u16_at, u32_at};
 use std::collections::HashMap;
 
 const TABLE: u16 = 0x0002;
@@ -144,7 +144,8 @@ fn type_chunk(bytes: &[u8], at: usize, package: u8, global: &Pool, table: &mut T
         if flags & 0x0001 != 0 || flags & 0x0008 != 0 {
             continue;
         }
-        let raw = match *bytes.get(value + 3).unwrap_or(&0) {
+        let kind = *bytes.get(value + 3).unwrap_or(&0);
+        let raw = match kind {
             0x01 => match u32_at(bytes, value + 4) {
                 Some(next) => Raw::Ref(next),
                 None => Raw::Other,
@@ -153,10 +154,9 @@ fn type_chunk(bytes: &[u8], at: usize, package: u8, global: &Pool, table: &mut T
                 Some(path) => Raw::Str(path.to_owned()),
                 None => Raw::Other,
             },
-            0x1c => u32_at(bytes, value + 4).map_or(Raw::Other, Raw::Color),
-            0x1d => u32_at(bytes, value + 4).map_or(Raw::Other, |color| {
-                Raw::Color(0xff00_0000 | (color & 0x00ff_ffff))
-            }),
+            0x1c..=0x1f => u32_at(bytes, value + 4)
+                .and_then(|data| color(kind, data))
+                .map_or(Raw::Other, Raw::Color),
             _ => Raw::Other,
         };
         table
