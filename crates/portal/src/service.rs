@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_process::Child;
+use futures_lite::StreamExt;
 use futures_lite::future;
 use futures_lite::io::AsyncReadExt;
-use zbus::zvariant::{Array, OwnedObjectPath, OwnedValue, Str, Value};
+use zbus::fdo::{DBusProxy, RequestNameFlags};
+use zbus::zvariant::{Array, OwnedObjectPath, OwnedValue, Str, Structure, Value};
 use zbus::{Connection, conn::Builder};
 
 use crate::spec::{self, Method, Options};
@@ -82,10 +84,13 @@ impl Backend {
         let wants_report = (method != Method::SaveFiles && !request.filters.is_empty())
             || !request.choices.is_empty();
         let report = if wants_report {
-            tempfile::Builder::new()
-                .prefix("sheath-report-")
-                .tempfile()
-                .ok()
+            match tempfile::Builder::new().prefix("sheath-report-").tempfile() {
+                Ok(report) => Some(report),
+                Err(error) => {
+                    eprintln!("sheath: couldn’t make the report file: {error}");
+                    return (spec::FAILED, HashMap::new());
+                }
+            }
         } else {
             None
         };
@@ -101,43 +106,50 @@ impl Backend {
                 return (spec::FAILED, HashMap::new());
             }
         };
-        let mut stdout = match child.stdout.take() {
-            Some(stdout) => stdout,
-            None => {
-                eprintln!("sheath: the picker has no output pipe");
-                return (spec::FAILED, HashMap::new());
-            }
-        };
+        let mut stdout = child.stdout.take().expect("the picker’s stdout is piped");
         let stderr = child.stderr.take();
         // Both pipes are drained while the picker runs: a long set of paths fills the output pipe
         // before the child exits, and the child would then wait for a reader that is itself
         // waiting for the child. The stderr read is kept for a picker that dies without a word.
         let output = async move {
             let mut buffer = Vec::new();
-            let _ = stdout.read_to_end(&mut buffer).await;
-            buffer
+            let result = stdout.read_to_end(&mut buffer).await;
+            (buffer, result)
         };
         let complaints = async move {
             let mut buffer = Vec::new();
-            if let Some(mut stderr) = stderr {
-                let _ = stderr.read_to_end(&mut buffer).await;
-            }
-            buffer
+            let result = match stderr {
+                Some(mut stderr) => stderr.read_to_end(&mut buffer).await,
+                None => Ok(0),
+            };
+            (buffer, result)
         };
         let control = Arc::new(RequestControl::new(child));
         let object = RequestObject {
             control: control.clone(),
         };
-        if let Err(error) = self
+        match self
             .connection
             .object_server()
             .at(handle.clone(), object)
             .await
         {
-            eprintln!("sheath: couldn’t export the request at {handle}: {error}");
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("sheath: the request at {handle} is already exported");
+                control.close();
+                let _ = control.wait_for_exit().await;
+                return (spec::FAILED, HashMap::new());
+            }
+            Err(error) => {
+                eprintln!("sheath: couldn’t export the request at {handle}: {error}");
+                control.close();
+                let _ = control.wait_for_exit().await;
+                return (spec::FAILED, HashMap::new());
+            }
         }
 
-        let (status, (output, complaints)) =
+        let (status, ((output, output_read), (complaints, complaints_read))) =
             future::zip(control.wait_for_exit(), future::zip(output, complaints)).await;
         let cancelled = control.is_closed();
 
@@ -148,6 +160,13 @@ impl Backend {
             .await;
         if cancelled {
             return (spec::CANCELLED, HashMap::new());
+        }
+        if let Err(error) = complaints_read {
+            eprintln!("sheath: couldn’t read the picker’s errors: {error}");
+        }
+        if let Err(error) = output_read {
+            eprintln!("sheath: couldn’t read the picker’s answer: {error}");
+            return (spec::FAILED, HashMap::new());
         }
         let answer = spec::outcome(status, &output);
         if answer.response == spec::FAILED {
@@ -295,35 +314,54 @@ fn results(
         .iter()
         .map(|path| Str::from(spec::file_uri(path)))
         .collect();
-    if let Ok(value) = OwnedValue::try_from(Value::Array(Array::from(uris))) {
-        results.insert("uris".to_owned(), value);
-    }
+    results.insert(
+        "uris".to_owned(),
+        OwnedValue::try_from(Value::Array(Array::from(uris)))
+            .expect("an array of strings is an owned value"),
+    );
     if let Some(filter) = current_filter {
         results.insert("current_filter".to_owned(), filter);
     }
     // The protocol's answer is `a(ss)`: one id and one selected value per choice the request
     // offered, in the order it offered them.
-    if !choices.is_empty()
-        && let Ok(value) = OwnedValue::try_from(Value::Array(Array::from(choices.to_vec())))
-    {
-        results.insert("choices".to_owned(), value);
+    if !choices.is_empty() {
+        results.insert(
+            "choices".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(choices.to_vec())))
+                .expect("an array of string pairs is an owned value"),
+        );
     }
     results
 }
 
-fn offered_filters(options: &HashMap<String, OwnedValue>) -> Vec<OwnedValue> {
+fn offered_filters(options: &HashMap<String, OwnedValue>) -> Vec<(String, Vec<(u32, String)>)> {
     let filters = options
         .get("filters")
-        .and_then(|value| Vec::<OwnedValue>::try_from(value.clone()).ok())
+        .and_then(|value| Vec::<(String, Vec<(u32, String)>)>::try_from(value.clone()).ok())
         .unwrap_or_default();
     if !filters.is_empty() {
         return filters;
     }
-    options.get("current_filter").cloned().into_iter().collect()
+    options
+        .get("current_filter")
+        .and_then(|value| <(String, Vec<(u32, String)>)>::try_from(value.clone()).ok())
+        .into_iter()
+        .collect()
 }
 
 fn frontend_filter(options: &HashMap<String, OwnedValue>, index: usize) -> Option<OwnedValue> {
-    offered_filters(options).get(index).cloned()
+    let filter = offered_filters(options).into_iter().nth(index)?;
+    OwnedValue::try_from(Value::Structure(Structure::from(filter))).ok()
+}
+
+fn path_option(options: &HashMap<String, OwnedValue>, key: &str) -> Option<PathBuf> {
+    options.get(key).and_then(|value| {
+        if let Ok(bytes) = Vec::<u8>::try_from(value.clone()) {
+            let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+            return (!bytes.is_empty()).then(|| spec::path_from_bytes(bytes));
+        }
+        String::try_from(value.clone()).ok().map(PathBuf::from)
+    })
 }
 
 fn read_options(options: &HashMap<String, OwnedValue>) -> Options {
@@ -339,13 +377,7 @@ fn read_options(options: &HashMap<String, OwnedValue>) -> Options {
             .and_then(|value| String::try_from(value.clone()).ok())
             .unwrap_or_default(),
         // `current_file` is an `ay` like `current_folder`: a NUL-terminated path, not a URI.
-        current_file: options.get("current_file").and_then(|value| {
-            if let Ok(bytes) = Vec::<u8>::try_from(value.clone()) {
-                let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
-                return (!bytes.is_empty()).then(|| spec::path_from_bytes(bytes));
-            }
-            String::try_from(value.clone()).ok().map(PathBuf::from)
-        }),
+        current_file: path_option(options, "current_file"),
         filters: options
             .get("filters")
             .and_then(|value| Vec::<(String, Vec<(u32, String)>)>::try_from(value.clone()).ok())
@@ -357,13 +389,7 @@ fn read_options(options: &HashMap<String, OwnedValue>) -> Options {
             .get("accept_label")
             .and_then(|value| String::try_from(value.clone()).ok())
             .unwrap_or_default(),
-        current_folder: options.get("current_folder").and_then(|value| {
-            if let Ok(bytes) = Vec::<u8>::try_from(value.clone()) {
-                let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
-                return (!bytes.is_empty()).then(|| spec::path_from_bytes(bytes));
-            }
-            String::try_from(value.clone()).ok().map(PathBuf::from)
-        }),
+        current_folder: path_option(options, "current_folder"),
         // `files` is an `aay`: each file name is NUL-terminated bytes, not a string.
         files: options
             .get("files")
@@ -401,11 +427,7 @@ fn flag(value: Option<&OwnedValue>) -> bool {
 }
 
 pub fn serve() -> Result<(), String> {
-    async_io::block_on(async {
-        serve_backend().await?;
-        std::future::pending::<()>().await;
-        Ok(())
-    })
+    async_io::block_on(serve_backend())
 }
 
 async fn serve_backend() -> Result<(), String> {
@@ -418,6 +440,10 @@ async fn serve_backend() -> Result<(), String> {
         .build()
         .await
         .map_err(|error| format!("couldn’t reach the session bus: {error}"))?;
+    serve_on(connection, exe).await
+}
+
+async fn serve_on(connection: Connection, exe: PathBuf) -> Result<(), String> {
     connection
         .object_server()
         .at(
@@ -430,10 +456,21 @@ async fn serve_backend() -> Result<(), String> {
         )
         .await
         .map_err(|error| format!("couldn’t serve {INTERFACE}: {error}"))?;
+    let dbus = DBusProxy::new(&connection)
+        .await
+        .map_err(|error| format!("couldn’t reach the bus daemon: {error}"))?;
+    let mut lost = dbus
+        .receive_name_lost_with_args(&[(0, NAME)])
+        .await
+        .map_err(|error| format!("couldn’t watch {NAME}: {error}"))?;
     connection
-        .request_name(NAME)
+        .request_name_with_flags(NAME, RequestNameFlags::DoNotQueue.into())
         .await
         .map_err(|error| format!("couldn’t own {NAME}: {error}"))?;
+    future::or(connection.closed(), async {
+        lost.next().await;
+    })
+    .await;
     Ok(())
 }
 

@@ -1,9 +1,10 @@
-use super::super::{INTERFACE, PATH};
+use super::super::{INTERFACE, NAME, PATH};
 use super::{TestBus, call, connect, filter_value, handle, script, serve};
 use crate::spec;
 use std::collections::HashMap;
 use std::time::Duration;
-use zbus::zvariant::{Array, OwnedValue, Structure, Value};
+use zbus::Connection;
+use zbus::zvariant::{Array, OwnedObjectPath, OwnedValue, Structure, Value};
 
 type ChoiceRow<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
 
@@ -37,6 +38,22 @@ fn reporting_script(report: &str, path: &str) -> String {
          done\n\
          printf '%s\\0' '{path}'\n"
     )
+}
+
+async fn wait_for_request(connection: &Connection, handle: &OwnedObjectPath) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while connection
+        .object_server()
+        .interface::<_, super::super::RequestObject>(handle)
+        .await
+        .is_err()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "request object exported"
+        );
+        async_io::Timer::after(Duration::from_millis(10)).await;
+    }
 }
 
 #[test]
@@ -82,7 +99,7 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
             &body,
         );
         let close = async {
-            async_io::Timer::after(Duration::from_millis(250)).await;
+            wait_for_request(&connection, &handle).await;
             connection
                 .call_method(
                     Some(destination.as_str()),
@@ -103,10 +120,67 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
     }
 
     {
+        let picker = script(dir.path(), "duplicate.sh", "#!/bin/sh\nexec sleep 5\n");
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let handle = handle("duplicate");
+        let destination = connection.unique_name().unwrap().to_string();
+        let body = (
+            handle.clone(),
+            "test.app",
+            "",
+            "A test dialog",
+            HashMap::<String, OwnedValue>::new(),
+        );
+        let first = connection.call_method(
+            Some(destination.as_str()),
+            PATH,
+            Some(INTERFACE),
+            "OpenFile",
+            &body,
+        );
+        let second = async {
+            wait_for_request(&connection, &handle).await;
+            connection
+                .call_method(
+                    Some(destination.as_str()),
+                    PATH,
+                    Some(INTERFACE),
+                    "OpenFile",
+                    &body,
+                )
+                .await
+        };
+        let close = async {
+            let second = second.await.unwrap();
+            let (response, results): (u32, HashMap<String, OwnedValue>) =
+                second.body().deserialize().unwrap();
+            assert_eq!(response, spec::FAILED, "a duplicate handle is refused");
+            assert!(results.is_empty());
+            connection
+                .call_method(
+                    Some(destination.as_str()),
+                    handle.clone(),
+                    Some("org.freedesktop.impl.portal.Request"),
+                    "Close",
+                    &(),
+                )
+                .await
+        };
+        let (reply, closed) = async_io::block_on(futures_util::future::join(first, close));
+        let reply = reply.unwrap();
+        closed.unwrap();
+        let (response, results): (u32, HashMap<String, OwnedValue>) =
+            reply.body().deserialize().unwrap();
+        assert_eq!(response, spec::CANCELLED);
+        assert!(results.is_empty());
+    }
+
+    {
         let picker = script(
             dir.path(),
             "filter.sh",
-            &reporting_script("1", "/tmp/chosen.png"),
+            &reporting_script("filter 1\n", "/tmp/chosen.png"),
         );
         let connection = connect(&bus);
         serve(&connection, &picker);
@@ -139,7 +213,7 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         let picker = script(
             dir.path(),
             "lone-filter.sh",
-            &reporting_script("0", "/tmp/chosen.txt"),
+            &reporting_script("filter 0\n", "/tmp/chosen.txt"),
         );
         let connection = connect(&bus);
         serve(&connection, &picker);
@@ -160,6 +234,44 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
             chosen,
             filter_value("Docs", &[(1, "application/pdf")]),
             "the answer keeps the MIME row the frontend sent, not the picker's globs"
+        );
+    }
+
+    {
+        let picker = script(
+            dir.path(),
+            "malformed-filters.sh",
+            &reporting_script("filter 0\n", "/tmp/chosen.txt"),
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "filters".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(vec!["not a filter".to_owned()])))
+                .unwrap(),
+        );
+        options.insert(
+            "current_filter".to_owned(),
+            OwnedValue::try_from(Value::Structure(Structure::from(filter_value(
+                "Docs",
+                &[(1, "application/pdf")],
+            ))))
+            .unwrap(),
+        );
+        let (response, results) = call(
+            &connection,
+            &handle("malformed_filters"),
+            "SaveFile",
+            options,
+        );
+        assert_eq!(response, spec::CHOSE);
+        let chosen: (String, Vec<(u32, String)>) =
+            <(String, Vec<(u32, String)>)>::try_from(results["current_filter"].clone()).unwrap();
+        assert_eq!(
+            chosen,
+            filter_value("Docs", &[(1, "application/pdf")]),
+            "malformed filters fall back to current_filter"
         );
     }
 
@@ -439,4 +551,47 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
             "the existing name is numbered, not overwritten"
         );
     }
+}
+
+#[test]
+fn a_second_backend_refuses_the_name_and_the_first_exits_when_the_bus_closes() {
+    let Some(bus) = TestBus::start() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let picker = script(
+        dir.path(),
+        "open.sh",
+        "#!/bin/sh\nprintf '/tmp/chosen.txt\\0'\n",
+    );
+    let first = connect(&bus);
+    let serving = {
+        let connection = first.clone();
+        let picker = picker.clone();
+        std::thread::spawn(move || async_io::block_on(super::super::serve_on(connection, picker)))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let owned = async_io::block_on(async {
+            zbus::fdo::DBusProxy::new(&first)
+                .await
+                .unwrap()
+                .name_has_owner(NAME.try_into().unwrap())
+                .await
+                .unwrap()
+        });
+        if owned {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first backend owns the name"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let second = connect(&bus);
+    let result = async_io::block_on(super::super::serve_on(second, picker));
+    assert!(result.is_err(), "second backend refused");
+    async_io::block_on(first.close()).unwrap();
+    serving.join().unwrap().unwrap();
 }
