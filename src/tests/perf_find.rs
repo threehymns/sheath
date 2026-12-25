@@ -287,3 +287,105 @@ fn perf_find_rebuild_churn() {
         cycles as f64 / elapsed
     );
 }
+
+// Repeated searches and the first apply after a reload, on the broad "zz"
+// query (15,000 hits): one poll can ask for the same query several times, so a
+// repeated `apply_filter` should not re-run the fff search, the supplement
+// scan and the merge, and the first apply after a reload (which drops the
+// memoized search with the invalidation, while the stale index keeps serving)
+// is the leg that still recomputes. Both legs must serve exactly the cold
+// first result — same count, same set of names — or the memo is answering
+// from rows the uncached search would not have returned. The fixture mirrors
+// `perf_search_entry_at` in perf.rs, which stays there under the size hook.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_search_memo() {
+    let dir = TempDir::new().unwrap();
+    for sub in 0..100 {
+        let folder = dir.path().join(format!("sub{sub:03}"));
+        fs::create_dir(&folder).unwrap();
+        for i in 0..150 {
+            fs::write(folder.join(format!("zz-{sub:03}-{i:03}.txt")), "x").unwrap();
+        }
+        for i in 0..25 {
+            fs::write(folder.join(format!("notes-{sub:03}-{i:02}.txt")), "x").unwrap();
+        }
+        for i in 0..25 {
+            fs::write(
+                folder.join(format!(".notes-hidden-{sub:03}-{i:02}.txt")),
+                "x",
+            )
+            .unwrap();
+        }
+    }
+    fn sorted_names(app: &crate::app::App) -> Vec<String> {
+        let mut got: Vec<String> = names(app).iter().map(|name| (*name).to_owned()).collect();
+        got.sort();
+        got
+    }
+
+    let mut app = app(&dir);
+    app.show_hidden = true;
+    app.search = TextEdit::new("zz");
+    app.apply_filter();
+    app.settle_find();
+    app.apply_filter();
+    let cold = sorted_names(&app);
+    assert!(
+        cold.len() >= 10_000,
+        "the broad `zz` query finds the zz files: {} rows",
+        cold.len()
+    );
+
+    // The same-query repeat loop: what a poll that re-filters several times
+    // (a scan landing, a sort landing, the find landing) pays per repeat.
+    for _ in 0..5 {
+        app.apply_filter();
+        black_box(app.listing.len());
+    }
+    let mut warm = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let at = Instant::now();
+        app.apply_filter();
+        warm.push(at.elapsed().as_secs_f64() * 1e3);
+        black_box(app.listing.len());
+    }
+    assert_eq!(
+        sorted_names(&app),
+        cold,
+        "warm repeats serve exactly the cold set of names"
+    );
+    warm.sort_by(f64::total_cmp);
+    eprintln!(
+        "perf_search_memo warm \"zz\" 20000 files: {:.3} ms median, {:.3} ms p95 per apply_filter ({} rows)",
+        warm[warm.len() / 2],
+        warm[(warm.len() as f64 * 0.95) as usize],
+        app.listing.len()
+    );
+
+    // The first apply after a reload: the invalidation drops the memoized
+    // search (the stale index and its hit rows keep serving), so this apply
+    // recomputes the search once over that index. Timed per reload cycle.
+    let mut first = Vec::with_capacity(7);
+    for _ in 0..7 {
+        app.reload();
+        let at = Instant::now();
+        app.apply_filter();
+        first.push(at.elapsed().as_secs_f64() * 1e3);
+        black_box(app.listing.len());
+        assert_eq!(
+            sorted_names(&app),
+            cold,
+            "the first apply after a reload serves exactly the cold set of names"
+        );
+    }
+    first.sort_by(f64::total_cmp);
+    eprintln!(
+        "perf_search_memo first_after_reload \"zz\" 20000 files: {:.3} ms median, {:.3} ms p95 per apply_filter ({} rows)",
+        first[first.len() / 2],
+        first[(first.len() as f64 * 0.95) as usize],
+        app.listing.len()
+    );
+    app.settle_find();
+    app.settle_scan();
+}
