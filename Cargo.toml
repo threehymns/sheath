@@ -20,6 +20,15 @@ members = [
 ]
 resolver = "3"
 
+# Dev and test builds keep file/line backtraces for workspace code but skip debug info for
+# dependencies, which are the bulk of target/debug and the slowest part to link. Release
+# builds keep their own settings below and are unaffected.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Release builds cross many crates at frame rate, so thin LTO can inline across those
 # boundaries where codegen-units=16 cannot; a single codegen unit lets it see each crate
 # whole. The rest pins the defaults this already matched, so a future Cargo default change
