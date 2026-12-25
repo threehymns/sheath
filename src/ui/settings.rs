@@ -19,7 +19,7 @@ mod metrics;
 pub(super) use actions_ui::settings::{settings_row, settings_section, settings_section_action};
 pub(super) use metrics::*;
 
-pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
+pub(super) fn settings_layer(s: &App, k: &'static Kit, layers: &mut Vec<El>) {
     let Some(tab) = s.settings else {
         return;
     };

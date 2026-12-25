@@ -4,7 +4,7 @@ mod prop;
 mod rules;
 
 use crate::app::App;
-use crate::rules::{Kind, Rule};
+use crate::rules::Kind;
 use kdl::KdlDocument;
 
 pub use draft::RuleEdit;
@@ -109,7 +109,8 @@ impl App {
     }
 }
 
-pub fn rule_key(rules: &[Rule], index: usize) -> Option<String> {
+#[cfg(test)]
+pub fn rule_key(rules: &[crate::rules::Rule], index: usize) -> Option<String> {
     let rule = rules.get(index)?;
     let summary = rule.summary();
     let occurrence = rules[..index]
@@ -117,6 +118,17 @@ pub fn rule_key(rules: &[Rule], index: usize) -> Option<String> {
         .filter(|other| other.summary() == summary)
         .count();
     Some(format!("rule-{summary}-{occurrence}"))
+}
+
+/// The virtual row key for a rule. The row's own text line still carries `rule_key` for
+/// accessibility and tests; this key lets reveal jump to a row that is not mounted yet.
+pub fn rule_row_key(index: usize) -> String {
+    format!("rule-row-{index}")
+}
+
+/// The virtual row key for a new rule's form, distinct from the form's own key.
+pub fn new_rule_row_key(index: usize) -> String {
+    format!("rule-editor-new-{index}")
 }
 
 pub(super) fn rule_positions(doc: &KdlDocument) -> Vec<usize> {

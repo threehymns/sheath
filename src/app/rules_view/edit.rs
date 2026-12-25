@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use super::draft::{RuleEdit, form_problem};
 use super::prop::{RuleMenu, RuleProp};
-use super::rule_positions;
+use super::{new_rule_row_key, rule_positions};
 
 impl App {
     /// Whether a rule form is open with unsaved changes: opening another form, starting
@@ -33,7 +33,7 @@ impl App {
         let index = self.rules.rules.len();
         let rule = self.new_rule(kind);
         self.rule_edit = Some(RuleEdit::added(index, rule));
-        self.rule_reveal = Some((format!("rule-editor-{index}"), 1));
+        self.rule_reveal = Some((new_rule_row_key(index), 1));
     }
 
     fn new_rule(&self, kind: Kind) -> Rule {

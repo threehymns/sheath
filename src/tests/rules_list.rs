@@ -119,3 +119,55 @@ fn escape_closes_the_rule_editor_before_the_panel() {
         "and leaves the panel open on the Rules tab behind it"
     );
 }
+
+#[test]
+fn a_long_rules_tab_virtualizes_and_reveals_an_offscreen_rule() {
+    let dir = fixture();
+    let path = crate::rules::quote(&dir.path().display().to_string());
+    let mut config = String::new();
+    for i in 0..80 {
+        let pattern = if i == 70 {
+            path.clone()
+        } else {
+            crate::rules::quote(&format!("/elsewhere-{i}"))
+        };
+        config.push_str(&format!(
+            "folder-rule \"r{i:02}\" {{\n    match path={pattern}\n    layout list\n}}\n"
+        ));
+    }
+    fs::write(dir.path().join("config.kdl"), config).unwrap();
+
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    click(&mut rt, "open-settings");
+    click(&mut rt, "settings-tab-rules");
+
+    assert!(
+        rt.find("rule-r00-0").is_some(),
+        "the first rule is mounted on screen"
+    );
+    assert!(
+        rt.find("rule-r79-0").is_none(),
+        "a far offscreen rule is not built by the virtual list"
+    );
+
+    rt.state.show_folder_rules();
+    for _ in 0..20 {
+        rt.frame(0.1);
+    }
+    let (viewport, _) = rt
+        .presented("settings-scroll")
+        .expect("the settings page scrolls");
+    let (row, _) = rt
+        .presented("rule-r70-0")
+        .expect("the revealed rule is mounted");
+    assert!(
+        row[1] >= viewport[1] - 0.5 && row[1] + row[3] <= viewport[1] + viewport[3] + 0.5,
+        "the revealed rule is scrolled into view: {row:?} in {viewport:?}"
+    );
+    assert!(
+        rt.find("rule-r00-0").is_none(),
+        "the rows left far behind are unmounted again"
+    );
+}

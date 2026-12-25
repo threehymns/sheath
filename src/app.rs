@@ -51,7 +51,11 @@ pub use location::Location;
 pub use marquee::Marquee;
 pub use paths::{home_dir, is_home_path, root_dir};
 pub use places::{DriveMenu, PlaceMenu, PlaceRename, place_rename_edit};
-pub use rules_view::{RULE_ROW_HEIGHT, RuleDrag, RuleEdit, RuleMenu, RuleProp, rule_key};
+#[cfg(test)]
+pub use rules_view::rule_key;
+pub use rules_view::{
+    RULE_ROW_HEIGHT, RuleDrag, RuleEdit, RuleMenu, RuleProp, new_rule_row_key, rule_row_key,
+};
 pub use scrolling::{FILES, poll};
 pub use sheets::{Sheet, SheetKind};
 

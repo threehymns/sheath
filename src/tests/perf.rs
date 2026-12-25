@@ -1162,6 +1162,70 @@ fn perf_sort() {
     }
 }
 
+fn named_rules(count: usize) -> Rules {
+    let mut text = String::new();
+    for i in 0..count {
+        text.push_str(&format!(
+            "folder-rule \"rule-{i}\" {{\n    match path=\"/somewhere-{i}*\"\n    layout grid\n}}\n"
+        ));
+    }
+    let doc: kdl::KdlDocument = text.parse().expect("rules parse");
+    Rules::parse(&doc).expect("rules parse")
+}
+
+fn measure_named_rules_page(label: &str, count: usize, picker: bool) {
+    let dir = long_folder(200);
+    let mut app = app(&dir);
+    app.rules = named_rules(count);
+    if picker {
+        app.open_rule_picker();
+    } else {
+        app.open_tab(crate::app::SettingsTab::Rules);
+    }
+    let mut rt = sized(app, (1180.0, 760.0), 2.0);
+    rt.frame(0.0);
+    for _ in 0..2 {
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+    }
+    let frames = if count >= 5_000 { 5 } else { 20 };
+    let mut ms = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        rt.invalidate();
+        let at = Instant::now();
+        rt.frame(1.0 / 60.0);
+        ms.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    ms.sort_by(f64::total_cmp);
+    let p95 = ms[(ms.len() as f64 * 0.95) as usize];
+    let median = ms[ms.len() / 2];
+    println!(
+        "{label:<26} median {median:>9.3} ms  p95 {p95:>9.3} ms  elems {}",
+        rt.elements().len()
+    );
+}
+
+// The Settings > Rules tab used to build every rule row on each frame, and each row's key
+// scanned every earlier summary to count duplicates. This times whole frames with the Rules tab
+// open over named folder rules, the same fixture the baseline hunt timed.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_rules_tab_frame() {
+    for count in [100usize, 500, 1_000, 5_000] {
+        measure_named_rules_page(&format!("settings rules {count} rules"), count, false);
+    }
+}
+
+// The rule picker had the same unvirtualized list: every open picker built all rule rows on
+// every frame.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_rule_picker_frame() {
+    for count in [500usize, 1_000, 5_000] {
+        measure_named_rules_page(&format!("rule picker {count} rules"), count, true);
+    }
+}
+
 fn median(samples: &mut [f64]) -> f64 {
     samples.sort_by(f64::total_cmp);
     samples[samples.len() / 2]
