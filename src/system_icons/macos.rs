@@ -3,7 +3,8 @@
 //! macOS has no icon theme: `NSWorkspace` returns the picture the Finder shows, from the
 //! file's type and any custom icon its path carries. That image comes back as TIFF, which the
 //! app's existing image decoders shrink to the size the rows and the inspector draw. A type
-//! the workspace declines keeps the built-in glyph.
+//! the workspace declines keeps the built-in glyph. The cache is keyed by path, so a custom
+//! icon is kept and one file's icon never stands in for another's.
 
 use crate::app::Entry;
 use image::ImageFormat;
@@ -12,7 +13,7 @@ use objc2_foundation::NSString;
 use rune::{Image, ImageCache};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The size an icon is shrunk to: the inspector's 52 points at a little over one device pixel
@@ -22,7 +23,7 @@ const ICON_PIXELS: u32 = 64;
 #[derive(Default)]
 pub struct SystemIcons {
     cache: Option<Arc<ImageCache>>,
-    images: RefCell<HashMap<String, Option<Image>>>,
+    images: RefCell<HashMap<PathBuf, Option<Image>>>,
 }
 
 impl SystemIcons {
@@ -33,34 +34,15 @@ impl SystemIcons {
     /// The workspace's picture for a row, if it has one for that folder or type.
     pub fn image(&self, entry: &Entry) -> Option<Image> {
         let cache = self.cache.as_ref()?;
-        let key = key(entry);
-        if let Some(kept) = self.images.borrow().get(&key) {
+        if let Some(kept) = self.images.borrow().get(&entry.path) {
             return kept.clone();
         }
-        // Folders share one generic picture; a custom icon is per path, which the
-        // extension-keyed cache cannot hold for every folder.
-        let path: &Path = if entry.is_dir {
-            Path::new("/")
-        } else {
-            entry.path.as_path()
-        };
-        let image = draw(cache, path);
-        self.images.borrow_mut().insert(key, image.clone());
+        let image = draw(cache, &entry.path);
+        self.images
+            .borrow_mut()
+            .insert(entry.path.clone(), image.clone());
         image
     }
-}
-
-/// The cache key: the folder, or one picture per extension, since the icon follows the type.
-fn key(entry: &Entry) -> String {
-    if entry.is_dir {
-        return "folder".to_owned();
-    }
-    let extension = entry
-        .path
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    format!("file:{extension}")
 }
 
 fn draw(cache: &ImageCache, path: &Path) -> Option<Image> {
