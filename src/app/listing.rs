@@ -148,13 +148,7 @@ impl Listing {
     }
 
     pub(crate) fn selected_ids(&self) -> Vec<String> {
-        self.order
-            .iter()
-            .filter_map(|&row| {
-                let entry = &self.rows[row];
-                self.selection.contains(&entry.id).then(|| entry.id.clone())
-            })
-            .collect()
+        self.selected_rows().map(|entry| entry.id.clone()).collect()
     }
 
     pub(crate) fn selected_rows(&self) -> impl Iterator<Item = &Entry> + '_ {

@@ -39,6 +39,17 @@ fn stem_and_extension(name: &str, is_dir: bool) -> (&str, &str) {
     }
 }
 
+/// The candidate names a numbered copy tries in order: `stem suffix extension`, then
+/// `stem suffix 2 extension`, `stem suffix 3 extension`, and so on.
+fn numbered_candidates<'a>(
+    stem: &'a str,
+    suffix: &'a str,
+    extension: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    std::iter::once(format!("{stem} {suffix}{extension}"))
+        .chain((2u64..).map(move |n| format!("{stem} {suffix} {n}{extension}")))
+}
+
 /// As `free_name_with`, with the names a batch has already claimed in `dir` counted as taken
 /// alongside what is on disk, so a planned batch numbers against its own earlier arrivals —
 /// which are not on disk yet while the batch is only being planned. The claimed set holds
@@ -54,17 +65,11 @@ fn free_name_claimed_with(
     // A folder's dots are part of its name, not an extension: `photos.2024` duplicates to
     // `photos.2024 copy`, where a file splits at its last dot and keeps the extension last.
     let (stem, extension) = stem_and_extension(name, is_dir);
-    let mut candidate = format!("{stem} {suffix}{extension}");
-    let mut n = 2;
-    while claimed.contains(&folded_name(&candidate)) || fs::lexists(&dir.join(&candidate)) {
-        candidate = format!("{stem} {suffix} {n}{extension}");
-        n += 1;
-    }
-    candidate
-}
-
-fn free_name(dir: &Path, name: &str, is_dir: bool) -> String {
-    free_name_with(dir, name, "copy", is_dir)
+    numbered_candidates(stem, suffix, extension)
+        .find(|candidate| {
+            !claimed.contains(&folded_name(candidate)) && !fs::lexists(&dir.join(candidate))
+        })
+        .expect("numbered candidates never run out")
 }
 
 /// A name folded for collision planning: lowercased, ß expanded, and combining marks
@@ -166,15 +171,11 @@ pub(super) fn paste_name_claimed_snapshot(
         };
     }
     let (stem, extension) = stem_and_extension(name, is_dir);
-    let mut candidate = format!("{stem} copy{extension}");
-    let mut n = 2;
-    loop {
-        if !claimed.contains(&folded_name(&candidate)) && !existing.contains(candidate.as_str()) {
-            break;
-        }
-        candidate = format!("{stem} copy {n}{extension}");
-        n += 1;
-    }
+    let candidate = numbered_candidates(stem, "copy", extension)
+        .find(|candidate| {
+            !claimed.contains(&folded_name(candidate)) && !existing.contains(candidate.as_str())
+        })
+        .expect("numbered candidates never run out");
     if fs::lexists(&dir.join(&candidate)) {
         paste_name_claimed(dir, name, is_dir, claimed)
     } else {
@@ -236,13 +237,7 @@ where
 /// answers, lexical otherwise. Identical spellings are the same folder however the disk would
 /// answer, so they never pay for either canonicalize.
 pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
+    same_folder_canon(a, b, fs::canonicalize(b).ok().as_deref())
 }
 
 /// [`same_folder`] with `b`'s canonical form already computed (`None` when the disk did not
@@ -254,7 +249,7 @@ pub(crate) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> b
     }
     match (fs::canonicalize(a), canon_b) {
         (Ok(a), Some(b)) => a == b,
-        _ => a == b,
+        _ => false,
     }
 }
 
@@ -262,13 +257,14 @@ pub(crate) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> b
 /// itself. A link is a leaf whoever copies it, so only a folder that is not a link can swallow
 /// its own destination.
 pub(crate) fn into_itself(source: &Path, destination: &Path) -> bool {
-    if fs::is_symlink(source) || !fs::is_dir(source) {
+    let Ok(meta) = fs::symlink_metadata(source) else {
         return false;
-    }
-    into_itself_canon_dest(
+    };
+    into_itself_canon(
         source,
         destination,
         fs::canonicalize(destination).ok().as_deref(),
+        &meta,
     )
 }
 
@@ -1498,7 +1494,7 @@ impl App {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.cwd.clone());
-            let new_name = free_name(&dir, &name, is_dir);
+            let new_name = free_name_with(&dir, &name, "copy", is_dir);
             match copy_entry(&path, &dir.join(&new_name)) {
                 Ok(()) => made.push((dir, new_name)),
                 Err(err) => {
