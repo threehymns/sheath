@@ -451,6 +451,37 @@ fn save_files_numbers_a_name_the_folder_already_holds() {
 }
 
 #[test]
+fn save_files_numbers_many_duplicate_names_without_skipping() {
+    let dir = tempfile::tempdir().unwrap();
+    let names: Vec<PathBuf> = std::iter::repeat_n(PathBuf::from("report.pdf"), 12).collect();
+    let saved = save_files(dir.path(), &names).unwrap();
+    assert_eq!(saved[0], dir.path().join("report.pdf"));
+    assert_eq!(saved[1], dir.path().join("report (1).pdf"));
+    assert_eq!(saved[11], dir.path().join("report (11).pdf"));
+}
+
+#[test]
+fn save_files_interleaves_duplicate_names_and_their_numbered_twins() {
+    let dir = tempfile::tempdir().unwrap();
+    let names: Vec<PathBuf> = vec![
+        PathBuf::from("report.pdf"),
+        PathBuf::from("report.pdf"),
+        PathBuf::from("report (1).pdf"),
+        PathBuf::from("report.pdf"),
+    ];
+    let saved = save_files(dir.path(), &names).unwrap();
+    assert_eq!(
+        saved,
+        [
+            dir.path().join("report.pdf"),
+            dir.path().join("report (1).pdf"),
+            dir.path().join("report (1) (1).pdf"),
+            dir.path().join("report (2).pdf")
+        ]
+    );
+}
+
+#[test]
 fn choices_travel_as_one_encoded_argument_each() {
     let options = Options {
         choices: vec![

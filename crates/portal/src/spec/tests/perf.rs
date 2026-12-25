@@ -9,6 +9,30 @@ fn median_ms(samples: &mut [f64]) -> f64 {
 
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_portal_save_duplicate_names() {
+    let folder = tempfile::tempdir().unwrap();
+    let names: Vec<PathBuf> = std::iter::repeat_n(PathBuf::from("report.pdf"), 5_000).collect();
+    let pass = || {
+        let at = Instant::now();
+        let saved = save_files(folder.path(), &names).unwrap();
+        let elapsed = at.elapsed().as_secs_f64() * 1e3;
+        black_box(&saved);
+        elapsed
+    };
+    for _ in 0..2 {
+        black_box(pass());
+    }
+    let mut samples: Vec<f64> = (0..7).map(|_| pass()).collect();
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    eprintln!(
+        "perf_portal_save_duplicate_names: 5000 identical names median {:.2} ms over {} samples, samples {samples:?}",
+        samples[samples.len() / 2],
+        samples.len()
+    );
+}
+
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_portal_save_files() {
     let names: Vec<PathBuf> = (0..5_000)
         .map(|index| PathBuf::from(format!("file-{index}.txt")))
