@@ -54,6 +54,15 @@ pub enum EntryKind {
     Folder,
 }
 
+impl EntryKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            EntryKind::File => "file",
+            EntryKind::Folder => "folder",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortKey {
     Name,
@@ -196,32 +205,32 @@ impl Matcher {
         self.extension_glob = self.extension.as_deref().map(CompiledGlob::compile);
     }
 
-    pub fn summary(&self) -> String {
-        let mut parts = Vec::new();
+    fn each_field(&self, mut visit: impl FnMut(&'static str, &str)) {
         if let Some(path) = &self.path {
-            parts.push(format!("path={path}"));
+            visit("path", path);
         }
         if let Some(name) = &self.name {
-            parts.push(format!("name={name}"));
+            visit("name", name);
         }
         if let Some(kind) = self.kind {
-            parts.push(format!(
-                "kind={}",
-                match kind {
-                    EntryKind::File => "file",
-                    EntryKind::Folder => "folder",
-                }
-            ));
+            visit("kind", kind.as_str());
         }
         if let Some(extension) = &self.extension {
-            parts.push(format!("extension={extension}"));
+            visit("extension", extension);
         }
         if let Some(min) = self.min_items {
-            parts.push(format!("min-items={min}"));
+            let min = min.to_string();
+            visit("min-items", &min);
         }
         if let Some(max) = self.max_items {
-            parts.push(format!("max-items={max}"));
+            let max = max.to_string();
+            visit("max-items", &max);
         }
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        self.each_field(|key, value| parts.push(format!("{key}={value}")));
         parts.join(" ")
     }
 }
@@ -320,30 +329,14 @@ impl Rule {
 
 fn directive(name: &str, matcher: &Matcher) -> String {
     let mut parts = vec![name.to_owned()];
-    if let Some(path) = &matcher.path {
-        parts.push(format!("path={}", quote(path)));
-    }
-    if let Some(value) = &matcher.name {
-        parts.push(format!("name={}", quote(value)));
-    }
-    if let Some(kind) = matcher.kind {
-        parts.push(format!(
-            "kind=\"{}\"",
-            match kind {
-                EntryKind::File => "file",
-                EntryKind::Folder => "folder",
-            }
-        ));
-    }
-    if let Some(extension) = &matcher.extension {
-        parts.push(format!("extension={}", quote(extension)));
-    }
-    if let Some(min) = matcher.min_items {
-        parts.push(format!("min-items={min}"));
-    }
-    if let Some(max) = matcher.max_items {
-        parts.push(format!("max-items={max}"));
-    }
+    matcher.each_field(|key, value| {
+        let value = match key {
+            "path" | "name" | "extension" => quote(value),
+            "kind" => format!("\"{value}\""),
+            _ => value.to_owned(),
+        };
+        parts.push(format!("{key}={value}"));
+    });
     format!("    {}\n", parts.join(" "))
 }
 
@@ -469,10 +462,22 @@ impl Rules {
 }
 
 fn parse_rule(node: &KdlNode, kind: Kind) -> Result<Rule, String> {
-    let name = node
-        .get(0)
-        .and_then(|entry| entry.as_string())
-        .map(str::to_owned);
+    let mut name = None;
+    let mut positional = false;
+    for entry in node.entries() {
+        if entry.name().is_some() {
+            continue;
+        }
+        if positional {
+            return Err(format!("{} takes one name, not several", kind.node()));
+        }
+        positional = true;
+        let text = entry
+            .value()
+            .as_string()
+            .ok_or_else(|| format!("{}'s name must be a string", kind.node()))?;
+        name = Some(text.to_owned());
+    }
     let mut rule = Rule {
         name,
         kind,
@@ -523,11 +528,18 @@ fn parse_rule(node: &KdlNode, kind: Kind) -> Result<Rule, String> {
 
 fn parse_matcher(node: &KdlNode, kind: Kind) -> Result<Matcher, String> {
     let mut matcher = Matcher::default();
-    if let Some(path) = node.get(0).and_then(|entry| entry.as_string()) {
-        matcher.path = Some(path.to_owned());
-    }
+    let mut positional = false;
     for entry in node.entries() {
         let Some(key) = entry.name().map(|name| name.value()) else {
+            if positional {
+                return Err("a matcher takes one path, not several".to_owned());
+            }
+            positional = true;
+            let path = entry
+                .value()
+                .as_string()
+                .ok_or_else(|| "a matcher's path must be a string".to_owned())?;
+            matcher.path = Some(path.to_owned());
             continue;
         };
         let value = entry
