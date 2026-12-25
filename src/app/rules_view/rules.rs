@@ -4,7 +4,7 @@ use crate::rules::{EntryRef, Kind, Matcher, Prop, Props, Rule, SortKey};
 use kdl::KdlNode;
 use std::path::Path;
 
-use super::{rule_insertion, rule_key, rule_positions};
+use super::{rule_insertion, rule_positions, rule_row_key};
 
 impl App {
     /// The rules are read only while a picker runs, and while the file cannot be parsed: a
@@ -145,7 +145,7 @@ impl App {
         };
         self.after_rule_change();
         if written.is_ok() && self.settings == Some(SettingsTab::Rules) {
-            self.rule_reveal = rule_key(&self.rules.rules, index).map(|key| (key, 1));
+            self.rule_reveal = (index < self.rules.rules.len()).then(|| (rule_row_key(index), 1));
             self.rule_query = None;
         }
         written.is_ok()
@@ -223,7 +223,7 @@ impl App {
     pub fn choose_rule(&mut self, index: usize) {
         self.rule_picker = None;
         if index < self.rules.rules.len() {
-            self.rule_reveal = rule_key(&self.rules.rules, index).map(|key| (key, 1));
+            self.rule_reveal = Some((rule_row_key(index), 1));
             self.rule_query = None;
             self.settings = Some(SettingsTab::Rules);
             // Read-only rules are no way around: the picker still reveals the rule, but opens
@@ -246,8 +246,8 @@ impl App {
         let count = self.listing.folder_len();
         let focus = self.rules.last_folder(&self.cwd, count);
         self.rule_reveal = focus
-            .and_then(|index| rule_key(&self.rules.rules, index))
-            .map(|key| (key, 1));
+            .filter(|&index| index < self.rules.rules.len())
+            .map(|index| (rule_row_key(index), 1));
         self.rule_query = focus
             .is_none()
             .then(|| "No rule matches this folder.".to_owned());
@@ -265,8 +265,8 @@ impl App {
             })
         });
         self.rule_reveal = focus
-            .and_then(|index| rule_key(&self.rules.rules, index))
-            .map(|key| (key, 1));
+            .filter(|&index| index < self.rules.rules.len())
+            .map(|index| (rule_row_key(index), 1));
         self.rule_query = focus
             .is_none()
             .then(|| "No rule matches the selected entry.".to_owned());

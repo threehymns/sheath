@@ -1,6 +1,7 @@
 use crate::app::Layout;
 use kdl::{KdlDocument, KdlNode};
 use rune_kit::SortDir;
+use std::collections::HashMap;
 use std::path::Path;
 
 mod pattern;
@@ -352,6 +353,15 @@ pub struct Rules {
     pub rules: Vec<Rule>,
 }
 
+/// One rule's drawable strings. `key` carries the summary's occurrence number, counted in
+/// the same pass, so drawing N rules costs N summaries instead of 1 + 2 + ... + N summaries.
+#[derive(Clone, Debug)]
+pub struct RuleDisplay {
+    pub key: String,
+    pub summary: String,
+    pub details: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Resolved {
     pub layout: Option<Layout>,
@@ -399,6 +409,28 @@ impl Rules {
             }
         }
         Ok(Rules { rules })
+    }
+
+    /// The keys, summaries and details every rule row draws, in one linear pass. Computed
+    /// from the current rules rather than cached, so an in-place rule change cannot leave
+    /// stale rows behind.
+    pub fn display_rows(&self) -> Vec<RuleDisplay> {
+        let mut counts: HashMap<String, usize> = HashMap::with_capacity(self.rules.len());
+        self.rules
+            .iter()
+            .map(|rule| {
+                let summary = rule.summary();
+                let details = rule.details();
+                let occurrence = counts.entry(summary.clone()).or_insert(0);
+                let key = format!("rule-{summary}-{occurrence}");
+                *occurrence += 1;
+                RuleDisplay {
+                    key,
+                    summary,
+                    details,
+                }
+            })
+            .collect()
     }
 
     pub fn resolve(&self, path: &Path, count: usize) -> Resolved {

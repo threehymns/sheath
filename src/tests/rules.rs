@@ -13,6 +13,42 @@ fn rules(text: &str) -> Rules {
 }
 
 #[test]
+fn display_rows_match_rule_keys_and_follow_in_place_changes() {
+    let mut rules = rules(
+        "folder-rule {\n    match path=\"/a\"\n    layout grid\n}\n\
+         folder-rule {\n    match path=\"/a\"\n    layout grid\n}\n\
+         folder-rule \"named\" {\n    match path=\"/a\"\n    layout list\n}\n",
+    );
+    let check = |rules: &Rules, label: &str| {
+        let rows = rules.display_rows();
+        assert_eq!(rows.len(), rules.rules.len());
+        for (index, rule) in rules.rules.iter().enumerate() {
+            assert_eq!(
+                rows[index].key,
+                crate::app::rule_key(&rules.rules, index).unwrap(),
+                "{label}: key at {index}"
+            );
+            assert_eq!(rows[index].summary, rule.summary(), "{label}: summary");
+            assert_eq!(rows[index].details, rule.details(), "{label}: details");
+        }
+        assert_eq!(
+            rows[0].key,
+            format!("rule-{}-0", rules.rules[0].summary()),
+            "{label}: first duplicate"
+        );
+        assert_eq!(
+            rows[1].key,
+            format!("rule-{}-1", rules.rules[1].summary()),
+            "{label}: second duplicate"
+        );
+    };
+    check(&rules, "parsed");
+
+    rules.rules[0].props.layout = crate::rules::Prop::Set(Layout::List);
+    check(&rules, "after an in-place edit");
+}
+
+#[test]
 fn a_rule_covers_the_folder_and_everything_under_it() {
     let rules = rules("folder-rule \"tree\" {\n    match path=\"/work/**\"\n    layout grid\n}\n");
     for path in ["/work", "/work/projects", "/work/projects/deep"] {
