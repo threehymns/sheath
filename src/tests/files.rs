@@ -152,18 +152,8 @@ fn a_pane_width_change_is_remembered_once_the_frame_settles() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn copy_path_for_an_archive_entry_is_the_archive_itself() {
-    use std::io::Write as _;
-
     let dir = fixture();
-    let archive = dir.path().join("bundle.zip");
-    {
-        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        writer
-            .start_file("readme.txt", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(b"hello\n").unwrap();
-        writer.finish().unwrap();
-    }
+    let archive = super::archive::zip_with(&dir, "bundle.zip", &[("readme.txt", b"hello\n")]);
     let mut plain = app(&dir);
     plain.select_id("f:notes.md");
 
@@ -1086,10 +1076,7 @@ fn a_picture_previews_responsively_in_the_inspector() {
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100"><rect width="200" height="100"/></svg>"#;
     fs::write(dir.path().join("drawing.svg"), svg).unwrap();
     let mut app = app(&dir);
-    let (wake_tx, _) = std::sync::mpsc::channel();
-    app.use_images(rune::ImageCache::new(std::sync::Arc::new(move || {
-        let _ = wake_tx.send(());
-    })));
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.select_id("f:drawing.svg");
     app.settle_preview();
 
@@ -1102,13 +1089,11 @@ fn a_picture_previews_responsively_in_the_inspector() {
         .find(|e| e.key.as_deref() == Some("preview-image"))
         .expect("preview image exists");
     assert!(image_el.rect[2] > 0.0 && image_el.rect[3] > 0.0);
-    // Aspect ratio of 200/100 = 2.0
     let ratio = image_el.rect[2] / image_el.rect[3];
     assert!((ratio - 2.0).abs() < 0.05, "aspect ratio is kept: {ratio}");
 
     let initial_w = image_el.rect[2];
 
-    // Widen inspector pane:
     rt.state.inspector.set_width(400.0);
     rt.frame(1.0);
     let widened_el = rt
@@ -1153,16 +1138,20 @@ fn a_picture_shows_a_decoding_state_and_handles_decoding_errors() {
     // A valid PNG signature with no chunks behind it: sniffed as PNG, then fails to decode.
     fs::write(dir.path().join("broken.png"), b"\x89PNG\r\n\x1a\n").unwrap();
     let mut app = app(&dir);
-    let (wake_tx, _) = std::sync::mpsc::channel();
-    app.use_images(rune::ImageCache::new(std::sync::Arc::new(move || {
-        let _ = wake_tx.send(());
-    })));
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.select_id("f:broken.png");
+    assert!(
+        matches!(app.preview, Some(crate::app::Preview::Image)),
+        "the picture starts in its decoding state"
+    );
+    assert!(
+        app.preview_image.is_none() && app.preview_error.is_none(),
+        "nothing has decoded or failed yet"
+    );
 
     let mut rt = runtime(app);
     rt.frame(0.0);
 
-    // After worker processes the broken image, an error message is shown:
     rt.state.settle_preview();
     assert!(
         rt.state.preview_error.is_some(),
@@ -1437,9 +1426,13 @@ fn a_copy_batch_of_folded_twins_numbers_the_second_arrival() {
         "from the root",
         "the first source keeps the name"
     );
+    let landed: Vec<String> = fs::read_dir(dir.path().join("beta"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
     assert!(
-        !dir.path().join("beta").join("notes.txt").exists(),
-        "the second arrival did not land under the folded twin's name to overwrite it"
+        !landed.iter().any(|name| name == "notes.txt"),
+        "the second arrival did not land under the folded twin's name to overwrite it: {landed:?}"
     );
     assert_eq!(
         fs::read_to_string(dir.path().join("beta").join("notes copy.txt")).unwrap(),
