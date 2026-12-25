@@ -31,10 +31,8 @@ fn perf_drop_copy_plan() {
         black_box(app.copy_selection_into(&destination));
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
+    let median = median(&mut samples);
     println!(
-        "perf_drop_copy_plan copy_selection_into 20000 selected: {:.3} ms median (samples {:.3?} ms)",
-        samples[samples.len() / 2],
-        samples
+        "perf_drop_copy_plan copy_selection_into 20000 selected: {median:.3} ms median (samples {samples:.3?} ms)"
     );
 }
