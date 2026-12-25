@@ -1,4 +1,5 @@
 mod perf;
+mod save;
 
 use super::*;
 
@@ -393,61 +394,6 @@ fn a_newline_inside_a_name_stays_in_the_name() {
         paths(b"/tmp/a\nb.txt\0/tmp/c.txt\0"),
         [PathBuf::from("/tmp/a\nb.txt"), PathBuf::from("/tmp/c.txt")]
     );
-}
-
-#[test]
-fn save_files_asks_for_a_folder_and_keeps_each_name_in_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let options = Options {
-        files: vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")],
-        ..open()
-    };
-    let request = request(Method::SaveFiles, &options, "", "");
-    assert_eq!(request.mode, Mode::Folder);
-    assert_eq!(
-        request.names,
-        [PathBuf::from("a.txt"), PathBuf::from("b.txt")]
-    );
-    assert_eq!(
-        save_files(dir.path(), &request.names).unwrap(),
-        [dir.path().join("a.txt"), dir.path().join("b.txt")],
-        "one destination per name, in the order that was asked"
-    );
-}
-
-#[test]
-fn save_files_refuses_a_name_that_could_leave_the_chosen_folder() {
-    for name in ["", ".", "..", "/tmp/x", "a/b", "a/.", "a/..", "a/", "a\0b"] {
-        assert!(
-            validate_names(&[PathBuf::from(name)]).is_err(),
-            "{name:?} names a path, not a file in the folder"
-        );
-    }
-    assert!(save_files(Path::new("/tmp"), &[]).is_err());
-}
-
-#[test]
-fn save_files_accepts_one_ordinary_name() {
-    for name in ["report.txt", ".hidden"] {
-        assert!(
-            validate_names(&[PathBuf::from(name)]).is_ok(),
-            "{name:?} is one file name"
-        );
-    }
-}
-
-#[test]
-fn save_files_numbers_a_name_the_folder_already_holds() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("a.txt"), b"").unwrap();
-    std::fs::write(dir.path().join("a (1).txt"), b"").unwrap();
-    let saved = save_files(
-        dir.path(),
-        &[PathBuf::from("a.txt"), PathBuf::from("a.txt")],
-    )
-    .unwrap();
-    assert_eq!(saved[0], dir.path().join("a (2).txt"));
-    assert_eq!(saved[1], dir.path().join("a (3).txt"));
 }
 
 #[test]

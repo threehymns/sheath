@@ -5,7 +5,7 @@
 //! D-Bus half of the crate lives in `service`, so these translations can be tested without a
 //! bus and without a window.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -327,16 +327,28 @@ pub fn save_files(folder: &Path, names: &[PathBuf]) -> Result<Vec<PathBuf>, Stri
     for entry in entries.flatten() {
         taken.insert(entry.file_name());
     }
+    // A run of same-named saves continues where the previous one stopped instead of
+    // re-probing every suffix from 1 for each arrival. The chosen name is still checked
+    // against `taken`, so collisions from another requested name keep the same numbering.
+    let mut next_suffix: HashMap<OsString, u32> = HashMap::new();
     let mut saved = Vec::with_capacity(names.len());
     for name in names {
-        let mut candidate = name.as_os_str().to_os_string();
-        let mut suffix = 0;
-        while taken.contains(&candidate) {
-            suffix += 1;
-            if suffix > 9999 {
-                return Err(format!("couldn’t find a free name for {}", name.display()));
+        let key = name.as_os_str().to_os_string();
+        let mut candidate = key.clone();
+        if taken.contains(&candidate) {
+            let mut suffix = *next_suffix.get(&key).unwrap_or(&1);
+            loop {
+                if suffix > 9999 {
+                    return Err(format!("couldn’t find a free name for {}", name.display()));
+                }
+                let numbered = numbered_name(name, suffix).into_os_string();
+                if !taken.contains(&numbered) {
+                    candidate = numbered;
+                    next_suffix.insert(key, suffix + 1);
+                    break;
+                }
+                suffix += 1;
             }
-            candidate = numbered_name(name, suffix).into_os_string();
         }
         taken.insert(candidate.clone());
         saved.push(folder.join(&candidate));
