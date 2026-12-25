@@ -52,7 +52,7 @@ impl Action {
         match self {
             Action::CommandBar => &glyphs::KEYBOARD,
             Action::OpenSettings => &theme::icons::SETTINGS_GEAR,
-            Action::NewTab => &icons::PLUS,
+            Action::NewTab => &glyphs::PLUS,
             Action::CloseTab => &glyphs::CLOSE,
             Action::NextTab => &glyphs::ARROW_RIGHT,
             Action::PrevTab => &icons::ARROW_LEFT,
@@ -103,34 +103,6 @@ impl Action {
             | Action::ResizeDown => false,
         }
     }
-
-    /// Whether the chord is one of the window's own, reaching it while a shell has the keyboard
-    /// as a window command. Pane chords reach the window too then, but as pane commands:
-    /// [`routed_action`] checks them first.
-    pub fn window_chord(self) -> bool {
-        match self {
-            Action::Copy | Action::Paste | Action::SelectAll => false,
-            Action::CommandBar
-            | Action::OpenSettings
-            | Action::NewTab
-            | Action::CloseTab
-            | Action::NextTab
-            | Action::PrevTab
-            | Action::SplitRight
-            | Action::SplitDown
-            | Action::ZoomPane
-            | Action::BalancePanes
-            | Action::ClosePane
-            | Action::FocusLeft
-            | Action::FocusRight
-            | Action::FocusUp
-            | Action::FocusDown
-            | Action::ResizeLeft
-            | Action::ResizeRight
-            | Action::ResizeUp
-            | Action::ResizeDown => true,
-        }
-    }
 }
 
 /// The action a key event routes to, or `None` when the key is the shell's to type. This is the
@@ -158,7 +130,7 @@ pub(crate) fn routed_action(
     Action::ALL
         .iter()
         .copied()
-        .filter(|action| !typing || action.window_chord())
+        .filter(|action| !typing || !action.pane_chord())
         .find(|action| binds.matches(*action, event))
 }
 
@@ -186,7 +158,7 @@ mod tests {
             (Action::Paste, Key::Command('v')),
             (Action::SelectAll, Key::Command('a')),
         ] {
-            assert!(action.pane_chord() && !action.window_chord(), "{action:?}");
+            assert!(action.pane_chord(), "{action:?}");
             let event = press(&binds, action, key);
             assert_eq!(
                 routed_action(&binds, true, &event),

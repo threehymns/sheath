@@ -11,6 +11,12 @@ use crate::Window;
 use crate::config;
 use crate::settings::Pick;
 
+/// The choice in `all` whose `key` matches `wanted`, for the name and label lookups the motion
+/// enums share.
+fn find_by<T: Copy>(all: &[T], key: impl Fn(T) -> &'static str, wanted: &str) -> Option<T> {
+    all.iter().copied().find(|item| key(*item) == wanted)
+}
+
 impl Window {
     /// How a tab gives way to the next one.
     pub(crate) fn tab_transition(&self) -> TabTransition {
@@ -142,15 +148,11 @@ impl TabTransition {
     }
 
     pub(crate) fn from_name(name: &str) -> Option<TabTransition> {
-        TabTransition::ALL
-            .into_iter()
-            .find(|transition| transition.name() == name)
+        find_by(&TabTransition::ALL, TabTransition::name, name)
     }
 
     pub(crate) fn from_label(label: &str) -> Option<TabTransition> {
-        TabTransition::ALL
-            .into_iter()
-            .find(|transition| transition.label() == label)
+        find_by(&TabTransition::ALL, TabTransition::label, label)
     }
 
     /// The presence effect alone; the window layers the chosen timing on top. `forward` says
@@ -210,15 +212,11 @@ impl TabDirection {
     }
 
     pub(crate) fn from_name(name: &str) -> Option<TabDirection> {
-        TabDirection::ALL
-            .into_iter()
-            .find(|direction| direction.name() == name)
+        find_by(&TabDirection::ALL, TabDirection::name, name)
     }
 
     pub(crate) fn from_label(label: &str) -> Option<TabDirection> {
-        TabDirection::ALL
-            .into_iter()
-            .find(|direction| direction.label() == label)
+        find_by(&TabDirection::ALL, TabDirection::label, label)
     }
 }
 
@@ -277,15 +275,11 @@ impl TabTiming {
     }
 
     pub(crate) fn from_name(name: &str) -> Option<TabTiming> {
-        TabTiming::ALL
-            .into_iter()
-            .find(|timing| timing.name() == name)
+        find_by(&TabTiming::ALL, TabTiming::name, name)
     }
 
     pub(crate) fn from_label(label: &str) -> Option<TabTiming> {
-        TabTiming::ALL
-            .into_iter()
-            .find(|timing| timing.label() == label)
+        find_by(&TabTiming::ALL, TabTiming::label, label)
     }
 
     pub(crate) fn springs(self) -> SpringPair {

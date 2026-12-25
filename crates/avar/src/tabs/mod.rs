@@ -283,7 +283,7 @@ impl Tabs {
 
     /// The rail's drag: the rows swap places, and the tab on screen stays the one on screen.
     pub fn move_row(&mut self, from: usize, to: usize) {
-        if from == to || to >= self.rows.len() {
+        if from == to || from >= self.rows.len() || to >= self.rows.len() {
             return;
         }
         let active = self.active_id();
@@ -454,5 +454,28 @@ mod tests {
         assert!(tabs.switched_forward(), "the next tab is further along");
         tabs.cycle(-1);
         assert!(!tabs.switched_forward(), "the previous one is back up");
+    }
+
+    #[test]
+    fn a_stale_row_move_after_a_tab_closed_is_ignored() {
+        let dir = std::env::temp_dir();
+        let mut tabs = Tabs::new(dir.clone());
+        tabs.open(dir.clone());
+        tabs.open(dir);
+        let ids: Vec<u64> = tabs.rows.iter().map(|tab| tab.id).collect();
+        tabs.close(ids[1]);
+        // A drag that began on the third row still reports from 2 after the second closed.
+        tabs.move_row(2, 0);
+        assert_eq!(
+            tabs.rows.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![ids[0], ids[2]],
+            "the stale move changes nothing"
+        );
+        tabs.move_row(1, 0);
+        assert_eq!(
+            tabs.rows.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![ids[2], ids[0]],
+            "a move within range still reorders"
+        );
     }
 }
