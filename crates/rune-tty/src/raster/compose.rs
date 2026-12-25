@@ -92,11 +92,15 @@ pub(super) struct Geometry {
     pub(super) scale: f32,
 }
 
-/// What one paint pass covers: every band, or only the bands that changed.
+/// What one paint pass covers: every band, or only the bands that changed. `bands` are
+/// logical; `origin` is the retained ring's physical band for logical band 0, so a band
+/// paints at `(band + origin) % total`. Placements paint at logical rows and only run at
+/// origin 0: the cache linearizes the ring before a pass that carries one.
 pub(super) struct Pass<'a> {
     pub(super) palette: Palette,
     pub(super) bands: &'a [usize],
     pub(super) full: bool,
+    pub(super) origin: usize,
 }
 
 impl Raster {
@@ -154,6 +158,7 @@ impl Raster {
                 palette,
                 bands: &bands,
                 full: true,
+                origin: 0,
             },
             &mut rgba,
         );
@@ -211,12 +216,17 @@ impl Raster {
                 .unwrap_or(1)
                 .min(pass.bands.len())
         };
+        // Bands are logical; the retained buffer holds them rotated by `origin`, so a band
+        // paints at its physical slot. The threaded arm walks physical slots and maps each
+        // back to its logical band.
+        let total = usize::from(frame.rows) + 2;
+        let origin = pass.origin;
         if workers <= 1 {
             for &band in pass.bands {
                 let Some(line) = band_line(frame, band) else {
                     continue;
                 };
-                let at = band * row_bytes;
+                let at = ((band + origin) % total) * row_bytes;
                 paint_band(
                     atlas,
                     &mut rgba[at..at + row_bytes],
@@ -236,7 +246,8 @@ impl Raster {
                     let first = index * per;
                     scope.spawn(move || {
                         for (offset, pixels) in pixels.chunks_mut(row_bytes).enumerate() {
-                            let band = first + offset;
+                            let physical = first + offset;
+                            let band = (physical + total - origin) % total;
                             if !bands.contains(&band) {
                                 continue;
                             }
@@ -266,50 +277,42 @@ impl Raster {
 }
 
 impl Cache {
-    /// Copies the image `pixels` holds back into the retained buffer, for a stepped scroll:
-    /// shifting the pixels is only right when the buffer holds the whole image, which a whole
-    /// compose's recycled spare does not. `false` when there is nothing to copy back, so the
-    /// caller diffs band by band instead.
-    pub(super) fn restore_rgba(&mut self) -> bool {
-        let len = (self.width * self.height * 4) as usize;
-        if self.rgba_current && self.rgba.len() == len {
-            return true;
+    /// Rotates the retained ring into logical order in `scratch`: logical band 0 sits at
+    /// physical `origin`, so the logical image is the physical tail then head. One pass over
+    /// the image, however far the ring has turned.
+    pub(super) fn rotate_to_scratch(&mut self, row_bytes: usize) {
+        let len = self.rgba.len();
+        self.scratch.resize(len, 0);
+        let at = self.origin * row_bytes;
+        self.scratch[..len - at].copy_from_slice(&self.rgba[at..]);
+        self.scratch[len - at..].copy_from_slice(&self.rgba[..at]);
+    }
+
+    /// Puts the retained ring in logical order in place (through `scratch`) and resets the
+    /// origin, for a pass that paints placements at logical rows.
+    pub(super) fn linearize(&mut self, row_bytes: usize) {
+        self.rotate_to_scratch(row_bytes);
+        std::mem::swap(&mut self.rgba, &mut self.scratch);
+        self.origin = 0;
+    }
+
+    /// Stages `bands` from the ring into logical order in `scratch`, for a partial update
+    /// at a nonzero origin: one band-sized copy per painted band, where a rotation would
+    /// copy the whole image.
+    pub(super) fn stage_bands(&mut self, bands: &[usize], row_bytes: usize, total: usize) {
+        self.scratch.resize(self.rgba.len(), 0);
+        for &band in bands {
+            let from = ((band + self.origin) % total) * row_bytes;
+            let to = band * row_bytes;
+            self.scratch[to..to + row_bytes].copy_from_slice(&self.rgba[from..from + row_bytes]);
         }
-        if self.pixels.size() != (self.width, self.height) {
-            return false;
-        }
-        let mut rgba = std::mem::take(&mut self.rgba);
-        rgba.resize(len, 0);
-        let copied = self
-            .pixels
-            .with_rgba(|_, _, bytes| {
-                if bytes.len() == rgba.len() {
-                    rgba.copy_from_slice(bytes);
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        self.rgba = rgba;
-        self.rgba_current = copied;
-        copied
     }
 }
 
 /// The rects a partial paint copies out of the retained buffer into the streamed image:
-/// one per contiguous run of the sorted, non-empty `bands`, or the whole image after a
-/// stepped scroll shifted every band of the buffer.
-pub(super) fn band_rects(
-    bands: &[usize],
-    shifted: bool,
-    width: u32,
-    height: u32,
-    line_px: u32,
-) -> Vec<[u32; 4]> {
-    if shifted {
-        return vec![[0, 0, width, height]];
-    }
+/// one per contiguous run of the sorted, non-empty `bands`. A stepped frame hands the
+/// rotated buffer over whole instead (see the cache), so it never reaches here.
+pub(super) fn band_rects(bands: &[usize], width: u32, line_px: u32) -> Vec<[u32; 4]> {
     let mut rects = Vec::new();
     let mut first = bands[0];
     let mut band = bands[0];
