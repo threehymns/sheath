@@ -428,7 +428,7 @@ fn perf_atlas_cold_clusters() {
 
     let frames = 40usize;
     let mut cold = Vec::new();
-    let mut frame = build(0);
+    let mut frame = Frame::default();
     for seed in 0..frames {
         frame = build(seed);
         let at = Instant::now();
