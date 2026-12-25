@@ -22,11 +22,10 @@ pub fn parse<A: Action>(doc: &KdlDocument) -> Vec<(A, Option<Shortcut>)> {
             let Some(action) = A::from_id(child.name().value()) else {
                 continue;
             };
-            let raw = child
-                .get(0)
-                .and_then(|value| value.as_string())
-                .unwrap_or_default()
-                .trim();
+            let Some(raw) = child.get(0).and_then(|value| value.as_string()) else {
+                continue;
+            };
+            let raw = raw.trim();
             let chord = if raw.is_empty() {
                 None
             } else {
@@ -53,4 +52,70 @@ pub fn set<A: Action>(doc: &mut KdlDocument, keybinds: &Keybinds<A>, action: A) 
         None => format!("{} \"\"", action.id()),
     };
     write_child(doc, "keybinds", action.id(), &text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Test {
+        Rename,
+        Copy,
+    }
+
+    impl Action for Test {
+        const ALL: &'static [Self] = &[Test::Rename, Test::Copy];
+
+        fn from_id(id: &str) -> Option<Test> {
+            Test::ALL.iter().copied().find(|action| action.id() == id)
+        }
+
+        fn id(self) -> &'static str {
+            match self {
+                Test::Rename => "rename",
+                Test::Copy => "copy",
+            }
+        }
+
+        fn label(self) -> &'static str {
+            self.id()
+        }
+
+        fn default_chord(self) -> Option<&'static str> {
+            match self {
+                Test::Rename => Some("f2"),
+                Test::Copy => Some("ctrl+c"),
+            }
+        }
+    }
+
+    fn doc(text: &str) -> KdlDocument {
+        text.parse().expect("the fixture parses")
+    }
+
+    #[test]
+    fn malformed_entries_leave_the_default_alone() {
+        let doc = doc("keybinds {\n    rename\n    copy 123\n}\n");
+        let entries = parse::<Test>(&doc);
+        assert!(
+            entries.is_empty(),
+            "malformed entries are skipped: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_chord_clears_the_shortcut() {
+        let doc = doc("keybinds {\n    rename \"\"\n}\n");
+        assert_eq!(parse::<Test>(&doc), vec![(Test::Rename, None)]);
+    }
+
+    #[test]
+    fn a_quoted_chord_still_parses() {
+        let doc = doc("keybinds {\n    rename \"f3\"\n}\n");
+        assert_eq!(
+            parse::<Test>(&doc),
+            vec![(Test::Rename, Some("f3".parse().unwrap()))]
+        );
+    }
 }
