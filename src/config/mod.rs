@@ -325,6 +325,7 @@ struct Loaded {
     text: Option<String>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum WatchEvent {
     Changed,
     #[cfg(not(target_arch = "wasm32"))]
@@ -694,7 +695,7 @@ impl Store {
         }
         let mut fired = false;
         let mut lost = false;
-        let mut watch_errors = Vec::new();
+        let mut watch_errors: Vec<String> = Vec::new();
         if let Some(changes) = &self.changes {
             loop {
                 match changes.try_recv() {
