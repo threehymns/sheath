@@ -1,6 +1,23 @@
 //! The whole native path: a shell on a PTY, libghostty parsing what it writes, and a frame the
 //! pane can draw. It is the one test that proves the pieces are wired together.
 
+#[cfg(not(target_arch = "wasm32"))]
+fn engine() -> (tempfile::TempDir, rune_tty::engine::Engine) {
+    let dir = tempfile::tempdir().unwrap();
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    let engine = rune_tty::engine::Engine::spawn(
+        dir.path(),
+        40,
+        10,
+        (8.0, 16.0),
+        2.0,
+        rune_tty::theme(true),
+        wake,
+    )
+    .expect("a shell on a pty");
+    (dir, engine)
+}
+
 /// Whether the user's shell is one the pane can integrate, which is what sets the prompt marks
 /// (OSC 133) and directory reports (OSC 7) these tests wait for. The environment is only read:
 /// tests run in parallel, so no env is set.
@@ -27,19 +44,7 @@ fn shell_has_prompt_integration() -> bool {
 #[test]
 fn a_mouse_capturing_program_gets_the_wheel_and_the_button_that_ended() {
     use ghostty_vt::mouse::{Action, Button};
-    use rune_tty::engine::Engine;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     assert!(
         engine
             .encode_mouse(Action::Press, Some(Button::Four), (3, 2), false)
@@ -85,19 +90,7 @@ fn a_mouse_capturing_program_gets_the_wheel_and_the_button_that_ended() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_shell_that_exits_is_reported() {
-    use rune_tty::engine::Engine;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     assert!(
         !engine.shell_exited(),
         "a shell that just started is running"
@@ -121,19 +114,7 @@ fn a_shell_that_exits_is_reported() {
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 #[test]
 fn the_shell_is_told_it_is_on_ghostty_s_terminfo() {
-    use rune_tty::engine::Engine;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     engine.write(b"printf '%s %s\\n' \"$TERM\" \"$TERM_PROGRAM\"\r");
     let mut seen = false;
     for _ in 0..240 {
@@ -237,19 +218,7 @@ fn opening_the_pane_for_another_folder_takes_the_shell_there() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_prompt_gate_opens_on_a_mark_and_closes_on_typed_input() {
-    use rune_tty::engine::Engine;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     assert!(
         !engine.at_prompt(),
         "a shell that has marked no prompt is never followed into"
@@ -345,19 +314,7 @@ fn navigating_to_a_folder_takes_an_idle_shell_there() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_search_marks_the_matches_it_finds_and_walks_them() {
-    use rune_tty::engine::Engine;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     engine.feed(b"\x1b[2J\x1b[Hone two\r\nthree two");
 
     assert!(engine.search("two"));
@@ -409,19 +366,7 @@ fn a_search_marks_the_matches_it_finds_and_walks_them() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_double_click_takes_a_word_and_a_triple_click_its_line() {
-    use rune_tty::engine::Engine;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     engine.feed(b"\x1b[2J\x1b[Hfoo bar baz");
 
     assert!(engine.begin_selection((5, 0), 2, false));
@@ -461,19 +406,7 @@ fn a_double_click_takes_a_word_and_a_triple_click_its_line() {
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 #[test]
 fn a_shell_starts_on_a_pty_and_its_output_reaches_the_grid() {
-    use rune_tty::engine::Engine;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     engine.write(b"printf 'sheath-ok\\n'\r");
     let mut seen = false;
     for _ in 0..240 {

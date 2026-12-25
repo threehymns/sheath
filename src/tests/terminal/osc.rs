@@ -8,15 +8,11 @@ use rune_tty::engine::{directory, progress_of};
 #[cfg(not(target_arch = "wasm32"))]
 use rune_tty::{Progress, ProgressKind};
 
-/// OSC 8 links are stored with the cells they cover, so a click resolves the same link from any
-/// cell of it and nothing from the cell past its end.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn an_osc8_link_comes_back_with_the_cells_it_covers() {
-    use rune_tty::engine::Engine;
+fn engine() -> (tempfile::TempDir, rune_tty::engine::Engine) {
     let dir = tempfile::tempdir().unwrap();
     let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
+    let engine = rune_tty::engine::Engine::spawn(
         dir.path(),
         40,
         10,
@@ -26,6 +22,15 @@ fn an_osc8_link_comes_back_with_the_cells_it_covers() {
         wake,
     )
     .expect("a shell on a pty");
+    (dir, engine)
+}
+
+/// OSC 8 links are stored with the cells they cover, so a click resolves the same link from any
+/// cell of it and nothing from the cell past its end.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_osc8_link_comes_back_with_the_cells_it_covers() {
+    let (_dir, mut engine) = engine();
     // Written straight into the parser, so the screen is exactly this and not whatever the
     // shell's prompt happens to print first.
     engine.feed(b"\x1b[2J\x1b[H\x1b]8;;https://example.com\x1b\\example\x1b]8;;\x1b\\");
@@ -62,19 +67,7 @@ fn an_osc8_link_comes_back_with_the_cells_it_covers() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_link_longer_than_the_first_guess_comes_back_whole() {
-    use rune_tty::engine::Engine;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     let uri = format!("https://example.com/{}", "a".repeat(300));
     assert!(uri.len() > 256, "the URI outgrows the first-guess buffer");
     // Written straight into the parser, so the screen is exactly this and not whatever the
@@ -108,20 +101,8 @@ fn a_link_longer_than_the_first_guess_comes_back_whole() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_program_s_cursor_colour_and_shape_reach_the_frame() {
-    use rune_tty::engine::Engine;
     use rune_tty::grid::CursorShape;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     engine.feed(b"\x1b[2J\x1b[H\x1b]12;#ff0000\x1b\\\x1b[4 q");
     let frame = engine.frame();
     assert_eq!(frame.cursor, Some((0, 0)));
@@ -153,20 +134,8 @@ fn the_program_s_cursor_colour_and_shape_reach_the_frame() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_program_s_default_colours_reach_the_rows_already_drawn() {
-    use rune_tty::engine::Engine;
     use rune_tty::grid::Frame;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     engine.feed(b"\x1b[2J\x1b[Hplain text");
     let mut frame = Frame::default();
     engine.fill(&mut frame);
@@ -193,19 +162,7 @@ fn a_program_s_default_colours_reach_the_rows_already_drawn() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_program_s_erased_background_reaches_the_cells() {
-    use rune_tty::engine::Engine;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     // The pen sets the base colour and `EL` fills the row with it: no character is written, so
     // the cells carry the colour alone.
     engine.feed(b"\x1b[2J\x1b[H\x1b[48;2;26;27;38m\x1b[K");
@@ -236,20 +193,8 @@ fn a_program_s_erased_background_reaches_the_cells() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_program_s_default_colours_reach_the_overscan_rows() {
-    use rune_tty::engine::Engine;
     use rune_tty::grid::Frame;
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     for line in 0..20 {
         engine.feed(format!("line {line}\r\n").as_bytes());
     }
@@ -284,7 +229,7 @@ fn a_program_s_default_colours_reach_the_overscan_rows() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_osc52_copy_is_trimmed_of_its_trailing_whitespace() {
-    use rune_tty::engine::{Engine, trim_trailing};
+    use rune_tty::engine::trim_trailing;
     assert_eq!(trim_trailing("echo hi\n".to_owned()), "echo hi");
     assert_eq!(trim_trailing("echo hi \t\r\n\n".to_owned()), "echo hi");
     assert_eq!(
@@ -293,18 +238,7 @@ fn an_osc52_copy_is_trimmed_of_its_trailing_whitespace() {
         "a copy with nothing trailing keeps its spaces inside"
     );
 
-    let dir = tempfile::tempdir().unwrap();
-    let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        dir.path(),
-        40,
-        10,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("a shell on a pty");
+    let (_dir, mut engine) = engine();
     // OSC 52 with `c` (the clipboard) and base64 of "hello  \n".
     engine.feed(b"\x1b]52;c;aGVsbG8gIAo=\x1b\\");
     assert_eq!(engine.take_clipboard(), vec!["hello".to_owned()]);
