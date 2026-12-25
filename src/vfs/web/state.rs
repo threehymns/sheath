@@ -89,7 +89,10 @@ pub(super) fn fail(error: String) {
 pub(super) fn op_done(error: Option<String>) {
     if let Some(error) = error {
         fail(error);
-        with(|tree| tree.listed.clear());
+        with(|tree| {
+            tree.listed.clear();
+            tree.bump();
+        });
     }
     touched();
 }

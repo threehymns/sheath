@@ -34,6 +34,7 @@ pub fn invalidate(path: &Path) {
             tree.repo.pending.remove(&dir);
             tree.repo.failed.remove(&dir);
         }
+        tree.bump();
     });
 }
 

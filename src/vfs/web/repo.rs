@@ -74,6 +74,7 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
                         });
                     }
                     tree.repo.listed.insert(listed.clone());
+                    tree.bump();
                 });
                 None
             }
@@ -90,6 +91,7 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
             if error.is_some() && !tree.repo.listed.contains(&listed) {
                 tree.repo.failed.insert(listed.clone());
             }
+            tree.bump();
             tree.repo.listed.contains(&listed)
         });
         if let Some(error) = error
@@ -116,6 +118,7 @@ pub(super) fn request_file(path: PathBuf, repo: &'static str, branch: &'static s
                 item.content = bytes;
                 item.fetched = true;
             }
+            tree.bump();
         });
         if failed {
             state::fail(format!("couldn’t read {}", path.display()));

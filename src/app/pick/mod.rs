@@ -266,14 +266,17 @@ pub(crate) struct CachedName {
     pub(super) link: bool,
 }
 
-/// The last folder listing completion read, keyed by the folder and its modification time: a
-/// keystroke that changes only the typed prefix filters these names instead of reading the
-/// folder again, and a folder changed on disk reads afresh. The panel is advisory — Accept
-/// re-validates the path it answers — so a change a coarse modification time misses for a
-/// moment costs a stale suggestion, never a wrong answer.
+/// The last folder listing completion read, keyed by the folder and its version: a keystroke
+/// that changes only the typed prefix filters these names instead of reading the folder again,
+/// and a changed folder reads afresh. Native keys on the folder's modification time; the web
+/// build's timestamps never move, so it keys on the tree's revision counter. The panel is
+/// advisory — Accept re-validates the path it answers — so a missed change costs a stale
+/// suggestion, never a wrong answer.
 pub(crate) struct ListingCache {
     pub(super) dir: PathBuf,
     pub(super) mtime: Option<SystemTime>,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) revision: u64,
     pub(super) names: Vec<CachedName>,
 }
 
@@ -432,6 +435,8 @@ impl Pick {
             cached_listing: ListingCache {
                 dir: PathBuf::new(),
                 mtime: None,
+                #[cfg(target_arch = "wasm32")]
+                revision: 0,
                 names: Vec::new(),
             },
             suggesting: false,
