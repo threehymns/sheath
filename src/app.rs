@@ -117,6 +117,10 @@ pub struct App {
     // path it ran under, and the row it found. Every visible row asks per commit, so an
     // unmemoized scan at 20k rows walked the listing once per row.
     drop_row_cache: std::cell::RefCell<Option<(u64, PathBuf, Option<usize>)>>,
+    // The external-drag Move preflight answer for each destination seen during the current
+    // drag. Pointer moves repeat the same destination; keying on the drag id clears it when
+    // a new drag starts, while drop-time transfer checks still run for real.
+    move_preflight_cache: std::cell::RefCell<drop::MovePreflightCache>,
     pub clipboard: Option<Clipboard>,
     pub typeahead: String,
     typeahead_at: Option<Instant>,
@@ -431,6 +435,7 @@ impl App {
             marquee: None,
             file_drag: None,
             drop_row_cache: std::cell::RefCell::new(None),
+            move_preflight_cache: std::cell::RefCell::new(drop::MovePreflightCache::default()),
             clipboard: None,
             typeahead: String::new(),
             typeahead_at: None,

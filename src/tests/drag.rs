@@ -1732,6 +1732,137 @@ fn a_same_folder_external_drag_offers_a_copy_but_refuses_a_move() {
 }
 
 #[test]
+fn an_external_move_feedback_is_cached_for_one_drag_then_checked_again() {
+    let dir = fixture();
+    let (_outside, incoming) = outside_file();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let at = rt.find("f:alpha").expect("the folder row is on screen");
+    let ops = rune::DragOperations::COPY | rune::DragOperations::MOVE;
+
+    rt.drag_files_with(vec![incoming.clone()], Some(at), shift(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Move),
+        "the first hover checks the source and offers Move"
+    );
+
+    fs::remove_file(&incoming).unwrap();
+
+    // The same drag still hovering the same destination reuses the first answer.
+    rt.drag_files_with(vec![incoming.clone()], Some(at), shift(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Move),
+        "a repeated hover in the same drag reuses its cached preflight"
+    );
+
+    // Drop still does the real source checks and refuses the vanished source.
+    rt.drop_files_with(
+        vec![incoming.clone()],
+        Some(at),
+        shift(),
+        ops,
+        Some(rune::DragOperation::Move),
+    );
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("incoming.txt")),
+        "the missing source is reported at drop time: {:?}",
+        rt.state.error
+    );
+    assert!(!dir.path().join("alpha").join("incoming.txt").exists());
+
+    // A new drag has a new id, so it checks again and falls back to Copy.
+    let at = rt
+        .find("f:alpha")
+        .expect("the alpha row is still on screen");
+    rt.drag_files_with(vec![incoming.clone()], Some(at), shift(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Copy),
+        "a new drag clears the cache and checks the missing source again"
+    );
+    rt.drag_files_leave();
+}
+
+#[test]
+fn external_move_feedback_caches_each_destination_independently() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("beta")).unwrap();
+    let (_outside, incoming) = outside_file();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let alpha = rt.find("f:alpha").expect("the alpha row is on screen");
+    let beta = rt.find("f:beta").expect("the beta row is on screen");
+    let ops = rune::DragOperations::COPY | rune::DragOperations::MOVE;
+
+    rt.drag_files_with(vec![incoming.clone()], Some(alpha), shift(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Move)
+    );
+
+    fs::remove_file(&incoming).unwrap();
+
+    rt.drag_files_with(vec![incoming.clone()], Some(beta), shift(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Copy),
+        "beta checks the now-missing source on its first hover"
+    );
+
+    rt.drag_files_with(vec![incoming.clone()], Some(alpha), shift(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Move),
+        "alpha keeps its earlier cached answer"
+    );
+
+    rt.drag_files_with(vec![incoming.clone()], Some(beta), shift(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Copy),
+        "beta keeps its cached refusal too"
+    );
+    rt.drag_files_leave();
+}
+
+#[test]
+fn first_external_move_feedback_still_refuses_into_itself() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
+    let mut app = app(&dir);
+    app.navigate(dir.path().join("alpha"));
+    app.settle_scan();
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+    let (view, _) = rt.presented("files-table").expect("the list is on screen");
+    let at = (view[0] + 20.0, view[1] + view[3] - 24.0);
+    let ops = rune::DragOperations::COPY | rune::DragOperations::MOVE;
+
+    rt.drag_files_with(vec![dir.path().to_path_buf()], Some(at), shift(), ops);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.drop_feedback().and_then(|feedback| feedback.operation()),
+        Some(rune::DragOperation::Copy),
+        "moving an ancestor into its child is refused; Copy stays available"
+    );
+    rt.drag_files_leave();
+}
+
+#[test]
 fn a_copy_drag_onto_the_current_folders_crumb_duplicates_in_place() {
     let dir = fixture();
     fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
