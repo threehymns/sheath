@@ -56,21 +56,23 @@ pub fn view(s: &Window, cx: &mut Cx<Window>) -> El {
     // or Rune draws its own client-side titlebar, X11's window managers draw theirs, and Windows
     // keeps the system frame, so a bar of the app's own would be a second titlebar.
     let top_bar = s.top_bar() && !system_titlebar();
+    // The strip across the top is the same workspace whether or not the window draws a top
+    // bar around it: wrap the tab once, then let the frame decide what surrounds it.
+    let main = if horizontal && tabs {
+        col()
+            .key("workspace")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .fill(k.c.bg_deep)
+            .child(s.tabs.strip(k, &s.keybinds))
+            .child(main.grow(1.0).min_h(0.0))
+    } else {
+        main
+    };
     let content = if single {
         main
     } else if top_bar {
-        let main = if horizontal && tabs {
-            col()
-                .key("workspace")
-                .w_full()
-                .h_full()
-                .min_h(0.0)
-                .fill(k.c.bg_deep)
-                .child(s.tabs.strip(k, &s.keybinds))
-                .child(main.grow(1.0).min_h(0.0))
-        } else {
-            main
-        };
         let mut shell = SplitView::new(main)
             .titlebar_inset(cx.titlebar_inset())
             .frame_inset(FRAME)
@@ -97,16 +99,7 @@ pub fn view(s: &Window, cx: &mut Cx<Window>) -> El {
                 );
         }
         shell.build(k)
-    } else if horizontal && tabs {
-        col()
-            .key("workspace")
-            .w_full()
-            .h_full()
-            .min_h(0.0)
-            .fill(k.c.bg_deep)
-            .child(s.tabs.strip(k, &s.keybinds))
-            .child(main.grow(1.0).min_h(0.0))
-    } else if tabs {
+    } else if tabs && !horizontal {
         row()
             .key("workspace")
             .w_full()
@@ -168,6 +161,11 @@ fn rail(s: &Window, k: &Kit) -> El {
             Phase::Move => {
                 tx.instant();
                 s.rail.drag_to(d.data + d.dx);
+            }
+            Phase::Up if d.cancelled() => {
+                s.rail.set_open(true);
+                s.rail.set_width(d.data);
+                tx.instant();
             }
             Phase::Up => {}
         })
