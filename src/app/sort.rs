@@ -196,6 +196,31 @@ impl Sorter {
     }
 }
 
+/// Lands each set's permutation on the listing, falling back to a synchronous sort of that
+/// set when its permutation is rejected. Returns whether either set landed.
+fn apply_permutations(
+    listing: &mut Listing,
+    sort: &(String, SortDir),
+    folders_first: bool,
+    rows_permutation: Option<&Permutation>,
+    parked_permutation: Option<&Permutation>,
+) -> bool {
+    let mut landed = false;
+    if let Some(permutation) = parked_permutation {
+        if !listing.reorder_parked(&permutation.indices) {
+            listing.sort(sort, folders_first);
+        }
+        landed = true;
+    }
+    if let Some(permutation) = rows_permutation {
+        if !listing.reorder_rows(&permutation.indices) {
+            listing.sort_shown(sort, folders_first);
+        }
+        landed = true;
+    }
+    landed
+}
+
 impl super::App {
     /// Lands a finished worker sort: applies its permutations where the rows they were
     /// computed from are still the rows on screen, then rebuilds the shown order the way
@@ -232,23 +257,14 @@ impl super::App {
             .listing
             .parked_rows()
             .and_then(|rows| matching(Listing::fingerprint(rows)));
-        // A permutation this worker produced is always a permutation; if one somehow is
-        // not, sorting synchronously here is the safe landing for both sets.
-        let mut sorted_synchronously = false;
-        if let Some(permutation) = parked_permutation
-            && !self.listing.reorder_parked(&permutation.indices)
-        {
-            self.listing.sort(&sorted.sort, sorted.folders_first);
-            sorted_synchronously = true;
-        }
-        if rows_permutation.is_none() && !sorted_synchronously {
+        if !apply_permutations(
+            &mut self.listing,
+            &sorted.sort,
+            sorted.folders_first,
+            rows_permutation,
+            parked_permutation,
+        ) {
             return false;
-        }
-        if !sorted_synchronously
-            && let Some(permutation) = rows_permutation
-            && !self.listing.reorder_rows(&permutation.indices)
-        {
-            self.listing.sort(&sorted.sort, sorted.folders_first);
         }
         self.apply_filter();
         self.reveal_focused();
@@ -320,6 +336,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_failed_parked_permutation_still_lands_the_shown_rows() {
+        let mut listing = Listing::default();
+        listing.adopt(vec![
+            Entry::fixture("folder-b", false),
+            Entry::fixture("folder-a", false),
+        ]);
+        listing.apply(
+            "match",
+            Some(crate::app::Found {
+                entries: vec![
+                    Entry::fixture("shown-b", false),
+                    Entry::fixture("shown-a", false),
+                ],
+                truncated: false,
+            }),
+            &crate::rules::Rules::default(),
+            false,
+        );
+        let sort = ("name".to_owned(), SortDir::Ascending);
+        let parked_bad = Permutation {
+            fingerprint: 0,
+            indices: vec![0],
+        };
+        let rows_good = Permutation {
+            fingerprint: 0,
+            indices: vec![1, 0],
+        };
+        assert!(apply_permutations(
+            &mut listing,
+            &sort,
+            false,
+            Some(&rows_good),
+            Some(&parked_bad),
+        ));
+        let parked: Vec<&str> = listing
+            .parked_rows()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(
+            parked,
+            ["folder-a", "folder-b"],
+            "the parked fallback sorted the folder rows"
+        );
+        let shown: Vec<&str> = (0..listing.len())
+            .filter_map(|index| listing.row(index))
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(
+            shown,
+            ["shown-a", "shown-b"],
+            "the shown rows still took their permutation"
+        );
     }
 
     #[test]

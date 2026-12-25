@@ -288,10 +288,17 @@ impl Listing {
     pub(crate) fn sort(&mut self, sort: &(String, SortDir), folders_first: bool) {
         if let Some(parked) = &mut self.parked {
             sort_rows(parked, &sort.0, sort.1, folders_first);
+            self.version = self.version.wrapping_add(1);
         } else {
-            sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
-            self.rows_version = self.rows_version.wrapping_add(1);
+            self.sort_shown(sort, folders_first);
         }
+    }
+
+    /// Sorts the shown rows themselves, whatever set they are: the worker-sort fallback for
+    /// the set a permutation failed to reorder.
+    pub(crate) fn sort_shown(&mut self, sort: &(String, SortDir), folders_first: bool) {
+        sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
+        self.rows_version = self.rows_version.wrapping_add(1);
         self.version = self.version.wrapping_add(1);
     }
 
