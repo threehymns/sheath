@@ -7,27 +7,61 @@ use std::time::SystemTime;
 
 use super::entry::compare_time;
 
+/// The lowercase form of a non-ASCII name, cached beside it once. ASCII names keep `None`:
+/// their matching path compares bytes without allocating, and a lowercased copy would cost
+/// more than the comparison. A name is immutable once a row is built, so the cache never goes
+/// stale. Only a non-ASCII query against an ASCII name can differ from the byte path, and
+/// that case can never match because an ASCII lowercase name has no non-ASCII characters.
+pub(super) fn folded_name(name: &str) -> Option<Box<str>> {
+    if name.is_ascii() {
+        None
+    } else {
+        Some(name.to_lowercase().into_boxed_str())
+    }
+}
+
 /// Whether `name` holds `query`, ignoring case the way `name.to_lowercase().contains(&query)`
 /// does. A plain ASCII name is compared against the lowercased query byte by byte: a keystroke
 /// runs this on every row of the folder, and a lowercased copy of each name costs more than the
-/// comparison does. Anything else takes the copy.
+/// comparison does. Anything else takes the cached copy when the caller has one, or the copy.
+#[cfg(test)]
 pub(super) fn contains_folded(name: &str, query: &str) -> bool {
-    if name.is_ascii() && query.is_ascii() {
-        query.is_empty()
-            || name
+    contains_folded_cached(name, None, query)
+}
+
+/// The cached form of [`contains_folded`]: `lower` is the row's [`folded_name`], when it has
+/// one. The result is identical to the uncached helper for every name and query.
+pub(super) fn contains_folded_cached(name: &str, lower: Option<&str>, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if name.is_ascii() {
+        query.is_ascii()
+            && name
                 .as_bytes()
                 .windows(query.len())
                 .any(|window| window.eq_ignore_ascii_case(query.as_bytes()))
+    } else if let Some(lower) = lower {
+        lower.contains(query)
     } else {
         name.to_lowercase().contains(query)
     }
 }
 
 /// The same fold, for the start of a name: typeahead matches its first letters against every row.
+#[cfg(test)]
 pub(super) fn starts_with_folded(name: &str, query: &str) -> bool {
-    if name.is_ascii() && query.is_ascii() {
-        name.len() >= query.len()
+    starts_with_folded_cached(name, None, query)
+}
+
+/// The cached form of [`starts_with_folded`].
+pub(super) fn starts_with_folded_cached(name: &str, lower: Option<&str>, query: &str) -> bool {
+    if name.is_ascii() {
+        query.is_ascii()
+            && name.len() >= query.len()
             && name.as_bytes()[..query.len()].eq_ignore_ascii_case(query.as_bytes())
+    } else if let Some(lower) = lower {
+        lower.starts_with(query)
     } else {
         name.to_lowercase().starts_with(query)
     }
@@ -162,7 +196,7 @@ pub(super) fn search_below(root: &Path, query: &str, limit: usize) -> Found {
             if entry.is_dir {
                 stack.push(entry.path.clone());
             }
-            if !contains_folded(&entry.name, query) {
+            if !entry.contains_folded(query) {
                 continue;
             }
             entry.relative = entry
@@ -207,7 +241,15 @@ pub(super) fn search_below(root: &Path, query: &str, limit: usize) -> Found {
 pub(crate) struct BelowEntry {
     pub(crate) path: PathBuf,
     pub(crate) name: String,
+    // Lowercase name for non-ASCII paths, taken once during enumeration instead of per query.
+    pub(crate) folded_name: Option<Box<str>>,
     pub(crate) relative: Option<String>,
+}
+
+impl BelowEntry {
+    pub(crate) fn contains_folded(&self, query: &str) -> bool {
+        contains_folded_cached(&self.name, self.folded_name.as_deref(), query)
+    }
 }
 
 pub(crate) struct BelowFound {
@@ -257,9 +299,11 @@ pub(super) fn enumerate_below(root: &Path) -> BelowFound {
                 };
                 stack.push((path.clone(), Some(below)));
             }
+            let folded_name = folded_name(&name);
             entries.push(BelowEntry {
                 path,
                 name,
+                folded_name,
                 relative: relative.clone(),
             });
             if entries.len() >= SUPPLEMENT_LIMIT {
@@ -314,7 +358,10 @@ fn target_is_dir(path: &Path) -> bool {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{SEARCH_LIMIT, contains_folded, enumerate_below, search_below};
+    use super::{
+        SEARCH_LIMIT, contains_folded, contains_folded_cached, enumerate_below, folded_name,
+        search_below, starts_with_folded, starts_with_folded_cached,
+    };
     use std::fs;
     use std::hint::black_box;
     use std::time::Instant;
@@ -381,7 +428,7 @@ mod tests {
             let mut cached_keys: Vec<String> = enumerated
                 .entries
                 .iter()
-                .filter(|entry| contains_folded(&entry.name, query))
+                .filter(|entry| entry.contains_folded(query))
                 .map(|entry| key(&entry.name, entry.relative.as_deref()))
                 .collect();
             cached_keys.sort();
@@ -391,7 +438,7 @@ mod tests {
         let matches = enumerated
             .entries
             .iter()
-            .filter(|entry| contains_folded(&entry.name, "note"))
+            .filter(|entry| entry.contains_folded("note"))
             .count();
 
         let median = |mut samples: Vec<f64>| {
@@ -418,7 +465,7 @@ mod tests {
                 let hits = cached
                     .entries
                     .iter()
-                    .filter(|entry| contains_folded(&entry.name, query))
+                    .filter(|entry| entry.contains_folded(query))
                     .count();
                 black_box(hits);
             }
@@ -442,6 +489,112 @@ mod tests {
             (dirs + total) * total,
             k * total,
             k * matches * total,
+        );
+    }
+
+    #[test]
+    fn cached_fold_matches_the_uncached_fold_for_every_name_and_query() {
+        let names = [
+            "Report-FINAL.TXT",
+            "résumé-projet-2026.pdf",
+            "ПРОЕКТ-ОТЧЕТ.docx",
+            "ΣΊΓΜΑ.txt",
+            "İstanbul.txt",
+            "Istanbul.txt",
+            "e\u{301}cole.txt",
+            "café 😀.png",
+            "проект-mixed.txt",
+        ];
+        let queries = [
+            "",
+            "report",
+            "REPORT",
+            "résumé",
+            "RÉSUMÉ",
+            "проект",
+            "отчет",
+            "ОТЧЕТ",
+            "σίγμα",
+            "istanbul",
+            "i̇stanbul",
+            "ecole",
+            "e\u{301}cole",
+            "café",
+            "😀",
+            "mixed",
+            "xyz",
+        ];
+        for name in names {
+            let lower = folded_name(name);
+            for query in queries {
+                let lower_query = query.to_lowercase();
+                let want_contains = name.to_lowercase().contains(&lower_query);
+                let want_starts = name.to_lowercase().starts_with(&lower_query);
+                assert_eq!(
+                    contains_folded(name, &lower_query),
+                    want_contains,
+                    "uncached contains {name:?} / {query:?}"
+                );
+                assert_eq!(
+                    starts_with_folded(name, &lower_query),
+                    want_starts,
+                    "uncached starts {name:?} / {query:?}"
+                );
+                assert_eq!(
+                    contains_folded_cached(name, lower.as_deref(), &lower_query),
+                    want_contains,
+                    "cached contains {name:?} / {query:?}"
+                );
+                assert_eq!(
+                    starts_with_folded_cached(name, lower.as_deref(), &lower_query),
+                    want_starts,
+                    "cached starts {name:?} / {query:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_fold_cached_unicode() {
+        let names: Vec<String> = (0..20_000)
+            .map(|i| format!("проект-отчет-{i:05}.txt"))
+            .collect();
+        let cached: Vec<Option<Box<str>>> = names.iter().map(|name| folded_name(name)).collect();
+        let queries = ["отчет", "report", "xyz", "проект"];
+        let median = |mut samples: Vec<f64>| {
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        };
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for _ in 0..5 {
+            let at = Instant::now();
+            for query in queries {
+                let n = names
+                    .iter()
+                    .filter(|name| contains_folded(name, query))
+                    .count();
+                black_box(n);
+            }
+            before.push(at.elapsed().as_secs_f64() * 1e3);
+            let at = Instant::now();
+            for query in queries {
+                let n = names
+                    .iter()
+                    .zip(&cached)
+                    .filter(|(name, lower)| contains_folded_cached(name, lower.as_deref(), query))
+                    .count();
+                black_box(n);
+            }
+            after.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        let before_ms = median(before);
+        let after_ms = median(after);
+        println!(
+            "perf_fold_cached_unicode n=20000 queries=4: before {before_ms:.3} ms, \
+             after {after_ms:.3} ms, speedup {:.2}x",
+            before_ms / after_ms
         );
     }
 }

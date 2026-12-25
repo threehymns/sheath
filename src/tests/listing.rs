@@ -54,6 +54,19 @@ fn a_name_filter_keeps_matching_rows_and_the_folder_count() {
 }
 
 #[test]
+fn a_unicode_filter_uses_the_cached_lowercase_name() {
+    let mut listing = listing(&["Отчет.txt", "проект-отчет.md", "README.md"]);
+
+    filter(&mut listing, "отчет", false);
+    assert_eq!(names(&listing), ["Отчет.txt", "проект-отчет.md"]);
+    assert_eq!(listing.total(), 3);
+
+    filter(&mut listing, "xyz", false);
+    assert!(names(&listing).is_empty());
+    assert_eq!(listing.total(), 3, "a miss still counts the folder");
+}
+
+#[test]
 fn hidden_rows_obey_the_setting_and_count_with_the_folder() {
     let mut listing = listing(&[".secret", "notes.md"]);
 

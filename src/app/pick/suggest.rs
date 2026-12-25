@@ -4,7 +4,7 @@
 
 use super::{CachedName, Filter, ListingCache, Mode, Suggestion};
 use crate::app::App;
-use crate::app::scan::starts_with_folded;
+use crate::app::scan::starts_with_folded_cached;
 use crate::vfs;
 use std::path::Path;
 
@@ -214,7 +214,7 @@ fn suggestions(
         // Matching comes before the stat: most names in a folder fail it, and a completion
         // costs nothing for the ones that cannot fit.
         let starts = name.starts_with(base);
-        if !starts && !starts_with_folded(name, &base_folded) {
+        if !starts && !starts_with_folded_cached(name, Some(cached.lower.as_str()), &base_folded) {
             continue;
         }
         if !show_hidden && name.starts_with('.') && !base.starts_with('.') {

@@ -138,6 +138,8 @@ struct Item {
     // The entry's path inside the archive, with `/` separators and no `./` or `..` parts.
     inner: String,
     name: String,
+    // Lowercase name for non-ASCII names, taken once so archive search needs no per-query copy.
+    folded_name: Option<Box<str>>,
     is_dir: bool,
     // Whether the archive itself carries this entry, as opposed to a folder synthesized
     // from a deeper member's path: an explicit entry replaces its placeholder (so an
@@ -313,7 +315,13 @@ impl Archive {
             let Some(rest) = item.inner.strip_prefix(&prefix) else {
                 continue;
             };
-            if rest.is_empty() || !super::scan::contains_folded(&item.name, query) {
+            if rest.is_empty()
+                || !super::scan::contains_folded_cached(
+                    &item.name,
+                    item.folded_name.as_deref(),
+                    query,
+                )
+            {
                 continue;
             }
             // A match under a hidden folder is hidden itself, however plain its leaf name
@@ -1012,6 +1020,7 @@ fn add(
         items.entry(path.clone()).or_insert_with(|| Item {
             inner: path.clone(),
             name: part.to_owned(),
+            folded_name: super::scan::folded_name(part),
             is_dir: true,
             explicit: false,
             unsupported: false,
@@ -1026,6 +1035,7 @@ fn add(
     }
     let entry = Item {
         inner: inner.clone(),
+        folded_name: super::scan::folded_name(&leaf),
         name: leaf,
         is_dir,
         explicit: true,
