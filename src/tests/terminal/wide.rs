@@ -4,8 +4,6 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-/// A wide character covers two cells: the row holds the character once, the cell it covers
-/// carries no character of its own, and the columns after it are the cells they are drawn in.
 /// The phantom space the renderer used to insert there was what drifted the rest of the row.
 #[test]
 fn a_wide_character_covers_two_cells() {

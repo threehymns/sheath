@@ -1,9 +1,6 @@
 //! The whole native path: a shell on a PTY, libghostty parsing what it writes, and a frame the
 //! pane can draw. It is the one test that proves the pieces are wired together.
 
-// The whole native path: a shell on a PTY, libghostty parsing what it writes, and a frame the
-// pane can draw. It is the one test that proves the pieces are wired together.
-
 /// A program that captured the mouse gets the wheel as buttons 4 and 5, and the release of the
 /// button it was pressing, in the SGR encoding it asked for: the path `less`, `vim` and `htop`
 /// read. Nothing is reported before it asks.
