@@ -24,7 +24,7 @@ use builtin::{BUILTINS, builtin};
 use kdl::{KdlDocument, KdlEntry, KdlNode};
 use rune::Icon;
 use rune_kit::glyphs;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "places.kdl";
@@ -270,15 +270,33 @@ impl Places {
         paths: &[PathBuf],
         drives: &Drives,
     ) -> bool {
+        // A batch is looked up against one snapshot of the current places instead of
+        // scanning both sections once per path. A single path keeps its one scan: building
+        // the map would cost the same and allocate more.
+        let by_path: Option<HashMap<&Path, &Place>> = (paths.len() > 1).then(|| {
+            let mut by_path = HashMap::with_capacity(self.favourites.len() + self.locations.len());
+            for section in Section::ALL {
+                for place in section.list(self) {
+                    by_path.entry(place.path.as_path()).or_insert(place);
+                }
+            }
+            by_path
+        });
+        let mut seen: HashSet<&Path> = HashSet::with_capacity(paths.len());
         let mut fresh = Vec::new();
+        let mut taken: HashSet<String> = HashSet::new();
         for path in paths {
-            if !crate::vfs::exists(path) || fresh.iter().any(|place: &Place| place.path == *path) {
+            if !crate::vfs::exists(path) || !seen.insert(path.as_path()) {
                 continue;
             }
-            match self.find_path(path).cloned() {
+            let existing = match &by_path {
+                Some(by_path) => by_path.get(path.as_path()).copied(),
+                None => self.find_path(path),
+            };
+            match existing.cloned() {
                 Some(place) if !place.hidden => continue,
                 Some(mut place) => {
-                    self.take(&place.id);
+                    taken.insert(place.id.clone());
                     place.hidden = false;
                     fresh.push(place);
                 }
@@ -293,6 +311,10 @@ impl Places {
                     });
                 }
             }
+        }
+        drop(by_path);
+        if !taken.is_empty() {
+            self.take_many(&taken);
         }
         if fresh.is_empty() {
             return false;
@@ -310,9 +332,7 @@ impl Places {
                 .unwrap_or(list.len())
         };
         let list = section.list_mut(self);
-        for (offset, place) in fresh.into_iter().enumerate() {
-            list.insert(at + offset, place);
-        }
+        list.splice(at..at, fresh);
         true
     }
 
@@ -323,14 +343,13 @@ impl Places {
             .find(|place| place.path == path)
     }
 
-    fn take(&mut self, id: &str) -> Option<Place> {
+    /// Removes the first stored place for each id, in section order, in one pass per section.
+    fn take_many(&mut self, ids: &HashSet<String>) {
+        let mut removed: HashSet<String> = HashSet::with_capacity(ids.len());
         for section in Section::ALL {
             let list = section.list_mut(self);
-            if let Some(at) = list.iter().position(|place| place.id == id) {
-                return Some(list.remove(at));
-            }
+            list.retain(|place| !(ids.contains(&place.id) && removed.insert(place.id.clone())));
         }
-        None
     }
 
     pub fn reorder(&mut self, section: Section, from: usize, to: usize, drives: &Drives) -> bool {
@@ -574,6 +593,116 @@ fn place_node(place: &Place) -> KdlNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stored_place(path: &Path, hidden: bool) -> Place {
+        let id = place_id(path);
+        Place {
+            name: label_for(path),
+            icon: icon_for(&id),
+            id,
+            path: path.to_path_buf(),
+            hidden,
+        }
+    }
+
+    #[test]
+    fn insert_skips_existing_places_and_readds_hidden_ones_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let shown = dir.path().join("shown");
+        let hidden = dir.path().join("hidden");
+        let elsewhere = dir.path().join("elsewhere");
+        let gone = dir.path().join("gone");
+        std::fs::create_dir(&shown).unwrap();
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let mut places = Places::default();
+        places.favourites.push(stored_place(&shown, false));
+        places.favourites.push(stored_place(&hidden, true));
+        places.locations.push(stored_place(&elsewhere, false));
+        let drives = Drives::default();
+
+        let added = [
+            hidden.clone(),
+            shown.clone(),
+            hidden.clone(),
+            elsewhere.clone(),
+            gone,
+        ];
+        assert!(
+            places.insert(Section::Favourites, 0, &added, &drives),
+            "the hidden place is readded"
+        );
+        let favourites = places.places(Section::Favourites);
+        assert_eq!(favourites.len(), 2);
+        assert_eq!(favourites[0].id, place_id(&hidden));
+        assert!(!favourites[0].hidden);
+        assert_eq!(favourites[1].id, place_id(&shown));
+        let locations = places.places(Section::Locations);
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].id, place_id(&elsewhere));
+
+        let single_hidden = dir.path().join("single-hidden");
+        std::fs::create_dir(&single_hidden).unwrap();
+        places.favourites.push(stored_place(&single_hidden, true));
+        assert!(places.insert(
+            Section::Favourites,
+            1,
+            std::slice::from_ref(&single_hidden),
+            &drives
+        ));
+        let favourites = places.places(Section::Favourites);
+        assert_eq!(favourites.len(), 3);
+        assert_eq!(favourites[1].id, place_id(&single_hidden));
+        assert!(!favourites[1].hidden);
+        assert_eq!(
+            favourites
+                .iter()
+                .filter(|p| p.id == place_id(&single_hidden))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_places_insert_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let all: Vec<PathBuf> = (0..20_000)
+            .map(|i| {
+                let path = dir.path().join(format!("p{i:05}"));
+                std::fs::create_dir(&path).unwrap();
+                path
+            })
+            .collect();
+        let drives = Drives::default();
+        for &(existing, added) in &[(1_000usize, 1_000usize), (5_000, 5_000), (10_000, 10_000)] {
+            let mut places = Places {
+                favourites: all[..existing]
+                    .iter()
+                    .map(|path| stored_place(path, false))
+                    .collect(),
+                ..Places::default()
+            };
+            let batch = &all[existing..existing + added];
+            let at = std::time::Instant::now();
+            assert!(places.insert(Section::Favourites, 0, batch, &drives));
+            let ms = at.elapsed().as_secs_f64() * 1e3;
+            println!("perf_places_insert_existing existing={existing} added={added}: {ms:.3} ms");
+        }
+        let mut places = Places {
+            favourites: all[..10_000]
+                .iter()
+                .map(|path| stored_place(path, true))
+                .collect(),
+            ..Places::default()
+        };
+        let batch = &all[..10_000];
+        let at = std::time::Instant::now();
+        assert!(places.insert(Section::Favourites, 0, batch, &drives));
+        let ms = at.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(places.places(Section::Favourites).len(), 10_000);
+        println!("perf_places_insert_existing hidden-readd=10000: {ms:.3} ms");
+    }
 
     #[test]
     fn duplicate_blocks_merge_and_wrong_typed_entries_are_reported_skipped() {
