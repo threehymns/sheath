@@ -110,3 +110,65 @@ fn perf_lookup() {
         median(&mut samples)
     );
 }
+
+// Submitting the Move sheet plans the whole selection before moving anything. With all 20,000
+// rows selected, the planner checked every planned name against a `Vec` of earlier names,
+// canonicalized both the destination and every source parent, and statted every source. This
+// times submit against a destination holding a collision at the last selected name, so the
+// whole selection is planned and then refused before any rename.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_move_submit_plan() {
+    let base = tempfile::tempdir().unwrap();
+    let source = base.path().join("source");
+    let destination = base.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    for i in 0..20_000usize {
+        std::fs::write(source.join(format!("file{i:02}.txt")), "x").unwrap();
+    }
+    let mut app = crate::app::App::open_with(source, crate::settings::Settings::default());
+    app.store = crate::config::Store::none();
+    app.keybinds = crate::keybinds::Keybinds::defaults();
+    app.recorders = crate::keybinds::Keybinds::recorders();
+    app.inspector.set_open(app.config.inspector);
+    app.views = crate::views::Views::default();
+    app.rules = crate::rules::Rules::default();
+    app.rule_error = None;
+    app.reload();
+    app.settle_scan();
+    assert_eq!(app.listing.len(), 20_000);
+    app.listing.select_all();
+    let last_name = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .last()
+        .expect("the folder has rows")
+        .name
+        .clone();
+    std::fs::write(destination.join(last_name), "x").unwrap();
+
+    let mut samples = Vec::with_capacity(3);
+    for _ in 0..3 {
+        app.begin_move();
+        let sheet = app.sheet.as_mut().expect("the move sheet opens");
+        sheet.edit.replace_text(destination.display().to_string());
+        let at = Instant::now();
+        app.submit_sheet(&mut rune::Tx::default());
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+        let error = app
+            .sheet
+            .as_ref()
+            .and_then(|sheet| sheet.error.as_deref())
+            .expect("the collision is refused");
+        assert!(
+            error.contains("already exists"),
+            "unexpected error: {error}"
+        );
+        app.close_sheet();
+    }
+    println!(
+        "perf_move_submit_plan 20000 selected: {:.3} ms median (samples {:.3?} ms)",
+        median(&mut samples),
+        samples
+    );
+}
