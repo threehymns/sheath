@@ -378,17 +378,8 @@ impl App {
         // Entering the first folder rewrites the session file, which clears the error it
         // carried and forgets the folder it named: capture both before that, and report the
         // capture after, so a damaged session or a saved folder that is gone is not silent.
-        let session_problem = app.session.error().map(str::to_owned).or_else(|| {
-            app.session
-                .dropped_folder(&path, saved_is_dir)
-                .map(|folder| {
-                    format!(
-                        "The saved folder {} is no longer a folder, so the window opened in \
-                         the default folder.",
-                        folder.display()
-                    )
-                })
-        });
+        let session_problem =
+            Self::session_problem(&app.session, &path, saved_is_dir, app.pick.is_some());
         app.views = Views::load();
         app.places = Places::load();
         app.drives = Drives::load();
@@ -396,7 +387,11 @@ impl App {
         app.history.push(Location::Folder(path.clone()));
         app.at = 0;
         app.enter(path);
-        let session_error = session_problem.or_else(|| app.session.error().map(str::to_owned));
+        let session_error = if app.pick.is_some() {
+            None
+        } else {
+            session_problem.or_else(|| app.session.error().map(str::to_owned))
+        };
         for (file, error) in [
             (crate::session::FILE, session_error),
             (crate::views::FILE, app.views.error().map(str::to_owned)),
@@ -405,6 +400,28 @@ impl App {
             app.report_state(file, error);
         }
         app
+    }
+
+    /// Why the browser's session could not be used, or why its saved folder was dropped, for
+    /// the window opening at `path`. A picker keeps no session, so it has none to report.
+    fn session_problem(
+        session: &Session,
+        path: &Path,
+        saved_is_dir: Option<bool>,
+        picking: bool,
+    ) -> Option<String> {
+        if picking {
+            return None;
+        }
+        session.error().map(str::to_owned).or_else(|| {
+            session.dropped_folder(path, saved_is_dir).map(|folder| {
+                format!(
+                    "The saved folder {} is no longer a folder, so the window opened in {}.",
+                    folder.display(),
+                    path.display()
+                )
+            })
+        })
     }
 
     #[cfg(test)]
@@ -536,6 +553,10 @@ impl App {
     }
 
     pub fn reload_rules(&mut self) {
+        // A file that cannot be read or parsed is the store's problem, not a rule's: its
+        // notice carries the syntax or read report. `rule_error` still mirrors it so the
+        // rules tab stays read-only while the file is broken, but `raise_config_notices`
+        // does not raise a rule toast over the store's notice.
         if let Some(error) = self.store.error(config::CONFIG) {
             self.rule_error = Some(error.to_owned());
         }
@@ -560,13 +581,27 @@ impl App {
         self.raise_config_notices();
     }
 
+    /// A notice for a config file whose schema refused `detail`, with the file's schema report.
+    fn schema_notice(&self, name: &'static str, title: String, detail: String) -> Notice {
+        let report = config::schema_problem(name, self.store.path(name).as_deref(), &detail);
+        Notice::new(name, title, detail, report)
+    }
+
     pub fn raise_config_notices(&mut self) {
         let mut found = Vec::new();
         for name in [config::CONFIG, config::KEYBINDS] {
             if let Some(problem) = self.store.problem(name) {
+                let title = if problem
+                    .report
+                    .starts_with(&format!("{name} could not be read"))
+                {
+                    format!("{name} could not be read")
+                } else {
+                    format!("{name} does not parse")
+                };
                 found.push(Notice::new(
                     name,
-                    format!("{name} does not parse"),
+                    title,
                     problem.detail.clone(),
                     problem.report.clone(),
                 ));
@@ -585,49 +620,33 @@ impl App {
         if self.rule_error.is_none()
             && let Some(detail) = config_semantic.clone()
         {
-            let report = config::schema_problem(
-                config::CONFIG,
-                self.store.path(config::CONFIG).as_deref(),
-                &detail,
-            );
-            found.push(Notice::new(
+            found.push(self.schema_notice(
                 config::CONFIG,
                 format!("{} has an entry it cannot read", config::CONFIG),
                 detail,
-                report,
             ));
         }
         if self.store.problem(config::KEYBINDS).is_none()
             && let Some(detail) =
                 Self::semantic_problem(config::KEYBINDS, self.store.doc(config::KEYBINDS))
         {
-            let report = config::schema_problem(
-                config::KEYBINDS,
-                self.store.path(config::KEYBINDS).as_deref(),
-                &detail,
-            );
-            found.push(Notice::new(
+            found.push(self.schema_notice(
                 config::KEYBINDS,
                 format!("{} has an entry it cannot read", config::KEYBINDS),
                 detail,
-                report,
             ));
         }
-        if let Some(error) = self.rule_error.clone() {
+        if let Some(error) = self.rule_error.clone()
+            && self.store.problem(config::CONFIG).is_none()
+        {
             let detail = match &config_semantic {
                 Some(extra) => format!("{error}; {extra}"),
                 None => error,
             };
-            let report = config::schema_problem(
-                config::CONFIG,
-                self.store.path(config::CONFIG).as_deref(),
-                &detail,
-            );
-            found.push(Notice::new(
+            found.push(self.schema_notice(
                 config::CONFIG,
                 format!("{} has a rule it cannot read", config::CONFIG),
                 detail,
-                report,
             ));
         }
         // The config's own toasts follow the files they report on; everything else (a terminal
@@ -1171,4 +1190,96 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.drives.set_waker(wake.clone());
     s.store.watch(wake.clone());
     s.watch(wake);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config;
+    use crate::settings::Settings;
+    use std::fs;
+
+    fn app_with_config(text: &str) -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(config::CONFIG), text).unwrap();
+        let mut app = App::open_with(dir.path().to_path_buf(), Settings::default());
+        app.store = config::Store::at(dir.path().to_path_buf());
+        app.reload_rules();
+        (app, dir)
+    }
+
+    #[test]
+    fn a_config_that_does_not_parse_keeps_its_syntax_notice() {
+        let (app, _dir) = app_with_config("settings {\n    grid #true\n}\n}\n");
+        let notice = app
+            .notices
+            .entries()
+            .iter()
+            .find(|entry| entry.options.file == config::CONFIG)
+            .expect("the broken file raises a notice");
+        assert_eq!(
+            notice.options.title, "config.kdl does not parse",
+            "the store's syntax notice is not replaced by a rule notice"
+        );
+        assert!(
+            notice.options.report.contains("place: line"),
+            "the syntax report survives: {}",
+            notice.options.report
+        );
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_is_not_titled_does_not_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(config::CONFIG)).unwrap();
+        let mut app = App::open_with(dir.path().to_path_buf(), Settings::default());
+        app.store = config::Store::at(dir.path().to_path_buf());
+        app.reload_rules();
+        let notice = app
+            .notices
+            .entries()
+            .iter()
+            .find(|entry| entry.options.file == config::CONFIG)
+            .expect("the unreadable file raises a notice");
+        assert_eq!(notice.options.title, "config.kdl could not be read");
+        assert!(notice.options.detail.contains("Couldn’t read"));
+    }
+
+    #[test]
+    fn a_dropped_saved_folder_names_the_folder_the_window_opened_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved");
+        let opened = dir.path().join("opened");
+        fs::create_dir(&opened).unwrap();
+        let session_file = dir.path().join("session.kdl");
+        fs::write(&session_file, format!("folder \"{}\"\n", saved.display())).unwrap();
+        let session = Session::at(session_file);
+        let problem = App::session_problem(&session, &opened, None, false)
+            .expect("a dropped saved folder is reported");
+        assert!(problem.contains(&saved.display().to_string()));
+        assert!(problem.contains(&opened.display().to_string()));
+        assert!(!problem.contains("default folder"));
+    }
+
+    #[test]
+    fn a_picker_reports_no_session_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved");
+        let opened = dir.path().join("opened");
+        fs::create_dir(&opened).unwrap();
+        let session_file = dir.path().join("session.kdl");
+        fs::write(&session_file, format!("folder \"{}\"\n", saved.display())).unwrap();
+        let session = Session::at(session_file);
+        assert_eq!(App::session_problem(&session, &opened, None, true), None);
+
+        let broken = dir.path().join("broken.kdl");
+        fs::write(&broken, "folder {\n").unwrap();
+        let session = Session::at(broken);
+        assert!(session.error().is_some(), "the session file is damaged");
+        assert_eq!(App::session_problem(&session, &opened, None, true), None);
+        assert!(
+            App::session_problem(&session, &opened, None, false).is_some(),
+            "the browser still reports its damaged session"
+        );
+    }
 }

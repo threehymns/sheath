@@ -51,15 +51,7 @@ impl App {
 
     /// Where the window is looking, for the path bar's accessibility label.
     pub fn location_label(&self) -> String {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(archive) = &self.archive {
-            return Location::Archive {
-                file: archive.file.clone(),
-                inner: archive.inner.clone(),
-            }
-            .label();
-        }
-        self.cwd.display().to_string()
+        self.location().label()
     }
 
     /// The path bar's crumbs: the folder's parts, then the archive and its folders when one is
@@ -67,13 +59,37 @@ impl App {
     pub fn crumbs(&self) -> Vec<(String, Location)> {
         let mut out = Vec::new();
         let mut acc = PathBuf::new();
-        for part in self.cwd.components() {
-            acc.push(part.as_os_str());
-            let name = match part {
-                Component::RootDir => std::path::MAIN_SEPARATOR.to_string(),
-                other => other.as_os_str().to_string_lossy().into_owned(),
-            };
-            out.push((name, Location::Folder(acc.clone())));
+        let mut parts = self.cwd.components().peekable();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::Prefix(prefix) => {
+                    acc.push(prefix.as_os_str());
+                    // A drive prefix alone (`C:`) is drive-relative; with the root that
+                    // follows it is the drive's root (`C:\`), and the two read as one crumb.
+                    if matches!(parts.peek(), Some(Component::RootDir)) {
+                        parts.next();
+                        acc.push(std::path::MAIN_SEPARATOR_STR);
+                    }
+                    out.push((
+                        acc.as_os_str().to_string_lossy().into_owned(),
+                        Location::Folder(acc.clone()),
+                    ));
+                }
+                Component::RootDir => {
+                    acc.push(part.as_os_str());
+                    out.push((
+                        std::path::MAIN_SEPARATOR.to_string(),
+                        Location::Folder(acc.clone()),
+                    ));
+                }
+                other => {
+                    acc.push(other.as_os_str());
+                    out.push((
+                        other.as_os_str().to_string_lossy().into_owned(),
+                        Location::Folder(acc.clone()),
+                    ));
+                }
+            }
         }
         if out.is_empty() {
             out.push((
@@ -293,9 +309,45 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::Location;
     use crate::app::App;
     use crate::settings::Settings;
     use std::fs;
+
+    #[test]
+    fn the_location_label_is_the_location_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open_with(dir.path().to_path_buf(), Settings::default());
+        assert_eq!(app.location_label(), app.location().label());
+    }
+
+    #[test]
+    fn crumbs_walk_from_the_root_to_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open_with(dir.path().to_path_buf(), Settings::default());
+        let crumbs = app.crumbs();
+        let root = dir.path().ancestors().last().unwrap();
+        assert_eq!(crumbs[0].1, Location::Folder(root.to_path_buf()));
+        assert_eq!(
+            crumbs.last().map(|(name, _)| name.as_str()),
+            dir.path().file_name().and_then(|name| name.to_str())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_prefix_crumb_is_the_drive_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::open_with(dir.path().to_path_buf(), Settings::default());
+        app.cwd = std::path::PathBuf::from("C:\\Users");
+        let crumbs = app.crumbs();
+        assert_eq!(crumbs[0].0, "C:\\");
+        assert_eq!(
+            crumbs[0].1,
+            Location::Folder(std::path::PathBuf::from("C:\\"))
+        );
+        assert_eq!(crumbs[1].0, "Users");
+    }
 
     #[test]
     fn showing_a_location_clears_the_reveal_error_and_reconcile_owed_by_the_folder_left_behind() {

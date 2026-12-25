@@ -1,8 +1,6 @@
 use crate::vfs;
-#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
-use rune_tty::spawn_detached as spawn_reaped;
 use std::path::{Path, PathBuf};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), unix))]
 use std::process::Command;
 
 pub(super) fn start_location() -> Option<(PathBuf, Option<String>)> {
@@ -224,25 +222,45 @@ fn spawn_bounded(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), unix))]
 pub(super) fn open_external(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut command = Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", ""]);
-        c
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     let mut command = Command::new("xdg-open");
     command.arg(path);
     let label = path.display().to_string();
-    #[cfg(unix)]
-    let launched = spawn_bounded(command, &label, std::time::Duration::from_millis(750));
-    #[cfg(not(unix))]
-    let launched = spawn_reaped(command, &label);
-    launched
+    spawn_bounded(command, &label, std::time::Duration::from_millis(750))
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn open_external(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |text: &std::ffi::OsStr| -> Vec<u16> {
+        text.encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let verb = wide(std::ffi::OsStr::new("open"));
+    let file = wide(path.as_os_str());
+    // ShellExecuteW takes the path as a wide string, so cmd.exe never parses it: `&`, `%`
+    // and the rest of cmd's metacharacters stay part of the name.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("Couldn’t open {}: error {code}", path.display()))
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +280,11 @@ mod tests {
             super::start_arg(&words(&["--", "-notes"])),
             Some("-notes"),
             "after `--` a dash-led word is the folder it names"
+        );
+        assert_eq!(
+            super::start_arg(&words(&["--", "--snap"])),
+            Some("--snap"),
+            "after `--` a Rune-flag-looking word is the folder it names"
         );
         assert_eq!(
             super::start_arg(&words(&["--snap", "x.png", "--", "/tmp"])),
