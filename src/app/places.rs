@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 /// How long a cached sidebar availability probe stays good before a worker refreshes it in the
 /// background. Filesystem changes that go through the app mark the probes dirty sooner, so a
-/// folder created or removed by a reload lands without waiting for this cadence.
-const PROBE_REFRESH_EVERY: Duration = Duration::from_secs(2);
+/// folder created or removed by a reload lands without waiting for this cadence. One second
+/// keeps an out-of-band change short-lived while still keeping the stat off the frame.
+const PROBE_REFRESH_EVERY: Duration = Duration::from_secs(1);
 const PLACE_PROBE_WAKE: WakeKey = WakeKey::new(7);
 
 /// What one sidebar build learned about a place from a single stat of where it opens now:
@@ -86,12 +87,18 @@ impl SidebarProbes {
         &self.probes
     }
 
+    #[cfg(test)]
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch
     }
 
     pub(crate) fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dirty(&self) -> bool {
+        self.dirty
     }
 
     fn install(&mut self, found: [Vec<PlaceProbe>; 2]) -> bool {

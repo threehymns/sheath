@@ -3,77 +3,15 @@ use crate::app::PlaceProbe;
 use crate::drives::{Drive, DriveAction};
 use crate::keybinds::Action;
 use crate::places::{Place, Section};
-use rune::{El, Tx, el, icon, memo};
+use rune::{El, Tx, el, icon};
 use rune_kit::shell::Reorder;
 use rune_kit::{
     ControlSize, IconButton, IconButtonVariant, Kit, Sidebar, SidebarRow, SidebarSection, Spinner,
 };
 use rune_theme_opencode as theme;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-/// A hash of everything the sidebar closure reads that can change: the folder on screen (which
-/// row is current), the cached probe generation, every place and drive field painted in a row,
-/// the theme and scale, the picker's presence, the settings shortcut, drop highlights and the
-/// in-progress rename text. A commit that changes none of these reuses the built subtree,
-/// probes included; a change to any of them builds it again.
-fn sidebar_version(s: &App) -> u64 {
-    let mut hash = DefaultHasher::new();
-    s.cwd.hash(&mut hash);
-    s.dark.get().hash(&mut hash);
-    s.scale.get().to_bits().hash(&mut hash);
-    s.pick.is_some().hash(&mut hash);
-    s.keybinds.accelerator(Action::OpenSettings).hash(&mut hash);
-    s.place_probe_epoch().hash(&mut hash);
-    s.drop_place().hash(&mut hash);
-    s.ext_drop_place.as_deref().hash(&mut hash);
-    s.drop_drive().hash(&mut hash);
-    s.ext_drop_drive.as_deref().hash(&mut hash);
-    for drag in [&s.favourites_drag, &s.locations_drag] {
-        drag.dragging().hash(&mut hash);
-        drag.target().hash(&mut hash);
-        drag.offset().map(f32::to_bits).hash(&mut hash);
-        drag.pitch().map(f32::to_bits).hash(&mut hash);
-    }
-    if let Some(rename) = &s.place_rename {
-        Some(&rename.id).hash(&mut hash);
-        // TextEdit hashes everything the field draws, including IME composition and selection.
-        rename.edit.hash(&mut hash);
-    } else {
-        None::<&str>.hash(&mut hash);
-    }
-    for section in Section::ALL {
-        section.key().hash(&mut hash);
-        for place in s.places.places(section) {
-            place.id.hash(&mut hash);
-            place.name.hash(&mut hash);
-            place.path.hash(&mut hash);
-            place.hidden.hash(&mut hash);
-            let icon = place.icon as *const _ as usize;
-            icon.hash(&mut hash);
-        }
-    }
-    for drive in s.drives.drives() {
-        drive.id.hash(&mut hash);
-        drive.name.hash(&mut hash);
-        drive.device.hash(&mut hash);
-        drive.mountpoint.hash(&mut hash);
-        let busy = match s.drives.busy(&drive.id) {
-            None => 0u8,
-            Some(DriveAction::Mount) => 1,
-            Some(DriveAction::Unmount) => 2,
-        };
-        busy.hash(&mut hash);
-    }
-    hash.finish()
-}
-
 pub(super) fn sidebar(s: &App, k: &'static Kit) -> El {
-    memo("sidebar", sidebar_version(s), || sidebar_body(s, k))
-}
-
-fn sidebar_body(s: &App, k: &'static Kit) -> El {
     // One cached probe per place for the whole build, across both sections. The probes refresh
     // in `poll` (synchronously only when places or drives changed, otherwise on the worker),
     // so a frame reads the last answer and does no filesystem work.

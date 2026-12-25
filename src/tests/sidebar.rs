@@ -17,6 +17,70 @@ fn wait_for(mut done: impl FnMut() -> bool) -> bool {
 }
 
 #[test]
+fn an_open_sidebar_arms_the_probe_refresh_wake() {
+    use rune::{Tx, WakeKey};
+
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    let mut tx = Tx::default();
+    crate::app::poll(&mut rt.state, 0.0, &mut tx);
+    assert!(
+        tx.requested()
+            .keyed_wakes()
+            .any(|asked| asked.key == WakeKey::new(7)),
+        "an idle open sidebar asks to wake again for its next probe refresh"
+    );
+}
+
+#[test]
+fn showing_the_window_marks_cached_probes_for_refresh() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    assert!(
+        !rt.state.place_probes_dirty(),
+        "a settled frame has no probe refresh pending"
+    );
+    rt.state.window_visibility(true);
+    assert!(
+        rt.state.place_probes_dirty(),
+        "returning to the window asks for fresh place availability"
+    );
+}
+
+#[test]
+fn an_out_of_band_place_folder_creation_lands_without_reload() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let spot = dir.path().join("appears-later");
+    let id = format!("folder:{}", spot.display());
+    let key = format!("place-{id}");
+    let file = state.path().join("places.kdl");
+    write_places(&file, &[(id.clone(), spot.display().to_string())], "");
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    assert!(
+        rt.find(&key).is_none(),
+        "the place folder does not exist yet"
+    );
+
+    fs::create_dir(&spot).unwrap();
+    assert!(
+        wait_for(|| {
+            rt.state.settle_scan();
+            rt.invalidate();
+            rt.frame(0.0);
+            rt.find(&key).is_some()
+        }),
+        "the periodic worker refresh finds a folder created outside the app"
+    );
+}
+
+#[test]
 fn dragging_a_place_down_moves_it_and_writes_the_file() {
     let dir = fixture();
     let state = tempfile::tempdir().unwrap();

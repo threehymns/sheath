@@ -534,8 +534,14 @@ impl App {
         self.place_probes.probes()
     }
 
+    #[cfg(test)]
     pub(crate) fn place_probe_epoch(&self) -> u64 {
         self.place_probes.epoch()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn place_probes_dirty(&self) -> bool {
+        self.place_probes.dirty()
     }
 
     pub fn reload_rules(&mut self) {
@@ -861,6 +867,11 @@ impl App {
     /// A toast's reading time runs only while the window shows, as the kit's toast stack does:
     /// hiding pauses every timer, and showing starts each again with what it had left.
     pub fn window_visibility(&mut self, visible: bool) {
+        if visible {
+            // A hidden window may have missed place folders appearing or disappearing. Refresh
+            // the cached sidebar probes on the next poll instead of showing stale rows.
+            self.place_probes.mark_dirty();
+        }
         let now = self.toast_now();
         let page = if visible {
             ToastPage::Shown
