@@ -7,6 +7,7 @@ use rune::{
     DropInfo, Icon, Tx,
 };
 use rune_kit::glyphs;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -28,17 +29,43 @@ pub struct DriveAt {
 // Paths this process's drop targets refused, skipped or never reached during an own
 // drag-out, shared across windows: a drop landing in a second Sheath window must protect
 // its originals exactly as a same-window drop does, and the source window's moved cleanup
-// is the only reader. Thread-local because every window runs on the UI thread.
+// is the only reader. Thread-local because every window runs on the UI thread. The record
+// names the drag's source window, so a sibling window's press or navigation clears only
+// its own record and never erases another window's refusal.
 thread_local! {
-    static DROP_LEFT: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DROP_LEFT: std::cell::RefCell<(usize, Vec<PathBuf>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
 }
 
-fn record_left_global(paths: &[PathBuf]) {
-    DROP_LEFT.with(|left| left.borrow_mut().extend(paths.iter().cloned()));
+fn record_left_global(owner: usize, paths: &[PathBuf]) {
+    DROP_LEFT.with(|left| {
+        let mut left = left.borrow_mut();
+        if left.0 != owner {
+            left.0 = owner;
+            left.1.clear();
+        }
+        left.1.extend(paths.iter().cloned());
+    });
 }
 
-fn take_left_global() -> Vec<PathBuf> {
-    DROP_LEFT.with(|left| std::mem::take(&mut *left.borrow_mut()))
+fn take_left_global(owner: usize) -> Vec<PathBuf> {
+    DROP_LEFT.with(|left| {
+        let mut left = left.borrow_mut();
+        if left.0 == owner {
+            std::mem::take(&mut left.1)
+        } else {
+            Vec::new()
+        }
+    })
+}
+
+fn clear_left_global(owner: usize) {
+    DROP_LEFT.with(|left| {
+        let mut left = left.borrow_mut();
+        if left.0 == owner {
+            left.1.clear();
+        }
+    });
 }
 
 // The paths the own drag-out currently leaving this process carries, shared across
@@ -79,6 +106,15 @@ fn own_drag_global_matches(paths: &[PathBuf]) -> bool {
                     .iter()
                     .all(|path| own.1.iter().any(|own| super::files::same_folder(own, path)))
         })
+}
+
+/// The window that published the own drag-out currently leaving the process, when one is
+/// published: a drop target in a sibling window records its refusals against that source.
+fn own_drag_global_owner() -> Option<usize> {
+    OWN_DRAG.with(|own| {
+        let own = own.borrow();
+        (!own.1.is_empty()).then_some(own.0)
+    })
 }
 
 // The export a drag-out payload was built from, recorded when Rune asks for the payload
@@ -125,6 +161,46 @@ fn inside(rect: [f32; 4], x: f32, y: f32) -> bool {
     x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
 }
 
+/// Sets a hovered-target slot: `Some(value)` while over, cleared only when the leaving
+/// target is the one recorded, so a stale leave for an earlier target cannot clear a newer one.
+fn set_hover<T: PartialEq>(slot: &mut Option<T>, over: bool, value: impl FnOnce() -> T) {
+    if over {
+        *slot = Some(value());
+    } else if slot.as_ref().is_some_and(|current| current == &value()) {
+        *slot = None;
+    }
+}
+
+/// A path quoted for the terminal's shell: POSIX quoting on Unix, PowerShell's single
+/// quotes on Windows (the pane's preferred shell), where a path is typed as an argument.
+#[cfg(not(target_os = "windows"))]
+fn terminal_quote(path: &str) -> String {
+    super::files::shell_quote(path)
+}
+
+#[cfg(target_os = "windows")]
+fn terminal_quote(path: &str) -> String {
+    powershell_quote(path)
+}
+
+/// A path quoted for PowerShell: plain paths stay plain, anything else is single-quoted
+/// with embedded quotes doubled. A comma is never plain: unquoted it separates arguments.
+#[cfg(any(target_os = "windows", test))]
+fn powershell_quote(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b'.' | b'/' | b'-' | b'~' | b'\\'
+                )
+        });
+    if plain {
+        return path.to_owned();
+    }
+    format!("'{}'", path.replace('\'', "''"))
+}
+
 /// The metadata of the entry at `path` itself: `symlink_metadata` natively, `metadata` in the
 /// browser tree (which holds no links, so the two spellings answer alike there).
 fn link_metadata(path: &Path) -> std::io::Result<crate::vfs::Metadata> {
@@ -162,11 +238,71 @@ fn same_volume_preflight(
     crate::vfs::same_volume_from_link(source, destination)
 }
 
+/// A basename folded for collision planning, keeping non-UTF-8 names exact so two different
+/// invalid byte sequences never fold together through replacement characters.
+fn folded_os_name(name: &OsStr) -> String {
+    match name.to_str() {
+        Some(name) => super::files::folded_name(name),
+        None => {
+            #[cfg(unix)]
+            {
+                use std::fmt::Write;
+                use std::os::unix::ffi::OsStrExt;
+                let mut key = String::from("\u{0}");
+                for byte in name.as_bytes() {
+                    let _ = write!(key, "{byte:02x}");
+                }
+                key
+            }
+            #[cfg(not(unix))]
+            {
+                format!("\u{0}{}", name.to_string_lossy())
+            }
+        }
+    }
+}
+
+/// The name a copy takes in `dir` when `name` is already held there: `name` itself when
+/// free, otherwise the numbered `copy` form. The basename stays an `OsStr` so a name that
+/// is not valid UTF-8 keeps its exact bytes through numbering.
+fn copy_name(dir: &Path, name: &OsStr, is_dir: bool) -> OsString {
+    if !crate::vfs::lexists(&dir.join(name)) {
+        return name.to_os_string();
+    }
+    let Some(name_str) = name.to_str() else {
+        let mut candidate = name.to_os_string();
+        candidate.push(" copy");
+        let mut n = 2;
+        while crate::vfs::lexists(&dir.join(&candidate)) {
+            candidate = name.to_os_string();
+            candidate.push(format!(" copy {n}"));
+            n += 1;
+        }
+        return candidate;
+    };
+    let (stem, extension) = if is_dir {
+        (name_str, "")
+    } else {
+        match name_str.rfind('.') {
+            Some(0) | None => (name_str, ""),
+            Some(at) => name_str.split_at(at),
+        }
+    };
+    let mut candidate = format!("{stem} copy{extension}");
+    let mut n = 2;
+    while crate::vfs::lexists(&dir.join(&candidate)) {
+        candidate = format!("{stem} copy {n}{extension}");
+        n += 1;
+    }
+    candidate.into()
+}
+
 /// Whether every carried item can land in `destination`, checked before a Move is offered
 /// for it: the folder stands and is writable, every source is there, readable, and not
-/// headed into itself or already home. Deep folder contents are the transfer's to meet.
-/// `canon_destination` is the destination canonicalized once by the caller (feedback runs this
-/// per pointer move), and each source is stat'ed once here for every check below.
+/// headed into itself or already home, and no arrival collides with a name already in the
+/// destination or with another arrival in the batch. Deep folder contents are the transfer's
+/// to meet. `canon_destination` is the destination canonicalized once by the caller (feedback
+/// runs this per pointer move), and each source is stat'ed once here for every check below.
 fn move_preflight(
     sources: &[PathBuf],
     destination: &Path,
@@ -176,8 +312,12 @@ fn move_preflight(
         Ok(meta) if meta.is_dir() && !meta.permissions().readonly() => meta,
         _ => return false,
     };
+    let mut planned: std::collections::HashSet<String> = std::collections::HashSet::new();
     sources.iter().all(|source| {
         let Ok(link_meta) = link_metadata(source) else {
+            return false;
+        };
+        let Some(name) = source.file_name() else {
             return false;
         };
         !source
@@ -193,6 +333,8 @@ fn move_preflight(
             )
             && (same_volume_preflight(&link_meta, &dest_meta, source, destination)
                 || source_readable(source, &link_meta))
+            && !crate::vfs::lexists(&destination.join(name))
+            && planned.insert(folded_os_name(name))
     })
 }
 
@@ -268,6 +410,44 @@ fn file_identity(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
+/// Canonical destination plus a cache of each source folder's canonical form, so a batch
+/// asking whether its items already sit in the destination canonicalizes each folder once.
+struct OwnFolder {
+    destination: PathBuf,
+    canon_destination: Option<PathBuf>,
+    parent_canon: std::collections::HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl OwnFolder {
+    fn new(destination: &Path) -> Self {
+        Self {
+            destination: destination.to_path_buf(),
+            canon_destination: crate::vfs::canonicalize(destination).ok(),
+            parent_canon: std::collections::HashMap::new(),
+        }
+    }
+
+    fn canon_destination(&self) -> Option<&Path> {
+        self.canon_destination.as_deref()
+    }
+
+    fn holds(&mut self, path: &Path) -> bool {
+        path.parent().is_some_and(|dir| {
+            if dir == self.destination {
+                return true;
+            }
+            let canon = self
+                .parent_canon
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| crate::vfs::canonicalize(dir).ok());
+            match (canon.as_deref(), self.canon_destination.as_deref()) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            }
+        })
+    }
+}
+
 impl App {
     pub(super) fn aim_drag(&self, drag: &mut FileDrag) {
         // A picker changes nothing on disk: no folder or sidebar row is a drop target, though
@@ -341,10 +521,10 @@ impl App {
                     // `at.path` is the place's folder — a file place's holding folder — so a
                     // file place is named by that folder here, as the drop lands there.
                     drag.target_name = self.places.get(id).map(|place| {
-                        if place.folder() == place.path {
+                        if place.is_volume() || at.path == place.path {
                             place.name.clone()
                         } else {
-                            crumb_name(&place.folder())
+                            crumb_name(&at.path)
                         }
                     });
                     drag.op = self.resolve_transfer(drag, &at.path.clone(), false);
@@ -538,7 +718,7 @@ impl App {
         }
         let mut text = paths
             .iter()
-            .map(|path| super::files::shell_quote(&super::files::copy_path(path)))
+            .map(|path| terminal_quote(&super::files::copy_path(path)))
             .collect::<Vec<_>>()
             .join(" ");
         text.push(' ');
@@ -740,15 +920,13 @@ impl App {
         // paying two canonicalize calls per selected row. Each source's link metadata is
         // read fresh so a stale listing flag cannot skip the containment check when a
         // file became a folder.
-        let canon_destination = crate::vfs::canonicalize(destination).ok();
-        let mut parent_canon: std::collections::HashMap<PathBuf, Option<PathBuf>> =
-            std::collections::HashMap::new();
+        let mut own_folders = OwnFolder::new(destination);
         for (path, name, is_dir) in &items {
             if let Ok(meta) = crate::vfs::symlink_metadata(path)
                 && super::files::into_itself_canon(
                     path,
                     destination,
-                    canon_destination.as_deref(),
+                    own_folders.canon_destination(),
                     &meta,
                 )
             {
@@ -759,18 +937,7 @@ impl App {
                 });
                 return false;
             }
-            let own_folder = path.parent().is_some_and(|dir| {
-                if dir == destination {
-                    return true;
-                }
-                let canon = parent_canon
-                    .entry(dir.to_path_buf())
-                    .or_insert_with(|| crate::vfs::canonicalize(dir).ok());
-                match (canon.as_deref(), canon_destination.as_deref()) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => false,
-                }
-            });
+            let own_folder = own_folders.holds(path);
             let folded = super::files::folded_name(name);
             if !own_folder && crate::vfs::lexists(&destination.join(name)) {
                 self.error = Some(format!(
@@ -864,15 +1031,6 @@ impl App {
             }
         }
         self.clear_error();
-        // A successful copy settles this folder's last failure: clear its deferred
-        // error so the reload this starts cannot restore the stale one.
-        if self
-            .deferred_error
-            .as_ref()
-            .is_some_and(|(folder, _)| folder == &self.cwd)
-        {
-            self.deferred_error = None;
-        }
         self.reload();
         true
     }
@@ -891,13 +1049,14 @@ impl App {
                 true
             }
             Err(message) => {
+                if self.is_scanning() {
+                    self.deferred_error = Some((self.cwd.clone(), message.clone()));
+                }
                 self.error = Some(message);
                 false
             }
         }
     }
-
-    // MARK: External drops, files arriving from another app's drag.
 
     /// Whether an external file drag may land here at all: a picker changes nothing, an
     /// archive is read-only, and an open sheet is a question being answered — nothing drops
@@ -997,7 +1156,7 @@ impl App {
         destination: &Path,
         destination_name: &str,
     ) -> DropFeedback {
-        let edge = self.own_session()
+        let edge = self.own_session_for(info.paths())
             && info.point().is_some_and(|point| {
                 point.y < PLACE_EDGE_BAND || point.y > point.h - PLACE_EDGE_BAND
             });
@@ -1013,11 +1172,7 @@ impl App {
     }
 
     pub fn ext_row_hover(&mut self, id: &str, over: bool) {
-        match over {
-            true => self.ext_drop_row = Some(id.to_owned()),
-            false if self.ext_drop_row.as_deref() == Some(id) => self.ext_drop_row = None,
-            false => {}
-        }
+        set_hover(&mut self.ext_drop_row, over, || id.to_owned());
     }
 
     /// The rows a drag-out that began in this window carries, as listing ids: the selection
@@ -1035,29 +1190,15 @@ impl App {
     }
 
     pub fn ext_place_hover(&mut self, id: &str, over: bool) {
-        match over {
-            true => self.ext_drop_place = Some(id.to_owned()),
-            false if self.ext_drop_place.as_deref() == Some(id) => self.ext_drop_place = None,
-            false => {}
-        }
+        set_hover(&mut self.ext_drop_place, over, || id.to_owned());
     }
 
     pub fn ext_drive_hover(&mut self, id: &str, over: bool) {
-        match over {
-            true => self.ext_drop_drive = Some(id.to_owned()),
-            false if self.ext_drop_drive.as_deref() == Some(id) => self.ext_drop_drive = None,
-            false => {}
-        }
+        set_hover(&mut self.ext_drop_drive, over, || id.to_owned());
     }
 
     pub fn ext_crumb_hover(&mut self, path: &Path, over: bool) {
-        match over {
-            true => self.ext_drop_crumb = Some(path.to_path_buf()),
-            false if self.ext_drop_crumb.as_deref() == Some(path) => {
-                self.ext_drop_crumb = None;
-            }
-            false => {}
-        }
+        set_hover(&mut self.ext_drop_crumb, over, || path.to_path_buf());
     }
 
     /// The paths a drag starting on row `pressed` carries out of the window: the whole
@@ -1108,13 +1249,6 @@ impl App {
         Some(item.allow_move().within_app())
     }
 
-    /// A drag-out ended. When the target moved the files it deletes nothing itself — the
-    /// source owns the originals — so a moved outcome removes whatever still stands at the
-    /// carried paths, except what this window's own drop targets refused, skipped or never
-    /// reached (`own_drop_left`): a drop onto their own folder, or one that failed partway,
-    /// must not become a deletion of the originals it left standing. A drop this window
-    /// took under the move operation already renamed its share, and those old paths no
-    /// longer stand to be removed.
     /// Whether a drag-out that began in this window is the drag over it now: both halves
     /// of the session state, so a flag stuck by a lost end cannot lend another app's drag
     /// this window's move semantics.
@@ -1133,35 +1267,18 @@ impl App {
     /// Remembers paths a drop in this window left standing, for the moved cleanup.
     pub fn record_drop_left(&mut self, paths: &[PathBuf]) {
         self.own_drop_left.extend(paths.iter().cloned());
-        record_left_global(paths);
+        let owner = own_drag_global_owner().unwrap_or(self as *const Self as usize);
+        record_left_global(owner, paths);
     }
 
     fn clear_drop_left_records(&mut self) {
         self.own_drop_left.clear();
-        take_left_global();
+        clear_left_global(self as *const Self as usize);
     }
 
     pub fn clear_own_drop_left(&mut self) {
         self.clear_drop_left_records();
-        // The drag-out handle sets `own_drag_out`/`own_drag_pressed` and then calls
-        // this (`on_drag_start` in the table), so an active session here is a drag
-        // beginning: publish the paths it carries for the other windows. Every other
-        // caller — a fresh press, a navigation — has already cleared the flags, so
-        // it ends this window's record instead (a sibling window's clear leaves a
-        // record it did not publish standing).
-        let owner = self as *const Self as usize;
-        if self.own_session() {
-            let paths = self
-                .own_drag_pressed
-                .as_deref()
-                .and_then(|pressed| self.drag_out_paths(pressed));
-            match paths {
-                Some(paths) => record_own_drag_global(owner, &paths),
-                None => clear_own_drag_global(owner),
-            }
-        } else {
-            clear_own_drag_global(owner);
-        }
+        clear_own_drag_global(self as *const Self as usize);
     }
 
     /// Adds `paths` as places at `index`: a sibling window's own-session edge drop,
@@ -1210,17 +1327,25 @@ impl App {
         self.own_drag_exported = exported;
     }
 
+    /// A drag-out ended. When the target moved the files it deletes nothing itself — the
+    /// source owns the originals — so a moved outcome removes whatever still stands at the
+    /// carried paths, except what this window's own drop targets refused, skipped or never
+    /// reached (`own_drop_left`): a drop onto their own folder, or one that failed partway,
+    /// must not become a deletion of the originals it left standing. A drop this window
+    /// took under the move operation already renamed its share, and those old paths no
+    /// longer stand to be removed.
     pub fn finish_external_drag(&mut self, pressed: &str, outcome: DragOutcome) {
-        self.own_drag_out = false;
-        let expected = self.own_drag_pressed.take();
-        let exported = self.own_drag_exported.take();
-        let mut left = std::mem::take(&mut self.own_drop_left);
-        left.extend(take_left_global());
         // An end answering a drag this window no longer owns (navigated away, a newer press
-        // superseded it) deletes nothing: its paths would be read off today's listing.
-        if expected.as_deref() != Some(pressed) {
+        // superseded it) deletes nothing: its paths would be read off today's listing, and
+        // its cleanup must not disturb the newer session's state.
+        if self.own_drag_pressed.as_deref() != Some(pressed) {
             return;
         }
+        self.own_drag_out = false;
+        self.own_drag_pressed = None;
+        let exported = self.own_drag_exported.take();
+        let mut left = std::mem::take(&mut self.own_drop_left);
+        left.extend(take_left_global(self as *const Self as usize));
         // This drag-out is over, wherever it landed: the cross-window record goes
         // with it, so no later alien drag of the same paths borrows its semantics.
         clear_own_drag_global(self as *const Self as usize);
@@ -1240,7 +1365,10 @@ impl App {
         let mut removed = false;
         let mut failures: Vec<String> = Vec::new();
         for (path, identity) in &items {
-            if left.contains(path) {
+            if left
+                .iter()
+                .any(|left| super::files::same_folder(left, path))
+            {
                 continue;
             }
             // An export recorded without an identity (the path was not there when the
@@ -1254,7 +1382,7 @@ impl App {
                 continue;
             }
             if crate::vfs::lexists(path) {
-                match super::files::remove_entry_checked(path) {
+                match super::files::remove_entry(path) {
                     Ok(()) => removed = true,
                     Err(err) => {
                         let name = path
@@ -1333,16 +1461,17 @@ impl App {
         // source-side cleanup already guards, not a collision with itself.
         let mut missing: Vec<String> = Vec::new();
         let mut colliding: Vec<String> = Vec::new();
+        let mut colliding_names: std::collections::HashSet<OsString> =
+            std::collections::HashSet::new();
         let mut planned: std::collections::HashSet<String> = std::collections::HashSet::new();
         // One stat per source answers existence and the into-itself check, and the
         // destination and each source folder are canonicalized once instead of per source.
-        let canon_destination = crate::vfs::canonicalize(destination).ok();
-        let mut parent_canon: std::collections::HashMap<PathBuf, Option<PathBuf>> =
-            std::collections::HashMap::new();
+        let mut own_folders = OwnFolder::new(destination);
         for source in sources {
-            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            let Some(name_os) = source.file_name() else {
                 continue;
             };
+            let name = name_os.to_string_lossy().into_owned();
             let Ok(meta) = crate::vfs::symlink_metadata(source) else {
                 missing.push(name);
                 continue;
@@ -1350,7 +1479,7 @@ impl App {
             if super::files::into_itself_canon(
                 source,
                 destination,
-                canon_destination.as_deref(),
+                own_folders.canon_destination(),
                 &meta,
             ) {
                 return refuse(
@@ -1358,23 +1487,12 @@ impl App {
                     "A folder can’t land inside itself or one of its folders.".into(),
                 );
             }
-            let own_folder = source.parent().is_some_and(|dir| {
-                if dir == destination {
-                    return true;
-                }
-                let canon = parent_canon
-                    .entry(dir.to_path_buf())
-                    .or_insert_with(|| crate::vfs::canonicalize(dir).ok());
-                match (canon.as_deref(), canon_destination.as_deref()) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => false,
-                }
-            });
+            let own_folder = own_folders.holds(source);
             if op == Transfer::Move && !own_folder {
-                let folded = super::files::folded_name(&name);
+                let folded = folded_os_name(name_os);
                 let repeated = !planned.insert(folded);
-                if (crate::vfs::lexists(&destination.join(&name)) || repeated)
-                    && !colliding.contains(&name)
+                if (crate::vfs::lexists(&destination.join(name_os)) || repeated)
+                    && colliding_names.insert(name_os.to_os_string())
                 {
                     colliding.push(name);
                 }
@@ -1420,9 +1538,10 @@ impl App {
         let mut made: Vec<String> = Vec::new();
         let mut error = None;
         for (index, source) in sources.iter().enumerate() {
-            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            let Some(name_os) = source.file_name() else {
                 continue;
             };
+            let name = name_os.to_string_lossy().into_owned();
             if !crate::vfs::lexists(source) {
                 // Standing at preflight and gone by its turn: the batch stops here and
                 // reports it, rather than landing the rest as a success.
@@ -1441,17 +1560,22 @@ impl App {
             // The basename stays an `OsStr` for the collision check and the landing, so a
             // name that is not valid UTF-8 keeps its exact bytes when nothing collides;
             // the lossy form is only for messages and the made row's id.
-            let Some(name_os) = source.file_name() else {
-                continue;
-            };
-            let name = name_os.to_string_lossy().into_owned();
-            let (target_name, target) = if !crate::vfs::lexists(&destination.join(name_os)) {
-                (name.clone(), destination.join(name_os))
+            let target = destination.join(name_os);
+            let (target_name, target) = if !crate::vfs::lexists(&target) {
+                (name.clone(), target)
+            } else if op == Transfer::Move {
+                error = Some(format!(
+                    "An item named “{name}” already exists in “{}”.",
+                    destination.display()
+                ));
+                self.record_drop_left(&sources[index..]);
+                break;
             } else {
-                let numbered =
-                    super::files::paste_name(destination, &name, crate::vfs::is_dir(source));
-                let target = destination.join(&numbered);
-                (numbered, target)
+                let numbered = copy_name(destination, name_os, crate::vfs::is_dir(source));
+                (
+                    numbered.to_string_lossy().into_owned(),
+                    destination.join(&numbered),
+                )
             };
             let result = match op {
                 Transfer::Move => super::files::rename_or_copy(source, &target),
@@ -1495,5 +1619,85 @@ impl App {
             self.reload();
         }
         self.error.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{copy_name, folded_os_name, move_preflight, powershell_quote};
+    use std::ffi::{OsStr, OsString};
+    use std::fs;
+
+    #[test]
+    fn powershell_quoting_keeps_plain_paths_and_quotes_the_rest() {
+        assert_eq!(
+            powershell_quote(r"C:\Users\me\notes.md"),
+            r"C:\Users\me\notes.md"
+        );
+        assert_eq!(
+            powershell_quote(r"C:\Users\me\my notes.md"),
+            r"'C:\Users\me\my notes.md'"
+        );
+        assert_eq!(
+            powershell_quote(r"C:\Users\me\it's.txt"),
+            r"'C:\Users\me\it''s.txt'"
+        );
+        assert_eq!(powershell_quote(r"C:\a,b"), r"'C:\a,b'");
+    }
+
+    #[test]
+    fn move_preflight_refuses_destination_collisions_and_duplicate_basenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("dest");
+        fs::create_dir(&destination).unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let one = a.join("one.txt");
+        let two = b.join("one.txt");
+        fs::write(&one, "one").unwrap();
+        fs::write(&two, "two").unwrap();
+        let free = a.join("free.txt");
+        fs::write(&free, "free").unwrap();
+
+        assert!(move_preflight(
+            std::slice::from_ref(&free),
+            &destination,
+            None
+        ));
+        assert!(
+            !move_preflight(&[one, two], &destination, None),
+            "two arrivals with one basename cannot both land"
+        );
+        fs::write(destination.join("free.txt"), "taken").unwrap();
+        assert!(
+            !move_preflight(&[free], &destination, None),
+            "a name already in the destination refuses the move"
+        );
+    }
+
+    #[test]
+    fn folded_os_name_keeps_non_utf8_names_apart() {
+        assert_eq!(folded_os_name(OsStr::new("Notes.TXT")), "notes.txt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let a = OsString::from_vec(b"bad\xff.txt".to_vec());
+            let b = OsString::from_vec(b"bad\xfe.txt".to_vec());
+            assert_ne!(folded_os_name(&a), folded_os_name(&b));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_name_keeps_non_utf8_bytes_through_numbering() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let name = OsString::from_vec(b"bad\xff.txt".to_vec());
+        fs::write(dir.path().join(&name), "one").unwrap();
+        let numbered = copy_name(dir.path(), &name, false);
+        assert_eq!(numbered, OsString::from_vec(b"bad\xff.txt copy".to_vec()));
+        assert!(!dir.path().join(&numbered).exists());
     }
 }

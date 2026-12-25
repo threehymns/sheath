@@ -104,6 +104,15 @@ impl App {
         ))
     }
 
+    fn marquee_at(
+        &self,
+        at: (f32, f32),
+        mods: Mods,
+        base: std::collections::BTreeSet<String>,
+    ) -> Marquee {
+        Marquee::begin(at, self.rows_at(), base, mods.cmd || mods.ctrl, mods.shift)
+    }
+
     pub fn begin_press(&mut self, at: (f32, f32), mods: Mods, tx: &mut Tx) {
         // A fresh press ends any own drag-out whose end never arrived (its row unmounted
         // under it): the stuck flag would otherwise lend other apps' drags own-drag
@@ -115,24 +124,16 @@ impl App {
         // Alt sweeps a box over a row; a scrolling list has no empty space to start one.
         if mods.alt && self.index_at_window(at).is_some() {
             self.file_drag = None;
-            self.marquee = Some(Marquee::begin(
-                at,
-                self.rows_at(),
-                self.selected_ids().into_iter().collect(),
-                mods.cmd || mods.ctrl,
-                mods.shift,
-            ));
+            let base = self.selected_ids().into_iter().collect();
+            let marquee = self.marquee_at(at, mods, base);
+            self.marquee = Some(marquee);
             return;
         }
         let Some(index) = self.index_at_window(at) else {
             self.file_drag = None;
-            self.marquee = Some(Marquee::begin(
-                at,
-                self.rows_at(),
-                self.selected_ids().into_iter().collect(),
-                mods.cmd || mods.ctrl,
-                mods.shift,
-            ));
+            let base = self.selected_ids().into_iter().collect();
+            let marquee = self.marquee_at(at, mods, base);
+            self.marquee = Some(marquee);
             if !mods.shift && !(mods.cmd || mods.ctrl) {
                 self.clear_selection();
             }
@@ -143,16 +144,10 @@ impl App {
             .is_some_and(|id| self.listing.is_selected(&id));
         if !self.is_grid() && !selected && !self.on_name_cell(index, at) {
             let base = self.selected_ids().into_iter().collect();
-            let rows_at = self.rows_at();
             self.file_drag = None;
             self.click_row(index, mods, tx);
-            self.marquee = Some(Marquee::begin(
-                at,
-                rows_at,
-                base,
-                mods.cmd || mods.ctrl,
-                mods.shift,
-            ));
+            let marquee = self.marquee_at(at, mods, base);
+            self.marquee = Some(marquee);
             return;
         }
         let plain = !mods.shift && !(mods.cmd || mods.ctrl);
@@ -295,30 +290,29 @@ impl App {
         if let Some(mut drag) = self.file_drag.take() {
             let scroll = self.list_scroll();
             let moved = drag.aim_pointer != Some(drag.pointer) || drag.aim_scroll != scroll;
+            // A poll carrying no modifier key at all must not clear a held copy/move key:
+            // the poll that runs inside a pointer-up over a target outside the press
+            // element (a path-bar crumb) arrives with none even while the key is held,
+            // and clearing there would turn the drop into a move. A real pointer move
+            // still carries the truthful modifiers via `drag_to`.
+            let poll_has_key = mods.ctrl || mods.alt || mods.cmd || mods.shift;
+            let held_has_key = drag.mods.ctrl || drag.mods.alt || drag.mods.cmd || drag.mods.shift;
+            let mods_changed = drag.mods != mods && (poll_has_key || !held_has_key);
+            if mods_changed {
+                drag.mods = mods;
+            }
             if moved {
                 // The pointer travelled or the viewport scrolled: aim afresh at whatever
                 // is under the pointer now, with the modifiers held right now.
-                drag.mods = mods;
                 self.aim_drag(&mut drag);
                 drag.aim_pointer = Some(drag.pointer);
                 drag.aim_scroll = scroll;
             } else {
                 // Neither moved: a listing that landed reordered must not re-aim the
                 // resting pointer at a different row. The aimed folder stands (and the
-                // badge follows a modifier change), unless that folder is gone. A poll
-                // carrying no modifier key at all must not clear a held copy/move key:
-                // the poll that runs inside a pointer-up over a target outside the
-                // press element (a path-bar crumb) arrives with none even while the
-                // key is held, and clearing there would turn the drop into a move. A
-                // real pointer move still carries the truthful modifiers via `drag_to`.
-                let poll_has_key = mods.ctrl || mods.alt || mods.cmd || mods.shift;
-                let held_has_key =
-                    drag.mods.ctrl || drag.mods.alt || drag.mods.cmd || drag.mods.shift;
-                if drag.mods != mods && (poll_has_key || !held_has_key) {
-                    drag.mods = mods;
-                    if let Some(destination) = self.drop_target(&drag) {
-                        drag.op = self.resolve_transfer(&drag, &destination, drag.drive.is_some());
-                    }
+                // badge follows a modifier change), unless that folder is gone.
+                if mods_changed && let Some(destination) = self.drop_target(&drag) {
+                    drag.op = self.resolve_transfer(&drag, &destination, drag.drive.is_some());
                 }
                 // A terminal target whose pane closed or shell exited under the resting
                 // pointer is no longer a target.
@@ -343,6 +337,52 @@ impl App {
                     drag.row = None;
                     drag.row_path = None;
                     drag.target_name = None;
+                }
+                // A drive, place or crumb target whose row unmounted, whose drive
+                // unmounted, or whose place was removed under the resting pointer is no
+                // longer a target.
+                if let Some(id) = drag.drive.clone() {
+                    let valid = self.drives.find(&id).is_some_and(|drive| {
+                        self.drives.busy(&id).is_none() && drive.path() == drag.place.as_deref()
+                    }) && self.drives_at.get(&id).is_some_and(|at| {
+                        at.path == drag.place
+                            && drag.pointer.0 >= at.rect[0]
+                            && drag.pointer.0 <= at.rect[0] + at.rect[2]
+                            && drag.pointer.1 >= at.rect[1]
+                            && drag.pointer.1 <= at.rect[1] + at.rect[3]
+                    });
+                    if !valid {
+                        drag.drive = None;
+                        drag.place = None;
+                        drag.target_name = None;
+                    }
+                } else if let Some(id) = drag.place_id.clone() {
+                    let valid = self.places_at.get(&id).is_some_and(|at| {
+                        drag.place.as_deref() == Some(at.path.as_path())
+                            && drag.pointer.0 >= at.rect[0]
+                            && drag.pointer.0 <= at.rect[0] + at.rect[2]
+                            && drag.pointer.1 >= at.rect[1]
+                            && drag.pointer.1 <= at.rect[1] + at.rect[3]
+                    });
+                    if !valid {
+                        drag.place = None;
+                        drag.place_id = None;
+                        drag.target_name = None;
+                    }
+                } else if let Some(path) = drag.crumb.clone() {
+                    let valid = self.cwd.starts_with(&path)
+                        && drag.place.as_deref() == Some(path.as_path())
+                        && self.crumbs_at.get(&path).is_some_and(|rect| {
+                            drag.pointer.0 >= rect[0]
+                                && drag.pointer.0 <= rect[0] + rect[2]
+                                && drag.pointer.1 >= rect[1]
+                                && drag.pointer.1 <= rect[1] + rect[3]
+                        });
+                    if !valid {
+                        drag.crumb = None;
+                        drag.place = None;
+                        drag.target_name = None;
+                    }
                 }
             }
             self.file_drag = Some(drag);
