@@ -61,6 +61,56 @@ pub(super) fn is_search_id(id: &str) -> bool {
     id.strip_prefix("f:").is_some_and(|rest| rest.contains(':'))
 }
 
+/// A row's permission data, kept compact so a folder scan formats no permission text; the
+/// inspector asks for the string only when it shows the row.
+#[derive(Clone, Copy)]
+enum Permissions {
+    #[cfg(unix)]
+    Unix {
+        mode: u32,
+        kind: char,
+    },
+    #[cfg(not(unix))]
+    ReadWrite,
+    ReadOnly,
+}
+
+impl Permissions {
+    fn from_meta(meta: &fs::Metadata) -> Permissions {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            let kind = if meta.is_dir() {
+                'd'
+            } else if meta.file_type().is_symlink() {
+                'l'
+            } else {
+                '-'
+            };
+            Permissions::Unix { mode, kind }
+        }
+        #[cfg(not(unix))]
+        {
+            if meta.permissions().readonly() {
+                Permissions::ReadOnly
+            } else {
+                Permissions::ReadWrite
+            }
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            #[cfg(unix)]
+            Permissions::Unix { mode, kind } => crate::format::unix_permissions(mode, kind),
+            #[cfg(not(unix))]
+            Permissions::ReadWrite => "Read & write".into(),
+            Permissions::ReadOnly => "Read-only".into(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Entry {
     pub id: String,
@@ -83,7 +133,7 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     pub created: Option<SystemTime>,
     pub readonly: bool,
-    pub permissions: String,
+    permissions: Permissions,
 }
 
 impl Entry {
@@ -169,11 +219,12 @@ impl Entry {
         let is_dir = meta.is_dir();
         // The id's `:` separators keep it clear of the `/`-separated key paths Rune uses.
         let id = row_id(None, &name);
-        let kind = crate::format::kind(&name, is_dir, is_symlink);
-        let is_image = !is_dir && is_image(&path);
+        let extension = crate::format::extension(&name);
+        let kind = crate::format::kind_for_extension(is_dir, is_symlink, extension);
+        let is_image = !is_dir && is_image_extension(extension);
         // A shared folder's APK is not unzipped by the browser that decodes its pictures.
         #[cfg(not(target_arch = "wasm32"))]
-        let is_apk = !is_dir && is_apk(&path);
+        let is_apk = !is_dir && is_apk_extension(extension);
         #[cfg(target_arch = "wasm32")]
         let is_apk = false;
         // A target that reports no date falls back to the link's own, fetched only then:
@@ -203,7 +254,7 @@ impl Entry {
             modified,
             created,
             readonly: meta.permissions().readonly(),
-            permissions: crate::format::permissions(&meta),
+            permissions: Permissions::from_meta(&meta),
         })
     }
 
@@ -218,9 +269,10 @@ impl Entry {
         modified: Option<SystemTime>,
         relative: Option<String>,
     ) -> Entry {
-        let kind = crate::format::kind(&name, is_dir, false);
-        let is_image = !is_dir && is_image(&path);
-        let is_apk = !is_dir && is_apk(&path);
+        let extension = crate::format::extension(&name);
+        let kind = crate::format::kind_for_extension(is_dir, false, extension);
+        let is_image = !is_dir && is_image_extension(extension);
+        let is_apk = !is_dir && is_apk_extension(extension);
         // A search hit from below carries its folder in its id, as Entry::at does on disk: a
         // name is only unique within its own folder.
         let id = row_id(relative.as_deref(), &name);
@@ -239,7 +291,7 @@ impl Entry {
             modified,
             created: None,
             readonly: true,
-            permissions: "Read-only".into(),
+            permissions: Permissions::ReadOnly,
         }
     }
 
@@ -257,6 +309,10 @@ impl Entry {
 
     pub fn kind(&self) -> &str {
         &self.kind
+    }
+
+    pub fn permissions(&self) -> String {
+        self.permissions.text()
     }
 }
 
@@ -303,39 +359,25 @@ impl Entry {
             modified: None,
             created: None,
             readonly: false,
-            permissions: String::new(),
+            permissions: Permissions::ReadOnly,
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn is_apk(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("apk"))
+pub(super) fn is_apk_extension(ext: Option<&str>) -> bool {
+    ext.is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
 }
 
-pub(super) fn is_image(path: &Path) -> bool {
-    let extension = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(
-        extension.as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "bmp"
-            | "tif"
-            | "tiff"
-            | "svg"
-            | "svgz"
-            | "avif"
-            | "heic"
-            | "heif"
-            | "ico"
-    )
+pub(super) fn is_image_extension(ext: Option<&str>) -> bool {
+    ext.is_some_and(|ext| {
+        [
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "svg", "svgz", "avif",
+            "heic", "heif", "ico",
+        ]
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+    })
 }
 
 pub(super) fn compare_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Ordering {
@@ -410,115 +452,4 @@ fn utf16_bom_text(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn utf16(text: &str, little: bool) -> Vec<u8> {
-        let mut bytes = if little {
-            vec![0xFF, 0xFE]
-        } else {
-            vec![0xFE, 0xFF]
-        };
-        for unit in text.encode_utf16() {
-            let pair = if little {
-                unit.to_le_bytes()
-            } else {
-                unit.to_be_bytes()
-            };
-            bytes.extend_from_slice(&pair);
-        }
-        bytes
-    }
-
-    #[test]
-    fn utf16le_with_a_bom_previews_as_text_not_binary() {
-        let bytes = utf16("héllo preview\n", true);
-        assert!(bytes.contains(&0), "UTF-16 ASCII is full of NUL bytes");
-        assert!(matches!(preview_bytes(&bytes), Preview::Text(text) if text == "héllo preview\n"));
-    }
-
-    #[test]
-    fn utf16be_with_a_bom_previews_as_text_not_binary() {
-        let bytes = utf16("héllo preview\n", false);
-        assert!(matches!(preview_bytes(&bytes), Preview::Text(text) if text == "héllo preview\n"));
-    }
-
-    #[test]
-    fn a_dangling_odd_byte_in_utf16_becomes_a_replacement_character() {
-        let mut bytes = utf16("hi", true);
-        bytes.push(0x41);
-        assert!(matches!(preview_bytes(&bytes), Preview::Text(text) if text == "hi\u{fffd}"));
-    }
-
-    #[test]
-    fn id_components_escape_the_separator_and_the_escape_character() {
-        assert_eq!(escape_id_component("a:b.txt"), "a%3Ab.txt");
-        assert_eq!(escape_id_component("a%3Ab"), "a%253Ab");
-        assert_eq!(escape_id_component("a/b\\c"), "a%2Fb%5Cc");
-        assert_eq!(escape_id_component("plain.txt"), "plain.txt");
-        assert_eq!(escape_id_relative("a:b/c"), "a%3Ab:c");
-        assert_eq!(escape_id_relative("src/deep"), "src:deep");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_colon_in_a_root_name_never_collides_with_a_hit_below() {
-        let dir = std::env::temp_dir().join(format!("sheath-colon-{}", std::process::id()));
-        let sub = dir.join("a");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(dir.join("a:b.txt"), "root").unwrap();
-        std::fs::write(sub.join("b.txt"), "below").unwrap();
-        let root = Entry::at(dir.join("a:b.txt"), None).expect("the root row");
-        let below = Entry::at(sub.join("b.txt"), Some("a".to_owned())).expect("the hit below");
-        // '%' itself escapes, so a name that spells an escape cannot impersonate one either.
-        let percent = Entry::archived(
-            dir.join("a%3Ab.txt"),
-            "a%3Ab.txt".into(),
-            false,
-            1,
-            None,
-            None,
-        );
-        assert_ne!(root.id, below.id, "{} vs {}", root.id, below.id);
-        assert_ne!(percent.id, root.id);
-        assert_ne!(percent.id, below.id);
-        let archived_below = Entry::archived(
-            dir.join("a").join("b.txt"),
-            "b.txt".into(),
-            false,
-            1,
-            None,
-            Some("a".into()),
-        );
-        assert_eq!(archived_below.id, below.id);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn plain_text_and_binary_are_unchanged() {
-        assert!(matches!(preview_bytes(b"hello\n"), Preview::Text(text) if text == "hello\n"));
-        assert!(matches!(preview_bytes(b"a\0b"), Preview::Binary));
-        assert!(matches!(
-            preview_bytes(&[0xFF, 0xFE, 0, 0, b'a', 0, 0, 0]),
-            Preview::Binary
-        ));
-    }
-
-    #[test]
-    fn distinct_paths_never_share_a_row_id() {
-        // A colon in a folder or a name is data, not the separator: these pairs spelled
-        // the same id before the escape.
-        assert_ne!(row_id(Some("a"), "b:c"), row_id(Some("a:b"), "c"));
-        assert_ne!(row_id(None, "a:b"), row_id(Some("a"), "b"));
-        assert_eq!(row_id(Some("src/deep"), "notes.md"), "f:src:deep:notes.md");
-        assert_eq!(row_id(None, "notes.md"), "f:notes.md");
-    }
-
-    #[test]
-    fn only_folder_carrying_ids_read_as_search_ids() {
-        assert!(is_search_id("f:src:deep:notes.md"));
-        assert!(!is_search_id("f:notes.md"));
-        assert!(!is_search_id("f:a%3Ab"));
-        assert!(!is_search_id("other"));
-    }
-}
+mod tests;

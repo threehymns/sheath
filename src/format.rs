@@ -58,7 +58,18 @@ pub fn full_time(time: Option<SystemTime>) -> String {
     )
 }
 
-pub fn kind(name: &str, is_dir: bool, is_symlink: bool) -> String {
+/// The extension of `name`, without its dot, as written. `None` when the name has none.
+pub(crate) fn extension(name: &str) -> Option<&str> {
+    Path::new(name).extension().and_then(|ext| ext.to_str())
+}
+
+fn is_any(ext: &str, known: &[&str]) -> bool {
+    known
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+pub(crate) fn kind_for_extension(is_dir: bool, is_symlink: bool, ext: Option<&str>) -> String {
     if is_dir {
         return if is_symlink {
             "Folder alias".into()
@@ -69,70 +80,113 @@ pub fn kind(name: &str, is_dir: bool, is_symlink: bool) -> String {
     if is_symlink {
         return "Alias".into();
     }
-    let ext = Path::new(name)
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let known = match ext.as_str() {
-        "md" | "markdown" => "Markdown document",
-        "txt" | "log" => "Text document",
-        "rs" => "Rust source",
-        "ts" | "tsx" => "TypeScript source",
-        "js" | "jsx" | "mjs" | "cjs" => "JavaScript source",
-        "py" => "Python source",
-        "go" => "Go source",
-        "swift" => "Swift source",
-        "c" | "h" => "C source",
-        "cc" | "cpp" | "hpp" => "C++ source",
-        "json" => "JSON file",
-        "toml" => "TOML file",
-        "yaml" | "yml" => "YAML file",
-        "png" => "PNG image",
-        "jpg" | "jpeg" => "JPEG image",
-        "gif" => "GIF image",
-        "webp" => "WebP image",
-        "bmp" => "BMP image",
-        "avif" => "AVIF image",
-        "heic" | "heif" => "HEIC image",
-        "tif" | "tiff" => "TIFF image",
-        "ico" => "Icon",
-        "svg" => "SVG image",
-        "pdf" => "PDF document",
-        "zip" => "ZIP archive",
-        "apk" => "Android package",
-        "tar" => "Tar archive",
-        "tgz" | "gz" | "xz" | "zst" => "Archive",
-        "mp3" | "wav" | "flac" | "ogg" => "Audio",
-        "mp4" | "mov" | "mkv" | "webm" => "Video",
-        "sh" | "bash" | "zsh" | "fish" => "Shell script",
-        "css" | "scss" => "Stylesheet",
-        "html" | "htm" => "HTML document",
-        _ if ext.is_empty() => "Document",
-        _ => return format!("{} file", ext.to_ascii_uppercase()),
+    let Some(ext) = ext.filter(|ext| !ext.is_empty()) else {
+        return "Document".into();
+    };
+    let known = if is_any(ext, &["md", "markdown"]) {
+        "Markdown document"
+    } else if is_any(ext, &["txt", "log"]) {
+        "Text document"
+    } else if is_any(ext, &["rs"]) {
+        "Rust source"
+    } else if is_any(ext, &["ts", "tsx"]) {
+        "TypeScript source"
+    } else if is_any(ext, &["js", "jsx", "mjs", "cjs"]) {
+        "JavaScript source"
+    } else if is_any(ext, &["py"]) {
+        "Python source"
+    } else if is_any(ext, &["go"]) {
+        "Go source"
+    } else if is_any(ext, &["swift"]) {
+        "Swift source"
+    } else if is_any(ext, &["c", "h"]) {
+        "C source"
+    } else if is_any(ext, &["cc", "cpp", "hpp"]) {
+        "C++ source"
+    } else if is_any(ext, &["json"]) {
+        "JSON file"
+    } else if is_any(ext, &["toml"]) {
+        "TOML file"
+    } else if is_any(ext, &["yaml", "yml"]) {
+        "YAML file"
+    } else if is_any(ext, &["png"]) {
+        "PNG image"
+    } else if is_any(ext, &["jpg", "jpeg"]) {
+        "JPEG image"
+    } else if is_any(ext, &["gif"]) {
+        "GIF image"
+    } else if is_any(ext, &["webp"]) {
+        "WebP image"
+    } else if is_any(ext, &["bmp"]) {
+        "BMP image"
+    } else if is_any(ext, &["avif"]) {
+        "AVIF image"
+    } else if is_any(ext, &["heic", "heif"]) {
+        "HEIC image"
+    } else if is_any(ext, &["tif", "tiff"]) {
+        "TIFF image"
+    } else if is_any(ext, &["ico"]) {
+        "Icon"
+    } else if is_any(ext, &["svg"]) {
+        "SVG image"
+    } else if is_any(ext, &["pdf"]) {
+        "PDF document"
+    } else if is_any(ext, &["zip"]) {
+        "ZIP archive"
+    } else if is_any(ext, &["apk"]) {
+        "Android package"
+    } else if is_any(ext, &["tar"]) {
+        "Tar archive"
+    } else if is_any(ext, &["tgz", "gz", "xz", "zst"]) {
+        "Archive"
+    } else if is_any(ext, &["mp3", "wav", "flac", "ogg"]) {
+        "Audio"
+    } else if is_any(ext, &["mp4", "mov", "mkv", "webm"]) {
+        "Video"
+    } else if is_any(ext, &["sh", "bash", "zsh", "fish"]) {
+        "Shell script"
+    } else if is_any(ext, &["css", "scss"]) {
+        "Stylesheet"
+    } else if is_any(ext, &["html", "htm"]) {
+        "HTML document"
+    } else {
+        return format!("{} file", ext.to_ascii_uppercase());
     };
     known.into()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn kind(name: &str, is_dir: bool, is_symlink: bool) -> String {
+    kind_for_extension(is_dir, is_symlink, extension(name))
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_permissions(mode: u32, kind: char) -> String {
+    let mut out = String::with_capacity(10);
+    out.push(kind);
+    for shift in [6, 3, 0] {
+        let bits = (mode >> shift) & 0o7;
+        out.push(if bits & 0o4 != 0 { 'r' } else { '-' });
+        out.push(if bits & 0o2 != 0 { 'w' } else { '-' });
+        out.push(if bits & 0o1 != 0 { 'x' } else { '-' });
+    }
+    format!("{out} · {:03o}", mode & 0o777)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn permissions(meta: &Metadata) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode();
-        let mut out = String::with_capacity(10);
-        out.push(if meta.is_dir() {
+        let kind = if meta.is_dir() {
             'd'
         } else if meta.file_type().is_symlink() {
             'l'
         } else {
             '-'
-        });
-        for shift in [6, 3, 0] {
-            let bits = (mode >> shift) & 0o7;
-            out.push(if bits & 0o4 != 0 { 'r' } else { '-' });
-            out.push(if bits & 0o2 != 0 { 'w' } else { '-' });
-            out.push(if bits & 0o1 != 0 { 'x' } else { '-' });
-        }
-        format!("{out} · {:03o}", mode & 0o777)
+        };
+        unix_permissions(mode, kind)
     }
     #[cfg(not(unix))]
     {
@@ -165,5 +219,12 @@ mod tests {
         assert_eq!(kind("archive.weird", false, false), "WEIRD file");
         assert_eq!(kind("LICENSE", false, false), "Document");
         assert_eq!(kind("link", false, true), "Alias");
+    }
+
+    #[test]
+    fn extension_matching_ignores_case() {
+        assert_eq!(kind("PHOTO.PNG", false, false), "PNG image");
+        assert_eq!(kind("Notes.MD", false, false), "Markdown document");
+        assert_eq!(kind("archive.WEIRD", false, false), "WEIRD file");
     }
 }
