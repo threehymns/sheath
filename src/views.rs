@@ -141,7 +141,9 @@ fn parse(text: &str) -> Result<Vec<(PathBuf, Resolved)>, String> {
                 ("direction", Some("ascending")) => state.direction = Some(SortDir::Ascending),
                 ("direction", Some("descending")) => state.direction = Some(SortDir::Descending),
                 ("show-hidden", _) => {
-                    state.show_hidden = child.get(0).and_then(|entry| entry.as_bool())
+                    if let Some(show_hidden) = child.get(0).and_then(|entry| entry.as_bool()) {
+                        state.show_hidden = Some(show_hidden);
+                    }
                 }
                 _ => {}
             }
@@ -163,6 +165,20 @@ fn parse(text: &str) -> Result<Vec<(PathBuf, Resolved)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_typed_duplicate_show_hidden_keeps_the_earlier_value() {
+        let parsed =
+            parse("folder \"/tmp\" {\n    show-hidden #true\n    show-hidden \"yes\"\n}\n")
+                .unwrap();
+        assert_eq!(
+            parsed[0].1.show_hidden,
+            Some(true),
+            "a wrong-typed duplicate must not clear the earlier valid value"
+        );
+        let parsed = parse("folder \"/tmp\" {\n    show-hidden 1\n}\n").unwrap();
+        assert_eq!(parsed[0].1.show_hidden, None);
+    }
 
     #[test]
     fn a_duplicate_folder_keeps_its_last_entry_and_parse_trims_to_the_limit() {
