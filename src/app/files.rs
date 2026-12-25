@@ -72,6 +72,9 @@ fn free_name(dir: &Path, name: &str, is_dir: bool) -> String {
 /// volume that would treat them as the same file. An approximation of filesystem folding,
 /// not Unicode's full case folding.
 pub(crate) fn folded_name(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
     let mut folded = String::with_capacity(name.len());
     for ch in name.chars() {
         match ch {
