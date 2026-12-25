@@ -418,7 +418,7 @@ fn preview_section(s: &App, k: &'static Kit) -> El {
     panel
 }
 
-fn note(k: &Kit, body: impl Into<String> + rune::IntoTextStr) -> El {
+fn note(k: &Kit, body: impl rune::IntoTextStr) -> El {
     text(body)
         .font(k.ty.caption())
         .color(k.c.text_faint)
