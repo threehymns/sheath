@@ -38,6 +38,8 @@ use rune::{Key, KeyEvent, PhysicalInput, Shortcut, ShortcutError, Tx, WakeKey, W
 /// The blink timer's replaceable wake token: re-asking each poll replaces the one
 /// pending entry instead of stacking one per frame.
 const BLINK_WAKE: WakeKey = WakeKey::new(1);
+/// The deferred window-resize wake token: re-asking each poll replaces the one pending entry.
+const RESIZE_WAKE: WakeKey = WakeKey::new(2);
 use rune_kit::shell::PaneState;
 use rune_theme_opencode as theme;
 use settings::{Pick, SettingsTab};
@@ -273,7 +275,8 @@ pub fn poll(s: &mut Window, _t: f64, tx: &mut Tx) -> bool {
     // Every tab's shells keep running, on screen or not: a build in a background tab is still a
     // build. The tabs close whatever ended, and the window is its last tab, so the window closes
     // when that one's shell ends, the way Ghostty's window does when its command ends.
-    let (redraw, blink) = s.tabs.poll(mono, s.scale.get(), s.wake.as_ref(), dark, tx);
+    let drain = s.tabs.poll(mono, s.scale.get(), s.wake.as_ref(), dark, tx);
+    let redraw = drain.redraw;
     if s.tabs.is_empty() {
         // The window is over: every shell it held has ended, and the window is its last tab.
         // Quit through Rune instead of ending the process here: its quit path cancels and
@@ -283,10 +286,15 @@ pub fn poll(s: &mut Window, _t: f64, tx: &mut Tx) -> bool {
         tx.quit();
         return redraw;
     }
-    if let Some(wait) = blink {
+    if let Some(wait) = drain.blink {
         tx.wake_after_key(BLINK_WAKE, wait);
     } else {
         tx.cancel_wake(BLINK_WAKE);
+    }
+    if let Some(wait) = drain.resize {
+        tx.wake_after_key(RESIZE_WAKE, wait);
+    } else {
+        tx.cancel_wake(RESIZE_WAKE);
     }
     if s.stats_on {
         s.frames += 1;

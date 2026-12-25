@@ -37,6 +37,8 @@ impl Terminal {
         self.open = false;
         self.set_focus(false);
         self.pending = None;
+        self.resize_at = None;
+        self.last_resize = None;
         self.clear_selection();
     }
 
@@ -279,12 +281,15 @@ impl Terminal {
         self.opened = false;
         self.resizing = true;
         self.last_resize = None;
+        self.resize_at = None;
     }
 
     /// Ends the drag gesture on release (cancelled or not): the next poll applies the size
     /// the pointer let go at, whatever the resize throttle's clock says.
     pub fn end_drag(&mut self) {
         self.resizing = false;
+        self.last_resize = None;
+        self.resize_at = None;
     }
 
     /// Whether the drag in flight has shown the pane at least once.
