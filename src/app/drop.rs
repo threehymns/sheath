@@ -536,11 +536,22 @@ impl App {
         if paths.is_empty() || !self.term.accepts_input() {
             return;
         }
-        let mut text = paths
-            .iter()
-            .map(|path| super::files::shell_quote(&super::files::copy_path(path)))
-            .collect::<Vec<_>>()
-            .join(" ");
+        // Resolve home once for the whole batch: `copy_path` stats the home folder per
+        // path, so dropping many rows on the terminal would otherwise pay that stat once
+        // per row. The trailing slash trim and escaping stay identical to a single path.
+        let home = crate::app::home_dir().map(|home| {
+            home.to_string_lossy()
+                .trim_end_matches(['/', '\\'])
+                .to_owned()
+        });
+        let mut text = String::new();
+        for (index, path) in paths.iter().enumerate() {
+            if index > 0 {
+                text.push(' ');
+            }
+            let shown = super::files::copy_path_with_home(path, home.as_deref());
+            text.push_str(&super::files::shell_quote(&shown));
+        }
         text.push(' ');
         self.term.set_focus(true);
         self.term.paste(&text);
