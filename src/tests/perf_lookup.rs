@@ -16,11 +16,6 @@ use crate::app::SheetKind;
 use std::hint::black_box;
 use std::time::Instant;
 
-fn median(samples: &mut [f64]) -> f64 {
-    samples.sort_by(f64::total_cmp);
-    samples[samples.len() / 2]
-}
-
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_lookup() {
