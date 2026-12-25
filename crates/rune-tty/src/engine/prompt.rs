@@ -5,7 +5,7 @@
 //! is not cell-checked. A cursor-only look (what `at_prompt` and `sync_prompt` need) skips
 //! the range walk and checks only the cursor row.
 
-use ghostty_vt::render::{CellIterator, Dirty, RowIterator, Snapshot};
+use ghostty_vt::render::{CellIterator, RowIterator, Snapshot};
 use ghostty_vt::screen::{CellSemanticContent, RowSemanticPrompt};
 
 use super::Engine;
@@ -26,8 +26,8 @@ pub struct PromptProbe {
     /// `send_key`, before any echo came back: a half-typed command.
     pub input_since_prompt: bool,
     /// Typing at the pane would reach a shell at an empty prompt: the primary screen, no
-    /// mouse-tracking program in front, the cursor marked at a prompt, and nothing typed on
-    /// its line yet.
+    /// mouse-tracking program in front, the cursor marked at a prompt, and nothing typed since
+    /// the prompt began.
     pub ready: bool,
 }
 
@@ -38,11 +38,9 @@ impl Engine {
     /// input and the cursor row's own input separately, so the two readings the follow-up `cd`
     /// gates on — the prompt line's and the cursor line's — come from the one look.
     ///
-    /// The readiness gates run first, in [`shell_input_ready`](Engine::shell_input_ready)'s old
-    /// order: an exited, mouse-tracking, or alternate-screen pane declines before the prompt
-    /// mark is read or any field is written, and an unmarked cursor declines before the scan.
-    /// A declined look therefore pays no render update and forces no `Dirty::Full`, as the
-    /// early returns it replaces did.
+    /// The readiness gates run first: an exited, mouse-tracking, or alternate-screen pane
+    /// declines before the prompt mark is read or any field is written, and an unmarked cursor
+    /// declines before the scan. A declined look therefore pays no render update.
     pub fn prompt_probe(&mut self) -> PromptProbe {
         if self.exited
             || self.tracking
@@ -64,7 +62,7 @@ impl Engine {
             prompt_input,
             cursor_input,
             input_since_prompt: self.input_since_prompt,
-            ready: !prompt_input,
+            ready: !prompt_input && !self.input_since_prompt,
         }
     }
 
@@ -84,8 +82,7 @@ impl Engine {
     /// command running through C/D) and nothing typed since it — neither written through
     /// [`write`](Engine::write) nor echoed into the cursor line's input cells. A shell that
     /// never marks its prompts is never at one, so a follow-up `cd` declines into it. The
-    /// look is [`sync_prompt`](Engine::sync_prompt)'s cursor-only scan, so a marked call
-    /// forces no `Dirty::Full` the way the prompt-line range look does; a cursor row that
+    /// look is [`sync_prompt`](Engine::sync_prompt)'s cursor-only scan; a cursor row that
     /// cannot be read counts as typed, so the conjunction declines on it.
     pub fn at_prompt(&mut self) -> bool {
         self.sync_prompt();
@@ -120,11 +117,11 @@ impl Engine {
 
     /// Whether typing at the pane would reach a shell sitting at an empty prompt: the
     /// primary screen, no mouse-tracking program in front, the cursor in a semantic prompt
-    /// (OSC 133), and nothing typed on its line yet. Anything unknown — a shell without
+    /// (OSC 133), and nothing typed since the prompt began. Anything unknown — a shell without
     /// prompt marks, a program holding the screen — is not ready, so a caller that types
     /// for the user (following a folder) leaves the shell where it is instead of guessing.
-    /// The gates run in their old order before anything is scanned or synced: an exited,
-    /// tracking, alternate-screen, or unmarked pane returns `false` with no render update,
+    /// The gates run before anything is scanned or synced: an exited, tracking,
+    /// alternate-screen, unmarked, or typed-at pane returns `false` with no render update,
     /// no prompt-field writes, and no forced dirty.
     pub fn shell_input_ready(&mut self) -> bool {
         if self.exited || self.tracking {
@@ -139,6 +136,9 @@ impl Engine {
         if !self.vt.is_cursor_at_prompt().unwrap_or(false) {
             return false;
         }
+        if self.input_since_prompt {
+            return false;
+        }
         !self.prompt_has_input()
     }
 
@@ -151,23 +151,16 @@ impl Engine {
     }
 
     /// One render update and a walk to the cursor, reading input cells. With `want_range`,
-    /// cells are checked from the last prompt row onward and the snapshot is marked dirty in
-    /// full afterwards — reading the rows consumed its dirty state, so the next fill reads
-    /// the screen in full rather than trusting rows this look skipped. Without it, only the
-    /// cursor row's cells are checked and nothing is marked dirty, as
-    /// [`sync_prompt`](Engine::sync_prompt) needs. The pair is (typed on the prompt line,
-    /// typed on the cursor row); a prompt line that cannot be read reports typed, and so
-    /// does a cursor row that cannot be read (or was never reached), while an error on any
-    /// other row does not stop the search for the cursor row.
+    /// cells are checked from the last prompt row onward; without it, only the cursor row's
+    /// cells are checked, as [`sync_prompt`](Engine::sync_prompt) needs. The pair is (typed
+    /// on the prompt line, typed on the cursor row); a prompt line that cannot be read reports
+    /// typed, and so does a cursor row that cannot be read (or was never reached), while an
+    /// error on any other row does not stop the search for the cursor row.
     fn scan_prompt(&mut self, want_range: bool) -> (bool, bool) {
         let Ok(snapshot) = self.render.update(&self.vt) else {
             return (true, true);
         };
-        let found = prompt_scan_in(&snapshot, want_range);
-        if want_range {
-            let _ = snapshot.set_dirty(Dirty::Full);
-        }
-        found
+        prompt_scan_in(&snapshot, want_range)
     }
 }
 

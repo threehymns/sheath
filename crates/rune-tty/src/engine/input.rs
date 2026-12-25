@@ -8,7 +8,7 @@ use ghostty_vt::mouse;
 use ghostty_vt::terminal::Mode;
 use rune::{Key, KeyEvent};
 
-use super::Engine;
+use super::{Engine, device_cell};
 
 impl Engine {
     /// Encodes a key with the program's current modes and writes it, reusing one encoder event
@@ -19,7 +19,7 @@ impl Engine {
             return true;
         }
         let Some(key) = glyph(&event.key) else {
-            return false;
+            return true;
         };
         let encoded = self
             .key_event
@@ -144,8 +144,7 @@ impl Engine {
         // A cell in device pixels, which is the unit the encoder both places the pointer and
         // answers in: cell tracking modes divide it back out, and mode 1016 (SGR-Pixels) reports
         // it as it is, the way Ghostty does.
-        let cell_px = (self.metrics.cell * self.metrics.scale).round().max(1.0) as u32;
-        let line_px = (self.metrics.line * self.metrics.scale).round().max(1.0) as u32;
+        let (cell_px, line_px) = device_cell(self.metrics);
         // The event and its buffer are reused, as the key path reuses its own: a drag over a
         // program that tracks the mouse is one of these per cell the pointer crosses.
         self.buffers
@@ -181,16 +180,10 @@ impl Engine {
         let bracketed = self.vt.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
         let mut data = text.as_bytes().to_vec();
         let mut out = vec![0u8; data.len() + 16];
-        match ghostty_vt::paste::encode(&mut data, bracketed, &mut out) {
-            Ok(len) => self.write(&out[..len]),
-            Err(ghostty_vt::Error::OutOfSpace { required }) => {
-                let mut out = vec![0u8; required];
-                if let Ok(len) = ghostty_vt::paste::encode(&mut data, bracketed, &mut out) {
-                    self.write(&out[..len]);
-                }
-            }
-            Err(_) => {}
-        }
+        let Ok(len) = ghostty_vt::paste::encode(&mut data, bracketed, &mut out) else {
+            return;
+        };
+        self.write(&out[..len]);
     }
 }
 

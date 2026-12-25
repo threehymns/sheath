@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use ghostty_vt::terminal::{ColorScheme, Event, ProgressState};
 
-use super::{Engine, PARSE_CHUNK};
+use super::{Engine, HOLD_LIMIT, PARSE_CHUNK};
 use crate::{Progress, ProgressKind, Theme};
 
 impl Engine {
@@ -59,7 +59,7 @@ impl Engine {
         match event {
             // Device attributes, cursor reports and mode answers, on their way back.
             Event::PtyWrite(data) => replies.extend(data),
-            Event::Bell => self.bell.set(true),
+            Event::Bell => self.bell = true,
             Event::TitleChanged(title) => {
                 self.title = title;
                 // The pane's header is named by the title, so a program that renames its window
@@ -95,6 +95,11 @@ impl Engine {
             // show the parts of it written so far.
             Event::RenderHold(held) => {
                 self.hold = held.then(Instant::now);
+                if let Some(started) = self.hold {
+                    self.hold_timer.arm(started + HOLD_LIMIT);
+                } else {
+                    self.hold_timer.disarm();
+                }
                 return true;
             }
         }
@@ -129,13 +134,36 @@ pub fn directory(report: &str) -> Option<PathBuf> {
         .strip_prefix("file://")
         .or_else(|| report.strip_prefix("kitty-shell-cwd://"))
     {
-        // `scheme://host/path`: the host is the local machine when it is empty, and the first
-        // slash after it starts the path either way.
-        Some(rest) => &rest[rest.find('/')?..],
+        Some(rest) => uri_path(rest)?,
         None => report,
     };
     let path = decode(path);
     (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// The path part of a `scheme://` report: `scheme:///path` has an empty host, `scheme://host/path`
+/// drops the host, and a Windows drive (`file:///C:/...` or `file://C:/...`) is a path, not a
+/// host.
+fn uri_path(rest: &str) -> Option<&str> {
+    let path = if rest.starts_with('/') || starts_with_drive(rest) {
+        rest
+    } else {
+        &rest[rest.find('/')?..]
+    };
+    // On Windows `file:///C:/...` arrives as `/C:/...`: the drive is the root, not a directory
+    // under `/`.
+    if let Some(drive) = path.strip_prefix('/')
+        && starts_with_drive(drive)
+    {
+        return Some(drive);
+    }
+    Some(path)
+}
+
+/// Whether a path begins with a Windows drive letter (`C:`).
+fn starts_with_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 /// A copy with its trailing whitespace trimmed, which is what Ghostty hands the clipboard by

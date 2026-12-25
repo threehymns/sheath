@@ -32,7 +32,6 @@ impl Engine {
         // correspondence `fill_into` already trusts when it walks `0..rows`. If that count
         // is ahead of the iterator, or updating the kept row fails, this returns `None`
         // where scraping every row would have kept the last row it managed to read.
-        // `Dirty::Full` below means no row this read skipped is trusted by the next fill.
         let kept = if last {
             snapshot
                 .rows()
@@ -74,7 +73,6 @@ impl Engine {
             }
         }
         self.scratch = scratch;
-        let _ = snapshot.set_dirty(Dirty::Full);
         line
     }
 
