@@ -26,7 +26,7 @@ struct PlaceProbe {
 /// the folder a file place opens. Nothing is kept past this build, so a folder recreated
 /// while the app runs brings its builtin's row back on the next frame, as it always has.
 fn probe_place(s: &App, place: &Place) -> PlaceProbe {
-    let live = s.place_live_path(place);
+    let live = place.live_path(&s.drives);
     if place.hidden {
         // A hidden place is never drawn nor a current candidate, so it needs no stat and
         // its folder is never read.

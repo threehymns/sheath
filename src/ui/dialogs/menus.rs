@@ -15,7 +15,7 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
     let name = place.name.clone();
     // A volume opens at its drive's mountpoint, and its mount state comes from the drive
     // list: an unmounted volume has nothing to reveal until its row is clicked to mount it.
-    let live = s.place_live_path(place);
+    let live = place.live_path(&s.drives);
     let drive = if place.is_volume() {
         s.drives.find(&place.id)
     } else {
