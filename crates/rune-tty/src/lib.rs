@@ -138,8 +138,10 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
     let mut command = Command::new("open");
     #[cfg(target_os = "windows")]
     let mut command = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", ""]);
+        // `rundll32` takes the URL as its own argument, so cmd's metacharacters (`&`, `%VAR%`)
+        // never parse it.
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
