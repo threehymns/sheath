@@ -18,9 +18,11 @@ on:
 permissions:
   contents: read
 
+# Superseded branch builds are canceled; main deploys run to completion so a new push cannot
+# interrupt an in-flight Pages publish.
 concurrency:
   group: web-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
