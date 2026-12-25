@@ -382,8 +382,10 @@ impl Places {
                 if let Some(place) = entry.resolve(home.as_deref()) {
                     // A later block wins over an earlier one with the same id, as views
                     // keep-last does: the hand edit closest to the end is the intent.
-                    seen.insert(place.id.clone());
-                    list.retain(|existing| existing.id != place.id);
+                    let first = seen.insert(place.id.clone());
+                    if !first {
+                        list.retain(|existing| existing.id != place.id);
+                    }
                     list.push(place);
                 }
             }
