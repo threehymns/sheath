@@ -56,6 +56,14 @@ export function removeFile(name, cb) {
 // Text files small enough for the inspector's preview, read while the folder is listed.
 const TEXT = /\.(txt|md|markdown|rs|toml|json|kdl|js|mjs|ts|css|html|sh|py|c|h|cpp|yml|yaml|log|csv)$/i;
 const PREVIEW_LIMIT = 24 * 1024;
+// Files fetched at once while a shared folder is listed. Each file is two awaits
+// (`getFile`, then `text` for text files); reading them one at a time serializes every
+// filesystem round trip. Keeping the results by index preserves the folder's order.
+const LIST_READS = 16;
+// Directory and file entries copied at once within one shared folder copy. A cross-directory
+// folder move or copy can hold thousands of files; one at a time serializes every filesystem
+// round trip, while the queue keeps the total in flight bounded across nested folders.
+const COPY_TASKS = 16;
 
 export function pickFolder(cb) {
     if (!window.showDirectoryPicker) {
@@ -77,17 +85,38 @@ export function listFolder(id, path, cb) {
         let dir = roots.get(id);
         if (!dir) throw new Error("that folder is not open in this tab any more");
         for (const part of path.split("/").filter(Boolean)) dir = await dir.getDirectoryHandle(part);
-        const out = [];
-        for await (const entry of dir.values()) {
-            if (entry.kind === "directory") {
-                out.push({ name: entry.name, dir: true, size: 0, modified: 0, text: null });
-            } else {
-                const file = await entry.getFile();
-                const text =
-                    file.size <= PREVIEW_LIMIT && TEXT.test(entry.name) ? await file.text() : null;
-                out.push({ name: entry.name, dir: false, size: file.size, modified: file.lastModified, text });
+        const entries = [];
+        for await (const entry of dir.values()) entries.push(entry);
+        const out = new Array(entries.length);
+        let next = 0;
+        let failed = false;
+        const readNext = async () => {
+            while (!failed) {
+                const index = next++;
+                if (index >= entries.length) return;
+                const entry = entries[index];
+                if (entry.kind === "directory") {
+                    out[index] = { name: entry.name, dir: true, size: 0, modified: 0, text: null };
+                    continue;
+                }
+                try {
+                    const file = await entry.getFile();
+                    const text =
+                        file.size <= PREVIEW_LIMIT && TEXT.test(entry.name) ? await file.text() : null;
+                    out[index] = {
+                        name: entry.name,
+                        dir: false,
+                        size: file.size,
+                        modified: file.lastModified,
+                        text,
+                    };
+                } catch (error) {
+                    failed = true;
+                    throw error;
+                }
             }
-        }
+        };
+        await Promise.all(Array.from({ length: Math.min(LIST_READS, entries.length) }, readNext));
         cb(JSON.stringify(out));
     })().catch((error) => cb(JSON.stringify({ error: String(error) })));
 }
@@ -115,15 +144,57 @@ async function handleAt(dir, name) {
 }
 
 async function copyHandle(source, destDir, name) {
-    if (source.kind === "directory") {
-        const dest = await destDir.getDirectoryHandle(name, { create: true });
-        for await (const child of source.values()) await copyHandle(child, dest, child.name);
-    } else {
-        const dest = await destDir.getFileHandle(name, { create: true });
-        const writable = await dest.createWritable();
-        await writable.write(await (await source.getFile()).arrayBuffer());
-        await writable.close();
-    }
+    const queue = [{ source, destDir, name }];
+    const waiters = [];
+    let active = 0;
+    let failed = null;
+    const wake = () => {
+        while (waiters.length) waiters.shift()();
+    };
+    const take = async () => {
+        for (;;) {
+            if (failed) return null;
+            if (queue.length) {
+                active++;
+                return queue.pop();
+            }
+            if (active === 0) return null;
+            await new Promise((resolve) => waiters.push(resolve));
+        }
+    };
+    const run = async (task) => {
+        if (failed) {
+            active--;
+            wake();
+            return;
+        }
+        try {
+            if (task.source.kind === "directory") {
+                const dest = await task.destDir.getDirectoryHandle(task.name, { create: true });
+                for await (const child of task.source.values()) {
+                    if (failed) break;
+                    queue.push({ source: child, destDir: dest, name: child.name });
+                    wake();
+                }
+            } else {
+                const dest = await task.destDir.getFileHandle(task.name, { create: true });
+                const writable = await dest.createWritable();
+                await writable.write(await (await task.source.getFile()).arrayBuffer());
+                await writable.close();
+            }
+        } catch (error) {
+            if (!failed) failed = error;
+        } finally {
+            active--;
+            wake();
+        }
+    };
+    const worker = async () => {
+        for (let task = await take(); task; task = await take()) await run(task);
+    };
+    const workers = source.kind === "directory" ? COPY_TASKS : 1;
+    await Promise.all(Array.from({ length: workers }, worker));
+    if (failed) throw failed;
 }
 
 export function writeFolderFile(id, path, contents, cb) {
