@@ -147,9 +147,8 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     left = left.child(anchor.grow(1.0));
     // The answer itself, so the label and the disabled state cannot promise a choice it would
     // not print: a folder or a filtered-out row is focused but is not an answer.
-    let answer = s.pick_answer();
-    let chosen = answer.len();
-    let replacing = s.pick_replacing_in(&answer);
+    let chosen = s.pick_answer_len();
+    let replacing = s.pick_replacing();
     let accept = s.pick_accept_label(chosen, replacing.is_some());
     // An Open with a folder in front of it has no file to answer, but Accept still steps into
     // the folder, as Return does; only a mode with nothing to do keeps the button disabled.

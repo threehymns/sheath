@@ -6,6 +6,11 @@
 use super::Listing;
 
 impl Listing {
+    /// Bumped whenever the selected rows or their order can change.
+    pub(crate) fn selection_version(&self) -> u64 {
+        self.selection_version
+    }
+
     /// (folders, file bytes) over the shown selected rows. The first ask after a selection
     /// change pays the one pass this replaces three or four of; the builds between changes
     /// read the cache.

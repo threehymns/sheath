@@ -4,6 +4,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 mod answer;
+mod cache;
 mod cli;
 mod confirm;
 mod field;

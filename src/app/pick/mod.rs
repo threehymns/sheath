@@ -38,6 +38,7 @@ mod cli;
 mod glob;
 mod keys;
 mod name;
+mod selection_cache;
 mod suggest;
 
 pub use args::{command_line, rune_args, unknown_flag};
@@ -338,6 +339,8 @@ pub struct Pick {
     pub(super) suggested_hidden: bool,
     /// The folder listing the names are filtered from, read once per folder version.
     pub(super) cached_listing: ListingCache,
+    /// The selected paths and mirror names, built once per listing/selection/filter state.
+    selection_cache: selection_cache::PickSelectionCache,
     /// Whether typing has asked for completion. A row's name or a finished file turns it off.
     pub(super) suggesting: bool,
     /// Whether Up or Down moved through the list, so Return takes the row rather than answering
@@ -434,6 +437,7 @@ impl Pick {
                 mtime: None,
                 names: Vec::new(),
             },
+            selection_cache: selection_cache::PickSelectionCache::default(),
             suggesting: false,
             suggestion_moved: false,
             titled: false,

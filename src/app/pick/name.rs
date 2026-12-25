@@ -32,23 +32,19 @@ impl App {
                 .into_iter()
                 .collect();
         }
-        // The rows are already in display order, so walking them once says which ones are
-        // chosen without looking every chosen id up in the whole listing again.
-        self.listing
-            .selected_rows()
-            .filter(|entry| !entry.is_dir && self.pick_matches(entry))
-            .map(|entry| entry.path.clone())
-            .collect()
+        let Some(pick) = &self.pick else {
+            return Vec::new();
+        };
+        self.pick_selection_paths(pick)
     }
 
     /// The folders chosen in a `folder` request that accepts several: the selected rows that are
     /// folders, in the list's order.
     fn pick_folders(&self) -> Vec<PathBuf> {
-        self.listing
-            .selected_rows()
-            .filter(|entry| entry.is_dir)
-            .map(|entry| entry.path.clone())
-            .collect()
+        let Some(pick) = &self.pick else {
+            return Vec::new();
+        };
+        self.pick_selection_paths(pick)
     }
 
     /// The names the footer mirrors: every name the choice would return, in the list's order
@@ -61,50 +57,26 @@ impl App {
         // `open` lists the files it would answer with, and so does a `folder` request that
         // answers several folders; every other mode names the one row it chose.
         if pick.mode == Mode::Open || (pick.mode == Mode::Folder && pick.multiple) {
-            let paths = if pick.mode == Mode::Folder {
-                self.pick_folders()
-            } else {
-                self.pick_selection()
-            };
-            let names: Vec<String> = paths
-                .iter()
-                .filter_map(|path| path.file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .collect();
+            let names = self.pick_mirror_cached(pick);
             if !names.is_empty() {
-                return names.join(", ");
+                return names;
             }
         }
-        let ids = self.selected_ids();
-        let [id] = ids.as_slice() else {
-            return String::new();
-        };
-        let Some(entry) = self.listing.find(id) else {
-            return String::new();
-        };
-        let fits = match pick.mode {
-            Mode::Open => true,
-            Mode::Save => !entry.is_dir,
-            Mode::Folder => entry.is_dir,
-        };
-        if fits {
-            entry.name.clone()
-        } else {
-            String::new()
-        }
+        self.pick_single_mirror(pick)
     }
 
     /// Shows the names of the rows chosen in the footer's field, the way the desktop dialogs do,
     /// and stops the moment the field is the user's: from the first keystroke it is theirs, and
     /// a name that happens to spell the mirror again is still the path they typed.
     pub(crate) fn sync_pick_name(&mut self) -> bool {
-        let name = self.pick_mirror_name();
-        let Some(pick) = &mut self.pick else {
+        if self.pick.is_none() {
             return false;
-        };
+        }
         // The same rule the answer uses: text the footer wrote is pristine and still spells the
-        // mirror, while a typed field is the user's from the first keystroke on.
-        if pick.typed_now() {
+        // mirror, while a typed field is the user's from the first keystroke on. Check before
+        // building the mirror: typed text discards the selection names anyway.
+        if self.pick.as_ref().is_some_and(|pick| pick.typed_now()) {
+            let pick = self.pick.as_mut().expect("a picker field");
             pick.typed = true;
             // The request's exact bytes stood for the name as it was given. Text the field now
             // reads differently is the name it spells, so the bytes stop applying and an edit
@@ -114,6 +86,8 @@ impl App {
             }
             return false;
         }
+        let name = self.pick_mirror_name();
+        let pick = self.pick.as_mut().expect("a picker field");
         if pick.name.text == name {
             pick.mirror = name;
             return false;
