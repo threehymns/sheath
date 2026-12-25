@@ -16,6 +16,8 @@ pub struct Drain {
     pub exited: bool,
     /// How long until the cursor's next half, when it blinks.
     pub blink: Option<Duration>,
+    /// How long until a deferred size-only resize applies, when window resizes are coalescing.
+    pub resize: Option<Duration>,
 }
 
 impl Drain {
@@ -26,9 +28,14 @@ impl Drain {
         self.copies.extend(other.copies);
         self.notifications.extend(other.notifications);
         self.exited |= other.exited;
-        self.blink = match (self.blink, other.blink) {
-            (Some(soonest), Some(wait)) => Some(soonest.min(wait)),
-            (soonest, wait) => soonest.or(wait),
-        };
+        self.blink = soonest(self.blink, other.blink);
+        self.resize = soonest(self.resize, other.resize);
+    }
+}
+
+fn soonest(left: Option<Duration>, right: Option<Duration>) -> Option<Duration> {
+    match (left, right) {
+        (Some(soonest), Some(wait)) => Some(soonest.min(wait)),
+        (soonest, wait) => soonest.or(wait),
     }
 }

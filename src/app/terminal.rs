@@ -4,6 +4,8 @@ use rune::{Tx, WakeKey};
 /// The blink timer's replaceable wake token (see `scrolling.rs` for the poll's other
 /// keys): re-asking each poll replaces the one pending entry.
 const BLINK_WAKE: WakeKey = WakeKey::new(5);
+/// The deferred window-resize wake token: re-asking each poll replaces the one pending entry.
+const RESIZE_WAKE: WakeKey = WakeKey::new(7);
 
 impl App {
     /// Shows the pane, or collapses it. Opening starts a shell in the folder on screen the first
@@ -101,6 +103,11 @@ impl App {
             } else {
                 tx.cancel_wake(BLINK_WAKE);
             }
+            if let Some(wait) = drain.resize {
+                tx.wake_after_key(RESIZE_WAKE, wait);
+            } else {
+                tx.cancel_wake(RESIZE_WAKE);
+            }
             redraw
         }
     }
@@ -146,8 +153,13 @@ mod tests {
             ("toast", super::super::scrolling::TOAST_WAKE),
             ("drag edge", super::super::scrolling::DRAG_EDGE_WAKE),
             ("session settle", super::super::scrolling::SETTLE_WAKE),
+            ("resize", super::RESIZE_WAKE),
         ] {
             assert!(BLINK_WAKE != key, "the blink wake shares the {name} key");
         }
+        assert!(
+            RESIZE_WAKE != BLINK_WAKE,
+            "the resize wake shares the blink key"
+        );
     }
 }

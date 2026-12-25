@@ -10,7 +10,6 @@
 //! the chips it moves live in [`strip`].
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use actions::Keybinds;
 use rune::{Drag, El, Phase, TextStyle, Tx, Waker, col};
@@ -396,7 +395,8 @@ impl Tabs {
     }
 
     /// Reads every block's shell, on screen or not, and closes the blocks whose shell ended. The
-    /// window asks for the frame the rows moved in, and for the soonest cursor blink.
+    /// window asks for the frame the rows moved in, the soonest cursor blink, and any deferred
+    /// window-resize wake.
     pub fn poll(
         &mut self,
         mono: TextStyle,
@@ -404,7 +404,7 @@ impl Tabs {
         wake: Option<&Waker>,
         dark: bool,
         tx: &mut Tx,
-    ) -> (bool, Option<Duration>) {
+    ) -> Drain {
         let mut drain = Drain::default();
         let mut ended: Vec<(u64, u64)> = Vec::new();
         for tab in &mut self.rows {
@@ -420,7 +420,7 @@ impl Tabs {
             self.close_block(tab, block);
         }
         self.sync_focus();
-        (drain.redraw, drain.blink)
+        drain
     }
 
     /// The keyboard goes to the active tab's focused block and nowhere else: a shell in another
