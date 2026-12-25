@@ -428,7 +428,7 @@ fn a_glyph_is_drawn_in_its_run_colour() {
         .count();
     assert!(lit > 20, "the glyph covers pixels: {lit}");
     assert!(
-        (0..20).any(|y| pixel(&rgba, width, 0, y)[0] == 0),
+        (0..20).all(|y| (0..width).all(|x| pixel(&rgba, width, x, y) == [0, 0, 0, 0])),
         "but not the overscan row above it"
     );
     assert_eq!(height, 60);
