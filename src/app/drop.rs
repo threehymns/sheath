@@ -7,6 +7,7 @@ use rune::{
     DropInfo, Icon, Tx,
 };
 use rune_kit::glyphs;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -51,12 +52,55 @@ fn take_left_global() -> Vec<PathBuf> {
 // window: the clearing hooks run in every window (a press or a navigation in a sibling
 // window must not end a drag it never started), so only the source window clears it.
 thread_local! {
-    static OWN_DRAG: std::cell::RefCell<(usize, Vec<PathBuf>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
+    static OWN_DRAG: std::cell::RefCell<(
+        usize,
+        Vec<PathBuf>,
+        std::cell::OnceCell<OwnDragSets>,
+    )> = const { std::cell::RefCell::new((0, Vec::new(), std::cell::OnceCell::new())) };
+}
+
+/// The published own-drag paths as lookup sets. Raw spellings answer immediately; the
+/// canonical set is built only when an incoming path is spelled differently, matching
+/// [`super::files::same_folder`] without comparing every incoming path with every
+/// published one.
+struct OwnDragSets {
+    raw: HashSet<PathBuf>,
+    canon: std::cell::OnceCell<HashSet<PathBuf>>,
+}
+
+impl OwnDragSets {
+    fn new(published: &[PathBuf]) -> Self {
+        Self {
+            raw: published.iter().cloned().collect(),
+            canon: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        if self.raw.contains(path) {
+            return true;
+        }
+        let Ok(canon) = crate::vfs::canonicalize(path) else {
+            return false;
+        };
+        self.canon
+            .get_or_init(|| {
+                self.raw
+                    .iter()
+                    .filter_map(|published| crate::vfs::canonicalize(published).ok())
+                    .collect()
+            })
+            .contains(&canon)
+    }
 }
 
 fn record_own_drag_global(owner: usize, paths: &[PathBuf]) {
-    OWN_DRAG.with(|own| *own.borrow_mut() = (owner, paths.to_vec()));
+    OWN_DRAG.with(|own| {
+        let mut own = own.borrow_mut();
+        own.0 = owner;
+        own.1 = paths.to_vec();
+        own.2 = std::cell::OnceCell::new();
+    });
 }
 
 fn clear_own_drag_global(owner: usize) {
@@ -64,6 +108,7 @@ fn clear_own_drag_global(owner: usize) {
         let mut own = own.borrow_mut();
         if own.0 == owner {
             own.1.clear();
+            own.2 = std::cell::OnceCell::new();
         }
     });
 }
@@ -73,11 +118,13 @@ fn clear_own_drag_global(owner: usize) {
 fn own_drag_global_matches(paths: &[PathBuf]) -> bool {
     !paths.is_empty()
         && OWN_DRAG.with(|own| {
-            let own = own.borrow();
-            !own.1.is_empty()
-                && paths
-                    .iter()
-                    .all(|path| own.1.iter().any(|own| super::files::same_folder(own, path)))
+            let mut own = own.borrow_mut();
+            let (_, published, cache) = &mut *own;
+            if published.is_empty() {
+                return false;
+            }
+            let sets = cache.get_or_init(|| OwnDragSets::new(published));
+            paths.iter().all(|path| sets.contains(path))
         })
 }
 
@@ -1237,6 +1284,7 @@ impl App {
                 None => return,
             },
         };
+        let left: HashSet<PathBuf> = left.into_iter().collect();
         let mut removed = false;
         let mut failures: Vec<String> = Vec::new();
         for (path, identity) in &items {

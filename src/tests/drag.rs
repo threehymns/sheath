@@ -1212,6 +1212,49 @@ fn begin_external_drag_publishes_the_payload_snapshot_not_the_current_selection(
 }
 
 #[test]
+fn a_sibling_recognises_own_drag_paths_spelled_differently_and_only_those() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("alpha").join("inner")).unwrap();
+    let source = dir.path().join("file2.txt");
+    let alternate = dir
+        .path()
+        .join("alpha")
+        .join("inner")
+        .join("..")
+        .join("..")
+        .join("file2.txt");
+    let mut source_window = app(&dir);
+    source_window.select_id("f:file2.txt");
+    source_window.own_drag_out = true;
+    source_window.own_drag_pressed = Some("f:file2.txt".to_owned());
+    source_window.clear_own_drop_left();
+
+    let sibling = app(&dir);
+    assert!(
+        sibling.own_session_for(std::slice::from_ref(&alternate)),
+        "a canonical spelling of a published path is recognised"
+    );
+    assert!(
+        !sibling.own_session_for(&[]),
+        "an empty drag is not an own drag"
+    );
+    assert!(
+        !sibling.own_session_for(&[dir.path().join("file10.txt")]),
+        "an unrelated path is not recognised"
+    );
+    assert!(
+        !sibling.own_session_for(&[alternate, dir.path().join("file10.txt")]),
+        "every carried path must be in the published set"
+    );
+
+    source_window.finish_external_drag("f:file2.txt", rune::DragOutcome::Copied);
+    assert!(
+        !sibling.own_session_for(&[source]),
+        "ending the session clears the published set"
+    );
+}
+
+#[test]
 fn a_moved_drag_out_removes_the_originals_a_copy_leaves_them() {
     let dir = fixture();
     let mut app = app(&dir);
