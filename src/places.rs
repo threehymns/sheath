@@ -84,13 +84,6 @@ pub struct Place {
 }
 
 impl Place {
-    // The volume-aware [`is_available_on`](Place::is_available_on) is what the sidebar,
-    // `reorder` and `insert` read; this plainer form remains for callers with no drive list.
-    #[allow(dead_code)]
-    pub fn is_available(&self) -> bool {
-        !self.hidden && crate::vfs::exists(&self.path)
-    }
-
     /// A volume place, remembered by its drive's id (`volume:…`) rather than a folder path.
     pub fn is_volume(&self) -> bool {
         self.id.starts_with("volume:")
