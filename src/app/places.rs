@@ -55,10 +55,18 @@ impl App {
         self.navigate(path);
     }
 
+    // Fallback for reorder callers without probed sidebar slots.
+    #[allow(dead_code)]
     pub fn move_place(&mut self, section: Section, from: usize, to: usize) {
         let places = &mut self.places;
         let drives = &self.drives;
         if places.reorder(section, from, to, drives) {
+            self.save_places();
+        }
+    }
+
+    pub fn move_place_slots(&mut self, section: Section, from: usize, to: usize, slots: &[usize]) {
+        if self.places.reorder_slots(section, from, to, slots) {
             self.save_places();
         }
     }
@@ -70,6 +78,38 @@ impl App {
             .map(|entry| entry.path.clone())
             .collect();
         if self.places.insert(section, index, &paths, &self.drives) {
+            self.save_places();
+        }
+    }
+
+    pub fn add_places_slots(
+        &mut self,
+        section: Section,
+        index: usize,
+        ids: &[String],
+        slots: &[usize],
+    ) {
+        let paths: Vec<PathBuf> = ids
+            .iter()
+            .filter_map(|id| self.listing.find(id))
+            .map(|entry| entry.path.clone())
+            .collect();
+        if self.places.insert_slots(section, index, &paths, slots) {
+            self.save_places();
+        }
+    }
+
+    pub fn add_places_by_paths_slots(
+        &mut self,
+        section: Section,
+        index: usize,
+        paths: &[PathBuf],
+        slots: &[usize],
+    ) {
+        if self.pick.is_some() {
+            return;
+        }
+        if self.places.insert_slots(section, index, paths, slots) {
             self.save_places();
         }
     }

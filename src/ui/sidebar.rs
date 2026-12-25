@@ -9,6 +9,7 @@ use rune_kit::{
 };
 use rune_theme_opencode as theme;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// What one sidebar build learned about a place from a single stat of where it opens now:
 /// whether its row shows, and the folder it opens (itself when it is a folder, else the
@@ -129,6 +130,15 @@ fn place_section(
 ) -> El {
     let places = s.places.places(section);
     let count = probed.iter().filter(|probe| probe.visible).count();
+    // Underlying list indices of the rows on screen, probed once for this build: reorder and
+    // insert actions use these slots instead of rechecking every stored place on disk.
+    let slots: Arc<[usize]> = places
+        .iter()
+        .zip(probed)
+        .enumerate()
+        .filter_map(|(index, (_, probe))| probe.visible.then_some(index))
+        .collect::<Vec<_>>()
+        .into();
     let mut rows = SidebarSection::new(section.title());
     for (index, (place, probe)) in places
         .iter()
@@ -147,6 +157,7 @@ fn place_section(
             &probe.live,
             &probe.folder,
             is_current,
+            &slots,
         ));
     }
     rows.build(k)
@@ -281,6 +292,7 @@ fn place_row(
     live: &Path,
     folder: &Path,
     is_current: bool,
+    slots: &Arc<[usize]>,
 ) -> El {
     // A volume opens at its drive's mountpoint, not its stored path; a place that is a file
     // opens its folder, and a drop on it lands there too. Both were probed once for this
@@ -311,11 +323,13 @@ fn place_row(
             |s: &mut App, _: &mut Tx| s.commit_place_rename(),
             |s: &mut App, _: &mut Tx| s.cancel_place_rename(),
         ),
-        None => row
-            .on_select(move |s: &mut App, _| s.open_place_by_id(&open_id))
-            .reorder(drag, index, count, access, move |s: &mut App, from, to| {
-                s.move_place(section, from, to);
-            }),
+        None => {
+            let reorder_slots = Arc::clone(slots);
+            row.on_select(move |s: &mut App, _| s.open_place_by_id(&open_id))
+                .reorder(drag, index, count, access, move |s: &mut App, from, to| {
+                    s.move_place_slots(section, from, to, &reorder_slots);
+                })
+        }
     };
     let dest = target.clone();
     let feedback_dest = dest.clone();
@@ -332,6 +346,7 @@ fn place_row(
     };
     let hover_id = place.id.clone();
     let drop_id = hover_id.clone();
+    let drop_slots = Arc::clone(slots);
     row.build(k)
         .key(format!("place-{id}"))
         .on_secondary_press(move |s: &mut App, press, _: &mut Tx| {
@@ -368,14 +383,16 @@ fn place_row(
                         {
                             s.record_drop_left(&paths);
                         }
-                        s.add_places(at.section, index, &ids);
+                        let slots: &[usize] = &drop_slots;
+                        s.add_places_slots(at.section, index, &ids, slots);
                     } else {
                         // The drag began in another window: its rows are not in this
                         // listing, so the place is inserted by the dropped paths, and
                         // recording them left is what spares the originals in the
                         // source window's moved cleanup.
                         s.record_drop_left(files);
-                        s.add_places_by_paths(at.section, index, files);
+                        let slots: &[usize] = &drop_slots;
+                        s.add_places_by_paths_slots(at.section, index, files, slots);
                     }
                     return;
                 }
