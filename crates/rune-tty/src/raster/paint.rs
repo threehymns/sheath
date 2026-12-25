@@ -77,13 +77,30 @@ impl<'a> Surface<'a> {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        let src = [color[0], color[1], color[2], alpha];
         for y in y0..y1 {
             let start = ((y as u32 * self.width + x0 as u32) * 4) as usize;
             let end = ((y as u32 * self.width + x1 as u32) * 4) as usize;
             for pixel in self.dst[start..end].as_chunks_mut::<4>().0 {
-                over(pixel, color, alpha, self.bg);
+                blend_pixel(pixel, src, self.bg);
             }
         }
+    }
+
+    /// The destination offset, source column and visible width of one glyph row, clipped to
+    /// the image: `None` when the row is outside it or no column is visible. `left` is the
+    /// row's left edge in image pixels, already including any shear.
+    fn row_clip(&self, glyph_width: u32, py: i32, left: i32) -> Option<(usize, u32, u32)> {
+        if py < 0 || py >= self.height as i32 {
+            return None;
+        }
+        let skip = (-left).clamp(0, glyph_width as i32) as u32;
+        let visible = (glyph_width - skip).min((self.width as i32 - left.max(0)).max(0) as u32);
+        if visible == 0 {
+            return None;
+        }
+        let at = ((py as u32 * self.width + (left + skip as i32) as u32) * 4) as usize;
+        Some((at, skip, visible))
     }
 
     /// Draws a glyph in `color`, sheared to the right at the top for a faux italic. `x` and `y`
@@ -95,27 +112,20 @@ impl<'a> Surface<'a> {
             return;
         }
         for row in 0..glyph.height {
-            let py = y + row as i32;
-            if py < 0 || py >= self.height as i32 {
-                continue;
-            }
             let dx = if shear == 0.0 {
                 0
             } else {
                 ((glyph.height - row) as f32 * shear).round() as i32
             };
-            let left = x + dx;
-            let skip = (-left).clamp(0, glyph.width as i32) as u32;
-            let visible = (glyph.width - skip).min((self.width as i32 - left.max(0)).max(0) as u32);
-            if visible == 0 {
+            let Some((at, skip, visible)) = self.row_clip(glyph.width, y + row as i32, x + dx)
+            else {
                 continue;
-            }
+            };
             let mask_start = (row * glyph.width + skip) as usize;
             let mask = &glyph.pixels[mask_start..mask_start + visible as usize];
-            let at = ((py as u32 * self.width + (left + skip as i32) as u32) * 4) as usize;
             let line = &mut self.dst[at..at + visible as usize * 4];
             for (pixel, &alpha) in line.as_chunks_mut::<4>().0.iter_mut().zip(mask) {
-                over(pixel, color, alpha, self.bg);
+                blend_pixel(pixel, [color[0], color[1], color[2], alpha], self.bg);
             }
         }
     }
@@ -123,18 +133,11 @@ impl<'a> Surface<'a> {
     /// Blits an RGBA glyph (an emoji) over what is already there, in its own colours.
     fn blit_color(&mut self, x: i32, y: i32, glyph: &Glyph) {
         for row in 0..glyph.height {
-            let py = y + row as i32;
-            if py < 0 || py >= self.height as i32 {
+            let Some((at, skip, visible)) = self.row_clip(glyph.width, y + row as i32, x) else {
                 continue;
-            }
-            let skip = (-x).clamp(0, glyph.width as i32) as u32;
-            let visible = (glyph.width - skip).min((self.width as i32 - x.max(0)).max(0) as u32);
-            if visible == 0 {
-                continue;
-            }
+            };
             let start = ((row * glyph.width + skip) * 4) as usize;
             let src = &glyph.pixels[start..start + visible as usize * 4];
-            let at = ((py as u32 * self.width + (x + skip as i32) as u32) * 4) as usize;
             let line = &mut self.dst[at..at + visible as usize * 4];
             for (pixel, rgba) in line
                 .as_chunks_mut::<4>()
@@ -142,7 +145,7 @@ impl<'a> Surface<'a> {
                 .iter_mut()
                 .zip(src.as_chunks::<4>().0)
             {
-                over_rgba(pixel, rgba, self.bg);
+                blend_pixel(pixel, *rgba, self.bg);
             }
         }
     }
@@ -414,38 +417,18 @@ fn format_char(c: char) -> bool {
     )
 }
 
-/// Blends a colour onto one pixel. An unwritten pixel is transparent, so the pane's fill is
-/// used as what is under it; a written one is opaque. Either way the result is opaque, which is
-/// what lets the glyph loop stay a pair of multiply-adds per channel instead of the full
-/// straight-alpha source-over with a divide.
-fn over(pixel: &mut [u8; 4], color: [u8; 3], alpha: u8, bg: [u8; 3]) {
-    let src = u32::from(alpha);
-    if src == 0 {
-        return;
-    }
-    let inv = 255 - src;
-    if pixel[3] == 0 {
-        for channel in 0..3 {
-            pixel[channel] =
-                ((u32::from(color[channel]) * src + u32::from(bg[channel]) * inv) / 255) as u8;
-        }
-    } else {
-        for channel in 0..3 {
-            let under = u32::from(pixel[channel]);
-            pixel[channel] = ((u32::from(color[channel]) * src + under * inv) / 255) as u8;
-        }
-    }
-    pixel[3] = 255;
-}
-
-/// Blends a straight-alpha RGBA pixel onto one, flattening it onto the pane's fill when nothing
-/// has written the pixel yet, so the image stays opaque where a glyph was drawn.
-fn over_rgba(pixel: &mut [u8; 4], src: &[u8; 4], bg: [u8; 3]) {
+/// Blends a straight-alpha source over one pixel, flattening it onto the pane's fill when the
+/// pixel is still untouched, so every written pixel is opaque.
+pub(super) fn blend_pixel(pixel: &mut [u8; 4], src: [u8; 4], bg: [u8; 3]) {
     let alpha = u32::from(src[3]);
     if alpha == 0 {
         return;
     }
-    let inv = 255 - alpha;
+    if alpha == 255 {
+        pixel.copy_from_slice(&src);
+        return;
+    }
+    let inverse = 255 - alpha;
     let under = if pixel[3] == 0 {
         bg
     } else {
@@ -453,7 +436,7 @@ fn over_rgba(pixel: &mut [u8; 4], src: &[u8; 4], bg: [u8; 3]) {
     };
     for channel in 0..3 {
         pixel[channel] =
-            ((u32::from(src[channel]) * alpha + u32::from(under[channel]) * inv) / 255) as u8;
+            ((u32::from(src[channel]) * alpha + u32::from(under[channel]) * inverse) / 255) as u8;
     }
     pixel[3] = 255;
 }
