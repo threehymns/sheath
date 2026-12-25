@@ -393,10 +393,34 @@ pub(super) fn compare_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Orde
 /// [`Preview::Image`] and its bytes are decoded elsewhere.
 pub(super) fn read_preview(path: &Path) -> Option<Preview> {
     let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     if meta.len() > PREVIEW_LIMIT {
         return Some(Preview::TooLarge);
     }
-    let bytes = fs::read(path).ok()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = {
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        fs::File::open(path)
+            .ok()?
+            .take(PREVIEW_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > PREVIEW_LIMIT {
+            return Some(Preview::TooLarge);
+        }
+        bytes
+    };
+    #[cfg(target_arch = "wasm32")]
+    let bytes = {
+        let bytes = fs::read(path).ok()?;
+        if bytes.len() as u64 > PREVIEW_LIMIT {
+            return Some(Preview::TooLarge);
+        }
+        bytes
+    };
     Some(preview_bytes(&bytes))
 }
 
