@@ -9,8 +9,7 @@ use super::scan::{SEARCH_LIMIT, Scan};
 use super::*;
 
 impl App {
-    /// Opens a folder, leaving an archive if one was showing. A place, a history step and a row
-    /// that names a real folder all take this path.
+    /// Opens a folder, leaving an archive if one was showing.
     pub(super) fn enter(&mut self, path: PathBuf) {
         self.show(Location::Folder(path), None);
     }
@@ -234,6 +233,7 @@ impl App {
         {
             self.error = Some(error);
         }
+        self.prune_visit();
         self.apply_rules();
         if !scan.sorted || scan.sort != self.sort || scan.folders_first != self.config.folders_first
         {
@@ -258,8 +258,7 @@ impl App {
             // and a row whose contents changed is read again.
             None if scan.keep.is_some() => match self.listing.focused().map(str::to_owned) {
                 Some(id) if self.is_visible(&id) => self.focus_id(&id),
-                Some(_) => self.clear_selection(),
-                None => {}
+                _ => {}
             },
             None => {}
         }
@@ -348,6 +347,25 @@ impl App {
         }
     }
 
+    /// A visit override only stands while the rule it overrode still applies: once the rule
+    /// stops matching, a stale override would outvote the next toggle on the following scan.
+    fn prune_visit(&mut self) {
+        if self.pick.is_some() {
+            return;
+        }
+        let rule = self.rule_presentation();
+        if rule.layout.is_none() {
+            self.visit.layout = None;
+        }
+        if rule.show_hidden.is_none() {
+            self.visit.show_hidden = None;
+        }
+        if rule.sort.is_none() && rule.direction.is_none() {
+            self.visit.sort = None;
+            self.visit.direction = None;
+        }
+    }
+
     pub fn apply_filter(&mut self) {
         let query = self.search.text.trim().to_lowercase();
         self.watch
@@ -382,6 +400,16 @@ impl App {
         };
         self.listing
             .apply(&query, found, &self.rules, self.show_hidden);
+        if replaced
+            && query.is_empty()
+            && let Some((ids, reveal)) = self.pending_select.take()
+        {
+            if ids.iter().any(|id| self.listing.find(id).is_some()) {
+                self.select_after_read(ids, reveal);
+                return;
+            }
+            self.pending_select = Some((ids, reveal));
+        }
         self.sync_focus();
     }
 
@@ -392,6 +420,7 @@ impl App {
     pub fn toggle_hidden(&mut self) {
         let on = !self.show_hidden;
         self.show_hidden = on;
+        self.prune_visit();
         if self.rule_presentation().show_hidden.is_some() {
             self.visit.show_hidden = Some(on);
         } else {
@@ -408,6 +437,7 @@ impl App {
         self.config.remember(setting, on);
         match setting {
             Setting::ShowHidden => {
+                self.prune_visit();
                 self.apply_rules();
                 self.apply_filter();
             }
@@ -415,6 +445,7 @@ impl App {
             Setting::GridLayout => {
                 let before = self.layout;
                 self.layout_cut = false;
+                self.prune_visit();
                 self.apply_rules();
                 if self.layout != before {
                     self.reveal_focused();
@@ -445,6 +476,7 @@ impl App {
         };
         self.layout_cut = false;
         self.reveal_focused();
+        self.prune_visit();
         if self.rule_presentation().layout.is_some() {
             self.visit.layout = Some(self.layout);
         } else {
@@ -475,6 +507,7 @@ impl App {
             });
         }
         let before = self.layout;
+        self.prune_visit();
         self.apply_rules();
         match setting {
             // Only the settings whose reset changes what the listing shows get the
@@ -510,6 +543,7 @@ impl App {
         } else {
             (column.to_owned(), SortDir::Ascending)
         };
+        self.prune_visit();
         let rule = self.rule_presentation();
         if rule.sort.is_some() || rule.direction.is_some() {
             self.visit.sort = Some(SortKey::from_column(column).unwrap_or(SortKey::Name));
@@ -577,10 +611,11 @@ impl App {
             return format!("{chosen} of {shown} selected{suffix}");
         }
         let total = self.listing.total();
-        let noun = if shown == 1 { "item" } else { "items" };
         if self.search.text.trim().is_empty() {
+            let noun = if shown == 1 { "item" } else { "items" };
             format!("{shown} {noun}")
         } else {
+            let noun = if total == 1 { "item" } else { "items" };
             format!("{shown} of {total} {noun}")
         }
     }
@@ -607,13 +642,55 @@ fn terminal_dir(entry: Option<&Entry>, cwd: &Path, archived: bool) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::terminal_dir;
-    use crate::app::Entry;
+    use crate::app::{App, Entry};
+    use crate::keybinds::Keybinds;
+    use crate::settings::Settings;
+    use std::fs;
     use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
 
     fn entry(path: &str, is_dir: bool) -> Entry {
         let mut entry = Entry::fixture(path.rsplit('/').next().unwrap(), is_dir);
         entry.path = PathBuf::from(path);
         entry
+    }
+
+    fn fixture() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("alpha")).unwrap();
+        fs::create_dir(dir.path().join(".secret")).unwrap();
+        fs::write(dir.path().join("file2.txt"), "two").unwrap();
+        fs::write(dir.path().join("file10.txt"), "ten!").unwrap();
+        fs::write(dir.path().join("notes.md"), "# Notes\n\nHello preview.\n").unwrap();
+        dir
+    }
+
+    fn open_app(dir: &TempDir) -> App {
+        let mut app = App::open_with(dir.path().to_path_buf(), Settings::default());
+        app.store = crate::config::Store::none();
+        app.keybinds = Keybinds::defaults();
+        app.recorders = Keybinds::recorders();
+        app.inspector.set_open(app.config.inspector);
+        app.views = crate::views::Views::default();
+        app.rules = crate::rules::Rules::default();
+        app.rule_error = None;
+        app.reload();
+        app.settle_scan();
+        app
+    }
+
+    fn open_app_in_config_dir(dir: &TempDir) -> App {
+        let mut app = open_app(dir);
+        app.store = crate::config::Store::at(dir.path().to_path_buf());
+        app.keybinds = actions_kdl::keybinds::read(app.store.doc(crate::config::KEYBINDS));
+        app.recorders = Keybinds::recorders();
+        app.config = Settings::from_doc(app.store.doc(crate::config::CONFIG));
+        app.inspector.set_open(app.config.inspector);
+        app.views = crate::views::Views::at(dir.path().join("views.kdl"));
+        app.reload_rules();
+        app.reload();
+        app.settle_scan();
+        app
     }
 
     #[test]
@@ -632,5 +709,77 @@ mod tests {
         for (row, archived, want) in cases {
             assert_eq!(terminal_dir(row, cwd, archived), want);
         }
+    }
+
+    #[test]
+    fn a_visit_override_does_not_outvote_a_toggle_after_its_rule_stops_applying() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        fs::write(
+            dir.path().join("config.kdl"),
+            format!(
+                "folder-rule \"here\" {{\n    match path=\"{}\" min-items=3\n    layout grid\n}}\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let mut app = open_app_in_config_dir(&dir);
+        assert!(app.is_grid(), "the rule opens the folder in the grid");
+        app.toggle_layout();
+        assert!(!app.is_grid(), "the toolbar overrides for the visit");
+        for name in ["c.txt", "d.txt"] {
+            fs::remove_file(dir.path().join(name)).unwrap();
+        }
+        app.reload();
+        app.settle_scan();
+        app.toggle_layout();
+        assert!(app.is_grid(), "the toggle after the rule stopped applies");
+        app.reload();
+        app.settle_scan();
+        assert!(app.is_grid(), "and the next scan keeps the toggle");
+    }
+
+    #[test]
+    fn the_count_phrase_pluralizes_by_the_total_when_searching() {
+        let dir = fixture();
+        let mut app = open_app(&dir);
+        app.search = rune::TextEdit::new("notes");
+        app.apply_filter();
+        app.settle_find();
+        assert_eq!(app.phrase_for_count(), "1 of 4 items");
+
+        let one = tempfile::tempdir().unwrap();
+        fs::write(one.path().join("only.txt"), "x").unwrap();
+        let mut app = open_app(&one);
+        app.search = rune::TextEdit::new("missing");
+        app.apply_filter();
+        app.settle_find();
+        assert_eq!(app.phrase_for_count(), "0 of 1 item");
+    }
+
+    #[test]
+    fn a_plain_pending_selection_is_spent_when_the_search_clears() {
+        let dir = fixture();
+        let mut app = open_app(&dir);
+        app.search = rune::TextEdit::new("file");
+        app.apply_filter();
+        app.settle_find();
+        app.pending_select = Some((vec![super::super::entry::row_id(None, "notes.md")], true));
+        app.reload();
+        app.settle_scan();
+        assert!(
+            app.pending_select.is_some(),
+            "the plain selection waits while the search shows"
+        );
+        app.search = rune::TextEdit::new("");
+        app.apply_filter();
+        assert_eq!(
+            app.selected(),
+            Some("f:notes.md"),
+            "clearing the search spends the selection it kept"
+        );
+        assert!(app.pending_select.is_none());
     }
 }
