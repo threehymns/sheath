@@ -219,6 +219,8 @@ impl App {
         self.settle_scan();
         #[cfg(test)]
         self.settle_sort();
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        self.settle_extract();
         // Everything this frame does on the main thread is timed from here to the view's end.
         self.frame_begins();
         self.flush_settled_session(tx);
@@ -233,6 +235,10 @@ impl App {
             .collect();
         let mut redraw = self.land_scan(tx);
         redraw |= self.land_sort();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            redraw |= self.land_extract();
+        }
         redraw |= self.land_pick(tx);
         redraw |= self.sync_pick_name();
         redraw |= self.sync_pick_suggestions();

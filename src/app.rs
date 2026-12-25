@@ -6,6 +6,8 @@ mod drag;
 mod drives;
 mod drop;
 mod entry;
+#[cfg(not(target_arch = "wasm32"))]
+mod extract;
 mod files;
 mod find;
 mod grid;
@@ -139,6 +141,15 @@ pub struct App {
     // Reads the selected row: a folder's entry count or a file's text. On a worker, because a
     // sleeping drive does not answer a read on the frame.
     reads: reading::Reader,
+    // Archive extractions and cached opens, run on a worker so the sheet submit
+    // never waits out a decompress-and-write on this frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    extractor: extract::Extractor,
+    // Bumped by every extract sheet opened, so a landing extraction can tell
+    // whether the sheet it would reopen is still the sheet it was submitted
+    // from, or a newer one has taken the UI since.
+    #[cfg(not(target_arch = "wasm32"))]
+    extract_sheet_generation: u64,
     // The recursive search below the folder on screen, and the index behind it.
     finder: find::Finder,
     pub sidebar: PaneState,
@@ -153,6 +164,10 @@ pub struct App {
     // Tagged with the folder it belongs to, so a stale scan for another folder landing first
     // neither applies nor discards it.
     deferred_error: Option<(PathBuf, String)>,
+    // An extraction or cached-open failure owed to a location the window has left, held
+    // until a scan at that location consumes it. Unlike the paste slot above, `show`
+    // does not clear this one: leaving and returning to the origin must not lose it.
+    deferred_location_error: Option<(Location, String)>,
     pub sheet: Option<Sheet>,
     pub menu: Option<PointerPress>,
     // The menu for a right click that found no row, over the empty space of the list.
@@ -447,6 +462,10 @@ impl App {
             announced_folder: None,
             sizer: size::Sizer::default(),
             reads: reading::Reader::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            extractor: extract::Extractor::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            extract_sheet_generation: 0,
             finder: find::Finder::default(),
             sidebar: PaneState::new(212.0).range(176.0, 330.0),
             inspector,
@@ -456,6 +475,7 @@ impl App {
             at: 0,
             error: None,
             deferred_error: None,
+            deferred_location_error: None,
             sheet: None,
             menu: None,
             empty_menu: None,
@@ -1153,6 +1173,8 @@ pub fn setup(s: &mut App, wake: Waker) {
     crate::vfs::set_waker(wake.clone());
     s.sizer.set_waker(wake.clone());
     s.reads.set_waker(wake.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    s.extractor.set_waker(wake.clone());
     s.previews.set_waker(wake.clone());
     let cache = std::sync::Arc::new(rune::ImageCache::new(wake.clone()));
     s.previews.attach(cache.clone());
