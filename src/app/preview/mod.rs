@@ -50,6 +50,27 @@ const DEBOUNCE: Duration = Duration::from_millis(25);
 pub(super) struct ArchiveSource {
     pub(super) file: PathBuf,
     pub(super) source: String,
+    // For a ZIP entry, where its compressed bytes sit in the file, captured from the
+    // central directory when the archive opened: the fetch seeks straight there
+    // instead of re-parsing the whole directory per selection. `None` (a tar entry,
+    // or a key built without the open archive) keeps the by-name fetch.
+    pub(super) seek: Option<ZipSeek>,
+}
+
+/// Where one ZIP entry's compressed bytes sit in its file: the local header's
+/// offset, the compressed span that follows it, and the compression method,
+/// uncompressed size and CRC-32 the central directory declares for the
+/// entry. The method travels with the sizes and CRC because they all come
+/// from the central directory: a by-name read decodes by that method, and
+/// the local header's method (which need not agree) must not pick a
+/// different decoder for the same span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ZipSeek {
+    pub(super) header: u64,
+    pub(super) compressed: u64,
+    pub(super) size: u64,
+    pub(super) crc32: u32,
+    pub(super) method: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -95,8 +116,7 @@ impl Key {
         size: u64,
         pixels: u32,
         scale: f32,
-        file: &Path,
-        source: String,
+        archive: ArchiveSource,
     ) -> Key {
         Key {
             path: path.to_path_buf(),
@@ -104,10 +124,7 @@ impl Key {
             size,
             pixels,
             scale: scale.max(1.0),
-            archive: Some(ArchiveSource {
-                file: file.to_path_buf(),
-                source,
-            }),
+            archive: Some(archive),
         }
     }
 }
@@ -406,18 +423,9 @@ impl Previewer {
         modified: Option<SystemTime>,
         size: u64,
         scale: f32,
-        file: &Path,
-        source: String,
+        archive: ArchiveSource,
     ) -> Option<Image> {
-        let key = Key::archive(
-            path,
-            modified,
-            size,
-            preview_pixels(scale),
-            scale,
-            file,
-            source,
-        );
+        let key = Key::archive(path, modified, size, preview_pixels(scale), scale, archive);
         if let Some(image) = self.recall(&key) {
             self.jobs.cancel();
             return Some(image);
@@ -866,8 +874,11 @@ mod tests {
             10,
             pixels,
             2.0,
-            Path::new("a.zip"),
-            "photo.png".into(),
+            ArchiveSource {
+                file: PathBuf::from("a.zip"),
+                source: "photo.png".into(),
+                seek: None,
+            },
         );
         let other_archive = Key::archive(
             path,
@@ -875,8 +886,11 @@ mod tests {
             10,
             pixels,
             2.0,
-            Path::new("b.zip"),
-            "photo.png".into(),
+            ArchiveSource {
+                file: PathBuf::from("b.zip"),
+                source: "photo.png".into(),
+                seek: None,
+            },
         );
         assert_ne!(one, other_archive);
     }
