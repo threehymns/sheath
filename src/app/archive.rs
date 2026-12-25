@@ -104,6 +104,9 @@ fn stat_for<'a>(stats: &'a mut HashMap<String, DirStat>, key: &str) -> &'a mut D
 fn dir_stats(items: &[Item]) -> HashMap<String, DirStat> {
     let mut stats: HashMap<String, DirStat> = HashMap::new();
     for item in items {
+        if archive_path_unsafe(&item.inner) {
+            continue;
+        }
         let parent = match item.inner.rsplit_once('/') {
             Some((parent, _)) => parent,
             None => "",
@@ -277,6 +280,9 @@ impl Archive {
         self.prefix_range(&prefix)
             .iter()
             .filter_map(|item| {
+                if archive_path_unsafe(&item.inner) {
+                    return None;
+                }
                 let rest = item.inner.strip_prefix(&prefix)?;
                 if rest.is_empty() || rest.contains('/') {
                     return None;
@@ -310,6 +316,9 @@ impl Archive {
         let mut entries = Vec::new();
         let mut truncated = false;
         for item in self.prefix_range(&prefix) {
+            if archive_path_unsafe(&item.inner) {
+                continue;
+            }
             let Some(rest) = item.inner.strip_prefix(&prefix) else {
                 continue;
             };
@@ -536,10 +545,14 @@ impl Archive {
                 skipped += 1;
                 continue;
             };
+            if target_rel.is_empty() || archive_path_unsafe(target_rel) {
+                skipped += 1;
+                continue;
+            }
             let source = to.join(target_rel);
             // Only a regular file this extraction made may be copied from: a link (none
             // exist yet) or a folder is not its content.
-            if target_rel.is_empty() || !fs::is_file(&source) || fs::is_symlink(&source) {
+            if !fs::is_file(&source) || fs::is_symlink(&source) {
                 skipped += 1;
                 continue;
             }
@@ -737,6 +750,11 @@ impl App {
     /// manager opens a file that lives inside an archive.
     pub(super) fn open_archived(&mut self, inner: &str) -> Result<(), String> {
         let archive = self.archive.as_ref().ok_or("No archive is open.")?;
+        if archive_path_unsafe(inner) {
+            return Err(format!(
+                "“{inner}” names a place outside the extraction folder."
+            ));
+        }
         let file = archive.file.clone();
         let mut target = extracted_dir(&file);
         for part in inner.split('/').filter(|part| !part.is_empty()) {
@@ -935,7 +953,7 @@ fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
         let modified = header
             .mtime()
             .ok()
-            .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+            .and_then(|seconds| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
         let link_name = header
             .link_name()
             .ok()
@@ -1042,21 +1060,30 @@ fn add(
         hardlink_target,
         zip_index,
     };
-    match items.entry(inner.clone()) {
-        std::collections::btree_map::Entry::Vacant(slot) => {
-            slot.insert(entry);
+    if let Some(existing) = items.get(&inner) {
+        // A synthesized placeholder gives way to the explicit entry (its flags,
+        // unsupported included); a second explicit entry under one normalized path is a
+        // duplicate and fails the open instead of hiding one member. A non-folder entry
+        // cannot replace a synthesized folder that already has children: those children
+        // would be orphaned under a file.
+        if existing.explicit {
+            return Err(format!("duplicate entry “{inner}”"));
         }
-        std::collections::btree_map::Entry::Occupied(mut slot) => {
-            // A synthesized placeholder gives way to the explicit entry (its flags,
-            // unsupported included); a second explicit entry under one normalized
-            // path is a duplicate and fails the open instead of hiding one member.
-            if slot.get().explicit {
-                return Err(format!("duplicate entry “{inner}”"));
-            }
-            *slot.get_mut() = entry;
+        if !is_dir && has_children(items, &inner) {
+            return Err(format!("duplicate entry “{inner}”"));
         }
     }
+    items.insert(inner, entry);
     Ok(())
+}
+
+/// Whether any item in `items` sits below the folder `inner`.
+fn has_children(items: &BTreeMap<String, Item>, inner: &str) -> bool {
+    let prefix = format!("{inner}/");
+    items
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|(key, _)| key.starts_with(&prefix))
 }
 
 /// An archive's own path, with `/` separators and no `.` or `..` parts. An absolute path loses
@@ -1184,17 +1211,19 @@ fn read_tar_bounded(file: &Path, gz: bool, name: &str, limit: u64) -> Result<Vec
 }
 
 /// Whether an archive path could escape the folder it is joined to: a Windows prefix or
-/// root component (the `C:` a member path can carry past the folder being extracted), or a
-/// drive-shaped segment, which is a prefix waiting at the join on Windows.
+/// root component (the `C:` a member path can carry past the folder being extracted), a
+/// parent step, or a drive-shaped segment, which is a prefix waiting at the join on Windows.
 fn archive_path_unsafe(path: &str) -> bool {
     use std::path::Component;
-    Path::new(path)
-        .components()
-        .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
-        || path.split('/').any(|part| {
-            let bytes = part.as_bytes();
-            bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-        })
+    Path::new(path).components().any(|component| {
+        matches!(
+            component,
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir
+        )
+    }) || path.split('/').any(|part| {
+        let bytes = part.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    })
 }
 
 /// The refusal for a destination an extraction was about to write over.
@@ -1478,6 +1507,126 @@ mod tests {
             "an entry that is no longer there previews nothing"
         );
         std::fs::remove_file(&zip_path).ok();
+    }
+
+    #[test]
+    fn a_tar_mtime_past_the_system_time_range_does_not_panic() {
+        let path = temp("mtime-overflow.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&path).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_mtime(u64::MAX);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "file.txt", &b"x"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        assert_eq!(
+            archive.item("file.txt").unwrap().modified,
+            None,
+            "an mtime outside SystemTime's range is dropped, not a panic"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn an_explicit_file_cannot_replace_a_synthesized_folder() {
+        let path = temp("folder-conflict.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("a/b.txt", options).unwrap();
+            writer.write_all(b"child").unwrap();
+            writer.start_file("a", options).unwrap();
+            writer.write_all(b"file").unwrap();
+            writer.finish().unwrap();
+        }
+        let error = Archive::open(path.clone(), String::new())
+            .err()
+            .expect("the conflicting entry refuses the open");
+        assert!(error.contains("duplicate entry"), "{error}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn an_explicit_folder_takes_over_its_synthesized_placeholder() {
+        let path = temp("folder-takeover.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("a/b.txt", options).unwrap();
+            writer.write_all(b"child").unwrap();
+            writer.add_directory("a/", options).unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        let folder = archive.item("a").unwrap();
+        assert!(folder.is_dir && folder.explicit);
+        assert!(archive.item("a/b.txt").is_some());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn drive_shaped_segments_are_unsafe_at_any_depth() {
+        assert!(archive_path_unsafe("C:/Windows/win.ini"));
+        assert!(archive_path_unsafe("dir/C:/evil"));
+        assert!(archive_path_unsafe("dir/C:evil"));
+        assert!(archive_path_unsafe("/etc/passwd"));
+        assert!(archive_path_unsafe("a/../b"));
+        assert!(!archive_path_unsafe("dir/file.txt"));
+        assert!(!archive_path_unsafe("xa:b.txt"));
+    }
+
+    #[test]
+    fn unsafe_entries_are_not_listed_or_searched() {
+        let path = temp("unsafe.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("dir/C:/evil.txt", options).unwrap();
+            writer.write_all(b"evil").unwrap();
+            writer.start_file("dir/ok.txt", options).unwrap();
+            writer.write_all(b"ok").unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), "dir".to_owned()).unwrap();
+        let names: Vec<String> = archive.listing().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["ok.txt"]);
+        assert!(archive.search("evil", 10, true).entries.is_empty());
+        assert_eq!(archive.children("dir"), 1);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_hardlink_with_a_drive_shaped_target_is_skipped() {
+        let path = temp("hardlink-escape.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&path).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_link_name("pkg/C:/Windows/win.ini").unwrap();
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "pkg/copy.txt", &[][..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        let out = temp("hardlink-escape-out");
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let error = archive.write_entry("pkg", &out.join("pkg")).unwrap_err();
+        assert!(error.contains("1 link(s) were skipped"), "{error}");
+        assert!(!out.join("pkg/copy.txt").exists());
+        assert!(!out.join("pkg/C:").exists());
+        std::fs::remove_dir_all(&out).ok();
+        std::fs::remove_file(&path).ok();
     }
 
     // Benchmarks for the archive index scans. Fixtures are built before any timing, and
