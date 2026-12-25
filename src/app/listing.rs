@@ -135,6 +135,12 @@ impl Listing {
         self.version
     }
 
+    /// Bumped whenever the row set itself changes, including in-place row updates that do not
+    /// reorder the shown rows. Cached row summaries key on both this and `version`.
+    pub(crate) fn rows_version(&self) -> u64 {
+        self.rows_version
+    }
+
     pub(crate) fn is_searching(&self) -> bool {
         self.parked.is_some()
     }

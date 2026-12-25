@@ -186,7 +186,7 @@ fn trash_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
                 .w_full(),
         );
     if sheet.many() {
-        body = body.child(selection_names(s, &sheet.targets, k));
+        body = body.child(selection_names(sheet.selection_names(s), k));
     }
     if let Some(error) = &sheet.error {
         body = body.child(error_text(k, error));
@@ -262,7 +262,7 @@ fn delete_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
                 .w_full(),
         );
     if sheet.many() {
-        body = body.child(selection_names(s, &sheet.targets, k));
+        body = body.child(selection_names(sheet.selection_names(s), k));
     }
     if let Some(error) = &sheet.error {
         body = body.child(error_text(k, error));

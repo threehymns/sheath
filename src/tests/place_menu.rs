@@ -583,6 +583,7 @@ fn renaming_a_volume_or_the_temp_folder_on_disk_is_refused() {
         name: id.to_owned(),
         edit: TextEdit::new("Renamed"),
         error: None,
+        cached_names: std::cell::RefCell::new(None),
     };
     assert!(
         app.rename_place_on_disk(&sheet("volume:stick")).is_err(),

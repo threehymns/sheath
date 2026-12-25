@@ -265,6 +265,7 @@ impl App {
             name,
             edit,
             error: None,
+            cached_names: std::cell::RefCell::new(None),
         });
     }
 

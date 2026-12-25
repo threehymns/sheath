@@ -187,13 +187,7 @@ fn selection_size_label(folders: usize, files: usize, size: u64) -> String {
     }
 }
 
-pub(super) fn selection_names(s: &App, ids: &[String], k: &Kit) -> El {
-    let names: Vec<&str> = ids.iter().filter_map(|id| s.entry_name(id)).collect();
-    let shown = names.len().min(5);
-    let mut list = names[..shown].join("\n");
-    if names.len() > shown {
-        list.push_str(&format!("\nand {} more", names.len() - shown));
-    }
+pub(super) fn selection_names(list: String, k: &Kit) -> El {
     text(list).font(k.ty.caption()).color(k.c.text_muted).wrap()
 }
 
