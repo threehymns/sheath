@@ -4,7 +4,7 @@
 //! its listing arrives, a mirrored repository as its tree arrives, and Sheath's own KDL files are
 //! put in place before the window opens.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -33,8 +33,10 @@ pub(super) struct Tree {
     clock: u64,
     /// Shared folders the browser has listed, so a frame never asks twice.
     pub(super) listed: BTreeSet<PathBuf>,
-    /// Shared folders and files whose browser read is still in flight.
-    pub(super) pending: BTreeSet<PathBuf>,
+    /// Shared folders and files whose browser read is still in flight, each with the token
+    /// that identifies the request, so a callback from a superseded request is ignored.
+    pub(super) pending: BTreeMap<PathBuf, u64>,
+    next_token: u64,
     pub(super) repo: Repo,
 }
 
@@ -73,6 +75,41 @@ impl Tree {
     pub(super) fn stamp(&mut self) -> SystemTime {
         self.clock += 1;
         at(self.clock)
+    }
+
+    /// Starts a browser request for `path` unless one is already in flight, returning the
+    /// token that identifies it. A callback whose token is no longer pending is stale.
+    pub(super) fn begin_request(&mut self, path: PathBuf) -> Option<u64> {
+        if self.pending.contains_key(&path) {
+            return None;
+        }
+        self.next_token += 1;
+        self.pending.insert(path, self.next_token);
+        Some(self.next_token)
+    }
+
+    /// Finishes the request for `path` if `token` is still the live one, returning whether
+    /// the callback is current.
+    pub(super) fn finish_request(&mut self, path: &Path, token: u64) -> bool {
+        if self.pending.get(path) == Some(&token) {
+            self.pending.remove(path);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drops the in-flight request for `path` itself, so its callback is ignored and a fresh
+    /// request can start.
+    pub(super) fn cancel_pending(&mut self, path: &Path) {
+        self.pending.remove(path);
+    }
+
+    /// Drops in-flight requests at or below `path`, so callbacks for removed or invalidated
+    /// paths land nowhere.
+    pub(super) fn cancel_pending_tree(&mut self, path: &Path) {
+        self.pending
+            .retain(|pending, _| pending != path && !pending.starts_with(path));
     }
 
     pub(super) fn insert(
@@ -131,7 +168,16 @@ impl Tree {
         let Some(source) = self.find(from) else {
             return Err(super::missing(from));
         };
+        if from == to {
+            return Ok(());
+        }
         let source_is_dir = source.is_dir;
+        if source_is_dir && to.starts_with(from) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}: cannot move a folder into itself", from.display()),
+            ));
+        }
         // `std::fs::rename` replaces an existing file, which is how `config::write_atomic`
         // puts a temp file in place; folders still can't land on something.
         if let Some(target) = self.find(to) {
@@ -238,6 +284,7 @@ impl Tree {
                 .any(|root| path == root || path.starts_with(root))
         };
         self.listed.retain(|path| !gone(path));
+        self.pending.retain(|path, _| !gone(path));
     }
 }
 
@@ -246,7 +293,8 @@ pub(super) fn seed() -> Tree {
         items: Vec::new(),
         clock: BASE,
         listed: BTreeSet::new(),
-        pending: BTreeSet::new(),
+        pending: BTreeMap::new(),
+        next_token: 0,
         repo: Repo::default(),
     };
     for (path, is_dir) in [
@@ -409,6 +457,75 @@ mod tests {
             .expect("row survives");
         assert!(item.fetched);
         assert_eq!(item.content, b"new");
+    }
+
+    #[test]
+    fn relocating_a_file_onto_itself_keeps_it() {
+        let mut tree = seed();
+        tree.relocate(
+            Path::new("/home/you/README.md"),
+            Path::new("/home/you/README.md"),
+        )
+        .unwrap();
+        assert!(
+            tree.find(Path::new("/home/you/README.md")).is_some(),
+            "a rename onto the same path is a no-op, not a deletion"
+        );
+    }
+
+    #[test]
+    fn relocating_a_folder_into_its_own_subtree_is_refused() {
+        let mut tree = seed();
+        let err = tree
+            .relocate(
+                Path::new("/home/you/Documents"),
+                Path::new("/home/you/Documents/inner"),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(tree.find(Path::new("/home/you/Documents")).is_some());
+        assert!(
+            tree.find(Path::new("/home/you/Documents/notes.md"))
+                .is_some()
+        );
+        assert!(tree.find(Path::new("/home/you/Documents/inner")).is_none());
+    }
+
+    #[test]
+    fn relocating_a_folder_onto_itself_is_a_no_op() {
+        let mut tree = seed();
+        tree.relocate(
+            Path::new("/home/you/Documents"),
+            Path::new("/home/you/Documents"),
+        )
+        .unwrap();
+        assert!(
+            tree.find(Path::new("/home/you/Documents/notes.md"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_cancelled_request_token_is_stale() {
+        let mut tree = seed();
+        let path = PathBuf::from("/granted/a");
+        let token = tree
+            .begin_request(path.clone())
+            .expect("first request starts");
+        assert!(
+            tree.begin_request(path.clone()).is_none(),
+            "a second request while one is in flight is suppressed"
+        );
+        tree.cancel_pending_tree(Path::new("/granted"));
+        assert!(
+            !tree.finish_request(&path, token),
+            "a cancelled request's callback is ignored"
+        );
+        let fresh = tree
+            .begin_request(path.clone())
+            .expect("a fresh request starts");
+        assert!(tree.finish_request(&path, fresh));
+        assert!(!tree.finish_request(&path, fresh), "a token finishes once");
     }
 
     fn bench_item(path: PathBuf, is_dir: bool, len: u64) -> Item {
