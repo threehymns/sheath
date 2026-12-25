@@ -1,4 +1,4 @@
-use crate::app::{App, FILES, ROW_HEIGHT};
+use crate::app::{App, Entry, FILES, ROW_HEIGHT};
 use crate::format;
 use crate::icons;
 use crate::keybinds::Action;
@@ -355,7 +355,7 @@ fn visible_columns(s: &App) -> usize {
 
 /// The size a row shows for `entry`: a folder has no size to show, so its cell is a dash,
 /// and a file's is the same formatted size its Size cell carries.
-pub(super) fn entry_size_text(entry: &crate::app::Entry) -> String {
+pub(super) fn entry_size_text(entry: &Entry) -> String {
     if entry.is_dir {
         "—".to_owned()
     } else {
@@ -371,7 +371,7 @@ pub(super) fn entry_size_text(entry: &crate::app::Entry) -> String {
 /// sets only the accessible name; the strings drawn on screen are the separate `text(..)`
 /// elements beside it, so neither changes what is painted.
 pub(super) fn entry_a11y_label(
-    entry: &crate::app::Entry,
+    entry: &Entry,
     now: DateTime<Local>,
     cut: bool,
     thumbnail_loaded: bool,
@@ -446,7 +446,7 @@ struct RowVersion<'a> {
 
 fn row_version<'a>(
     s: &App,
-    entry: &'a crate::app::Entry,
+    entry: &'a Entry,
     i: usize,
     style: &TableStyle,
     now: DateTime<Local>,
@@ -491,7 +491,7 @@ fn row_version<'a>(
 
 fn file_row_body(
     s: &App,
-    entry: &crate::app::Entry,
+    entry: &Entry,
     i: usize,
     k: &'static Kit,
     style: TableStyle,
@@ -536,15 +536,23 @@ fn file_row_body(
     line = line.child(name_cell(s, entry, i, k, style, now));
     if s.config.show_kind {
         column += 1;
-        line = line.child(kind_cell(entry, i, style, s.kind_width, column));
+        let cell = TextCell(entry, i, style, s.kind_width, column);
+        line = line.child(cell.text("kind", entry.kind(), style.font));
     }
     if s.config.show_size {
         column += 1;
-        line = line.child(size_cell(entry, i, style, s.size_width, column));
+        let font = if entry.is_dir { style.font } else { style.mono };
+        let cell = TextCell(entry, i, style, s.size_width, column);
+        line = line.child(
+            cell.text("size", entry_size_text(entry), font)
+                .justify_end(),
+        );
     }
     if s.config.show_modified {
         column += 1;
-        line = line.child(modified_cell(entry, i, style, s.date_width, now, column));
+        let modified = format::table_time(entry.modified, now);
+        let cell = TextCell(entry, i, style, s.date_width, column);
+        line = line.child(cell.text("modified", modified, style.font));
     }
     // A folder row takes files dropped from another app into itself; a file row takes none,
     // and the drop falls through to the folder on screen around it.
@@ -566,7 +574,7 @@ fn file_row_body(
 
 fn name_cell(
     s: &App,
-    entry: &crate::app::Entry,
+    entry: &Entry,
     i: usize,
     k: &'static Kit,
     style: TableStyle,
@@ -650,7 +658,7 @@ fn name_cell(
 fn leading(
     s: &App,
     k: &'static Kit,
-    entry: &crate::app::Entry,
+    entry: &Entry,
     glyph: &'static rune::Icon,
     icon_color: rune::Color,
 ) -> El {
@@ -706,93 +714,24 @@ pub(super) fn drag_handle(pic: El, id: &str) -> El {
         })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn text_cell(
-    entry: &crate::app::Entry,
-    i: usize,
-    style: TableStyle,
-    width: f32,
-    column: usize,
-    kind: &str,
-    body: impl rune::IntoTextStr,
-    font: rune::TextStyle,
-    align_end: bool,
-) -> El {
-    let mut cell = row()
-        .key(format!("cell-{kind}-{}", entry.id))
-        .role("gridcell")
-        .row_index(i + 2)
-        .column_index(column)
-        .w(width)
-        .h_full()
-        .px(style.cell_pad)
-        .center_y();
-    if align_end {
-        cell = cell.justify_end();
+/// The shared frame of the list's kind, size and modified cells: one gridcell's geometry,
+/// with the text and font each column chooses.
+struct TextCell<'a>(&'a Entry, usize, TableStyle, f32, usize);
+
+impl TextCell<'_> {
+    fn text(self, kind: &str, body: impl rune::IntoTextStr, font: rune::TextStyle) -> El {
+        let TextCell(entry, index, style, width, column) = self;
+        row()
+            .key(format!("cell-{kind}-{}", entry.id))
+            .role("gridcell")
+            .row_index(index + 2)
+            .column_index(column)
+            .w(width)
+            .h_full()
+            .px(style.cell_pad)
+            .center_y()
+            .child(text(body).font(font).color(style.muted).truncate().shrink())
     }
-    cell.child(text(body).font(font).color(style.muted).truncate().shrink())
-}
-
-fn kind_cell(
-    entry: &crate::app::Entry,
-    i: usize,
-    style: TableStyle,
-    width: f32,
-    column: usize,
-) -> El {
-    text_cell(
-        entry,
-        i,
-        style,
-        width,
-        column,
-        "kind",
-        entry.kind(),
-        style.font,
-        false,
-    )
-}
-
-fn size_cell(
-    entry: &crate::app::Entry,
-    i: usize,
-    style: TableStyle,
-    width: f32,
-    column: usize,
-) -> El {
-    let font = if entry.is_dir { style.font } else { style.mono };
-    text_cell(
-        entry,
-        i,
-        style,
-        width,
-        column,
-        "size",
-        entry_size_text(entry),
-        font,
-        true,
-    )
-}
-
-fn modified_cell(
-    entry: &crate::app::Entry,
-    i: usize,
-    style: TableStyle,
-    width: f32,
-    now: DateTime<Local>,
-    column: usize,
-) -> El {
-    text_cell(
-        entry,
-        i,
-        style,
-        width,
-        column,
-        "modified",
-        format::table_time(entry.modified, now),
-        style.font,
-        false,
-    )
 }
 
 pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
