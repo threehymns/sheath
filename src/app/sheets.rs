@@ -23,11 +23,27 @@ pub struct Sheet {
     pub name: String,
     pub edit: TextEdit,
     pub error: Option<String>,
+    pub cached_names: std::cell::RefCell<Option<(u64, u64, String)>>,
 }
 
 impl Sheet {
     pub fn many(&self) -> bool {
         self.targets.len() > 1
+    }
+
+    /// The confirmation sheet's name list, computed once per listing version. The sheet can
+    /// stay open while a reload changes rows, so the cached string is keyed by both the shown
+    /// order version and the row-set version.
+    pub fn selection_names(&self, app: &App) -> String {
+        let key = (app.listing.version(), app.listing.rows_version());
+        if let Some((at_order, at_rows, names)) = self.cached_names.borrow().as_ref()
+            && (*at_order, *at_rows) == key
+        {
+            return names.clone();
+        }
+        let names = app.selection_names_text(&self.targets);
+        *self.cached_names.borrow_mut() = Some((key.0, key.1, names.clone()));
+        names
     }
 }
 
@@ -134,6 +150,7 @@ impl App {
                 name: String::new(),
                 edit,
                 error: None,
+                cached_names: std::cell::RefCell::new(None),
             });
             return;
         }
@@ -159,6 +176,7 @@ impl App {
             name,
             edit,
             error: None,
+            cached_names: std::cell::RefCell::new(None),
         });
     }
 
@@ -189,6 +207,7 @@ impl App {
                 name,
                 edit,
                 error: None,
+                cached_names: std::cell::RefCell::new(None),
             });
         }
     }
@@ -229,6 +248,7 @@ impl App {
             name,
             edit,
             error: None,
+            cached_names: std::cell::RefCell::new(None),
         });
     }
 
@@ -252,6 +272,7 @@ impl App {
             name,
             edit: TextEdit::new(""),
             error: None,
+            cached_names: std::cell::RefCell::new(None),
         });
     }
 
@@ -275,6 +296,7 @@ impl App {
             name,
             edit: TextEdit::new(""),
             error: None,
+            cached_names: std::cell::RefCell::new(None),
         });
     }
 
@@ -288,6 +310,7 @@ impl App {
             name: String::new(),
             edit,
             error: None,
+            cached_names: std::cell::RefCell::new(None),
         });
     }
 
@@ -297,6 +320,27 @@ impl App {
             [id] => self.entry_name(id).map(str::to_owned),
             many => Some(format!("{} items", many.len())),
         }
+    }
+
+    /// The first five resolved names of a confirmation target list, then how many more there
+    /// are. It walks the targets without collecting every name, and the sheet caches the
+    /// result per listing version so a frame does not repeat the work.
+    pub(crate) fn selection_names_text(&self, targets: &[String]) -> String {
+        let mut shown: Vec<&str> = Vec::with_capacity(5);
+        let mut count = 0usize;
+        for id in targets {
+            if let Some(name) = self.entry_name(id) {
+                count += 1;
+                if shown.len() < 5 {
+                    shown.push(name);
+                }
+            }
+        }
+        let mut list = shown.join("\n");
+        if count > shown.len() {
+            list.push_str(&format!("\nand {} more", count - shown.len()));
+        }
+        list
     }
 
     pub fn close_sheet(&mut self) {

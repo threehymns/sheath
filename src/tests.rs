@@ -35,6 +35,7 @@ mod scroll;
 mod selection;
 mod settings;
 mod sheets;
+mod sheets_names;
 mod shortcuts;
 mod sidebar;
 mod terminal;
