@@ -466,13 +466,17 @@ impl App {
         let Some(path) = &drag.row_path else {
             return drag.row;
         };
-        if let Some(index) = drag.row
+        self.drop_row_for(drag.row, path)
+    }
+
+    pub(super) fn drop_row_for(&self, row: Option<usize>, path: &Path) -> Option<usize> {
+        if let Some(index) = row
             && self
                 .listing
                 .row(index)
-                .is_some_and(|entry| &entry.path == path)
+                .is_some_and(|entry| entry.path.as_path() == path)
         {
-            return drag.row;
+            return row;
         }
         // Every visible row asks again in its version and its body: memoize the scan under
         // the listing version it ran against, so repeats are one comparison.
@@ -480,7 +484,7 @@ impl App {
         let cached = {
             let cache = self.drop_row_cache.borrow();
             match &*cache {
-                Some((v, p, row)) if *v == version && p == path => Some(*row),
+                Some((v, p, row)) if *v == version && p.as_path() == path => Some(*row),
                 _ => None,
             }
         };
@@ -488,8 +492,8 @@ impl App {
             return row;
         }
         let row = (0..self.listing.len())
-            .find(|&i| self.listing.row(i).is_some_and(|entry| &entry.path == path));
-        *self.drop_row_cache.borrow_mut() = Some((version, path.clone(), row));
+            .find(|&i| self.listing.row(i).is_some_and(|entry| entry.path == path));
+        *self.drop_row_cache.borrow_mut() = Some((version, path.to_path_buf(), row));
         row
     }
 
@@ -650,11 +654,7 @@ impl App {
         }
         let drag = self.file_drag.as_ref().filter(|drag| drag.dragging)?;
         let count = self.listing.selection_len();
-        let first = self
-            .selected_ids()
-            .into_iter()
-            .next()
-            .and_then(|id| self.listing.find(&id));
+        let first = self.listing.selected_rows().next();
         let icon = match first {
             Some(entry) if entry.is_dir => &glyphs::FOLDER,
             _ => &glyphs::FILE,
