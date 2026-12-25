@@ -4,6 +4,13 @@ use crate::keybinds::Action;
 use rune::{Key, KeyEvent, Mods, Tx};
 use std::fs;
 
+fn key(key: Key) -> KeyEvent {
+    KeyEvent {
+        key,
+        mods: Mods::default(),
+    }
+}
+
 #[test]
 fn renaming_moves_the_file_and_selects_the_new_name() {
     let dir = fixture();
@@ -166,10 +173,7 @@ fn escape_dismisses_the_trash_confirmation() {
     let mut rt = runtime(app);
     rt.frame(0.0);
     assert!(rt.find("trash-dialog").is_some());
-    rt.key(KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Escape));
     rt.frame(0.1);
     assert!(rt.state.sheet.is_none());
     assert!(dir.path().join("file2.txt").exists());
@@ -236,10 +240,7 @@ fn renaming_needs_a_row_and_batches_a_whole_selection() {
     click_with(&mut rt, "f:notes.md", shift());
     assert!(rt.state.action_enabled(Action::Rename));
 
-    rt.key(KeyEvent {
-        key: Key::Function(2),
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Function(2)));
     rt.frame(0.1);
     assert_eq!(
         rt.state.sheet.as_ref().map(|s| s.kind),
@@ -255,10 +256,7 @@ fn the_delete_key_asks_before_trashing() {
     let mut app = app(&dir);
     let mut tx = Tx::default();
     app.select_id("f:file2.txt");
-    let delete = KeyEvent {
-        key: Key::Delete,
-        mods: Mods::default(),
-    };
+    let delete = key(Key::Delete);
     assert!(crate::app::on_key(&mut app, &delete, &mut tx));
     assert_eq!(app.sheet.as_ref().map(|s| s.kind), Some(SheetKind::Trash));
     assert_eq!(
