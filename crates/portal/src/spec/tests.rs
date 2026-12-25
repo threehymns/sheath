@@ -1,3 +1,5 @@
+mod perf;
+
 use super::*;
 
 fn open() -> Options {
@@ -65,7 +67,6 @@ fn a_save_starts_at_the_current_file_when_the_frontend_names_one() {
     assert_eq!(save.name, "q3.pdf", "the name the file already has");
     assert_eq!(save.start, Some(PathBuf::from("/tmp/reports")));
 
-    // A name of its own is the suggestion, and a folder of its own is where it starts.
     let named = Options {
         name: "export.pdf".to_owned(),
         current_folder: Some(PathBuf::from("/tmp/out")),
@@ -279,8 +280,6 @@ fn a_current_filter_is_the_index_of_the_filter_it_names() {
 
 #[test]
 fn a_current_filter_keeps_its_own_index_among_the_filters_that_look_alike() {
-    // The two rows widen to the very same filter, so only the rows themselves say which
-    // one the frontend named; the second is the one it meant.
     let options = Options {
         filters: vec![
             ("PNG".to_owned(), vec![(0, "*.png".to_owned())]),

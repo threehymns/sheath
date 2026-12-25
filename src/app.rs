@@ -30,7 +30,7 @@ mod thumbs;
 mod watch;
 
 #[cfg(test)]
-pub(crate) use files::without_descendants;
+pub(crate) use files::{folded_name, into_itself_canon, same_folder_canon, without_descendants};
 #[cfg(test)]
 pub(crate) use scrolling::gone_target;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -56,11 +56,13 @@ pub use scrolling::{FILES, poll};
 pub use sheets::{Sheet, SheetKind};
 
 use rune::time::Instant;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use kdl::KdlDocument;
-use rune::{Latest, PointerPress, Shortcut, TextEdit, Tx, Waker};
+use rune::{Latest, PointerPress, ScrollPos, Shortcut, TextEdit, Tx, Waker};
 use rune_kit::shell::Reorder;
 use rune_kit::{PaneState, SortDir, ToastEvent, ToastPage, ToastStackState};
 
@@ -130,6 +132,9 @@ pub struct App {
     // Only a folder on demand: walking a tree costs too much to do for every row. The walk runs
     // on a worker, so the frame that asks for it never waits.
     pub folder_size: Option<(u64, usize)>,
+    // The folder whose contents-ready announcement was last spoken, so a
+    // watcher reload of the same folder does not repeat it.
+    announced_folder: Option<PathBuf>,
     sizer: size::Sizer,
     // Reads the selected row: a folder's entry count or a file's text. On a worker, because a
     // sleeping drive does not answer a read on the frame.
@@ -150,7 +155,6 @@ pub struct App {
     deferred_error: Option<(PathBuf, String)>,
     pub sheet: Option<Sheet>,
     pub menu: Option<PointerPress>,
-    pub menu_rules: bool,
     // The menu for a right click that found no row, over the empty space of the list.
     pub empty_menu: Option<PointerPress>,
     // The menu for a right click on the header, to keep or drop a column.
@@ -197,6 +201,9 @@ pub struct App {
     pub dark: std::cell::Cell<bool>,
     /// The device scale: a terminal's cell is a whole number of its pixels.
     pub scale: std::cell::Cell<f32>,
+    /// The device scale the previews and thumbnails were last decoded at, so a scale change
+    /// between frames re-requests them at the new resolution.
+    scale_seen: f32,
     /// The window's waker, which the terminal's reader thread holds to ask for a frame.
     wake: Option<Waker>,
     pub session: Session,
@@ -205,7 +212,15 @@ pub struct App {
     pub pick: Option<pick::Pick>,
     pub store: Store,
     pub rows_view: [f32; 4],
-    areas: scroll::Areas,
+    /// The file viewport's last reported scroll position, read by drag and marquee maths.
+    files_scroll_at: Rc<Cell<ScrollPos>>,
+    /// The settings viewport's last reported scroll position, read by rule reordering so its
+    /// preview and drop slot include the page's scroll displacement.
+    settings_scroll_at: Rc<Cell<ScrollPos>>,
+    /// The offset the poll last saw, so a drag or marquee whose viewport slid asks for a rebuild.
+    files_scroll_seen: [f32; 2],
+    /// The poll clock of the last edge-scroll step, for its speed times elapsed time.
+    drag_scroll_clock: Option<f64>,
     pub places_at: BTreeMap<String, PlaceAt>,
     pub drives_at: BTreeMap<String, DriveAt>,
     // Where each path-bar crumb was laid out, by the folder it goes to.
@@ -305,7 +320,7 @@ impl App {
                 let (start, saved_is_dir) = match &command_line {
                     Some((dir, _)) => (dir.clone(), None),
                     None => {
-                        let saved_is_dir = session.folder().map(|path| crate::vfs::is_dir(path));
+                        let saved_is_dir = session.folder().map(crate::vfs::is_dir);
                         let start = session
                             .folder()
                             .filter(|_| saved_is_dir == Some(true))
@@ -429,6 +444,7 @@ impl App {
             thumbs: thumbs::Thumbs::default(),
             system_icons: SystemIcons::default(),
             folder_size: None,
+            announced_folder: None,
             sizer: size::Sizer::default(),
             reads: reading::Reader::default(),
             finder: find::Finder::default(),
@@ -442,7 +458,6 @@ impl App {
             deferred_error: None,
             sheet: None,
             menu: None,
-            menu_rules: false,
             empty_menu: None,
             header_menu: None,
             place_menu: None,
@@ -475,13 +490,17 @@ impl App {
             term: rune_tty::Terminal::new(),
             dark: std::cell::Cell::new(true),
             scale: std::cell::Cell::new(1.0),
+            scale_seen: 1.0,
             wake: None,
             session: Session::default(),
             pick: None,
             recorders,
             store,
             rows_view: [0.0; 4],
-            areas: scroll::Areas::default(),
+            files_scroll_at: Rc::new(Cell::new(ScrollPos::default())),
+            settings_scroll_at: Rc::new(Cell::new(ScrollPos::default())),
+            files_scroll_seen: [0.0; 2],
+            drag_scroll_clock: None,
             places_at: BTreeMap::new(),
             drives_at: BTreeMap::new(),
             crumbs_at: BTreeMap::new(),
@@ -652,6 +671,10 @@ impl App {
             for child in node.children().into_iter().flat_map(|kids| kids.nodes()) {
                 let entry = child.name().value();
                 if name == config::CONFIG {
+                    // Retired settings stay in old files without a notice.
+                    if crate::settings::OBSOLETE.contains(&entry) {
+                        continue;
+                    }
                     if !crate::settings::Setting::ALL
                         .iter()
                         .any(|setting| setting.name() == entry)
@@ -750,10 +773,17 @@ impl App {
     /// for the frame the earliest running timer needs, which this late in the frame no poll
     /// has asked for.
     pub(crate) fn notice_layout(&mut self, rect: [f32; 4], tx: &mut rune::Tx) {
+        // An unchanged rect asks for nothing: the poll's keyed toast wake stands. A
+        // changed one re-asks under the same key (a slide lays out every frame), or
+        // cancels it when no timer is running any more.
+        let changed = self.notice_at != rect;
         if let Some(due) = self.notice_rect(rect) {
-            tx.wake_after(std::time::Duration::from_secs_f64(
-                (due - self.toast_now()).max(0.0),
-            ));
+            tx.wake_after_key(
+                scrolling::TOAST_WAKE,
+                std::time::Duration::from_secs_f64((due - self.toast_now()).max(0.0)),
+            );
+        } else if changed {
+            tx.cancel_wake(scrolling::TOAST_WAKE);
         }
     }
 
@@ -1087,6 +1117,25 @@ impl App {
             return None;
         }
         self.system_icons.image(entry)
+    }
+
+    /// The device scale images decode at, never below 1x.
+    pub(crate) fn image_scale(&self) -> f32 {
+        self.scale.get().max(1.0)
+    }
+
+    /// Re-decodes the current preview and resets the thumbnail window when the device scale
+    /// changed between frames. Returns whether anything was re-asked.
+    pub(crate) fn sync_image_scale(&mut self) -> bool {
+        let scale = self.image_scale();
+        if self.scale_seen == scale {
+            return false;
+        }
+        self.scale_seen = scale;
+        self.previews.cancel();
+        self.thumbs.set_scale(scale);
+        self.refresh_preview_for_scale();
+        true
     }
 
     /// The image cache a window gets in `setup`, for tests that run without one.

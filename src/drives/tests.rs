@@ -358,7 +358,7 @@ fn perf_drives_probe() {
         checked: Some(Instant::now()),
         ..Drives::default()
     };
-    let mut probe_once = |drives: &mut Drives| -> f64 {
+    let probe_once = |drives: &mut Drives| -> f64 {
         drives.checked = Some(
             Instant::now()
                 .checked_sub(REFRESH_EVERY + Duration::from_secs(1))

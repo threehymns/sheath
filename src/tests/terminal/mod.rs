@@ -26,5 +26,12 @@ mod shell;
 #[cfg(feature = "terminal")]
 mod wide;
 
-#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "terminal",
+    not(feature = "text-renderer"),
+    not(target_arch = "wasm32")
+))]
 mod perf;
+
+#[cfg(all(feature = "terminal", not(target_arch = "wasm32")))]
+mod perf_search;

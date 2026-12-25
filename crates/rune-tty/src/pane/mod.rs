@@ -71,6 +71,7 @@ pub struct Terminal {
     /// When the engine last took a new grid size, and the size and cell metrics it took:
     /// the throttle's state, and the record of what a poll can skip re-asking for.
     last_resize: Option<Instant>,
+    #[cfg_attr(not(has_engine), allow(dead_code))]
     applied: Option<(u16, u16, f32, f32, f32)>,
     /// The screen's rect from its layout, which the grid size comes from.
     pub rect: [f32; 4],
@@ -250,8 +251,11 @@ impl Terminal {
             engine.set_theme(theme);
             let mut redraw = engine.drain();
             // A search scrolls the viewport from the engine's side; the pane's fractional
-            // scroll follows it so the rows drawn are the rows the match is on.
-            if engine.searching() {
+            // scroll follows it so the rows drawn are the rows the match is on. Only a moved
+            // viewport asks for a frame here: a search step that ran already set `redraw`
+            // through the drain, and an idle poll while the field is open has nothing new to
+            // draw, so it must not rebuild the frame (and read the screen back) every frame.
+            if engine.searching() && split(self.scroll).0 != engine.scroll_position() {
                 self.scroll = engine.scroll_position() as f32;
                 redraw = true;
             }

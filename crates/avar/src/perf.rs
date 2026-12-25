@@ -13,7 +13,7 @@
 //!
 //! Headless: `Window::start()` leaves `wake` unset, and closing every pane
 //! leaves poll with no shell to drain and no GPU work, so the numbers are
-//! the poll's own overhead (the stats gate and the scroll-area walk).
+//! the poll's own overhead (the stats gate).
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -58,14 +58,4 @@ fn time_poll(label: &str, window: &mut Window, tx: &mut Tx) {
 fn perf_poll_idle_stats_off() {
     let (mut window, mut tx) = idle_window();
     time_poll("poll idle, stats off", &mut window, &mut tx);
-}
-
-#[test]
-#[ignore = "perf bench: env -u AVAR_TERM_STATS cargo test --release -p avar perf_poll -- --ignored --nocapture --test-threads=1"]
-fn perf_poll_idle_with_areas() {
-    let (mut window, mut tx) = idle_window();
-    for key in ["command-scroll", "keybind-scroll", "settings-scroll"] {
-        window.areas.offset_cell(key);
-    }
-    time_poll("poll idle, 3 scroll areas", &mut window, &mut tx);
 }

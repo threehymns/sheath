@@ -1,5 +1,5 @@
 //! The keymap kernel: what an action is, which chord runs it, and how a shortcut is recorded.
-//! No files, no widgets, no app types. See `README.md`.
+//! No files, no widgets, no app types.
 mod action;
 mod declare;
 mod keybinds;

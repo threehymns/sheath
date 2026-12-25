@@ -2,14 +2,23 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use rune::{ScrollPos, Tx};
+use rune::{DragAutoScroll, ScrollPos, Tx, WakeKey};
 use rune_kit::ToastEvent;
-use scroll::{Areas, Host, Limits};
 
 use super::*;
 
 // The file table and the grid share this viewport, and the drag maths works from its offset.
 pub const FILES: &str = "files-table";
+
+/// Replaceable wake tokens for the poll's repeating timers. Keyed wakes replace in
+/// place, so re-asking every poll keeps one pending entry per source instead of
+/// accumulating a duplicate per frame; the source cancels its key when it has
+/// nothing due. Ids only need to be unique within this window's runtime.
+pub(super) const DRIVES_WAKE: WakeKey = WakeKey::new(1);
+pub(super) const WATCH_WAKE: WakeKey = WakeKey::new(2);
+pub(super) const TOAST_WAKE: WakeKey = WakeKey::new(3);
+pub(super) const DRAG_EDGE_WAKE: WakeKey = WakeKey::new(4);
+pub(super) const SETTLE_WAKE: WakeKey = WakeKey::new(6);
 
 pub fn poll(s: &mut App, t: f64, tx: &mut Tx) -> bool {
     let redraw = s.poll(t, tx);
@@ -30,62 +39,40 @@ pub(crate) fn gone_target(cwd: &Path, exists: impl Fn(&Path) -> bool) -> Option<
         .map(Path::to_path_buf)
 }
 
-impl scroll::Host for App {
-    fn areas(&self) -> &Areas {
-        &self.areas
-    }
-
-    fn areas_mut(&mut self) -> &mut Areas {
-        &mut self.areas
-    }
-
-    fn scroll_limits(&self, key: &'static str) -> Limits {
-        Limits {
-            max: self.told(key).get().max[1].max(0.0),
-            inertia: self.config.scroll_inertia,
-            bounce: self.config.overscroll,
-        }
-    }
-
-    /// Records a viewport's rect from its layout, and says whether anything the view reads
-    /// moved: only the list's own rect sizes the marquee and the grid's columns.
-    fn record_area(&mut self, key: &'static str, rect: [f32; 4]) -> bool {
-        let sized = key == FILES && self.rows_view != rect;
-        if key == FILES {
-            // A new column count reflows the grid around the focused tile, so reveal it
-            // again under the new columns instead of leaving the old offset pointing at a
-            // different row. A width that keeps the count reflows nothing — the tile's row
-            // is unchanged — so no reveal is owed and its whole-listing scan is skipped.
-            // The count before this rect is the stored `rows_view`'s.
-            let columns = self.grid_columns();
-            let had_width = self.rows_view[2] > 0.0;
-            self.rows_view = rect;
-            if self.is_grid() && had_width && self.grid_columns() != columns {
-                self.reveal_focused();
-            }
-        }
-        self.areas.set_region(key, rect);
-        sized
-    }
-}
-
 impl App {
-    // A view tells every scroll area it builds where it is, so drags know what they are over.
-    pub fn begin_view(&self) {
-        self.areas.begin_view();
+    /// The file viewport's offset cell, written by its `on_scroll_offset` observer and read by
+    /// hit-testing, drags and the marquee.
+    pub fn files_scroll(&self) -> Rc<Cell<ScrollPos>> {
+        self.files_scroll_at.clone()
     }
 
-    // The offset cell a viewport writes its position into; the view keeps it across frames.
-    pub fn told(&self, key: &'static str) -> Rc<Cell<ScrollPos>> {
-        self.areas.offset_cell(key)
+    /// The settings viewport's offset cell, written by its `on_scroll_offset` observer and
+    /// read by rule reordering.
+    pub(crate) fn settings_scroll(&self) -> Rc<Cell<ScrollPos>> {
+        self.settings_scroll_at.clone()
     }
 
-    fn told_offset_of(&self, key: &'static str) -> f32 {
-        self.told(key).get().offset[1].max(0.0)
+    /// The settings page's scroll offset, which rule reordering adds to the pointer's travel.
+    pub(crate) fn settings_scroll_offset(&self) -> f32 {
+        self.settings_scroll_at.get().offset[1]
     }
 
-    pub(super) fn told_offset(&self) -> f32 {
-        self.told_offset_of(FILES)
+    /// Records the file viewport's rect from its layout and says whether it changed. A new
+    /// column count reflows the grid around the focused tile, so reveal it again under the new
+    /// columns instead of leaving the old offset pointing at a different row. A width that keeps
+    /// the count reflows nothing — the tile's row is unchanged — so no reveal is owed and its
+    /// whole-listing scan is skipped.
+    pub fn record_view(&mut self, rect: [f32; 4]) -> bool {
+        if self.rows_view == rect {
+            return false;
+        }
+        let columns = self.grid_columns();
+        let had_width = self.rows_view[2] > 0.0;
+        self.rows_view = rect;
+        if self.is_grid() && had_width && self.grid_columns() != columns {
+            self.reveal_focused();
+        }
+        true
     }
 
     /// Whether the toast stack still holds exactly `ids`, in order. A toast replaced by
@@ -98,17 +85,55 @@ impl App {
             .eq(ids.iter().copied())
     }
 
-    pub fn overshoot(&self, key: &str) -> f32 {
-        self.areas.overshoot(key)
+    /// The list's offset, which the drag, marquee and drop maths work from.
+    pub(crate) fn list_scroll(&self) -> f32 {
+        self.files_scroll_at.get().offset[1]
     }
 
-    // The list's offset, which the drag and marquee maths work from.
-    pub(super) fn list_scroll(&self) -> f32 {
-        self.areas.current(FILES)
-    }
-
-    pub(super) fn stop_scrolling(&mut self) {
-        self.areas.stop();
+    /// Scrolls the list at the edge while a file drag or marquee holds the pointer there.
+    /// Rune's pointer-drag mode would also scroll for column and terminal grips dragged over
+    /// the list, so the two list gestures use Rune's auto-scroll speed curve directly on the
+    /// native viewport's instant scroll request instead.
+    fn drag_edge_scroll(&mut self, t: f64, tx: &mut Tx) -> bool {
+        let pointer = match (&self.file_drag, &self.marquee) {
+            (Some(drag), _) if drag.dragging => Some(drag.pointer),
+            (_, Some(marquee)) if marquee.dragging => Some(marquee.current),
+            _ => None,
+        };
+        let Some((x, y)) = pointer else {
+            self.drag_scroll_clock = None;
+            tx.cancel_wake(DRAG_EDGE_WAKE);
+            return false;
+        };
+        let dt = self
+            .drag_scroll_clock
+            .replace(t)
+            .map_or(0.0, |last| (t - last).clamp(0.0, 0.05));
+        let rect = self.rows_view;
+        let speed = if rect[3] > 0.0 && x >= rect[0] && x <= rect[0] + rect[2] {
+            DragAutoScroll::default().speed(y, rect[1], rect[1] + rect[3])
+        } else {
+            0.0
+        };
+        if speed == 0.0 {
+            tx.cancel_wake(DRAG_EDGE_WAKE);
+            return false;
+        }
+        if dt <= 0.0 {
+            tx.wake_after_key(DRAG_EDGE_WAKE, std::time::Duration::from_millis(16));
+            return false;
+        }
+        let pos = self.files_scroll_at.get();
+        let offset = f64::from(pos.offset[1].max(0.0));
+        let max = f64::from(pos.max[1].max(0.0));
+        let next = (offset + f64::from(speed) * dt).clamp(0.0, max);
+        if (next - offset).abs() <= f64::EPSILON {
+            tx.cancel_wake(DRAG_EDGE_WAKE);
+            return false;
+        }
+        tx.scroll_to_y_f64(FILES, next);
+        tx.wake_after_key(DRAG_EDGE_WAKE, std::time::Duration::from_millis(16));
+        true
     }
 
     /// Asks the next poll to reveal the focused row, through the same `pending_reveal` a
@@ -132,14 +157,6 @@ impl App {
             .unwrap_or_else(|| id.to_owned())
     }
 
-    pub(super) fn stop_coasting(&mut self) {
-        self.areas.stop_coasting();
-    }
-
-    pub(super) fn stop_bouncing(&mut self) {
-        self.areas.stop_bouncing();
-    }
-
     /// Answers a `gone` watch poll: the watched folder was removed or moved, or its watcher
     /// ended. A folder still there — a watcher that ended for another reason, or one recreated
     /// at the same path — is watched and read again instead, once, for this one signal: the
@@ -160,6 +177,42 @@ impl App {
         true
     }
 
+    /// Writes a debounced session value once its changes have settled, and asks to be
+    /// woken again when one is still waiting: a held keyboard grip repeats for as long
+    /// as it is held, then nothing wakes an idle window, so the settling write is
+    /// scheduled here rather than left to the next input. Runs right after
+    /// `frame_begins`, which is where `save_settled_panes` records the side panes a
+    /// keyboard step just changed, restarting their quiet spell for this same write.
+    fn flush_settled_session(&mut self, tx: &mut Tx) {
+        if self.pick.is_some() {
+            return;
+        }
+        if self.session.flush_settled() {
+            let error = self.session.error().map(str::to_owned);
+            self.report_state(crate::session::FILE, error);
+        }
+        // Keyed, as for the other repeating timers: a poll can run several times while a
+        // session change settles, and each re-ask replaces the one pending entry.
+        if let Some(wait) = self.session.settle_wait() {
+            tx.wake_after_key(SETTLE_WAKE, wait);
+        } else {
+            tx.cancel_wake(SETTLE_WAKE);
+        }
+    }
+
+    /// Writes a debounced session value at once, for the window closing: Rune's fast
+    /// exit runs no later frame and no destructor, so the settled write a frame would
+    /// have made has to happen here. A picker keeps no session state.
+    pub(crate) fn flush_session(&mut self) {
+        if self.pick.is_some() {
+            return;
+        }
+        if self.session.flush() {
+            let error = self.session.error().map(str::to_owned);
+            self.report_state(crate::session::FILE, error);
+        }
+    }
+
     pub fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
         let owed_reveal = self.pending_reveal.clone();
         #[cfg(test)]
@@ -168,6 +221,7 @@ impl App {
         self.settle_sort();
         // Everything this frame does on the main thread is timed from here to the view's end.
         self.frame_begins();
+        self.flush_settled_session(tx);
         // A toast slides in and out on the kit's transition. A poll's commit is one no input
         // asked for, which Rune lands at once, so ask for the motion when the set changed by
         // the end of the frame, where every path that can raise or retire one has run.
@@ -177,17 +231,18 @@ impl App {
             .iter()
             .map(|entry| entry.id)
             .collect();
-        let mut redraw = self.land_scan();
+        let mut redraw = self.land_scan(tx);
         redraw |= self.land_sort();
         redraw |= self.land_pick(tx);
         redraw |= self.sync_pick_name();
         redraw |= self.sync_pick_suggestions();
         redraw |= self.land_find();
+        redraw |= self.sync_image_scale();
         redraw |= self.land_preview();
         redraw |= self.land_read();
         redraw |= self.land_thumbs();
         self.request_thumbs();
-        redraw |= self.land_folder_size();
+        redraw |= self.land_folder_size(tx);
         let drive_poll = self.drives.poll();
         redraw |= drive_poll.changed;
         if drive_poll.cleared {
@@ -211,10 +266,15 @@ impl App {
             self.finish_drive(finished);
             redraw = true;
         }
+        redraw |= self.close_stale_drive_menu();
         // A window resting between probes draws nothing, so the next refresh has to be asked
         // for here or a drive plugged in later waits for whatever wakes the window next.
+        // Keyed: every poll re-asks with a slightly shorter wait, and the key replaces
+        // the one pending entry instead of stacking one per frame.
         if let Some(wait) = self.drives.next_refresh() {
-            tx.wake_after(wait);
+            tx.wake_after_key(DRIVES_WAKE, wait);
+        } else {
+            tx.cancel_wake(DRIVES_WAKE);
         }
         // Only a reveal owed before this poll began is issued here: it names rows in the tree
         // already on screen, where a landing this poll may have replaced the listing (and
@@ -248,6 +308,7 @@ impl App {
             // the folder being left must not fire in the one landed on.
             self.watch_reload_due = None;
             self.watch_reload_first = None;
+            tx.cancel_wake(WATCH_WAKE);
             redraw |= self.leave_gone_folder();
         } else {
             // A watcher that opens asks for one read: the folder was listed before it existed,
@@ -295,7 +356,6 @@ impl App {
                 let capped = first + std::time::Duration::from_secs(1);
                 let due = (now + quiet).min(capped);
                 self.watch_reload_due = Some(due);
-                tx.wake_after(due.saturating_duration_since(now));
             }
             let due = self.watch_reload_due.is_some_and(|at| at <= now);
             if due || (reconcile && self.watch_reload_due.is_none()) {
@@ -303,6 +363,13 @@ impl App {
                 self.watch_reload_first = None;
                 self.reload();
                 redraw = true;
+            }
+            // One keyed wake for the pending reload, re-asked each poll with the time
+            // left: a storm's changes replace the same entry instead of stacking one
+            // per change, and a reload that fired or was dropped leaves none behind.
+            match self.watch_reload_due {
+                Some(at) => tx.wake_after_key(WATCH_WAKE, at.saturating_duration_since(now)),
+                None => tx.cancel_wake(WATCH_WAKE),
             }
         }
         // A folder listing, a file read, or the folder picker finished in the browser.
@@ -325,9 +392,16 @@ impl App {
         self.notices.step(ToastEvent::Tick { now });
         redraw |= self.notices.entries().len() != before;
         // Nothing else may ask for a frame before a toast is due, so the poll that is already
-        // running asks for the next one to land on time.
+        // running asks for the next one to land on time. Keyed, as for the drives: the
+        // due time is the toast clock's, so the wait stays relative, and re-asking
+        // each poll replaces the one pending entry.
         if let Some(due) = self.notices.next_due() {
-            tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
+            tx.wake_after_key(
+                TOAST_WAKE,
+                std::time::Duration::from_secs_f64((due - now).max(0.0)),
+            );
+        } else {
+            tx.cancel_wake(TOAST_WAKE);
         }
         if let Some(edit) = self.rule_edit.as_mut() {
             let dirty = edit.dirty();
@@ -347,21 +421,16 @@ impl App {
                 redraw = true;
             }
         }
+        redraw |= self.drag_edge_scroll(t, tx);
         // A file drag or a marquee in flight tracks the rows it sits over, and its badge, its
         // insert line and the box all read the list's position, so a frame that slid the rows
         // must rebuild. Everything else paints the moved viewport itself and skips the view.
-        let tracking =
-            self.file_drag.is_some() || self.marquee.as_ref().is_some_and(|m| m.dragging);
-        for key in self.areas.known() {
-            let dt = self.areas.begin_frame(key, t);
-            let limits = self.scroll_limits(key);
-            // A drag pushes the area under the pointer; the other areas stand still.
-            let push = self
-                .drag_push(dt)
-                .filter(|(target, _)| *target == key)
-                .map_or(0.0, |(_, points)| points);
-            let out = self.areas.step_key(key, limits, push, tx);
-            redraw |= out.redraw || (tracking && out.moved);
+        let scroll = self.files_scroll_at.get().offset;
+        if scroll != self.files_scroll_seen {
+            self.files_scroll_seen = scroll;
+            let tracking =
+                self.file_drag.is_some() || self.marquee.as_ref().is_some_and(|m| m.dragging);
+            redraw |= tracking;
         }
         self.follow_drag(tx.mods());
         redraw |= self.poll_terminal(tx);

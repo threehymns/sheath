@@ -20,7 +20,5 @@ actions-ui.workspace = true
 # The keybinds file, and the format itself.
 actions-kdl.workspace = true
 kdl.workspace = true
-# The palette's wheel physics, shared with the app's list.
-scroll.workspace = true
 # The config folder `keybinds.kdl` lives in.
 dirs = "6"

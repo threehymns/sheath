@@ -4,7 +4,6 @@ use crate::settings::Setting;
 use rune_kit::SortDir;
 use std::path::{Path, PathBuf};
 
-use super::listing::Listing;
 use super::scan::{SEARCH_LIMIT, Scan};
 
 use super::*;
@@ -156,11 +155,29 @@ impl App {
         }
     }
 
-    pub(super) fn land_scan(&mut self) -> bool {
+    pub(crate) fn land_scan(&mut self, tx: &mut Tx) -> bool {
         let Some(scan) = self.scan.take() else {
             return false;
         };
-        self.apply_scan(scan)
+        let landed = self.apply_scan(scan);
+        // Say the folder is ready once, at the landing itself: the rows changing on
+        // screen is the only sign a screen reader otherwise gets, and the walk lands
+        // exactly once because `take` spends the scan. A scan that landed with an
+        // error says the error instead of claiming readiness.
+        // Only for a folder not just announced: watcher reloads land scans
+        // constantly, and repeating the same folder's readiness per landing
+        // would talk over every other announcement.
+        if landed
+            && self.error.is_none()
+            && self.announced_folder.as_deref() != Some(self.cwd.as_path())
+        {
+            self.announced_folder = Some(self.cwd.clone());
+            tx.announce(
+                format!("Folder contents ready: {}", self.cwd.display()),
+                rune::LiveRegion::Polite,
+            );
+        }
+        landed
     }
 
     /// An index built on the worker has landed: the search runs again over it, so the rows the
@@ -267,7 +284,7 @@ impl App {
         while self.scan.is_pending() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        self.land_scan();
+        self.land_scan(&mut Tx::default());
         // A folder switch also opens its watcher on a worker; the tests that count the handles
         // the app holds wait for that too. `settle` leaves the open for the next poll, which
         // owes the read the same way a frame does.
@@ -320,10 +337,6 @@ impl App {
         self.open_terminal_at(path);
     }
 
-    pub fn entry_hidden(&self, entry: &Entry) -> bool {
-        Listing::hidden(entry, &self.rules, self.show_hidden)
-    }
-
     /// Drops the search-carrying ids from the selection a read still owes, keeping plain
     /// folder-row ids: they answer to the folder itself, which a query change leaves be.
     fn drop_search_pending(&mut self) {
@@ -336,7 +349,6 @@ impl App {
     }
 
     pub fn apply_filter(&mut self) {
-        self.stop_scrolling();
         let query = self.search.text.trim().to_lowercase();
         self.watch
             .retarget_with(&self.cwd, !query.is_empty() && !self.in_archive());
@@ -405,7 +417,6 @@ impl App {
                 self.layout_cut = false;
                 self.apply_rules();
                 if self.layout != before {
-                    self.stop_scrolling();
                     self.reveal_focused();
                 }
             }
@@ -413,16 +424,6 @@ impl App {
                 self.sort_entries();
                 self.apply_filter();
                 self.reveal_focused();
-            }
-            Setting::ScrollInertia => {
-                if !on {
-                    self.stop_coasting();
-                }
-            }
-            Setting::Overscroll => {
-                if !on {
-                    self.stop_bouncing();
-                }
             }
             Setting::ConfirmTrash
             | Setting::ConfirmDelete
@@ -443,7 +444,6 @@ impl App {
             Layout::Grid
         };
         self.layout_cut = false;
-        self.stop_scrolling();
         self.reveal_focused();
         if self.rule_presentation().layout.is_some() {
             self.visit.layout = Some(self.layout);
@@ -479,7 +479,7 @@ impl App {
         match setting {
             // Only the settings whose reset changes what the listing shows get the
             // re-sort/re-filter a toggle would do; resetting an unrelated setting must
-            // not kill scroll animation or re-read the folder under the user's feet.
+            // not re-read the folder under the user's feet.
             Setting::ShowHidden => self.apply_filter(),
             Setting::FoldersFirst => {
                 self.sort_entries();
@@ -498,12 +498,6 @@ impl App {
             _ => {}
         }
         self.inspector.set_open(self.config.inspector);
-        if !self.config.scroll_inertia {
-            self.stop_coasting();
-        }
-        if !self.config.overscroll {
-            self.stop_bouncing();
-        }
     }
 
     pub fn sort_column(&self) -> (&str, SortDir) {
@@ -574,8 +568,8 @@ impl App {
         }
         let chosen = self.selection_len();
         if chosen > 1 {
-            let size = self.selection_size();
-            let suffix = if size > 0 && self.selection_folders() == 0 {
+            let (folders, size) = self.selection_stats();
+            let suffix = if size > 0 && folders == 0 {
                 format!(" · {}", crate::format::size(size))
             } else {
                 String::new()

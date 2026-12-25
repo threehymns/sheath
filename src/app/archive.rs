@@ -15,7 +15,7 @@
 //! never in it, and is the one write the read-only rule allows.
 
 use super::entry::preview_bytes;
-use super::preview::ZipSeek;
+use super::preview::{ArchiveSource, ZipSeek};
 use super::{App, Entry, Location, PREVIEW_LIMIT, Preview};
 use crate::vfs as fs;
 use rune::Image;
@@ -60,6 +60,10 @@ fn kind(path: &Path) -> Option<Format> {
         _ => None,
     }
 }
+
+/// One ZIP member queued for streaming extraction: its central-directory index, the name it
+/// was listed under, where it lands, and the mode and modification time to stamp on it.
+type ZipTarget = (usize, String, PathBuf, Option<u32>, Option<SystemTime>);
 
 pub(super) struct Archive {
     pub(super) file: PathBuf,
@@ -369,6 +373,7 @@ impl Archive {
     }
 
     /// The entry's uncompressed size, or None when the name is not a file in here.
+    #[cfg(test)]
     fn size_of(&self, inner: &str) -> Option<u64> {
         self.file_item(inner).map(|item| item.size)
     }
@@ -524,8 +529,7 @@ impl Archive {
                 stream_tar_matches(&self.file, gz, &targets)?;
             }
             Some(Format::Zip) => {
-                let mut targets: Vec<(usize, String, PathBuf, Option<u32>, Option<SystemTime>)> =
-                    Vec::new();
+                let mut targets: Vec<ZipTarget> = Vec::new();
                 for (sub, rel) in &regulars {
                     let target = to.join(rel);
                     if let Some(parent) = target.parent() {
@@ -756,9 +760,14 @@ impl App {
         let file = archive.file.clone();
         let source = item.source.clone();
         let seek = item.zip_seek;
-        Ok(self
-            .previews
-            .request_archive(path, modified, size, &file, source, seek))
+        let scale = self.image_scale();
+        Ok(self.previews.request_archive(
+            path,
+            modified,
+            size,
+            scale,
+            ArchiveSource { file, source, seek },
+        ))
     }
 
     /// Extracts one entry to the cache folder and hands it to the desktop, the way a file
@@ -1542,10 +1551,7 @@ fn copy_entry_chunks<R: Read>(
 /// extraction reports it. Each member is claimed exclusively,
 /// streamed in bounded chunks, and stamped with the mode and time the archive
 /// carried it, as a single-entry extraction stamps it.
-fn stream_zip_matches(
-    file: &Path,
-    targets: &[(usize, String, PathBuf, Option<u32>, Option<SystemTime>)],
-) -> Result<(), String> {
+fn stream_zip_matches(file: &Path, targets: &[ZipTarget]) -> Result<(), String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
     for (index, source, target, mode, modified) in targets {

@@ -83,6 +83,50 @@ fn selected_rows_follow_the_view_order() {
 }
 
 #[test]
+fn selection_stats_follow_selection_and_row_changes() {
+    let mut listing = Listing::default();
+    listing.adopt(vec![
+        Entry::fixture("alpha", true),
+        Entry::fixture("bravo.txt", false),
+        Entry::fixture("charlie.txt", false),
+    ]);
+    assert_eq!(listing.selection_stats(), (0, 0));
+
+    listing.select_only("f:alpha");
+    assert_eq!(listing.selection_stats(), (1, 0));
+    listing.toggle("f:bravo.txt");
+    assert_eq!(listing.selection_stats(), (1, 1));
+    listing.toggle("f:alpha");
+    assert_eq!(listing.selection_stats(), (0, 1));
+    listing.click(2, SelectMode::Toggle);
+    assert_eq!(
+        listing.selection_stats(),
+        (0, 2),
+        "a click's range path reaches the same cache"
+    );
+    assert_eq!(listing.selection_stats(), (0, 2), "a cached read stays put");
+
+    listing.adopt(vec![Entry::fixture("charlie.txt", false)]);
+    assert_eq!(
+        listing.selection_stats(),
+        (0, 1),
+        "adopt prunes the vanished row before the next sum"
+    );
+    listing.select_all();
+    assert_eq!(listing.selection_stats(), (0, 1));
+    listing.clear_selection();
+    assert_eq!(listing.selection_stats(), (0, 0));
+
+    listing.select_only("f:charlie.txt");
+    filter(&mut listing, "nomatch-zzz", false);
+    assert_eq!(
+        listing.selection_stats(),
+        (0, 0),
+        "a filter that hides the row prunes it from the sum"
+    );
+}
+
+#[test]
 fn pruning_drops_a_selection_a_filter_hides() {
     let mut listing = listing(&["alpha", "notes.md"]);
     listing.select_only("f:notes.md");
@@ -415,6 +459,71 @@ fn a_search_counts_the_parked_folder_under_a_path_rule() {
     assert_eq!(names(&listing), ["alpha", "notes.md"]);
     assert_eq!(listing.total(), 2);
     assert!(!listing.is_searching());
+}
+
+#[test]
+fn repeated_id_lookups_stay_exact_as_the_rows_change() {
+    let names: Vec<String> = (0..200).map(|i| format!("file{i:03}.txt")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut listing = listing(&refs);
+    let ids: Vec<String> = (0..listing.len())
+        .filter_map(|index| listing.row_id(index).map(str::to_owned))
+        .collect();
+    let lookups = |listing: &Listing| {
+        for id in &ids {
+            assert_eq!(
+                listing.find(id).map(|entry| entry.id.as_str()),
+                Some(id.as_str()),
+                "`{id}` resolves to its own row"
+            );
+        }
+    };
+    // Enough repeated passes to cross the point where the id table is built.
+    for _ in 0..40 {
+        lookups(&listing);
+    }
+    assert!(listing.find("f:missing").is_none());
+
+    // A sort changes the row order; the table must not keep an old row's index.
+    listing.sort(&("name".to_owned(), rune_kit::SortDir::Descending), false);
+    for _ in 0..40 {
+        lookups(&listing);
+    }
+    // A worker permutation reorders the rows the same way.
+    let reversed: Vec<usize> = (0..listing.rows().len()).rev().collect();
+    assert!(listing.reorder_rows(&reversed));
+    for _ in 0..40 {
+        lookups(&listing);
+    }
+
+    // A recursive search parks the folder rows and puts its hits in `rows`; clearing the
+    // query restores the parked rows, and every phase resolves its own rows only.
+    listing.apply(
+        "file1",
+        Some(found(&["file100.txt"], false)),
+        &Rules::default(),
+        false,
+    );
+    assert!(listing.find("f:file100.txt").is_some());
+    assert!(
+        listing.find("f:file000.txt").is_none(),
+        "a search row replaces the parked folder row"
+    );
+    listing.apply("", None, &Rules::default(), false);
+    for _ in 0..40 {
+        lookups(&listing);
+    }
+
+    // A new read replaces every row: the old ids stop resolving and the new ones do.
+    listing.adopt(rows(&["alpha", "bravo"]));
+    assert!(
+        listing.find("f:file000.txt").is_none(),
+        "the replaced read's ids are gone"
+    );
+    assert_eq!(
+        listing.find("f:bravo").map(|entry| entry.name.as_str()),
+        Some("bravo")
+    );
 }
 
 #[test]

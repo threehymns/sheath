@@ -9,7 +9,10 @@ pub(crate) use super::scan::sort_rows;
 use super::scan::{Found, contains_folded};
 use crate::rules::{EntryRef, Rules};
 use rune_kit::SortDir;
-use std::collections::{BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+mod stats;
 
 #[derive(Clone, Copy)]
 pub(crate) enum SelectMode {
@@ -37,7 +40,39 @@ pub(crate) struct Listing {
     selection: BTreeSet<String>,
     focused: Option<String>,
     anchor: Option<String>,
+    // Bumped by every mutator that can change the selection or the shown rows, so the cached
+    // selection stats never outlive the rows they summed. `Cell` because the readers that ask
+    // (`phrase_for_count`, the inspector) hold only `&self`.
+    selection_version: u64,
+    stats_cache: std::cell::Cell<Option<(u64, usize, u64)>>,
+    // Bumped whenever `rows` itself changes, so the id lookup table below never answers
+    // from a row set it was built for.
+    rows_version: u64,
+    // The id-to-row table behind `find`, built once repeated lookups make it worth its
+    // build; see `IdIndex`.
+    ids: RefCell<IdIndex>,
 }
+
+/// The id-to-row lookup table behind [`Listing::find`].
+///
+/// One lookup scans the rows. Only a loop over many ids — a multi-selection's sheet actions,
+/// its name list, batch resolution — repays building a table, so `lookups` counts scans since
+/// `rows` last changed and the table is built once that count crosses [`ID_INDEX_AFTER`]. The
+/// table stores hashes only: a collision falls back to the exact scan, so it can never change
+/// which row an id answers.
+#[derive(Default)]
+struct IdIndex {
+    rows_version: u64,
+    lookups: u32,
+    map: Option<HashMap<u64, usize>>,
+}
+
+// Scans before building the lookup table. A batch loop crosses it within its first rows; a
+// view build that asks once per frame stays on the plain scan until enough frames have passed
+// for the table to repay its build.
+const ID_INDEX_AFTER: u32 = 32;
+// Below this row count the table costs more than the scans it replaces.
+const ID_INDEX_MIN_ROWS: usize = 128;
 
 impl Listing {
     pub(crate) fn len(&self) -> usize {
@@ -63,6 +98,24 @@ impl Listing {
     }
 
     pub(crate) fn find(&self, id: &str) -> Option<&Entry> {
+        {
+            let mut index = self.ids.borrow_mut();
+            if index.rows_version != self.rows_version {
+                index.rows_version = self.rows_version;
+                index.lookups = 0;
+                index.map = None;
+            }
+            if let Some(map) = &index.map {
+                return lookup_id(&self.rows, map, id);
+            }
+            index.lookups = index.lookups.saturating_add(1);
+            if index.lookups >= ID_INDEX_AFTER && self.rows.len() >= ID_INDEX_MIN_ROWS {
+                let map = build_id_index(&self.rows);
+                let found = lookup_id(&self.rows, &map, id);
+                index.map = Some(map);
+                return found;
+            }
+        }
         self.rows.iter().find(|entry| entry.id == id)
     }
 
@@ -129,6 +182,7 @@ impl Listing {
 
     // A read landing for the current location: every row is a candidate until `apply` filters it.
     pub(crate) fn adopt(&mut self, rows: Vec<Entry>) {
+        self.bump_selection();
         if self.parked.is_some() {
             // A read for the folder around a search refreshes the copy the query will restore,
             // not the matches on screen.
@@ -136,6 +190,7 @@ impl Listing {
             return;
         }
         self.rows = rows;
+        self.rows_version = self.rows_version.wrapping_add(1);
         self.order = (0..self.rows.len()).collect();
         self.total = self.rows.len();
         self.truncated = false;
@@ -144,7 +199,9 @@ impl Listing {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.bump_selection();
         self.rows.clear();
+        self.rows_version = self.rows_version.wrapping_add(1);
         self.order.clear();
         self.parked = None;
         self.total = 0;
@@ -165,6 +222,8 @@ impl Listing {
         rules: &Rules,
         show_hidden: bool,
     ) {
+        self.bump_selection();
+        self.rows_version = self.rows_version.wrapping_add(1);
         if query.is_empty() {
             if let Some(parked) = self.parked.take() {
                 self.rows = parked;
@@ -231,6 +290,7 @@ impl Listing {
             sort_rows(parked, &sort.0, sort.1, folders_first);
         } else {
             sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
+            self.rows_version = self.rows_version.wrapping_add(1);
         }
         self.version = self.version.wrapping_add(1);
     }
@@ -259,7 +319,11 @@ impl Listing {
     /// length, an index out of range, or an index twice — so a stale or corrupt answer can
     /// never half-shuffle the listing; the caller sorts synchronously instead.
     pub(crate) fn reorder_rows(&mut self, permutation: &[usize]) -> bool {
-        permute(&mut self.rows, permutation)
+        let reordered = permute(&mut self.rows, permutation);
+        if reordered {
+            self.rows_version = self.rows_version.wrapping_add(1);
+        }
+        reordered
     }
 
     /// `reorder_rows` for the parked folder rows.
@@ -305,6 +369,7 @@ impl Listing {
     }
 
     pub(crate) fn toggle(&mut self, id: &str) {
+        self.bump_selection();
         if !self.selection.remove(id) {
             self.selection.insert(id.to_owned());
         }
@@ -313,6 +378,7 @@ impl Listing {
     }
 
     pub(crate) fn select_only(&mut self, id: &str) {
+        self.bump_selection();
         self.selection.clear();
         self.selection.insert(id.to_owned());
         self.anchor = Some(id.to_owned());
@@ -328,6 +394,7 @@ impl Listing {
     }
 
     pub(crate) fn clear_selection(&mut self) {
+        self.bump_selection();
         self.selection.clear();
         self.anchor = None;
         self.focused = None;
@@ -337,6 +404,7 @@ impl Listing {
         let Some(id) = self.focused.clone() else {
             return;
         };
+        self.bump_selection();
         self.selection.clear();
         if self.is_shown(&id) {
             self.selection.insert(id.clone());
@@ -345,6 +413,7 @@ impl Listing {
     }
 
     pub(crate) fn select_all(&mut self) {
+        self.bump_selection();
         self.selection = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -359,6 +428,7 @@ impl Listing {
     }
 
     pub(crate) fn invert(&mut self) {
+        self.bump_selection();
         let shown: Vec<String> = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -380,6 +450,7 @@ impl Listing {
     }
 
     pub(crate) fn replace_selection(&mut self, ids: BTreeSet<String>) {
+        self.bump_selection();
         let shown: BTreeSet<String> = (0..self.len())
             .filter_map(|index| self.row_id(index).map(str::to_owned))
             .collect();
@@ -397,6 +468,7 @@ impl Listing {
     // A box sweep gathers its ids from the shown rows and keeps the focus it had when that row
     // is still swept. The anchor is where a shift range starts, not part of the sweep.
     pub(crate) fn set_selection(&mut self, ids: BTreeSet<String>) {
+        self.bump_selection();
         self.selection = ids;
         if self.selection.is_empty() {
             self.focused = None;
@@ -412,6 +484,7 @@ impl Listing {
     }
 
     pub(crate) fn click(&mut self, index: usize, mode: SelectMode) {
+        self.bump_selection();
         let Some(id) = self.row_id(index).map(str::to_owned) else {
             if matches!(mode, SelectMode::Replace) {
                 self.clear_selection();
@@ -466,6 +539,7 @@ impl Listing {
         if self.selection.is_empty() && self.anchor.is_none() && self.focused.is_none() {
             return;
         }
+        self.bump_selection();
         // Borrow the two row fields directly: a method call here would borrow all of `self` and
         // fight the selection's mutable borrow.
         let rows = &self.rows;
@@ -485,11 +559,6 @@ impl Listing {
         if self.focused.as_deref().is_some_and(|id| !is_shown(id)) {
             self.focused = None;
         }
-    }
-
-    pub(crate) fn hidden(entry: &Entry, rules: &Rules, show_hidden: bool) -> bool {
-        let (has_entries, needs_path) = rules.entry_flags();
-        Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path)
     }
 
     // `has_entries`/`needs_path` are the caller's once-per-pass `entry_flags`: asking per row
@@ -515,6 +584,40 @@ impl Listing {
         }
         !show_hidden && entry.hidden()
     }
+}
+
+/// FNV-1a over a row id: cheap enough to build the table from a whole folder's ids and to
+/// hash every lookup without allocating.
+fn id_hash(id: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in id.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The row index for each id hash, keeping the first row for a repeated hash, as the linear
+/// scan kept the first match.
+fn build_id_index(rows: &[Entry]) -> HashMap<u64, usize> {
+    let mut map = HashMap::with_capacity(rows.len());
+    for (index, entry) in rows.iter().enumerate() {
+        map.entry(id_hash(&entry.id)).or_insert(index);
+    }
+    map
+}
+
+/// The row named `id` through the hash table, with an exact id check: a hash collision (or a
+/// repeated id) takes the same exact scan the table replaced, so the answer is always the
+/// first row whose id equals `id`.
+fn lookup_id<'a>(rows: &'a [Entry], map: &HashMap<u64, usize>, id: &str) -> Option<&'a Entry> {
+    if let Some(&index) = map.get(&id_hash(id))
+        && let Some(entry) = rows.get(index)
+        && entry.id == id
+    {
+        return Some(entry);
+    }
+    rows.iter().find(|entry| entry.id == id)
 }
 
 /// Reorders `rows` so the row at each new position is the one `permutation` names from the

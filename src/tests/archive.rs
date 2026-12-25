@@ -229,9 +229,9 @@ fn an_archives_row_menu_disables_what_would_change_it() {
 
     right_click(&mut rt, "f:readme.txt");
     assert!(rt.state.menu.is_some(), "the menu still opens");
-    // Rename is the fourth item; in an archive it is disabled, so picking it does nothing —
+    // Rename is the third item; in an archive it is disabled, so picking it does nothing —
     // no sheet, and above all no read-only error after the fact.
-    click(&mut rt, "row-menu-item4");
+    click(&mut rt, "row-menu-item3");
     rt.frame(0.1);
     assert!(rt.state.sheet.is_none(), "no rename sheet opens");
     assert!(
@@ -274,7 +274,7 @@ fn a_zip_opens_as_a_folder_and_navigates_like_one() {
     // once that read does.
     app.settle_scan();
     assert_eq!(
-        app.listing.focused().as_deref(),
+        app.listing.focused(),
         Some("f:bundle.zip"),
         "the archive's own row is chosen in the folder around it"
     );

@@ -7,7 +7,7 @@
 use crate::grid::{Frame, Line, Pen};
 use crate::raster::atlas::{Atlas, Glyph};
 
-use super::run;
+use super::{emoji_font_present, run};
 
 /// One glyph resolved through its slot, as pixels a test can compare across atlases.
 type Pixels = Option<(i32, i32, u32, u32, bool, Vec<u8>)>;
@@ -70,6 +70,8 @@ fn snapshot(atlas: &Atlas, clusters: &[&str]) -> Vec<Vec<DrawnGlyph>> {
 
 #[test]
 fn a_cleared_atlas_repreloads_like_a_fresh_one() {
+    // Settle the emoji walk before either atlas is built, so both see the same faces.
+    let _ = emoji_font_present();
     // An ASCII run, a combining sequence and a skin-tone emoji sequence: the shapes, the
     // rasterized images and the ASCII slots all have entries to drop.
     let text = "xé e\u{301}👍🏽y";
@@ -121,6 +123,8 @@ fn a_cleared_atlas_repreloads_like_a_fresh_one() {
 /// wrong glyph, or to none, and fail the comparison.
 #[test]
 fn returning_to_a_cleared_size_resolves_as_a_fresh_atlas() {
+    // Settle the emoji walk before either atlas is built, so both see the same faces.
+    let _ = emoji_font_present();
     let (a, b) = (16, 24);
     let bold = "M!";
     let plain = "ab ";
@@ -187,7 +191,7 @@ fn returning_to_a_cleared_size_resolves_as_a_fresh_atlas() {
             cluster_pixels(&fresh, "\u{10fffe}", a, bold),
             "an unassigned cluster bold={bold} resolves as fresh"
         );
-        for byte in [b'M', b'!', b'a', b'b', b' '] {
+        for byte in *b"M!ab " {
             assert_eq!(
                 ascii_pixels(&cycled, byte, a, bold),
                 ascii_pixels(&fresh, byte, a, bold),

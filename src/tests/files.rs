@@ -12,12 +12,12 @@ fn new_folder_picks_a_free_name_and_selects_it() {
     app.new_folder(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New Folder").is_dir());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New Folder"));
+    assert_eq!(app.listing.focused(), Some("f:New Folder"));
 
     app.new_folder(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New Folder 2").is_dir());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New Folder 2"));
+    assert_eq!(app.listing.focused(), Some("f:New Folder 2"));
     assert!(names(&app).contains(&"New Folder 2"));
 }
 
@@ -34,7 +34,7 @@ fn the_toolbar_button_creates_and_selects_a_folder() {
     rt.frame(0.1);
     rt.frame(0.1);
     assert!(dir.path().join("New Folder").is_dir());
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:New Folder"));
+    assert_eq!(rt.state.listing.focused(), Some("f:New Folder"));
 }
 
 #[test]
@@ -553,10 +553,10 @@ fn a_cut_paste_whose_batch_collides_moves_nothing_and_keeps_the_cut() {
     fs::write(dir.path().join("free.txt"), "free").unwrap();
     fs::write(dir.path().join("clash.txt"), "the source").unwrap();
     fs::write(dir.path().join("alpha").join("clash.txt"), "already here").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![dir.path().join("free.txt"), dir.path().join("clash.txt")],
-        cut: true,
-    });
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![dir.path().join("free.txt"), dir.path().join("clash.txt")],
+        true,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("alpha"));
@@ -600,13 +600,13 @@ fn a_cut_paste_of_two_sources_with_one_name_moves_nothing() {
     fs::create_dir(dir.path().join("beta")).unwrap();
     fs::write(dir.path().join("dup.txt"), "the root one").unwrap();
     fs::write(dir.path().join("alpha").join("dup.txt"), "alpha's").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
             dir.path().join("dup.txt"),
             dir.path().join("alpha").join("dup.txt"),
         ],
-        cut: true,
-    });
+        true,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("beta"));
@@ -643,13 +643,13 @@ fn a_copy_batch_numbers_a_name_claimed_earlier_in_the_batch() {
     fs::create_dir(dir.path().join("beta")).unwrap();
     fs::write(dir.path().join("shared.txt"), "from the root").unwrap();
     fs::write(dir.path().join("alpha").join("shared.txt"), "from alpha").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
             dir.path().join("shared.txt"),
             dir.path().join("alpha").join("shared.txt"),
         ],
-        cut: false,
-    });
+        false,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("beta"));
@@ -680,10 +680,10 @@ fn a_copy_batch_with_a_folder_for_its_own_destination_copies_nothing() {
     let dir = fixture();
     let mut app = app(&dir);
     fs::write(dir.path().join("free.txt"), "free").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![dir.path().join("free.txt"), dir.path().join("alpha")],
-        cut: false,
-    });
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![dir.path().join("free.txt"), dir.path().join("alpha")],
+        false,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("alpha"));
@@ -897,7 +897,7 @@ fn new_file_picks_a_free_name_and_selects_it() {
     app.new_file(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New File.txt").is_file());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New File.txt"));
+    assert_eq!(app.listing.focused(), Some("f:New File.txt"));
     assert_eq!(
         fs::read_to_string(dir.path().join("New File.txt")).unwrap(),
         ""
@@ -906,7 +906,7 @@ fn new_file_picks_a_free_name_and_selects_it() {
     app.new_file(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New File 2.txt").is_file());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New File 2.txt"));
+    assert_eq!(app.listing.focused(), Some("f:New File 2.txt"));
 }
 
 #[cfg(unix)]
@@ -921,7 +921,7 @@ fn new_file_numbers_past_a_dangling_link_holding_its_name() {
     app.settle_scan();
 
     assert!(dir.path().join("New File 2.txt").is_file());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New File 2.txt"));
+    assert_eq!(app.listing.focused(), Some("f:New File 2.txt"));
     let held = dir.path().join("New File.txt");
     assert!(
         held.symlink_metadata().unwrap().file_type().is_symlink(),
@@ -1254,8 +1254,76 @@ fn the_other_common_picture_formats_decode_in_the_preview() {
         .expect("the large picture decoded");
     let [width, height] = image.size().expect("the large picture has a size");
     assert!(
-        width <= 840 && height <= 840,
-        "a big picture is decoded at the preview size, not {width}×{height}"
+        width <= 420 && height <= 420,
+        "a big picture is decoded at the 1x preview size, not {width}×{height}"
+    );
+}
+
+#[test]
+fn a_large_picture_previews_at_the_device_scale() {
+    use image::codecs::bmp::BmpEncoder;
+    use image::{ExtendedColorType, Rgba, RgbaImage};
+
+    let dir = fixture();
+    let large = RgbaImage::from_pixel(1000, 500, Rgba([30, 160, 200, 255]));
+    let mut file = std::fs::File::create(dir.path().join("large.bmp")).unwrap();
+    BmpEncoder::new(&mut file)
+        .encode(large.as_raw(), 1000, 500, ExtendedColorType::Rgba8)
+        .unwrap();
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.scale.set(1.0);
+    app.select_id("f:large.bmp");
+    app.settle_preview();
+    assert_eq!(
+        app.preview_image
+            .as_ref()
+            .expect("the 1x preview decoded")
+            .size(),
+        Some([420, 210]),
+        "a 1x display decodes the preview at 420 px"
+    );
+
+    app.scale.set(2.0);
+    let mut tx = rune::Tx::default();
+    let redraw = crate::app::poll(&mut app, 0.0, &mut tx);
+    assert!(redraw, "a scale change asks for a redraw");
+    app.frame_built();
+    app.settle_preview();
+    assert_eq!(
+        app.preview_image
+            .as_ref()
+            .expect("the 2x preview decoded")
+            .size(),
+        Some([840, 420]),
+        "a scale change re-decodes the preview at 840 px"
+    );
+}
+
+#[test]
+fn a_stale_scale_answer_does_not_land() {
+    use image::codecs::bmp::BmpEncoder;
+    use image::{ExtendedColorType, Rgba, RgbaImage};
+
+    let dir = fixture();
+    let large = RgbaImage::from_pixel(1000, 500, Rgba([30, 160, 200, 255]));
+    let mut file = std::fs::File::create(dir.path().join("large.bmp")).unwrap();
+    BmpEncoder::new(&mut file)
+        .encode(large.as_raw(), 1000, 500, ExtendedColorType::Rgba8)
+        .unwrap();
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.scale.set(1.0);
+    app.select_id("f:large.bmp");
+    app.scale.set(2.0);
+    app.wait_preview();
+    assert!(
+        !app.land_preview(),
+        "an answer decoded at the old scale does not land"
+    );
+    assert!(
+        app.preview_image.is_none(),
+        "the stale-resolution picture is not shown"
     );
 }
 
@@ -1312,7 +1380,7 @@ fn making_an_alias_points_a_new_name_at_the_row() {
     assert!(alias.symlink_metadata().unwrap().file_type().is_symlink());
     assert_eq!(fs::read_to_string(&alias).unwrap(), "two");
     assert_eq!(
-        app.listing.focused().as_deref(),
+        app.listing.focused(),
         Some("f:file2 alias.txt"),
         "the alias is chosen"
     );
@@ -1346,13 +1414,13 @@ fn a_copy_batch_of_folded_twins_numbers_the_second_arrival() {
     fs::create_dir(dir.path().join("beta")).unwrap();
     fs::write(dir.path().join("Notes.txt"), "from the root").unwrap();
     fs::write(dir.path().join("alpha").join("notes.txt"), "from alpha").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
             dir.path().join("Notes.txt"),
             dir.path().join("alpha").join("notes.txt"),
         ],
-        cut: false,
-    });
+        false,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("beta"));
@@ -1388,13 +1456,13 @@ fn pasting_a_folder_and_a_file_inside_it_copies_once_under_the_folder() {
     let mut app = app(&dir);
     fs::create_dir(dir.path().join("beta")).unwrap();
     fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
             dir.path().join("alpha"),
             dir.path().join("alpha").join("inner.txt"),
         ],
-        cut: false,
-    });
+        false,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("beta"));
@@ -1423,13 +1491,13 @@ fn pasting_a_cut_folder_and_a_file_inside_it_moves_once_under_the_folder() {
     let mut app = app(&dir);
     fs::create_dir(dir.path().join("beta")).unwrap();
     fs::write(dir.path().join("alpha").join("inner.txt"), "inside").unwrap();
-    app.clipboard = Some(crate::app::Clipboard {
-        paths: vec![
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
             dir.path().join("alpha"),
             dir.path().join("alpha").join("inner.txt"),
         ],
-        cut: true,
-    });
+        true,
+    ));
 
     let mut rt = runtime(app);
     rt.state.navigate(dir.path().join("beta"));
