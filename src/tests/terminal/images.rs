@@ -120,17 +120,24 @@ fn deleting_the_images_empties_the_frame() {
 fn a_plain_screen_settles_with_nothing_to_redraw() {
     let (_dir, mut engine) = engine(40, 10);
     engine.feed(b"\x1b[2J\x1b[Hhello\r\n");
-    // The shell's own prompt can land for a moment after the pane opens; wait for the screen to
-    // settle, then check that an idle drain reports nothing.
-    let mut settled = false;
+    // The shell's own prompt can land for a moment after the pane opens; wait for it to arrive
+    // and then for the screen to stay quiet, so a prompt landing after the loop cannot trip the
+    // idle checks below.
+    let mut saw_output = false;
+    let mut quiet = 0;
     for _ in 0..100 {
-        if !engine.drain() {
-            settled = true;
-            break;
+        if engine.drain() {
+            saw_output = true;
+            quiet = 0;
+        } else if saw_output {
+            quiet += 1;
+            if quiet >= 10 {
+                break;
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(settled, "the pane settles");
+    assert!(saw_output && quiet >= 10, "the pane settles");
     assert!(!engine.drain(), "an idle drain reports no change");
     assert!(!engine.drain(), "and keeps reporting none");
 }
