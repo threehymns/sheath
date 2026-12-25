@@ -1074,6 +1074,136 @@ fn a_corrupt_entry_mid_extract_leaves_no_partial_tree() {
 }
 
 #[test]
+fn extracting_many_zip_files_across_folders_uses_one_pass() {
+    let dir = fixture();
+    let archive = zip_with(
+        &dir,
+        "batch.zip",
+        &[
+            ("a/notes.txt", b"first\n"),
+            ("b/notes.txt", b"second\n"),
+            ("c/other.md", b"other\n"),
+        ],
+    );
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("notes.txt"), "existing\n").unwrap();
+
+    app.search.text = "notes".into();
+    app.apply_filter();
+    app.select_all();
+    extract_to(&mut app, &out);
+
+    assert!(app.sheet.is_none(), "the sheet closes: {:?}", app.error);
+    assert_eq!(
+        fs::read_to_string(out.join("notes.txt")).unwrap(),
+        "existing\n",
+        "the existing file is never overwritten"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("notes copy.txt")).unwrap(),
+        "first\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("notes copy 2.txt")).unwrap(),
+        "second\n"
+    );
+}
+
+#[test]
+fn extracting_many_tar_gz_files_across_folders_uses_one_pass() {
+    let dir = fixture();
+    let archive = tar_gz_with(
+        &dir,
+        "batch.tar.gz",
+        &[
+            ("a/notes.txt", b"first\n"),
+            ("b/notes.txt", b"second\n"),
+            ("c/other.md", b"other\n"),
+        ],
+    );
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("notes.txt"), "existing\n").unwrap();
+
+    app.search.text = "notes".into();
+    app.apply_filter();
+    app.select_all();
+    extract_to(&mut app, &out);
+
+    assert!(app.sheet.is_none(), "the sheet closes: {:?}", app.error);
+    assert_eq!(
+        fs::read_to_string(out.join("notes.txt")).unwrap(),
+        "existing\n",
+        "the existing file is never overwritten"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("notes copy.txt")).unwrap(),
+        "first\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("notes copy 2.txt")).unwrap(),
+        "second\n"
+    );
+}
+
+#[test]
+fn a_batch_extract_failure_removes_only_the_failed_later_entry() {
+    let dir = fixture();
+    let path = dir.path().join("partial.zip");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("a/good.txt", options).unwrap();
+        writer.write_all(b"good\n").unwrap();
+        writer.start_file("b/bad.txt", options).unwrap();
+        writer.write_all(&vec![b'A'; 100_000]).unwrap();
+        writer.finish().unwrap();
+    }
+    let mut bytes = fs::read(&path).unwrap();
+    let at = bytes
+        .windows(8)
+        .position(|window| window == b"AAAAAAAA")
+        .expect("the stored run is in the file");
+    bytes[at + 50_000] = b'B';
+    fs::write(&path, &bytes).unwrap();
+
+    let mut app = app(&dir);
+    app.open_archive(path);
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+
+    app.search.text = "txt".into();
+    app.apply_filter();
+    app.select_all();
+    extract_to(&mut app, &out);
+
+    let error = app
+        .sheet
+        .as_ref()
+        .and_then(|sheet| sheet.error.clone())
+        .unwrap_or_default();
+    assert!(
+        error.contains("Extracted 1 of 2"),
+        "the finished count is reported: {error}"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("good.txt")).unwrap(),
+        "good\n",
+        "the entry finished before the failure stays"
+    );
+    assert!(
+        !out.join("bad.txt").exists(),
+        "the failed entry's partial file is removed"
+    );
+}
+
+#[test]
 fn a_failed_archive_open_leaves_the_history_where_it_was() {
     let dir = fixture();
     let bad = dir.path().join("bad.zip");
