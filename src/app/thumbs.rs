@@ -204,6 +204,11 @@ impl Thumbs {
         }
         #[cfg(target_arch = "wasm32")]
         while let Some(decoded) = crate::vfs::take_thumbnail() {
+            // A browser answer from before a scale change is obsolete: drop it instead of
+            // keeping it under the old scale, where a fallback lookup could still return it.
+            if decoded.scale != self.scale || decoded.max != thumb_pixels(self.scale) {
+                continue;
+            }
             // The browser's answer carries the size the row listed when it asked, so the
             // key is that row's, as on the native paths.
             let key = Key::file(
@@ -264,7 +269,12 @@ impl Thumbs {
         return self
             .done
             .iter()
-            .find(|(key, _)| key.path == path && key.modified == modified)
+            .find(|(key, _)| {
+                key.path == path
+                    && key.modified == modified
+                    && key.scale == self.scale
+                    && key.pixels == thumb_pixels(self.scale)
+            })
             .map(|(_, image)| image.clone());
         #[cfg(not(target_arch = "wasm32"))]
         None
@@ -280,10 +290,12 @@ impl Thumbs {
         ));
         #[cfg(target_arch = "wasm32")]
         let exact = exact
-            || self
-                .done
-                .keys()
-                .any(|key| key.path == path && key.modified == modified);
+            || self.done.keys().any(|key| {
+                key.path == path
+                    && key.modified == modified
+                    && key.scale == self.scale
+                    && key.pixels == thumb_pixels(self.scale)
+            });
         exact
     }
 
