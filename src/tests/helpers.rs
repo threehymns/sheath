@@ -80,7 +80,7 @@ pub(super) fn names(app: &App) -> Vec<&str> {
         .collect()
 }
 
-pub(super) fn runtime(app: App) -> Runtime<App> {
+pub(crate) fn runtime(app: App) -> Runtime<App> {
     let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
     let mut rt = Runtime::with_text(app, ui::view, (1180.0, 760.0), Env::new(true, 2.0), text);
     rt.on_key = Some(crate::app::on_key);
@@ -129,14 +129,14 @@ pub(super) fn press(rt: &mut Runtime<App>, key: PhysicalKeyCode) {
 
 /// Sends the chord bound to `action` with `key` through the runtime, so the handler runs with
 /// a live `Tx` — the paste's clipboard reads need one.
-pub(super) fn action_key(rt: &mut Runtime<App>, action: Action, key: Key) {
+pub(crate) fn action_key(rt: &mut Runtime<App>, action: Action, key: Key) {
     let event = event_for(&rt.state, action, key);
     rt.key(event);
 }
 
 /// Pastes by key and lets the clipboard reads land: the cut-marker read, then the files read,
 /// each a frame later, then the scan the paste starts.
-pub(super) fn paste_via_key(rt: &mut Runtime<App>) {
+pub(crate) fn paste_via_key(rt: &mut Runtime<App>) {
     action_key(rt, Action::Paste, Key::Command('v'));
     for _ in 0..10 {
         rt.frame(0.05);
