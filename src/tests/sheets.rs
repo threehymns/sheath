@@ -70,6 +70,76 @@ fn moving_puts_the_file_in_the_destination_folder() {
 }
 
 #[test]
+fn move_sheet_offers_a_shared_folder_for_a_selection_in_one_folder() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("alpha-one.txt"), "one").unwrap();
+    fs::write(dir.path().join("alpha").join("alpha-two.txt"), "two").unwrap();
+    let mut app = app(&dir);
+    app.search.text = "alpha-".into();
+    app.apply_filter();
+    app.settle_find();
+    app.select_id("f:alpha:alpha-one.txt");
+    app.listing.toggle("f:alpha:alpha-two.txt");
+    app.sync_focus();
+
+    app.begin_move();
+    let sheet = app.sheet.as_ref().expect("the move sheet opens");
+    assert_eq!(sheet.kind, SheetKind::Move);
+    assert_eq!(
+        sheet.edit.text,
+        dir.path().join("alpha").display().to_string()
+    );
+}
+
+#[test]
+fn move_sheet_uses_the_current_folder_when_selected_rows_have_different_parents() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("bravo")).unwrap();
+    fs::write(dir.path().join("alpha").join("shared-a.txt"), "a").unwrap();
+    fs::write(dir.path().join("bravo").join("shared-b.txt"), "b").unwrap();
+    let mut app = app(&dir);
+    app.search.text = "shared-".into();
+    app.apply_filter();
+    app.settle_find();
+    app.select_id("f:alpha:shared-a.txt");
+    app.listing.toggle("f:bravo:shared-b.txt");
+    app.sync_focus();
+
+    app.begin_move();
+    let sheet = app.sheet.as_ref().expect("the move sheet opens");
+    assert_eq!(sheet.kind, SheetKind::Move);
+    assert_eq!(sheet.edit.text, dir.path().display().to_string());
+}
+
+#[test]
+fn move_sheet_handles_a_large_selection_across_many_folders() {
+    let dir = fixture();
+    for i in 0..64 {
+        let parent = dir.path().join(format!("parent-{i:02}"));
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join(format!("hit-{i:02}.txt")), "x").unwrap();
+    }
+    let mut app = app(&dir);
+    app.search.text = "hit-".into();
+    app.apply_filter();
+    app.settle_find();
+    let hits: std::collections::BTreeSet<String> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .filter(|entry| !entry.is_dir && entry.name.starts_with("hit-"))
+        .map(|entry| entry.id.clone())
+        .collect();
+    assert_eq!(hits.len(), 64);
+    app.listing.set_selection(hits);
+    app.sync_focus();
+    assert_eq!(app.selection_len(), 64);
+
+    app.begin_move();
+    let sheet = app.sheet.as_ref().expect("the move sheet opens");
+    assert_eq!(sheet.kind, SheetKind::Move);
+    assert_eq!(sheet.edit.text, dir.path().display().to_string());
+}
+
+#[test]
 fn moving_to_the_folder_the_item_is_already_in_is_a_no_op() {
     let dir = fixture();
     let mut app = app(&dir);

@@ -204,19 +204,24 @@ impl App {
         // The offered destination is where the items already are when they share a folder —
         // for search hits below the folder on screen that is their own folder, not the root
         // the search ran from, so submitting unchanged stays a no-op for them too.
-        let mut parents: Vec<PathBuf> = Vec::new();
+        let mut shared_parent: Option<PathBuf> = None;
+        let mut all_share_parent = true;
         for id in &targets {
             if let Some((path, _, _)) = self.entry_snapshot(id)
                 && let Some(parent) = path.parent()
             {
-                let parent = parent.to_path_buf();
-                if !parents.contains(&parent) {
-                    parents.push(parent);
+                match &shared_parent {
+                    None => shared_parent = Some(parent.to_path_buf()),
+                    Some(first) if first.as_path() != parent => {
+                        all_share_parent = false;
+                        break;
+                    }
+                    Some(_) => {}
                 }
             }
         }
-        let start = if parents.len() == 1 {
-            parents.into_iter().next().expect("one parent was counted")
+        let start = if all_share_parent {
+            shared_parent.unwrap_or_else(|| self.cwd.clone())
         } else {
             self.cwd.clone()
         };

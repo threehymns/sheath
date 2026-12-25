@@ -110,3 +110,52 @@ fn perf_lookup() {
         median(&mut samples)
     );
 }
+
+// Opening the Move sheet with search hits from many different folders: `begin_move`
+// collected every distinct parent folder in a Vec, checking membership with a linear
+// `contains` for every selected row. With N distinct parents that scans N paths N times.
+// The full `begin_move` is timed on real rows returned by the recursive finder.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_begin_move_many_parents() {
+    for (count, samples) in [(1_000usize, 7usize), (4_000, 5)] {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..count {
+            let parent = dir.path().join(format!("parent-{i:05}"));
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::write(parent.join(format!("hit-{i:05}.txt")), "x").unwrap();
+        }
+        let mut app = app(&dir);
+        app.search.text = "hit-".into();
+        app.apply_filter();
+        app.settle_find();
+        let hits: std::collections::BTreeSet<String> = (0..app.listing.len())
+            .filter_map(|i| app.listing.row(i))
+            .filter(|entry| !entry.is_dir && entry.name.starts_with("hit-"))
+            .map(|entry| entry.id.clone())
+            .collect();
+        assert_eq!(hits.len(), count, "every hit is listed");
+        app.listing.set_selection(hits);
+        app.sync_focus();
+        assert_eq!(app.selection_len(), count);
+        for _ in 0..2 {
+            app.begin_move();
+            app.close_sheet();
+        }
+        let mut timings = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let at = Instant::now();
+            app.begin_move();
+            let elapsed = at.elapsed().as_secs_f64() * 1e3;
+            let sheet = app.sheet.as_ref().expect("the Move sheet opens");
+            assert_eq!(sheet.kind, SheetKind::Move);
+            assert_eq!(sheet.edit.text, dir.path().display().to_string());
+            app.close_sheet();
+            timings.push(elapsed);
+        }
+        println!(
+            "perf_begin_move_many_parents distinct parents={count}: {:.3} ms (median of {samples})",
+            median(&mut timings)
+        );
+    }
+}
