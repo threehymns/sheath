@@ -10,6 +10,9 @@ name: Web
 
 on:
   push:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
@@ -17,7 +20,7 @@ permissions:
 
 concurrency:
   group: web-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
