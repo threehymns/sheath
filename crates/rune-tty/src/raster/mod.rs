@@ -189,7 +189,7 @@ impl Cache {
             cache.reset(width, height);
             bands.extend(0..bands_total);
         } else if !settled {
-            for (index, line) in frame.lines.iter().enumerate() {
+            for (index, line) in frame.lines.iter().take(usize::from(frame.rows)).enumerate() {
                 if cache.rows.get(index) != Some(line) {
                     bands.push(index + 1);
                 }
@@ -270,14 +270,15 @@ impl Cache {
         // Remember what was painted, so the next frame can tell its rows from these. Only the
         // rows that changed are cloned: the rest are already the line this frame carries, and
         // an echo that rewrote one row should not copy the whole screen's text and allocations.
-        for (index, line) in frame.lines.iter().enumerate() {
+        let rows = usize::from(frame.rows).min(frame.lines.len());
+        for (index, line) in frame.lines.iter().take(rows).enumerate() {
             match cache.rows.get_mut(index) {
                 Some(slot) if slot == line => {}
                 Some(slot) => slot.clone_from(line),
                 None => cache.rows.push(line.clone()),
             }
         }
-        cache.rows.truncate(frame.lines.len());
+        cache.rows.truncate(rows);
         if cache.lead.as_ref() != frame.lead.as_ref() {
             cache.lead.clone_from(&frame.lead);
         }
@@ -392,8 +393,10 @@ fn band_line(frame: &Frame, band: usize) -> Option<&Line> {
         frame.lead.as_ref()
     } else if band <= usize::from(frame.rows) {
         frame.lines.get(band - 1)
-    } else {
+    } else if band == usize::from(frame.rows) + 1 {
         frame.trail.as_ref()
+    } else {
+        None
     }
 }
 
