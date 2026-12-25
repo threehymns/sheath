@@ -1,6 +1,7 @@
 use crate::app::App;
 use crate::vfs as fs;
 use rune::{TextEdit, Tx};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -504,25 +505,77 @@ impl App {
         let many = items.len() > 1;
         // Moving an item to the folder it already sits in is nothing to do, not a collision
         // with itself: the sheet opens prefilled with that folder, and submitting it unchanged
-        // must not refuse.
+        // must not refuse. Canonicalize each source folder once and compare it with the
+        // already canonical destination instead of canonicalizing both for every item.
+        let mut parent_canon: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
         let items: Vec<(PathBuf, String, bool)> = items
             .into_iter()
             .filter(|(path, _, _)| {
-                !path
-                    .parent()
-                    .is_some_and(|dir| super::files::same_folder(dir, &destination))
+                let Some(dir) = path.parent() else {
+                    return true;
+                };
+                if dir == destination.as_path() {
+                    return false;
+                }
+                let canon = parent_canon
+                    .entry(dir.to_path_buf())
+                    .or_insert_with(|| fs::canonicalize(dir).ok());
+                !matches!(
+                    (canon.as_deref(), Some(destination.as_path())),
+                    (Some(a), Some(b)) if a == b
+                )
             })
             .collect();
         // A folder and something inside it chosen together move once, under the folder: the
-        // descendant's own move would fail on the path the folder's move took away.
-        let items = super::files::without_descendants(
-            &items,
-            |(path, _, _)| path.as_path(),
-            |(_, _, is_dir)| *is_dir,
-        );
-        let mut planned: Vec<String> = Vec::new();
-        for (path, name, _) in &items {
-            if super::files::into_itself(path, &destination) {
+        // descendant's own move would fail on the path the folder's move took away. A
+        // selection of only files has no folder to anchor a descendant, so it skips the
+        // helper's clone and ancestor walk.
+        let items = if items.iter().any(|(_, _, is_dir)| *is_dir) {
+            super::files::without_descendants(
+                &items,
+                |(path, _, _)| path.as_path(),
+                |(_, _, is_dir)| *is_dir,
+            )
+        } else {
+            items
+        };
+        let destination_bytes = destination.as_os_str().as_encoded_bytes();
+        let raw_starts = |path: &Path| {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            destination_bytes.starts_with(bytes) && destination.starts_with(path)
+        };
+        // Planned names are folded keys; a hash set keeps duplicate detection linear over a
+        // large selection instead of comparing against every earlier name.
+        let mut planned: HashSet<String> = HashSet::with_capacity(items.len());
+        for (path, name, is_dir) in &items {
+            // A folder can contain the destination; a file can only do so if the listing
+            // went stale and it became a folder, so only those rows read link metadata.
+            let may_contain_destination = *is_dir
+                || raw_starts(path)
+                || match path.parent() {
+                    Some(dir) if dir == destination.as_path() => true,
+                    Some(dir) => {
+                        let canon = parent_canon
+                            .get(dir)
+                            .cloned()
+                            .unwrap_or_else(|| fs::canonicalize(dir).ok());
+                        canon.is_none_or(|canon| {
+                            destination
+                                .strip_prefix(canon)
+                                .is_ok_and(|rest| rest.starts_with(name.as_str()))
+                        })
+                    }
+                    None => false,
+                };
+            if may_contain_destination
+                && let Ok(meta) = fs::symlink_metadata(path)
+                && super::files::into_itself_canon(
+                    path,
+                    &destination,
+                    Some(destination.as_path()),
+                    &meta,
+                )
+            {
                 return Err(if many {
                     format!("The folder “{name}” can’t move into itself or one of its folders.")
                 } else {
@@ -536,13 +589,12 @@ impl App {
                     destination.display()
                 ));
             }
-            if planned.contains(&folded) {
+            if !planned.insert(folded) {
                 return Err(format!(
                     "Two items named “{name}” can’t both land in “{}”.",
                     destination.display()
                 ));
             }
-            planned.push(folded);
         }
         let total = items.len();
         for (done, (path, name, _)) in items.iter().enumerate() {
