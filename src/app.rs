@@ -201,6 +201,9 @@ pub struct App {
     pub dark: std::cell::Cell<bool>,
     /// The device scale: a terminal's cell is a whole number of its pixels.
     pub scale: std::cell::Cell<f32>,
+    /// The device scale the previews and thumbnails were last decoded at, so a scale change
+    /// between frames re-requests them at the new resolution.
+    scale_seen: f32,
     /// The window's waker, which the terminal's reader thread holds to ask for a frame.
     wake: Option<Waker>,
     pub session: Session,
@@ -487,6 +490,7 @@ impl App {
             term: rune_tty::Terminal::new(),
             dark: std::cell::Cell::new(true),
             scale: std::cell::Cell::new(1.0),
+            scale_seen: 1.0,
             wake: None,
             session: Session::default(),
             pick: None,
@@ -1113,6 +1117,25 @@ impl App {
             return None;
         }
         self.system_icons.image(entry)
+    }
+
+    /// The device scale images decode at, never below 1x.
+    pub(crate) fn image_scale(&self) -> f32 {
+        self.scale.get().max(1.0)
+    }
+
+    /// Re-decodes the current preview and resets the thumbnail window when the device scale
+    /// changed between frames. Returns whether anything was re-asked.
+    pub(crate) fn sync_image_scale(&mut self) -> bool {
+        let scale = self.image_scale();
+        if self.scale_seen == scale {
+            return false;
+        }
+        self.scale_seen = scale;
+        self.previews.cancel();
+        self.thumbs.set_scale(scale);
+        self.refresh_preview_for_scale();
+        true
     }
 
     /// The image cache a window gets in `setup`, for tests that run without one.

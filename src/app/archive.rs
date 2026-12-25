@@ -728,9 +728,10 @@ impl App {
             return Err(format!("“{inner}” is no longer in the archive."));
         };
         let file = archive.file.clone();
+        let scale = self.image_scale();
         Ok(self
             .previews
-            .request_archive(path, modified, size, &file, source))
+            .request_archive(path, modified, size, scale, &file, source))
     }
 
     /// Extracts one entry to the cache folder and hands it to the desktop, the way a file

@@ -237,6 +237,7 @@ impl App {
         redraw |= self.sync_pick_name();
         redraw |= self.sync_pick_suggestions();
         redraw |= self.land_find();
+        redraw |= self.sync_image_scale();
         redraw |= self.land_preview();
         redraw |= self.land_read();
         redraw |= self.land_thumbs();

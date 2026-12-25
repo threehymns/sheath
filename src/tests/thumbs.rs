@@ -108,8 +108,8 @@ fn a_large_picture_decodes_at_thumbnail_size() {
         .size()
         .unwrap();
     assert!(
-        width <= 96 && height <= 96,
-        "a big picture is decoded at the thumbnail size, not {width}×{height}"
+        width <= 48 && height <= 48,
+        "a big picture is decoded at the 1x thumbnail size, not {width}×{height}"
     );
 }
 
@@ -154,6 +154,7 @@ fn an_apk_uses_its_launcher_icon_as_a_thumbnail() {
         package.finish().unwrap();
     }
     let mut app = app(&dir);
+    app.scale.set(2.0);
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     assert!(app.settle_thumbs(), "the icon lands as a thumbnail");
     let entry = app
@@ -303,6 +304,7 @@ fn a_same_time_size_change_redecodes_the_thumbnail() {
     let path = dir.path().join("photo.png");
     write_png(&path, 512, 384);
     let mut app = app(&dir);
+    app.scale.set(2.0);
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.settle_thumbs();
     let (path, modified, size) = {
@@ -361,6 +363,31 @@ fn a_failed_picture_is_retried_after_a_same_time_size_change() {
     assert!(
         app.thumbnail(entry).is_some(),
         "the failure was remembered under the old size, so the new file is asked for"
+    );
+}
+
+#[test]
+fn a_scale_change_redecodes_thumbnails_at_the_new_scale() {
+    let dir = fixture();
+    write_png(&dir.path().join("photo.png"), 512, 384);
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.scale.set(1.0);
+    app.settle_thumbs();
+    let entry = app.listing.find("f:photo.png").unwrap();
+    assert_eq!(
+        app.thumbnail(entry).unwrap().size(),
+        Some([48, 36]),
+        "a 1x display decodes the thumbnail at 48 px"
+    );
+
+    app.scale.set(2.0);
+    app.settle_thumbs();
+    let entry = app.listing.find("f:photo.png").unwrap();
+    assert_eq!(
+        app.thumbnail(entry).unwrap().size(),
+        Some([96, 72]),
+        "a scale change re-decodes the thumbnail at 96 px"
     );
 }
 
