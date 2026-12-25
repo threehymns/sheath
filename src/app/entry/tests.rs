@@ -244,3 +244,26 @@ fn a_preview_refuses_a_non_regular_file() {
         );
     }
 }
+
+#[test]
+fn a_backslash_in_a_unix_folder_name_does_not_hide_a_search_hit() {
+    let mut entry = Entry::fixture("notes.txt", false);
+    entry.relative = Some("plain\\.hidden".to_owned());
+    if cfg!(windows) {
+        assert!(
+            entry.hidden(),
+            "a backslash separates components on Windows"
+        );
+    } else {
+        assert!(
+            !entry.hidden(),
+            "on Unix the backslash is part of the folder name, which is not hidden"
+        );
+    }
+    let mut hidden = Entry::fixture("notes.txt", false);
+    hidden.relative = Some("plain/.hidden".to_owned());
+    assert!(
+        hidden.hidden(),
+        "a slash-separated hidden folder still hides"
+    );
+}
