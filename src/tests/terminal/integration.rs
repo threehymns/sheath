@@ -37,13 +37,14 @@ fn the_first_prompt_reports_the_directory_it_started_in() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         engine.drain();
-        if engine.pwd() == Some(dir.path()) {
+        if engine.pwd_reported() && engine.pwd() == Some(dir.path()) {
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!(
-        "{name} reported no directory (OSC 7); it reported {:?}",
-        engine.pwd().map(Path::to_path_buf)
+        "{name} reported no directory (OSC 7); it reported {:?} (reported: {})",
+        engine.pwd().map(Path::to_path_buf),
+        engine.pwd_reported()
     );
 }
