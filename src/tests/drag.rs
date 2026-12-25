@@ -1416,10 +1416,7 @@ fn an_own_drag_from_another_window_dropped_on_a_places_edge_adds_the_place_and_k
     let dir = fixture();
     let mut source_window = app(&dir);
     source_window.select_id("f:file2.txt");
-    source_window.own_drag_out = true;
-    source_window.own_drag_pressed = Some("f:file2.txt".to_owned());
-    // What the drag-out handle does on drag start (`on_drag_start` in the table).
-    source_window.clear_own_drop_left();
+    source_window.begin_external_drag("f:file2.txt");
 
     let mut app = app(&dir);
     assert!(app.places.insert(
@@ -1495,9 +1492,7 @@ fn an_own_drag_from_another_window_gets_own_feedback_here() {
     fs::create_dir(&mount).unwrap();
     let mut source_window = app(&dir);
     source_window.select_id("f:file2.txt");
-    source_window.own_drag_out = true;
-    source_window.own_drag_pressed = Some("f:file2.txt".to_owned());
-    source_window.clear_own_drop_left();
+    source_window.begin_external_drag("f:file2.txt");
 
     let mut app = app(&dir);
     app.drives = crate::drives::Drives::fixed(vec![crate::drives::Drive {
