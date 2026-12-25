@@ -263,15 +263,15 @@ impl App {
         let offset = self.list_scroll();
         let height = self.rows_view[3];
         if self.is_grid() {
+            // Before the first layout the grid reads one column, so a row-based window
+            // would name every entry in the folder. Ask for one page of entries, as the
+            // list does, until the viewport sizes the columns.
+            if height <= 0.0 {
+                return (0, self.listing.len().min(FIRST_PAGE));
+            }
             let columns = self.grid_columns().max(1);
-            let (first, last) = if height <= 0.0 {
-                (0, self.grid_rows())
-            } else {
-                (
-                    ((offset / GRID_ROW_HEIGHT).floor() as usize).saturating_sub(OVERSCAN),
-                    ((offset + height) / GRID_ROW_HEIGHT).ceil() as usize + OVERSCAN,
-                )
-            };
+            let first = ((offset / GRID_ROW_HEIGHT).floor() as usize).saturating_sub(OVERSCAN);
+            let last = ((offset + height) / GRID_ROW_HEIGHT).ceil() as usize + OVERSCAN;
             (first * columns, last * columns)
         } else {
             let (first, last) = if height <= 0.0 {
@@ -288,7 +288,7 @@ impl App {
 
     /// Queues the thumbnails the window shows and the rows it is scrolling into, once per
     /// window. An unchanged window is skipped entirely, so an idle scroll does no work here.
-    pub(super) fn request_thumbs(&mut self) {
+    pub(crate) fn request_thumbs(&mut self) {
         // An archive's pictures have no path a decoder could read; the inspector previews one
         // from its bytes, and rows inside a package keep their file icon.
         if !self.config.show_thumbnails || self.in_archive() {
