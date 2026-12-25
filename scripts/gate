@@ -4,7 +4,7 @@
 # tests. Run it yourself for a full check. CI checks formatting only, because the
 # native build needs Zig 0.17 (see `.github/workflows/checks.yml`).
 #
-#   scripts/gate            # everything
+#   scripts/gate            # everything; clippy compiles the workspace, so check is left out
 #   scripts/gate fmt        # one step, by name: refusal, fmt, check, clippy, test
 
 set -euo pipefail
@@ -21,7 +21,7 @@ esac
 
 steps() {
   if [ "${1:-all}" = all ]; then
-    printf '%s\n' refusal fmt check clippy test
+    printf '%s\n' refusal fmt clippy test
   else
     printf '%s\n' "$1"
   fi
