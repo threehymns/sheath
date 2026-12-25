@@ -3,6 +3,23 @@ use crate::app::{SettingsTab, SheetKind};
 use crate::keybinds::Action;
 use rune::{Key, KeyEvent, Mods};
 
+fn key(key: Key) -> KeyEvent {
+    KeyEvent {
+        key,
+        mods: Mods::default(),
+    }
+}
+
+fn palette_runtime() -> (tempfile::TempDir, rune::Runtime<crate::app::App>) {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+    rt.state.open_palette();
+    rt.invalidate();
+    rt.frame(0.1);
+    (dir, rt)
+}
+
 #[test]
 fn commands_that_ask_for_input_say_so_with_an_ellipsis() {
     // The house rule (keybinds.rs): "…" when the command needs more input before it can act,
@@ -40,8 +57,7 @@ fn the_trash_command_names_what_it_does_on_this_platform() {
     // A browser tab has no system Trash: trashing there deletes for good, so the palette —
     // which reads `label()` — must say Delete Permanently there instead of promising a
     // Trash, as the trash sheet and the row menu already do. On desktop the label is
-    // unchanged. The wasm branch is type-checked by `cargo check --target wasm32-unknown-unknown`
-    // (it cannot run under the desktop test harness).
+    // unchanged.
     #[cfg(target_arch = "wasm32")]
     assert_eq!(Action::Trash.label(), "Delete Permanently");
     #[cfg(not(target_arch = "wasm32"))]
@@ -70,10 +86,7 @@ fn ctrl_p_and_ctrl_shift_p_open_the_command_bar() {
         "the registry is listed"
     );
 
-    rt.key(KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Escape));
     rt.frame(0.1);
     assert!(rt.state.palette.is_none(), "Escape closes it");
 
@@ -119,10 +132,7 @@ fn the_command_bar_filters_and_runs_a_command() {
 
     rt.key(command_bar_event(&rt.state, false));
     rt.frame(0.1);
-    rt.key(KeyEvent {
-        key: Key::Text("rena".into()),
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Text("rena".into())));
     rt.frame(0.1);
 
     assert!(rt.find("command-rename").is_some());
@@ -131,10 +141,7 @@ fn the_command_bar_filters_and_runs_a_command() {
         "the query filters the other commands out"
     );
 
-    rt.key(KeyEvent {
-        key: Key::Enter,
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Enter));
     rt.frame(0.1);
     assert!(rt.state.palette.is_none());
     assert_eq!(
@@ -170,16 +177,10 @@ fn the_command_bar_moves_the_selection_with_the_arrows() {
     rt.frame(0.1);
     assert_eq!(rt.state.palette.as_ref().map(|p| p.selected), Some(0));
 
-    rt.key(KeyEvent {
-        key: Key::Down,
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Down));
     rt.frame(0.1);
     assert_eq!(rt.state.palette.as_ref().map(|p| p.selected), Some(1));
-    rt.key(KeyEvent {
-        key: Key::Up,
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Up));
     rt.frame(0.1);
 
     let (x, y) = rt
@@ -200,15 +201,9 @@ fn the_command_bar_leaves_commands_that_need_a_selection_alone() {
 
     rt.key(command_bar_event(&rt.state, false));
     rt.frame(0.1);
-    rt.key(KeyEvent {
-        key: Key::Text("trash".into()),
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Text("trash".into())));
     rt.frame(0.1);
-    rt.key(KeyEvent {
-        key: Key::Enter,
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Enter));
     rt.frame(0.1);
 
     assert!(rt.state.sheet.is_none(), "nothing is selected to trash");
@@ -220,12 +215,7 @@ fn the_command_bar_leaves_commands_that_need_a_selection_alone() {
 
 #[test]
 fn the_command_bar_rows_keep_their_padding_from_the_edges() {
-    let dir = fixture();
-    let mut rt = runtime(app(&dir));
-    rt.frame(0.0);
-    rt.state.open_palette();
-    rt.invalidate();
-    rt.frame(0.1);
+    let (_dir, rt) = palette_runtime();
 
     let ([bar_x, _, bar_w, _], _) = rt.presented("command-bar").expect("the bar is drawn");
     let (row_x, row_w) = {
@@ -243,18 +233,10 @@ fn the_command_bar_rows_keep_their_padding_from_the_edges() {
 
 #[test]
 fn the_arrows_scroll_the_bar_and_keep_rows_around_the_highlight() {
-    let dir = fixture();
-    let mut rt = runtime(app(&dir));
-    rt.frame(0.0);
-    rt.state.open_palette();
-    rt.invalidate();
-    rt.frame(0.1);
+    let (_dir, mut rt) = palette_runtime();
 
     let actions = rt.state.palette_actions();
-    let down = KeyEvent {
-        key: Key::Down,
-        mods: Mods::default(),
-    };
+    let down = key(Key::Down);
     for _ in 0..10 {
         rt.key(down.clone());
         rt.frame(0.1);
@@ -283,17 +265,9 @@ fn the_arrows_scroll_the_bar_and_keep_rows_around_the_highlight() {
 
 #[test]
 fn a_new_query_takes_the_bar_back_to_its_first_row() {
-    let dir = fixture();
-    let mut rt = runtime(app(&dir));
-    rt.frame(0.0);
-    rt.state.open_palette();
-    rt.invalidate();
-    rt.frame(0.1);
+    let (_dir, mut rt) = palette_runtime();
 
-    let down = KeyEvent {
-        key: Key::Down,
-        mods: Mods::default(),
-    };
+    let down = key(Key::Down);
     for _ in 0..10 {
         rt.key(down.clone());
         rt.frame(0.1);
@@ -306,10 +280,7 @@ fn a_new_query_takes_the_bar_back_to_its_first_row() {
         "the keys have scrolled the list past its first row"
     );
 
-    rt.key(KeyEvent {
-        key: Key::Text("e".into()),
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Text("e".into())));
     rt.frame(0.1);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -338,12 +309,7 @@ fn a_new_query_takes_the_bar_back_to_its_first_row() {
 
 #[test]
 fn the_command_bar_keys_follow_the_highlighted_row() {
-    let dir = fixture();
-    let mut rt = runtime(app(&dir));
-    rt.frame(0.0);
-    rt.state.open_palette();
-    rt.invalidate();
-    rt.frame(0.1);
+    let (_dir, rt) = palette_runtime();
 
     let actions = rt.state.palette_actions();
     let selected = rt.state.palette.as_ref().expect("the bar is open").selected;
@@ -366,12 +332,7 @@ fn the_command_bar_keys_follow_the_highlighted_row() {
 
 #[test]
 fn the_command_bar_draws_shortcuts_as_keycaps() {
-    let dir = fixture();
-    let mut rt = runtime(app(&dir));
-    rt.frame(0.0);
-    rt.state.open_palette();
-    rt.invalidate();
-    rt.frame(0.1);
+    let (_dir, rt) = palette_runtime();
 
     let first = rt.state.keybinds.keycaps(Action::Rename)[0].clone();
     let drawn = rt.elements().iter().any(|e| {
@@ -393,18 +354,18 @@ fn the_command_bar_reaches_the_toolbars_switches() {
     rt.frame(0.0);
 
     // The list is longer than the bar, so each command is filtered to before it is picked.
-    let run = |rt: &mut rune::Runtime<crate::app::App>, query: &str, key: &str| {
+    let run = |rt: &mut rune::Runtime<crate::app::App>, query: &str, command: &str| {
         rt.key(command_bar_event(&rt.state, false));
         rt.frame(0.1);
         for ch in query.chars() {
-            rt.key(KeyEvent {
-                key: Key::Text(ch.to_string()),
-                mods: Mods::default(),
-            });
+            rt.key(key(Key::Text(ch.to_string())));
             rt.frame(0.05);
         }
-        assert!(rt.find(key).is_some(), "{key} is listed for {query:?}");
-        click(rt, key);
+        assert!(
+            rt.find(command).is_some(),
+            "{command} is listed for {query:?}"
+        );
+        click(rt, command);
     };
 
     run(&mut rt, "layout", "command-toggle-layout");
@@ -444,10 +405,7 @@ fn a_picker_palette_offers_no_go_to_folder_sheet() {
         .iter()
         .position(|action| *action == Action::GoToFolder)
         .expect("the palette offers Go to Folder");
-    let down = KeyEvent {
-        key: Key::Down,
-        mods: Mods::default(),
-    };
+    let down = key(Key::Down);
     for _ in 0..go_to {
         rt.key(down.clone());
         rt.frame(0.1);
