@@ -109,7 +109,7 @@ pub struct Atlas {
     /// The slot of each rasterized image, by face, glyph, size and weight.
     images: HashMap<(usize, u16, u32, bool), Option<usize>>,
     /// The images themselves, in the order they were first drawn.
-    slots: Vec<Option<Glyph>>,
+    slots: Vec<Glyph>,
     /// Each cluster's glyphs, by cluster text, then by the size and weight they were drawn at:
     /// one string hash per cell and a scan over one or two entries, which is what keeps
     /// ordinary text as cheap as it was before clusters.
@@ -205,7 +205,7 @@ impl Atlas {
 
     /// A cluster's glyph image, as preloaded.
     pub fn glyph(&self, slot: usize) -> Option<&Glyph> {
-        self.slots.get(slot).and_then(Option::as_ref)
+        self.slots.get(slot)
     }
 
     /// A printable ASCII cell's glyph slot, as [`preload`](Self::preload) filled it.
@@ -251,17 +251,13 @@ impl Atlas {
     #[cfg(test)]
     pub(crate) fn cache_sizes(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
         (
-            self.slots.iter().filter(|slot| slot.is_some()).count(),
+            self.slots.len(),
             self.slots.len(),
             self.images.len(),
             self.placed.len(),
             self.ascii.len(),
             self.placed.values().map(|drawn| drawn.len()).sum(),
-            self.slots
-                .iter()
-                .flatten()
-                .map(|glyph| glyph.pixels.len())
-                .sum(),
+            self.slots.iter().map(|glyph| glyph.pixels.len()).sum(),
         )
     }
 
@@ -311,35 +307,34 @@ impl Atlas {
         let cluster = char::from(byte).to_string();
         // Remember it where shaping would have put it as well: a frame that marks the cell's
         // column wide draws the character through the cluster path, which reads `placed`.
-        let placed = self.place(&cluster, size, bold);
-        let slot = placed
-            .first()
-            .map_or(ASCII_MISSING, |placed| placed.slot as u32);
-        let drawn = self.placed.entry(cluster.into()).or_default();
-        if !drawn
-            .iter()
-            .any(|drawn| drawn.size == size && drawn.bold == bold)
-        {
-            drawn.push(Drawn { size, bold, placed });
-        }
+        let slot = self
+            .cache_placed(&cluster, size, bold)
+            .map_or(ASCII_MISSING, |slot| slot as u32);
         self.ascii[at].slots[usize::from(byte)] = slot;
         slot
     }
 
-    fn load(&mut self, cluster: &str, size: u32, bold: bool) {
-        let drawn = self.placed.get(cluster).is_some_and(|drawn| {
-            drawn
+    /// Caches `cluster`'s glyphs at `size` and `bold` in `placed`, unless that size and weight
+    /// is already there, and returns the slot of its first glyph.
+    fn cache_placed(&mut self, cluster: &str, size: u32, bold: bool) -> Option<usize> {
+        if let Some(drawn) = self.placed.get(cluster)
+            && let Some(drawn) = drawn
                 .iter()
-                .any(|drawn| drawn.size == size && drawn.bold == bold)
-        });
-        if drawn {
-            return;
+                .find(|drawn| drawn.size == size && drawn.bold == bold)
+        {
+            return drawn.placed.first().map(|placed| placed.slot);
         }
         let placed = self.place(cluster, size, bold);
+        let slot = placed.first().map(|placed| placed.slot);
         self.placed
             .entry(cluster.into())
             .or_default()
             .push(Drawn { size, bold, placed });
+        slot
+    }
+
+    fn load(&mut self, cluster: &str, size: u32, bold: bool) {
+        let _ = self.cache_placed(cluster, size, bold);
     }
 
     fn place(&mut self, cluster: &str, size: u32, bold: bool) -> Vec<Placed> {
@@ -403,11 +398,7 @@ impl Atlas {
         if !emoji_first && let Some(emoji) = self.emoji {
             faces.push(emoji);
         }
-        if let Some(fallback) = self.fallback
-            && !faces.contains(&fallback)
-        {
-            faces.push(fallback);
-        }
+        faces.extend(self.fallback);
         faces
     }
 
@@ -418,7 +409,7 @@ impl Atlas {
             return *slot;
         }
         let slot = self.rasterize(face, id, size, bold).map(|glyph| {
-            self.slots.push(Some(glyph));
+            self.slots.push(glyph);
             self.slots.len() - 1
         });
         self.images.insert(key, slot);

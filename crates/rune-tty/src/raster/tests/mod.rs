@@ -104,8 +104,8 @@ fn the_texture_carries_a_row_above_and_below_the_viewport() {
 }
 
 /// Kitty graphics placements are composited where the frame put them: the source rectangle
-/// scaled into the box, clipped at the image's edges, and on the side of the text its layer
-/// says — under the cell background for a negative z-index, over it otherwise.
+/// scaled into the box, clipped at the image's edges, and on the side of the background and
+/// text its layer says — under the cell background, over it and under the text, or over both.
 #[test]
 fn images_are_drawn_at_their_place_size_and_layer() {
     use crate::grid::{ImageLayer, ImagePixels, Placement};
@@ -169,8 +169,9 @@ fn images_are_drawn_at_their_place_size_and_layer() {
         "past its right edge"
     );
 
-    // The same image under the text: the row's own background paints over it, where an image
-    // over the text paints over the background.
+    // The same image under the text: it paints over the cell background but under the text,
+    // where an image over the text paints over both and one under the background paints under
+    // the background.
     let mut line = Line::default();
     line.runs.push(run(
         Pen {
@@ -186,30 +187,128 @@ fn images_are_drawn_at_their_place_size_and_layer() {
         0,
         0,
     ));
+    line.shapes.push(Shape {
+        col: 1,
+        rect: [0.0, 0.0, 1.0, 1.0],
+        fg: rune::Color::WHITE,
+    });
     frame.lines = vec![line];
     frame.images.clear();
     frame
         .images
-        .push(placement(ImageLayer::BelowText, 0.0, 10.0));
-    let (width, _, rgba) = Raster::new()
-        .compose(&frame, 10.0, 20.0, 1.0, palette())
-        .expect("an image");
-    assert_eq!(
-        pixel(&rgba, width, 5, 25),
-        [255, 0, 0, 255],
-        "the background wins"
-    );
-    frame.images.clear();
-    frame
-        .images
-        .push(placement(ImageLayer::AboveText, 0.0, 10.0));
+        .push(placement(ImageLayer::BelowText, 0.0, 20.0));
     let (width, _, rgba) = Raster::new()
         .compose(&frame, 10.0, 20.0, 1.0, palette())
         .expect("an image");
     assert_eq!(
         pixel(&rgba, width, 5, 25),
         [0, 255, 0, 255],
-        "the image wins"
+        "the image wins over the background"
+    );
+    assert_eq!(
+        pixel(&rgba, width, 15, 25),
+        [255, 255, 255, 255],
+        "the text wins over the image"
+    );
+    frame.images.clear();
+    frame
+        .images
+        .push(placement(ImageLayer::BelowBackground, 0.0, 20.0));
+    let (width, _, rgba) = Raster::new()
+        .compose(&frame, 10.0, 20.0, 1.0, palette())
+        .expect("an image");
+    assert_eq!(
+        pixel(&rgba, width, 5, 25),
+        [255, 0, 0, 255],
+        "the background wins over an image below it"
+    );
+    frame.images.clear();
+    frame
+        .images
+        .push(placement(ImageLayer::AboveText, 0.0, 20.0));
+    let (width, _, rgba) = Raster::new()
+        .compose(&frame, 10.0, 20.0, 1.0, palette())
+        .expect("an image");
+    assert_eq!(
+        pixel(&rgba, width, 15, 25),
+        [0, 255, 0, 255],
+        "the image wins over the text"
+    );
+}
+
+/// A frame whose `lines` carries more rows than `rows` paints only the viewport's rows: the
+/// extra lines are ignored, and a trail row does not make the diff paint a band past the image.
+#[test]
+fn a_frame_with_more_lines_than_rows_paints_only_its_rows() {
+    let mut line = Line::default();
+    line.runs.push(run(
+        Pen {
+            bg: Some(rune::Color::WHITE),
+            ..Pen::default()
+        },
+        (0, 1),
+        0,
+        0,
+    ));
+    let mut extra = Line::default();
+    extra.runs.push(run(
+        Pen {
+            bg: Some(rune::Color {
+                r: 0.0,
+                g: 1.0,
+                b: 0.0,
+                a: 1.0,
+            }),
+            ..Pen::default()
+        },
+        (0, 1),
+        0,
+        0,
+    ));
+    let mut trail = Line::default();
+    trail.runs.push(run(
+        Pen {
+            bg: Some(rune::Color {
+                r: 0.0,
+                g: 0.0,
+                b: 1.0,
+                a: 1.0,
+            }),
+            ..Pen::default()
+        },
+        (0, 1),
+        0,
+        0,
+    ));
+    let mut frame = Frame {
+        cols: 2,
+        rows: 1,
+        lines: vec![line.clone()],
+        ..Frame::default()
+    };
+    picture(&frame, 10.0, 20.0, 1.0, palette()).expect("an image");
+    frame.lines = vec![line, extra.clone(), extra];
+    frame.trail = Some(trail);
+    frame.generation = frame.generation.wrapping_add(1);
+    picture(&frame, 10.0, 20.0, 1.0, palette()).expect("an image");
+    let streamed = streamed_for_test();
+    let (width, height, whole) = Raster::new()
+        .compose(&frame, 10.0, 20.0, 1.0, palette())
+        .expect("an image");
+    assert_eq!((width, height), (20, 60));
+    assert_eq!(
+        pixel(&whole, width, 0, 20),
+        [255, 255, 255, 255],
+        "the viewport row"
+    );
+    assert_eq!(
+        pixel(&whole, width, 0, 40),
+        [0, 0, 255, 255],
+        "the trail row"
+    );
+    assert_eq!(
+        streamed, whole,
+        "the streamed image matches a whole compose"
     );
 }
 
@@ -329,7 +428,7 @@ fn a_glyph_is_drawn_in_its_run_colour() {
         .count();
     assert!(lit > 20, "the glyph covers pixels: {lit}");
     assert!(
-        (0..20).any(|y| pixel(&rgba, width, 0, y)[0] == 0),
+        (0..20).all(|y| (0..width).all(|x| pixel(&rgba, width, x, y) == [0, 0, 0, 0])),
         "but not the overscan row above it"
     );
     assert_eq!(height, 60);

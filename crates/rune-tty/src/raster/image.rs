@@ -9,6 +9,8 @@
 
 use crate::grid::Placement;
 
+use super::paint::blend_pixel;
+
 /// The image being painted into: its size in device pixels, the display scale the placement's
 /// points are drawn at, and the overscan row above the viewport that placement rows are offset
 /// by.
@@ -69,9 +71,9 @@ fn taps(axis: Axis) -> Vec<Tap> {
         .collect()
 }
 
-/// Draws one placement. `top` is the overscan row the raster carries above the viewport, since
-/// placement rows are counted from the viewport's own top; `clip_top`/`clip_bottom` limit the
-/// rows painted, which is what repainting a single band of the grid asks for.
+/// Draws one placement. Placement rows are counted from the viewport's own top, so the raster's
+/// overscan row (`canvas.line_px`) shifts them down; `clip` limits the rows painted to a
+/// `(top, bottom)` range, which is what repainting a single band of the grid asks for.
 pub fn paint_image(
     dst: &mut [u8],
     canvas: Canvas,
@@ -215,35 +217,6 @@ fn paint_row(
                 >> 8;
             src[channel] = ((top * up + bottom * down) >> 8) as u8;
         }
-        overlay(pixel, src, bg);
+        blend_pixel(pixel, src, bg);
     }
-}
-
-/// One image pixel over one raster pixel, straight alpha, flattened against the pane's own fill
-/// when the raster pixel is still untouched. Written pixels are opaque, which is what lets the
-/// rest of the painter stay a pair of multiply-adds per channel.
-fn overlay(pixel: &mut [u8; 4], src: [u8; 4], bg: [u8; 3]) {
-    let alpha = u32::from(src[3]);
-    if alpha == 0 {
-        return;
-    }
-    // A video frame is opaque, which is the common case: nothing to blend it with.
-    if alpha == 255 {
-        pixel.copy_from_slice(&src);
-        return;
-    }
-    let inverse = 255 - alpha;
-    if pixel[3] == 0 {
-        for channel in 0..3 {
-            pixel[channel] =
-                ((u32::from(src[channel]) * alpha + u32::from(bg[channel]) * inverse) / 255) as u8;
-        }
-    } else {
-        for channel in 0..3 {
-            pixel[channel] = ((u32::from(src[channel]) * alpha
-                + u32::from(pixel[channel]) * inverse)
-                / 255) as u8;
-        }
-    }
-    pixel[3] = 255;
 }
