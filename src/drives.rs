@@ -153,6 +153,17 @@ struct Job {
     result: Receiver<Result<Option<PathBuf>, String>>,
 }
 
+/// Wakes the window when the worker ends, including when it unwinds after a panic.
+struct WakeOnDrop(Option<Waker>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        if let Some(wake) = self.0.take() {
+            wake();
+        }
+    }
+}
+
 /// The mounts `old` had that `new` no longer has at the same place: a drive that disappeared
 /// or unmounted, or the same drive id remounted at a new mountpoint. A drive that was never
 /// mounted has nothing to leave, so it never appears here.
@@ -175,8 +186,8 @@ pub(crate) fn gone_mounts(old: &[Drive], new: &[Drive]) -> Vec<(PathBuf, Option<
 /// stderr and sometimes print it on stdout instead. A browser tab runs none of them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn detail(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = decode(&output.stderr);
+    let stdout = decode(&output.stdout);
     let text = if stderr.trim().is_empty() {
         stdout.trim()
     } else {
@@ -187,6 +198,16 @@ pub(super) fn detail(output: &std::process::Output) -> String {
     } else {
         text.to_owned()
     }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+fn decode(bytes: &[u8]) -> String {
+    windows::decode(bytes)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
+fn decode(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// The sidebar's drives.
@@ -302,11 +323,6 @@ impl Drives {
                     // pulled out while another mounts is still reported this frame.
                     let busy: std::collections::HashSet<&str> =
                         self.jobs.keys().map(String::as_str).collect();
-                    #[cfg(test)]
-                    let busy: std::collections::HashSet<&str> = busy
-                        .union(&self.busy.keys().map(String::as_str).collect())
-                        .copied()
-                        .collect();
                     let mut landed_list: Vec<Drive> = found
                         .into_iter()
                         .map(|drive| {
@@ -346,20 +362,16 @@ impl Drives {
         }
 
         let mut landed = Vec::new();
-        if !self.jobs.is_empty() {
-            let ids: Vec<String> = self.jobs.keys().cloned().collect();
-            for id in ids {
-                let Some(job) = self.jobs.get(&id) else {
+        for (id, job) in std::mem::take(&mut self.jobs) {
+            let answer = match job.result.try_recv() {
+                Ok(answer) => Some(answer),
+                Err(TryRecvError::Empty) => {
+                    self.jobs.insert(id, job);
                     continue;
-                };
-                let answer = match job.result.try_recv() {
-                    Ok(answer) => Some(answer),
-                    Err(TryRecvError::Empty) => continue,
-                    Err(TryRecvError::Disconnected) => None,
-                };
-                let job = self.jobs.remove(&id).expect("the job was just found");
-                landed.push((id, job, answer));
-            }
+                }
+                Err(TryRecvError::Disconnected) => None,
+            };
+            landed.push((id, job, answer));
         }
         for (id, job, answer) in landed {
             // The row's spinner goes whether the command worked or not, so the next frame
@@ -547,11 +559,9 @@ impl Drives {
         let spawned = std::thread::Builder::new()
             .name("sheath-drive".to_owned())
             .spawn(move || {
+                let _wake = WakeOnDrop(wake);
                 let answer = work(drive);
                 let _ = tx.send(answer);
-                if let Some(wake) = wake {
-                    wake();
-                }
             });
         if let Err(error) = spawned {
             return Err(format!(
@@ -577,6 +587,52 @@ impl Drives {
     /// waits, and a probe still queued when the next one is due is replaced.
     fn start_probe(&mut self) {
         self.probe.request((), |()| platform::probe());
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_panicking_worker_wakes_the_window() {
+        let drive = Drive {
+            id: "volume:stick".to_owned(),
+            name: "Stick".to_owned(),
+            device: "/dev/stick".to_owned(),
+            mountpoint: None,
+        };
+        let mut drives = Drives {
+            drives: vec![drive.clone()],
+            checked: Some(Instant::now()),
+            active: true,
+            ..Drives::default()
+        };
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = wakes.clone();
+        drives.set_waker(Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }));
+        drives
+            .start_with("volume:stick", drive, DriveAction::Mount, |_| {
+                panic!("the worker blows up");
+            })
+            .expect("the worker starts");
+        let mut woke = false;
+        for _ in 0..400 {
+            if wakes.load(Ordering::Relaxed) > 0 {
+                woke = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(woke, "a panicking worker still wakes the window");
+        let polled = drives.poll();
+        assert_eq!(polled.finished.len(), 1, "the job lands as failed");
+        assert!(polled.finished[0].error.is_some());
+        assert!(drives.busy("volume:stick").is_none());
     }
 }
 
