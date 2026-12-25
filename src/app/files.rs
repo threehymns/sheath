@@ -1,7 +1,7 @@
 use crate::app::App;
 use crate::vfs as fs;
 use rune::{ClipboardOffer, Tx};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -151,12 +151,29 @@ pub(super) fn exact_listing(dir: &Path) -> HashSet<String> {
 /// could not be read), or the volume itself folds names the exact snapshot cannot see —
 /// either way the answer falls back to the probing `paste_name_claimed`, whose per-
 /// candidate `lexists` follows the volume, rather than trusting the snapshot.
+#[cfg(test)]
 pub(super) fn paste_name_claimed_snapshot(
     dir: &Path,
     name: &str,
     is_dir: bool,
     claimed: &HashSet<String>,
     existing: &HashSet<String>,
+) -> String {
+    let mut next = HashMap::new();
+    paste_name_claimed_snapshot_in_batch(dir, name, is_dir, claimed, existing, &mut next)
+}
+
+/// The batch form of [`paste_name_claimed_snapshot`]: `next` remembers where the last name
+/// with the same stem and extension stopped, so a batch of M same-named arrivals beside K
+/// existing copies scans the K copies once instead of once per arrival. The chosen name is
+/// still checked against the exact snapshot and the disk exactly as the single-call form does.
+pub(super) fn paste_name_claimed_snapshot_in_batch(
+    dir: &Path,
+    name: &str,
+    is_dir: bool,
+    claimed: &HashSet<String>,
+    existing: &HashSet<String>,
+    next: &mut HashMap<String, usize>,
 ) -> String {
     if !claimed.contains(&folded_name(name)) && !existing.contains(name) {
         return if fs::lexists(&dir.join(name)) {
@@ -166,15 +183,21 @@ pub(super) fn paste_name_claimed_snapshot(
         };
     }
     let (stem, extension) = stem_and_extension(name, is_dir);
-    let mut candidate = format!("{stem} copy{extension}");
-    let mut n = 2;
+    let key = format!("{stem}\0{extension}");
+    let mut n = next.get(&key).copied().unwrap_or(1);
+    let mut candidate = if n == 1 {
+        format!("{stem} copy{extension}")
+    } else {
+        format!("{stem} copy {n}{extension}")
+    };
     loop {
         if !claimed.contains(&folded_name(&candidate)) && !existing.contains(candidate.as_str()) {
             break;
         }
-        candidate = format!("{stem} copy {n}{extension}");
         n += 1;
+        candidate = format!("{stem} copy {n}{extension}");
     }
+    next.insert(key, n + 1);
     if fs::lexists(&dir.join(&candidate)) {
         paste_name_claimed(dir, name, is_dir, claimed)
     } else {
@@ -1321,6 +1344,7 @@ impl App {
         } else {
             let mut claimed: HashSet<String> = HashSet::new();
             let existing = exact_listing(&destination);
+            let mut next_names: HashMap<String, usize> = HashMap::new();
             for (path, index) in &kept {
                 let Some(meta) = metas[*index].as_ref() else {
                     missing.push(label(path));
@@ -1347,8 +1371,14 @@ impl App {
                 } else {
                     meta.is_dir()
                 };
-                let new_name =
-                    paste_name_claimed_snapshot(&destination, &name, is_dir, &claimed, &existing);
+                let new_name = paste_name_claimed_snapshot_in_batch(
+                    &destination,
+                    &name,
+                    is_dir,
+                    &claimed,
+                    &existing,
+                    &mut next_names,
+                );
                 claimed.insert(folded_name(&new_name));
                 plan.push((path.clone(), new_name));
             }
@@ -1866,42 +1896,234 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_continues_numbering_after_many_existing_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
+        std::fs::write(dir.path().join("notes copy.txt"), b"").unwrap();
+        for n in 2..20 {
+            std::fs::write(dir.path().join(format!("notes copy {n}.txt")), b"").unwrap();
+        }
+        let existing = exact_listing(dir.path());
+        let mut claimed: HashSet<String> = HashSet::new();
+        let mut next: HashMap<String, usize> = HashMap::new();
+        let names: Vec<String> = (0..3)
+            .map(|_| {
+                let name = paste_name_claimed_snapshot_in_batch(
+                    dir.path(),
+                    "notes.txt",
+                    false,
+                    &claimed,
+                    &existing,
+                    &mut next,
+                );
+                claimed.insert(folded_name(&name));
+                name
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "notes copy 20.txt",
+                "notes copy 21.txt",
+                "notes copy 22.txt"
+            ],
+            "the batch starts after the existing copies and numbers on without gaps"
+        );
+    }
+
+    fn snapshot_scanning(
+        dir: &Path,
+        name: &str,
+        is_dir: bool,
+        claimed: &HashSet<String>,
+        existing: &HashSet<String>,
+    ) -> String {
+        if !claimed.contains(&folded_name(name)) && !existing.contains(name) {
+            return if fs::lexists(&dir.join(name)) {
+                paste_name_claimed(dir, name, is_dir, claimed)
+            } else {
+                name.to_owned()
+            };
+        }
+        let (stem, extension) = stem_and_extension(name, is_dir);
+        let mut candidate = format!("{stem} copy{extension}");
+        let mut n = 2;
+        loop {
+            if !claimed.contains(&folded_name(&candidate)) && !existing.contains(candidate.as_str())
+            {
+                break;
+            }
+            candidate = format!("{stem} copy {n}{extension}");
+            n += 1;
+        }
+        if fs::lexists(&dir.join(&candidate)) {
+            paste_name_claimed(dir, name, is_dir, claimed)
+        } else {
+            candidate
+        }
+    }
+
+    #[test]
+    fn batch_names_match_the_single_call_allocator_for_mixed_arrivals() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            "notes.txt",
+            "notes copy.txt",
+            "notes copy 3.txt",
+            "photo.jpg",
+            "photo copy.jpg",
+            "folder.v1",
+            "a.txt",
+            "a.md",
+            "a copy.txt",
+        ] {
+            if file == "folder.v1" {
+                std::fs::create_dir(dir.path().join(file)).unwrap();
+            } else {
+                std::fs::write(dir.path().join(file), b"").unwrap();
+            }
+            if file == "folder.v1" {
+                std::fs::create_dir(dir.path().join("folder.v1 copy")).unwrap();
+            }
+        }
+        let existing = exact_listing(dir.path());
+        let arrivals = [
+            ("notes.txt", false),
+            ("notes.txt", false),
+            ("notes.txt", false),
+            ("photo.jpg", false),
+            ("photo.jpg", false),
+            ("folder.v1", true),
+            ("folder.v1", true),
+            ("a.md", false),
+            ("a.md", false),
+            ("a.txt", false),
+            ("REPORT.PDF", false),
+            ("REPORT.PDF", false),
+            ("no-extension", false),
+            ("no-extension", false),
+        ];
+        let mut scanning_claimed: HashSet<String> =
+            [folded_name("report.pdf")].into_iter().collect();
+        let mut batch_claimed = scanning_claimed.clone();
+        let mut next = HashMap::new();
+        for (name, is_dir) in arrivals {
+            let expected =
+                snapshot_scanning(dir.path(), name, is_dir, &scanning_claimed, &existing);
+            let actual = paste_name_claimed_snapshot_in_batch(
+                dir.path(),
+                name,
+                is_dir,
+                &batch_claimed,
+                &existing,
+                &mut next,
+            );
+            assert_eq!(actual, expected, "batch name for {name} (dir={is_dir})");
+            scanning_claimed.insert(folded_name(&expected));
+            batch_claimed.insert(folded_name(&actual));
+        }
+    }
+
+    #[test]
+    fn batch_names_match_the_single_call_allocator_when_the_snapshot_goes_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
+        let existing = exact_listing(dir.path());
+        for file in [
+            "notes copy.txt",
+            "notes copy 2.txt",
+            "other.txt",
+            "other copy.txt",
+        ] {
+            std::fs::write(dir.path().join(file), b"").unwrap();
+        }
+        let arrivals = [
+            ("notes.txt", false),
+            ("notes.txt", false),
+            ("other.txt", false),
+            ("other.txt", false),
+            ("fresh.txt", false),
+            ("fresh.txt", false),
+        ];
+        let mut scanning_claimed = HashSet::new();
+        let mut batch_claimed = HashSet::new();
+        let mut next = HashMap::new();
+        for (name, is_dir) in arrivals {
+            let expected =
+                snapshot_scanning(dir.path(), name, is_dir, &scanning_claimed, &existing);
+            let actual = paste_name_claimed_snapshot_in_batch(
+                dir.path(),
+                name,
+                is_dir,
+                &batch_claimed,
+                &existing,
+                &mut next,
+            );
+            assert_eq!(actual, expected, "stale-snapshot batch name for {name}");
+            scanning_claimed.insert(folded_name(&expected));
+            batch_claimed.insert(folded_name(&actual));
+        }
+    }
+
+    #[test]
     #[ignore = "perf bench: cargo test --release --lib perf_paste_name_collisions -- --ignored --nocapture"]
     fn perf_paste_name_collisions() {
-        for (copies, batch) in [(10usize, 100usize), (10, 1000), (100, 1000), (1000, 1000)] {
+        for (copies, batch) in [
+            (10usize, 100usize),
+            (10, 1000),
+            (100, 1000),
+            (1000, 1000),
+            (1000, 5000),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("notes.txt"), b"").unwrap();
             std::fs::write(dir.path().join("notes copy.txt"), b"").unwrap();
             for n in 2..copies {
                 std::fs::write(dir.path().join(format!("notes copy {n}.txt")), b"").unwrap();
             }
-            let reps = if batch >= 1000 { 3 } else { 5 };
-            let mut times = Vec::new();
-            for _ in 0..reps {
-                let started = std::time::Instant::now();
-                let existing = exact_listing(dir.path());
-                let mut claimed: HashSet<String> = HashSet::new();
-                let mut names = Vec::with_capacity(batch);
-                for _ in 0..batch {
-                    let name = paste_name_claimed_snapshot(
-                        dir.path(),
-                        "notes.txt",
-                        false,
-                        &claimed,
-                        &existing,
-                    );
-                    claimed.insert(folded_name(&name));
-                    names.push(name);
+            let reps = if batch >= 5000 {
+                2
+            } else if batch >= 1000 {
+                3
+            } else {
+                5
+            };
+            let time = |batched: bool| {
+                let mut times = Vec::new();
+                for _ in 0..reps {
+                    let started = std::time::Instant::now();
+                    let existing = exact_listing(dir.path());
+                    let mut claimed: HashSet<String> = HashSet::new();
+                    let mut next_names: HashMap<String, usize> = HashMap::new();
+                    let mut names = Vec::with_capacity(batch);
+                    for _ in 0..batch {
+                        let name = if batched {
+                            paste_name_claimed_snapshot_in_batch(
+                                dir.path(),
+                                "notes.txt",
+                                false,
+                                &claimed,
+                                &existing,
+                                &mut next_names,
+                            )
+                        } else {
+                            snapshot_scanning(dir.path(), "notes.txt", false, &claimed, &existing)
+                        };
+                        claimed.insert(folded_name(&name));
+                        names.push(name);
+                    }
+                    times.push(started.elapsed());
+                    assert_eq!(names.iter().collect::<HashSet<_>>().len(), batch);
+                    std::hint::black_box(&names);
                 }
-                times.push(started.elapsed());
-                assert_eq!(names.iter().collect::<HashSet<_>>().len(), batch);
-                std::hint::black_box(&names);
-            }
-            times.sort();
-            let median = times[times.len() / 2];
+                times.sort();
+                times[times.len() / 2].as_secs_f64() * 1000.0
+            };
+            let before = time(false);
+            let after = time(true);
             eprintln!(
-                "perf_paste_name_collisions K={copies} M={batch} median_ms={:.3}",
-                median.as_secs_f64() * 1000.0
+                "perf_paste_name_collisions K={copies} M={batch} before_ms={before:.3} after_ms={after:.3} speedup={:.1}x",
+                before / after
             );
         }
     }

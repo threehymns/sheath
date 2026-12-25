@@ -736,6 +736,8 @@ impl App {
             std::collections::HashSet::new();
         let mut plan: Vec<(PathBuf, String, String)> = Vec::new();
         let mut existing: Option<std::collections::HashSet<String>> = None;
+        let mut next_names: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         // The destination is canonicalized once, and each source folder once, instead of
         // paying two canonicalize calls per selected row. Each source's link metadata is
         // read fresh so a stale listing flag cannot skip the containment check when a
@@ -789,12 +791,13 @@ impl App {
             let target_name = if own_folder {
                 let existing =
                     existing.get_or_insert_with(|| super::files::exact_listing(destination));
-                super::files::paste_name_claimed_snapshot(
+                super::files::paste_name_claimed_snapshot_in_batch(
                     destination,
                     name,
                     *is_dir,
                     &planned_targets,
                     existing,
+                    &mut next_names,
                 )
             } else {
                 name.clone()
