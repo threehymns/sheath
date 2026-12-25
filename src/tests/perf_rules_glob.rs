@@ -10,6 +10,7 @@
 //! cargo test --release perf_rules_glob -- --ignored --nocapture --test-threads=1
 //! ```
 
+use super::helpers::median;
 use crate::rules::{EntryRef, Rules};
 use std::hint::black_box;
 use std::time::Instant;
@@ -19,11 +20,6 @@ const ROWS: usize = 20_000;
 fn parsed(text: &str) -> Rules {
     let doc: kdl::KdlDocument = text.parse().expect("the bench rule parses");
     Rules::parse(&doc).expect("the bench rule parses")
-}
-
-fn median(samples: &mut [f64]) -> f64 {
-    samples.sort_by(f64::total_cmp);
-    samples[samples.len() / 2]
 }
 
 // One sample is `passes` sweeps of every row through the parsed rules. Every row must be

@@ -9,15 +9,11 @@
 //! cargo test --release perf_places_load -- --ignored --nocapture --test-threads=1
 //! ```
 
+use super::helpers::median;
 use crate::places::{Places, Section};
 use crate::session::Session;
 use std::hint::black_box;
 use std::time::Instant;
-
-fn median_ms(samples: &mut [f64]) -> f64 {
-    samples.sort_by(f64::total_cmp);
-    samples[samples.len() / 2]
-}
 
 // The saved-folder check at startup: the folder is gone, and startup already knows it
 // (`Some(false)` below, the answer its own check paid for). The timed `dropped_folder`
@@ -59,8 +55,8 @@ fn perf_session_stats() {
         }
         baseline.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    let dropped_ms = median_ms(&mut dropped);
-    let baseline_ms = median_ms(&mut baseline);
+    let dropped_ms = median(&mut dropped);
+    let baseline_ms = median(&mut baseline);
     eprintln!(
         "perf_session_stats dropped_folder: median {dropped_ms:.3} ms per {CALLS} calls \
          ({:.0} ns/call); is_dir baseline: median {baseline_ms:.3} ms per {CALLS} calls \
@@ -114,7 +110,7 @@ fn perf_places_load() {
         }
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    let median = median_ms(&mut samples);
+    let median = median(&mut samples);
     eprintln!(
         "perf_places_load Places::at(missing): median {median:.3} ms per {CALLS} loads \
          ({:.0} ns/load)",

@@ -109,9 +109,9 @@ fn icon_rgba(icon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     let color = info.hbmColor;
     let mask = info.hbmMask;
     let pixels = if color.is_null() {
-        None
+        monochrome_rgba(mask)
     } else {
-        bitmap_rgba(color)
+        bitmap_rgba(color, mask)
     };
     unsafe {
         if !color.is_null() {
@@ -124,7 +124,67 @@ fn icon_rgba(icon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     pixels
 }
 
-fn bitmap_rgba(bitmap: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
+fn bitmap_rgba(color: HBITMAP, mask: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height, mut pixels) = dib_rgba(color)?;
+    // A DIB is blue, green, red, alpha; Rune draws red, green, blue, alpha.
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    // A 32-bit icon carries its own alpha. An older icon has none and relies on the AND
+    // mask: a set bit leaves the background showing, a clear bit paints the pixel.
+    if pixels.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+        let mask = (!mask.is_null())
+            .then(|| dib_rgba(mask))
+            .flatten()
+            .filter(|(mask_width, mask_height, _)| *mask_width == width && *mask_height == height);
+        match mask {
+            Some((_, _, mask)) => {
+                for (pixel, mask_pixel) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                    pixel[3] = if mask_pixel[0] != 0 { 0 } else { 255 };
+                }
+            }
+            None => {
+                for pixel in pixels.chunks_exact_mut(4) {
+                    pixel[3] = 255;
+                }
+            }
+        }
+    }
+    Some((width, height, pixels))
+}
+
+/// A monochrome icon's mask holds two stacked bitmaps: the AND mask on top and the XOR mask
+/// below it. A set AND bit is transparent; otherwise the XOR bit picks black or white.
+fn monochrome_rgba(mask: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
+    if mask.is_null() {
+        return None;
+    }
+    let (width, full_height, bits) = dib_rgba(mask)?;
+    let height = full_height / 2;
+    if height == 0 {
+        return None;
+    }
+    let stride = width as usize * 4;
+    let mut pixels = vec![0u8; stride * height as usize];
+    for row in 0..height as usize {
+        let and_row = &bits[row * stride..(row + 1) * stride];
+        let xor_row = &bits[(row + height as usize) * stride..(row + height as usize + 1) * stride];
+        for column in 0..width as usize {
+            if and_row[column * 4] != 0 {
+                continue;
+            }
+            let value = if xor_row[column * 4] != 0 { 255 } else { 0 };
+            let pixel = &mut pixels[(row * width as usize + column) * 4..][..4];
+            pixel[0] = value;
+            pixel[1] = value;
+            pixel[2] = value;
+            pixel[3] = 255;
+        }
+    }
+    Some((width, height, pixels))
+}
+
+fn dib_rgba(bitmap: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     let mut size: BITMAP = unsafe { zeroed() };
     let read = unsafe {
         GetObjectW(
@@ -170,16 +230,6 @@ fn bitmap_rgba(bitmap: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     }
     if copied == 0 {
         return None;
-    }
-    // A DIB is blue, green, red, alpha; Rune draws red, green, blue, alpha.
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    // A mask-only icon carries no alpha; its pixels are opaque where it painted them.
-    if pixels.chunks_exact(4).all(|pixel| pixel[3] == 0) {
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel[3] = 255;
-        }
     }
     Some((width, height, pixels))
 }
