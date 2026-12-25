@@ -12,11 +12,12 @@ use std::path::{Path, PathBuf};
 
 /// What one sidebar build learned about a place from a single stat of where it opens now:
 /// whether its row shows, and the folder it opens (itself when it is a folder, else the
-/// folder holding it, so a file place opens its folder).
+/// folder holding it, so a file place opens its folder). An unmounted volume has no folder
+/// to open or take a drop.
 struct PlaceProbe {
     visible: bool,
     live: PathBuf,
-    folder: PathBuf,
+    folder: Option<PathBuf>,
 }
 
 /// Probes one place once: the one `metadata` of its live path answers both questions the
@@ -32,19 +33,33 @@ fn probe_place(s: &App, place: &Place) -> PlaceProbe {
         // its folder is never read.
         return PlaceProbe {
             visible: false,
-            live: live.clone(),
-            folder: live,
+            live,
+            folder: None,
         };
     }
     let meta = crate::vfs::metadata(&live);
-    let folder = match &meta {
-        Ok(meta) if meta.is_dir() => live.clone(),
-        _ => live
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| live.clone()),
+    let drive = if place.is_volume() {
+        s.drives.find(&place.id)
+    } else {
+        None
     };
-    let visible = (place.is_volume() && s.drives.find(&place.id).is_some()) || meta.is_ok();
+    let folder = match drive {
+        Some(drive) => {
+            if drive.is_mounted() && matches!(&meta, Ok(meta) if meta.is_dir()) {
+                Some(live.clone())
+            } else {
+                None
+            }
+        }
+        None => match &meta {
+            Ok(meta) if meta.is_dir() => Some(live.clone()),
+            _ => live
+                .parent()
+                .map(Path::to_path_buf)
+                .or_else(|| Some(live.clone())),
+        },
+    };
+    let visible = drive.is_some() || meta.is_ok();
     PlaceProbe {
         visible,
         live,
@@ -72,7 +87,7 @@ pub(super) fn sidebar(s: &App, k: &'static Kit) -> El {
             .iter()
             .flat_map(|section| section.iter())
             .filter(|probe| probe.visible)
-            .map(|probe| probe.folder.as_path()),
+            .filter_map(|probe| probe.folder.as_deref()),
     );
     let mut sidebar = Sidebar::new()
         .label("Places")
@@ -136,7 +151,7 @@ fn place_section(
         .filter(|(_, probe)| probe.visible)
         .enumerate()
     {
-        let is_current = current.is_some_and(|folder| folder == probe.folder.as_path());
+        let is_current = current.is_some_and(|folder| probe.folder.as_deref() == Some(folder));
         rows = rows.row(place_row(
             s,
             k,
@@ -145,7 +160,7 @@ fn place_section(
             count,
             place,
             &probe.live,
-            &probe.folder,
+            probe.folder.as_deref(),
             is_current,
         ));
     }
@@ -279,13 +294,13 @@ fn place_row(
     count: usize,
     place: &Place,
     live: &Path,
-    folder: &Path,
+    folder: Option<&Path>,
     is_current: bool,
 ) -> El {
     // A volume opens at its drive's mountpoint, not its stored path; a place that is a file
     // opens its folder, and a drop on it lands there too. Both were probed once for this
     // build (see `probe_place`), so the row asks the disk nothing.
-    let target = folder.to_path_buf();
+    let target = folder.map(Path::to_path_buf);
     let id = place.id.clone();
     let open_id = id.clone();
     let menu_id = place.id.clone();
@@ -317,74 +332,83 @@ fn place_row(
                 s.move_place(section, from, to);
             }),
     };
-    let dest = target.clone();
-    let feedback_dest = dest.clone();
-    // A drop on a file place lands in the folder holding it, so the feedback names that
-    // folder, not the file place.
-    let dest_name = if target.as_path() == live {
-        place.name.clone()
-    } else {
-        target
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| target.display().to_string())
-    };
-    let hover_id = place.id.clone();
-    let drop_id = hover_id.clone();
-    row.build(k)
+    let layout_target = target.clone();
+    let mut built = row
+        .build(k)
         .key(format!("place-{id}"))
         .on_secondary_press(move |s: &mut App, press, _: &mut Tx| {
             s.open_place_menu(menu_id.clone(), press);
         })
         .on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
-            // The drop indicator reads this; a report that moved the row commits.
-            if !s.set_place_at(id.clone(), rect, target.clone(), section, index) {
+            // The drop indicator reads this; a report that moved the row commits. An
+            // unmounted volume has no folder to land in, so its row records the current
+            // folder as a sentinel that keeps the center drop from aiming at a stale path.
+            let path = layout_target.clone().unwrap_or_else(|| s.cwd.clone());
+            if !s.set_place_at(id.clone(), rect, path, section, index) {
                 tx.live_only();
             }
-        })
-        // Files dropped from another app land in the place's folder; the row's edges still
-        // insert a place for this app's own icon drag-out — from this window, or from a
-        // sibling window whose published paths match — landing on an edge inserts the
-        // dragged rows there, as the internal drag does.
-        .on_drop_files(move |s: &mut App, files, tx| {
-            if s.own_session_for(files)
-                && let Some(point) = tx.drop_point()
-                && let Some(at) = s.places_at.get(&drop_id).cloned()
-            {
-                let edge = crate::app::PLACE_EDGE_BAND;
-                if point.y < edge || point.y > at.rect[3] - edge {
-                    let index = if point.y < at.rect[3] * 0.5 {
-                        at.index
-                    } else {
-                        at.index + 1
-                    };
-                    if s.own_session() {
-                        let ids = s.own_drag_ids();
-                        // Nothing was transferred: the moved cleanup must leave the dragged
-                        // originals standing, or inserting the place deletes them.
-                        if let Some(pressed) = s.own_drag_pressed.clone()
-                            && let Some(paths) = s.drag_out_paths(&pressed)
-                        {
-                            s.record_drop_left(&paths);
+        });
+    if let Some(dest) = target {
+        let feedback_dest = dest.clone();
+        // A drop on a file place lands in the folder holding it, so the feedback names that
+        // folder, not the file place.
+        let dest_name = if dest.as_path() == live {
+            place.name.clone()
+        } else {
+            dest.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| dest.display().to_string())
+        };
+        let hover_id = place.id.clone();
+        let drop_id = hover_id.clone();
+        built = built
+            // Files dropped from another app land in the place's folder; the row's edges
+            // still insert a place for this app's own icon drag-out — from this window, or
+            // from a sibling window whose published paths match — landing on an edge
+            // inserts the dragged rows there, as the internal drag does.
+            .on_drop_files(move |s: &mut App, files, tx| {
+                if s.own_session_for(files)
+                    && let Some(point) = tx.drop_point()
+                    && let Some(at) = s.places_at.get(&drop_id).cloned()
+                {
+                    let edge = crate::app::PLACE_EDGE_BAND;
+                    if point.y < edge || point.y > at.rect[3] - edge {
+                        let index = if point.y < at.rect[3] * 0.5 {
+                            at.index
+                        } else {
+                            at.index + 1
+                        };
+                        if s.own_session() {
+                            let ids = s.own_drag_ids();
+                            // Nothing was transferred: the moved cleanup must leave the
+                            // dragged originals standing, or inserting the place deletes them.
+                            if let Some(pressed) = s.own_drag_pressed.clone()
+                                && let Some(paths) = s.drag_out_paths(&pressed)
+                            {
+                                s.record_drop_left(&paths);
+                            }
+                            s.add_places(at.section, index, &ids);
+                        } else {
+                            // The drag began in another window: its rows are not in this
+                            // listing, so the place is inserted by the dropped paths, and
+                            // recording them left is what spares the originals in the
+                            // source window's moved cleanup.
+                            s.record_drop_left(files);
+                            s.add_places_by_paths(at.section, index, files);
                         }
-                        s.add_places(at.section, index, &ids);
-                    } else {
-                        // The drag began in another window: its rows are not in this
-                        // listing, so the place is inserted by the dropped paths, and
-                        // recording them left is what spares the originals in the
-                        // source window's moved cleanup.
-                        s.record_drop_left(files);
-                        s.add_places_by_paths(at.section, index, files);
+                        return;
                     }
-                    return;
                 }
-            }
-            s.external_drop_into(files, &dest, tx)
-        })
-        .accepts_drag(|s: &App, _| s.ext_drag_ok())
-        .drop_feedback(move |s: &App, info| s.ext_place_feedback(info, &feedback_dest, &dest_name))
-        .on_drop_hover(move |s: &mut App, over, _| s.ext_place_hover(&hover_id, over))
+                s.external_drop_into(files, &dest, tx)
+            })
+            .accepts_drag(|s: &App, _| s.ext_drag_ok())
+            .drop_feedback(move |s: &App, info| {
+                s.ext_place_feedback(info, &feedback_dest, &dest_name)
+            })
+            .on_drop_hover(move |s: &mut App, over, _| s.ext_place_hover(&hover_id, over));
+    }
+    built
 }
 
 fn favourites_drag(s: &mut App) -> &mut Reorder {
