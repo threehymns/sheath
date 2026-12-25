@@ -380,6 +380,7 @@ impl App {
             self.accept_granted_folder(path);
             redraw = true;
         }
+        redraw |= self.poll_place_probes(tx);
         if let Some(error) = crate::vfs::take_error() {
             self.error = Some(error);
             redraw = true;

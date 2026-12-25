@@ -1,4 +1,5 @@
 use crate::app::App;
+use crate::app::PlaceProbe;
 use crate::drives::{Drive, DriveAction};
 use crate::keybinds::Action;
 use crate::places::{Place, Section};
@@ -8,61 +9,13 @@ use rune_kit::{
     ControlSize, IconButton, IconButtonVariant, Kit, Sidebar, SidebarRow, SidebarSection, Spinner,
 };
 use rune_theme_opencode as theme;
-use std::path::{Path, PathBuf};
-
-/// What one sidebar build learned about a place from a single stat of where it opens now:
-/// whether its row shows, and the folder it opens (itself when it is a folder, else the
-/// folder holding it, so a file place opens its folder).
-struct PlaceProbe {
-    visible: bool,
-    live: PathBuf,
-    folder: PathBuf,
-}
-
-/// Probes one place once: the one `metadata` of its live path answers both questions the
-/// build asks of every row — [`Place::is_available_on`]'s stored-path existence (the live
-/// path is the stored path whenever that fallback applies: a listed volume is visible
-/// whatever the stat says, and an unlisted or unmounted one opens where it is stored) and
-/// the folder a file place opens. Nothing is kept past this build, so a folder recreated
-/// while the app runs brings its builtin's row back on the next frame, as it always has.
-fn probe_place(s: &App, place: &Place) -> PlaceProbe {
-    let live = s.place_live_path(place);
-    if place.hidden {
-        // A hidden place is never drawn nor a current candidate, so it needs no stat and
-        // its folder is never read.
-        return PlaceProbe {
-            visible: false,
-            live: live.clone(),
-            folder: live,
-        };
-    }
-    let meta = crate::vfs::metadata(&live);
-    let folder = match &meta {
-        Ok(meta) if meta.is_dir() => live.clone(),
-        _ => live
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| live.clone()),
-    };
-    let visible = (place.is_volume() && s.drives.find(&place.id).is_some()) || meta.is_ok();
-    PlaceProbe {
-        visible,
-        live,
-        folder,
-    }
-}
+use std::path::Path;
 
 pub(super) fn sidebar(s: &App, k: &'static Kit) -> El {
-    // One probe per place for the whole build, across both sections: the sections used to
-    // re-ask visibility and the opening folder of every place between them, several stats
-    // per place per frame.
-    let probed: [Vec<PlaceProbe>; 2] = std::array::from_fn(|index| {
-        s.places
-            .places(Section::ALL[index])
-            .iter()
-            .map(|place| probe_place(s, place))
-            .collect()
-    });
+    // One cached probe per place for the whole build, across both sections. The probes refresh
+    // in `poll` (synchronously only when places or drives changed, otherwise on the worker),
+    // so a frame reads the last answer and does no filesystem work.
+    let probed = s.place_probes();
     // Every shown place competes, across both sections: a place is current when the folder on
     // screen is inside it and no other place is a closer ancestor of that folder. A volume
     // competes at its drive's mountpoint, not its stored path (the probe's folder).

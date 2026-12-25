@@ -111,6 +111,9 @@ impl App {
     }
 
     pub fn reload(&mut self) {
+        // A read may be the first sight of a place folder created or removed, so let the
+        // sidebar's cached probes refresh on the worker rather than re-statting every frame.
+        self.place_probes.mark_dirty();
         // A read means the folders below may have changed too, so the index starts over.
         self.finder.invalidate(&self.cwd);
         // While a search shows, this read refreshes the folder's parked rows; the query runs

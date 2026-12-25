@@ -1,8 +1,198 @@
 use super::sheets::validate_name;
 use super::{App, Location, Sheet, SheetKind};
 use crate::places::{Place, Section};
-use rune::{PointerPress, TextEdit};
+use rune::{Latest, PointerPress, TextEdit, Tx, WakeKey, Waker};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How long a cached sidebar availability probe stays good before a worker refreshes it in the
+/// background. Filesystem changes that go through the app mark the probes dirty sooner, so a
+/// folder created or removed by a reload lands without waiting for this cadence. One second
+/// keeps an out-of-band change short-lived while still keeping the stat off the frame.
+const PROBE_REFRESH_EVERY: Duration = Duration::from_secs(1);
+const PLACE_PROBE_WAKE: WakeKey = WakeKey::new(7);
+
+/// What one sidebar build learned about a place from a single stat of where it opens now:
+/// whether its row shows, and the folder it opens (itself when it is a folder, else the folder
+/// holding it, so a file place opens its folder).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlaceProbe {
+    pub(crate) visible: bool,
+    pub(crate) live: PathBuf,
+    pub(crate) folder: PathBuf,
+}
+
+struct ProbeRequest {
+    hidden: bool,
+    live: PathBuf,
+    listed_volume: bool,
+}
+
+fn probe_section(requests: Vec<ProbeRequest>) -> Vec<PlaceProbe> {
+    requests
+        .into_iter()
+        .map(|request| {
+            if request.hidden {
+                return PlaceProbe {
+                    visible: false,
+                    live: request.live.clone(),
+                    folder: request.live,
+                };
+            }
+            let meta = crate::vfs::metadata(&request.live);
+            let folder = match &meta {
+                Ok(meta) if meta.is_dir() => request.live.clone(),
+                _ => request
+                    .live
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| request.live.clone()),
+            };
+            let visible = request.listed_volume || meta.is_ok();
+            PlaceProbe {
+                visible,
+                live: request.live,
+                folder,
+            }
+        })
+        .collect()
+}
+
+fn probe_requests(requests: [Vec<ProbeRequest>; 2]) -> [Vec<PlaceProbe>; 2] {
+    let [favourites, locations] = requests;
+    [probe_section(favourites), probe_section(locations)]
+}
+
+/// The sidebar's place probes, kept across frames. A frame reads the last answer, while a
+/// signature change probes synchronously (only when places or drives changed) and a filesystem
+/// refresh runs on the shared worker pool so a slow or sleeping place never stalls the frame.
+#[derive(Default)]
+pub(crate) struct SidebarProbes {
+    probes: [Vec<PlaceProbe>; 2],
+    key: Option<u64>,
+    epoch: u64,
+    checked: Option<Instant>,
+    dirty: bool,
+    job: Latest<[Vec<PlaceProbe>; 2]>,
+}
+
+impl SidebarProbes {
+    pub(crate) fn set_waker(&mut self, wake: Waker) {
+        self.job.set_waker(wake);
+    }
+
+    pub(crate) fn probes(&self) -> &[Vec<PlaceProbe>; 2] {
+        &self.probes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn install(&mut self, found: [Vec<PlaceProbe>; 2]) -> bool {
+        if self.probes == found {
+            return false;
+        }
+        self.probes = found;
+        self.epoch = self.epoch.wrapping_add(1);
+        true
+    }
+}
+
+impl App {
+    /// A hash of every input to the place probes: the places' identity, path and visibility,
+    /// and the drives' identity and mountpoint. Recomputing it costs no filesystem work.
+    fn sidebar_probe_key(&self) -> u64 {
+        let mut hash = DefaultHasher::new();
+        for section in Section::ALL {
+            section.key().hash(&mut hash);
+            for place in self.places.places(section) {
+                place.id.hash(&mut hash);
+                place.path.hash(&mut hash);
+                place.hidden.hash(&mut hash);
+                place.is_volume().hash(&mut hash);
+            }
+        }
+        for drive in self.drives.drives() {
+            drive.id.hash(&mut hash);
+            drive.mountpoint.hash(&mut hash);
+        }
+        hash.finish()
+    }
+
+    fn sidebar_probe_requests(&self) -> [Vec<ProbeRequest>; 2] {
+        std::array::from_fn(|index| {
+            self.places
+                .places(Section::ALL[index])
+                .iter()
+                .map(|place| ProbeRequest {
+                    hidden: place.hidden,
+                    live: place.live_path(&self.drives),
+                    listed_volume: place.is_volume() && self.drives.find(&place.id).is_some(),
+                })
+                .collect()
+        })
+    }
+
+    /// Lands a probe answer and starts the next refresh when the inputs changed or the cache is
+    /// due. Arms a keyed wake for the next periodic refresh so an idle window does not keep
+    /// stale availability forever. Returns whether the sidebar's cached availability changed
+    /// and needs a redraw.
+    pub(super) fn poll_place_probes(&mut self, tx: &mut Tx) -> bool {
+        let mut redraw = false;
+        if let Some(found) = self.place_probes.job.take() {
+            self.place_probes.checked = Some(Instant::now());
+            redraw |= self.place_probes.install(found);
+        }
+        if !self.sidebar.is_open() {
+            tx.cancel_wake(PLACE_PROBE_WAKE);
+            return redraw;
+        }
+        let key = self.sidebar_probe_key();
+        if self.place_probes.key != Some(key) {
+            let requests = self.sidebar_probe_requests();
+            let found = probe_requests(requests);
+            self.place_probes.job.cancel();
+            redraw |= self.place_probes.install(found);
+            self.place_probes.key = Some(key);
+            self.place_probes.checked = Some(Instant::now());
+            self.place_probes.dirty = false;
+        } else {
+            let due = self
+                .place_probes
+                .checked
+                .is_none_or(|at| at.elapsed() >= PROBE_REFRESH_EVERY);
+            if (self.place_probes.dirty || due) && !self.place_probes.job.is_pending() {
+                let requests = self.sidebar_probe_requests();
+                self.place_probes.job.request(requests, probe_requests);
+                self.place_probes.checked = Some(Instant::now());
+                self.place_probes.dirty = false;
+            }
+        }
+        if self.place_probes.job.is_pending() {
+            // The worker's waker brings the finished answer in; a timer now would be a
+            // zero-delay loop while the probe is still running.
+            return redraw;
+        }
+        let wait = self.place_probes.checked.map_or(Duration::ZERO, |at| {
+            PROBE_REFRESH_EVERY.saturating_sub(at.elapsed())
+        });
+        tx.wake_after_key(PLACE_PROBE_WAKE, wait);
+        redraw
+    }
+}
 
 pub struct PlaceMenu {
     pub id: String,

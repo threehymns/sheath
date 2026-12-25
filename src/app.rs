@@ -50,6 +50,7 @@ pub use input::{list_key, on_key, viewport_key};
 pub use location::Location;
 pub use marquee::Marquee;
 pub use paths::{home_dir, is_home_path, root_dir};
+pub(crate) use places::PlaceProbe;
 pub use places::{DriveMenu, PlaceMenu, PlaceRename, place_rename_edit};
 pub use rules_view::{RULE_ROW_HEIGHT, RuleDrag, RuleEdit, RuleMenu, RuleProp, rule_key};
 pub use scrolling::{FILES, poll};
@@ -177,6 +178,7 @@ pub struct App {
     pub visit: Resolved,
     pub views: Views,
     pub places: Places,
+    place_probes: places::SidebarProbes,
     pub drives: Drives,
     pub favourites_drag: Reorder,
     pub locations_drag: Reorder,
@@ -475,6 +477,7 @@ impl App {
             visit: Resolved::default(),
             views: Views::default(),
             places: Places::default(),
+            place_probes: places::SidebarProbes::default(),
             drives: Drives::default(),
             favourites_drag: Reorder::new().gap(PLACE_ROW_GAP),
             locations_drag: Reorder::new().gap(PLACE_ROW_GAP),
@@ -525,6 +528,20 @@ impl App {
             search_applied: String::new(),
             pending_reveal: None,
         }
+    }
+
+    pub(crate) fn place_probes(&self) -> &[Vec<PlaceProbe>; 2] {
+        self.place_probes.probes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn place_probe_epoch(&self) -> u64 {
+        self.place_probes.epoch()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn place_probes_dirty(&self) -> bool {
+        self.place_probes.dirty()
     }
 
     pub fn reload_rules(&mut self) {
@@ -850,6 +867,11 @@ impl App {
     /// A toast's reading time runs only while the window shows, as the kit's toast stack does:
     /// hiding pauses every timer, and showing starts each again with what it had left.
     pub fn window_visibility(&mut self, visible: bool) {
+        if visible {
+            // A hidden window may have missed place folders appearing or disappearing. Refresh
+            // the cached sidebar probes on the next poll instead of showing stale rows.
+            self.place_probes.mark_dirty();
+        }
         let now = self.toast_now();
         let page = if visible {
             ToastPage::Shown
@@ -1140,6 +1162,7 @@ pub fn setup(s: &mut App, wake: Waker) {
     s.sorter.set_waker(wake.clone());
     s.finder.set_waker(wake.clone());
     s.drives.set_waker(wake.clone());
+    s.place_probes.set_waker(wake.clone());
     s.store.watch(wake.clone());
     s.watch(wake);
 }
