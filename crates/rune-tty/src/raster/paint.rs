@@ -148,10 +148,10 @@ impl<'a> Surface<'a> {
     }
 }
 
-/// Paints one grid row: the selection, backgrounds, cell-filling shapes, then the glyphs and the
-/// rules the pen asks for.
-pub fn paint_line(
-    atlas: &Atlas,
+/// Paints one grid row's backgrounds: the search matches, the selection and the cell
+/// backgrounds. The cell-filling shapes and the glyphs are painted after any image that sits
+/// between the backgrounds and the text.
+pub fn paint_background(
     surface: &mut Surface,
     line: &Line,
     cell_px: u32,
@@ -199,6 +199,18 @@ pub fn paint_line(
             rgb(bg),
         );
     }
+}
+
+/// Paints one grid row's text: the cell-filling shapes, the glyphs and the rules the pen asks
+/// for.
+pub fn paint_text(
+    atlas: &Atlas,
+    surface: &mut Surface,
+    line: &Line,
+    cell_px: u32,
+    line_px: u32,
+    palette: Palette,
+) {
     // Shapes snap to whole device pixels from the cell's own column, so two cells' rules abut
     // instead of leaving the hairline a font's glyph leaves.
     for shape in &line.shapes {
