@@ -15,12 +15,14 @@ const RED_PIXEL: &[u8] = b"\x1b[2J\x1b[H\x1b_Ga=T,f=24,s=1,v=1,c=1,r=1,i=1;/wAA\
 fn engine(cols: u16, rows: u16) -> (tempfile::TempDir, Engine) {
     let dir = tempfile::tempdir().unwrap();
     let wake: rune::Waker = std::sync::Arc::new(|| {});
+    // A 1x display keeps the placement offsets in points, so the expected geometry holds
+    // whether the engine reports device pixels or points.
     let engine = Engine::spawn(
         dir.path(),
         cols,
         rows,
         (8.0, 16.0),
-        2.0,
+        1.0,
         rune_tty::theme(true),
         wake,
     )
