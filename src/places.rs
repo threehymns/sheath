@@ -270,6 +270,31 @@ impl Places {
         paths: &[PathBuf],
         drives: &Drives,
     ) -> bool {
+        // The index counts the places on screen, which is the volume-aware set `reorder`
+        // and the sidebar both read (`is_available_on`): a listed but unmounted volume
+        // holds a visible slot its stored path alone would not.
+        let slots: Vec<usize> = section
+            .list(self)
+            .iter()
+            .enumerate()
+            .filter(|(_, place)| place.is_available_on(drives))
+            .map(|(at, _)| at)
+            .collect();
+        self.insert_slots(section, index, paths, &slots)
+    }
+
+    /// Inserts into the visible slot list already probed by the sidebar. The stored place
+    /// list can contain hidden or missing entries between visible rows, so `slots` maps each
+    /// visible index to its underlying list index. Unhiding an existing hidden place removes
+    /// it from that list first; any visible slot after it shifts down with the removal.
+    pub fn insert_slots(
+        &mut self,
+        section: Section,
+        index: usize,
+        paths: &[PathBuf],
+        slots: &[usize],
+    ) -> bool {
+        let mut slots = slots.to_vec();
         let mut fresh = Vec::new();
         for path in paths {
             if !crate::vfs::exists(path) || fresh.iter().any(|place: &Place| place.path == *path) {
@@ -278,7 +303,15 @@ impl Places {
             match self.find_path(path).cloned() {
                 Some(place) if !place.hidden => continue,
                 Some(mut place) => {
-                    self.take(&place.id);
+                    if let Some((removed_section, removed_at)) = self.take_at(&place.id)
+                        && removed_section == section
+                    {
+                        for slot in &mut slots {
+                            if *slot > removed_at {
+                                *slot -= 1;
+                            }
+                        }
+                    }
                     place.hidden = false;
                     fresh.push(place);
                 }
@@ -297,19 +330,12 @@ impl Places {
         if fresh.is_empty() {
             return false;
         }
-        let at = {
-            // The index counts the places on screen, which is the volume-aware set `reorder`
-            // and the sidebar both read (`is_available_on`): a listed but unmounted volume
-            // holds a visible slot its stored path alone would not.
-            let list = section.list(self);
-            list.iter()
-                .enumerate()
-                .filter(|(_, place)| place.is_available_on(drives))
-                .map(|(at, _)| at)
-                .nth(index)
-                .unwrap_or(list.len())
-        };
         let list = section.list_mut(self);
+        let at = slots
+            .get(index)
+            .copied()
+            .filter(|&slot| slot < list.len())
+            .unwrap_or(list.len());
         for (offset, place) in fresh.into_iter().enumerate() {
             list.insert(at + offset, place);
         }
@@ -323,11 +349,12 @@ impl Places {
             .find(|place| place.path == path)
     }
 
-    fn take(&mut self, id: &str) -> Option<Place> {
+    fn take_at(&mut self, id: &str) -> Option<(Section, usize)> {
         for section in Section::ALL {
             let list = section.list_mut(self);
             if let Some(at) = list.iter().position(|place| place.id == id) {
-                return Some(list.remove(at));
+                list.remove(at);
+                return Some((section, at));
             }
         }
         None
@@ -337,14 +364,30 @@ impl Places {
         if from == to {
             return false;
         }
-        let places = section.list_mut(self);
-        let slots: Vec<usize> = places
+        let slots: Vec<usize> = section
+            .list(self)
             .iter()
             .enumerate()
             .filter(|(_, place)| place.is_available_on(drives))
             .map(|(index, _)| index)
             .collect();
-        if from >= slots.len() || to >= slots.len() {
+        self.reorder_slots(section, from, to, &slots)
+    }
+
+    /// Reorders the visible rows using the probe-derived slot list from the sidebar, without
+    /// rechecking every stored place against the disk.
+    pub fn reorder_slots(
+        &mut self,
+        section: Section,
+        from: usize,
+        to: usize,
+        slots: &[usize],
+    ) -> bool {
+        if from == to || from >= slots.len() || to >= slots.len() {
+            return false;
+        }
+        let places = section.list_mut(self);
+        if slots.iter().any(|&slot| slot >= places.len()) {
             return false;
         }
         let mut shown: Vec<Place> = slots.iter().map(|&slot| places[slot].clone()).collect();
@@ -574,6 +617,226 @@ fn place_node(place: &Place) -> KdlNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drives::Drive;
+
+    fn place_at(path: &Path, hidden: bool) -> Place {
+        let id = place_id(path);
+        Place {
+            name: label_for(path),
+            icon: icon_for(&id),
+            id,
+            path: path.to_path_buf(),
+            hidden,
+        }
+    }
+
+    fn volume_place() -> Place {
+        Place {
+            id: "volume:stick".to_owned(),
+            name: "Stick".to_owned(),
+            icon: icon_for("volume:stick"),
+            path: PathBuf::from("/nonexistent/old-stick"),
+            hidden: false,
+        }
+    }
+
+    fn listed_volume() -> Drives {
+        Drives::fixed(vec![Drive {
+            id: "volume:stick".to_owned(),
+            name: "stick".to_owned(),
+            device: "/dev/stick".to_owned(),
+            mountpoint: None,
+        }])
+    }
+
+    fn ids(places: &Places) -> Vec<&str> {
+        places
+            .places(Section::Favourites)
+            .iter()
+            .map(|place| place.id.as_str())
+            .collect()
+    }
+
+    fn with_favourites(favourites: Vec<Place>) -> Places {
+        Places {
+            favourites,
+            ..Places::default()
+        }
+    }
+
+    #[test]
+    fn reorder_slots_matches_visible_reorder_around_hidden_and_unavailable_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir.path().join("hidden");
+        let alpha = dir.path().join("alpha");
+        let second = dir.path().join("second");
+        let third = dir.path().join("third");
+        for path in [&hidden, &alpha, &second, &third] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let missing = dir.path().join("missing");
+        let mut places = with_favourites(vec![
+            place_at(&hidden, true),
+            place_at(&missing, false),
+            place_at(&alpha, false),
+            volume_place(),
+            place_at(&second, false),
+            place_at(&third, false),
+        ]);
+        let drives = listed_volume();
+        let slots: Vec<usize> = places
+            .favourites
+            .iter()
+            .enumerate()
+            .filter(|(_, place)| place.is_available_on(&drives))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(slots, [2, 3, 4, 5], "hidden and missing rows hold no slots");
+        let expected = [
+            place_at(&hidden, true).id,
+            place_at(&missing, false).id,
+            volume_place().id,
+            place_at(&second, false).id,
+            place_at(&third, false).id,
+            place_at(&alpha, false).id,
+        ];
+        assert!(places.reorder_slots(Section::Favourites, 0, 3, &slots));
+        assert_eq!(
+            ids(&places),
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert!(places.favourites[0].hidden, "the hidden place stays hidden");
+        assert!(
+            !places.reorder_slots(Section::Favourites, 0, 99, &slots),
+            "an out-of-range visible slot does not move"
+        );
+
+        let mut fallback = with_favourites(vec![
+            place_at(&hidden, true),
+            place_at(&missing, false),
+            place_at(&alpha, false),
+            volume_place(),
+            place_at(&second, false),
+            place_at(&third, false),
+        ]);
+        assert!(fallback.reorder(Section::Favourites, 0, 3, &drives));
+        assert_eq!(
+            ids(&fallback),
+            ids(&places),
+            "cached and probed reorder agree"
+        );
+    }
+
+    #[test]
+    fn insert_slots_matches_probed_insert_with_hidden_and_volume_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir.path().join("hidden");
+        let alpha = dir.path().join("alpha");
+        let second = dir.path().join("second");
+        let added = dir.path().join("added");
+        for path in [&hidden, &alpha, &second, &added] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let missing = dir.path().join("missing");
+        let drives = listed_volume();
+        let initial = || {
+            with_favourites(vec![
+                place_at(&hidden, true),
+                place_at(&alpha, false),
+                place_at(&missing, false),
+                volume_place(),
+                place_at(&second, false),
+            ])
+        };
+        let mut places = initial();
+        let slots: Vec<usize> = places
+            .favourites
+            .iter()
+            .enumerate()
+            .filter(|(_, place)| place.is_available_on(&drives))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(slots, [1, 3, 4]);
+        assert!(places.insert_slots(Section::Favourites, 2, std::slice::from_ref(&added), &slots));
+        let expected = [
+            place_at(&hidden, true).id,
+            place_at(&alpha, false).id,
+            place_at(&missing, false).id,
+            volume_place().id,
+            place_at(&added, false).id,
+            place_at(&second, false).id,
+        ];
+        assert_eq!(
+            ids(&places),
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+
+        let mut fallback = initial();
+        assert!(fallback.insert(
+            Section::Favourites,
+            2,
+            std::slice::from_ref(&added),
+            &drives
+        ));
+        assert_eq!(
+            ids(&fallback),
+            ids(&places),
+            "cached and probed insert agree"
+        );
+    }
+
+    #[test]
+    fn insert_slots_shifts_after_unhiding_an_existing_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir.path().join("hidden");
+        let alpha = dir.path().join("alpha");
+        let second = dir.path().join("second");
+        for path in [&hidden, &alpha, &second] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let drives = listed_volume();
+        let initial = || {
+            with_favourites(vec![
+                place_at(&hidden, true),
+                place_at(&alpha, false),
+                place_at(&second, false),
+            ])
+        };
+        let mut places = initial();
+        let slots = [1, 2];
+        assert!(places.insert_slots(
+            Section::Favourites,
+            1,
+            std::slice::from_ref(&hidden),
+            &slots
+        ));
+        let expected = [
+            place_at(&alpha, false).id,
+            place_at(&hidden, false).id,
+            place_at(&second, false).id,
+        ];
+        assert_eq!(
+            ids(&places),
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert!(
+            !places.favourites[1].hidden,
+            "the hidden place is shown again"
+        );
+
+        let mut fallback = initial();
+        assert!(fallback.insert(
+            Section::Favourites,
+            1,
+            std::slice::from_ref(&hidden),
+            &drives
+        ));
+        assert_eq!(
+            ids(&fallback),
+            ids(&places),
+            "cached and probed unhide agree"
+        );
+    }
 
     #[test]
     fn duplicate_blocks_merge_and_wrong_typed_entries_are_reported_skipped() {

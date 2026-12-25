@@ -1167,6 +1167,8 @@ impl App {
     /// Adds `paths` as places at `index`: a sibling window's own-session edge drop,
     /// whose listing may hold none of the dragged rows (`add_places` reads ids off
     /// this window's listing), so the insertion is by path and saved as usual.
+    // Fallback for callers without probed sidebar slots.
+    #[allow(dead_code)]
     pub fn add_places_by_paths(&mut self, section: Section, index: usize, paths: &[PathBuf]) {
         if self.pick.is_some() {
             return;
