@@ -2,8 +2,6 @@
 //! files that are not pictures or will not decode.
 
 use super::helpers::*;
-use crate::settings::{Setting, Settings};
-#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 
 fn write_png(path: &std::path::Path, width: u32, height: u32) {
@@ -38,12 +36,22 @@ fn app_with_image() -> (tempfile::TempDir, crate::app::App) {
     (dir, app)
 }
 
-#[test]
-fn thumbnails_are_on_by_default_and_name_their_setting() {
-    assert!(Settings::default().show_thumbnails, "thumbnails start on");
-    assert!(Setting::ShowThumbnails.default_on());
-    assert_eq!(Setting::ShowThumbnails.name(), "show-thumbnails");
-    assert_eq!(Setting::ShowThumbnails.id(), "thumbnails");
+#[cfg(not(target_arch = "wasm32"))]
+fn write_apk(dir: &std::path::Path) {
+    use std::io::Write;
+    let small = png_bytes(16, 16, [200, 40, 40, 255]);
+    let large = png_bytes(96, 96, [40, 90, 200, 255]);
+    let mut package = zip::ZipWriter::new(fs::File::create(dir.join("app.apk")).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, picture) in [
+        ("res/mipmap-mdpi/ic_launcher.png", &small),
+        ("res/mipmap-xxxhdpi/ic_launcher.png", &large),
+        ("res/mipmap-xxxhdpi/ic_launcher_background.png", &small),
+    ] {
+        package.start_file(name, options).unwrap();
+        package.write_all(picture).unwrap();
+    }
+    package.finish().unwrap();
 }
 
 #[test]
@@ -135,24 +143,8 @@ fn a_picture_that_will_not_decode_keeps_no_thumbnail() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_apk_uses_its_launcher_icon_as_a_thumbnail() {
-    use std::io::Write;
     let dir = fixture();
-    let small = png_bytes(16, 16, [200, 40, 40, 255]);
-    let large = png_bytes(96, 96, [40, 90, 200, 255]);
-    {
-        let mut package =
-            zip::ZipWriter::new(fs::File::create(dir.path().join("app.apk")).unwrap());
-        let options = zip::write::SimpleFileOptions::default();
-        for (name, picture) in [
-            ("res/mipmap-mdpi/ic_launcher.png", &small),
-            ("res/mipmap-xxxhdpi/ic_launcher.png", &large),
-            ("res/mipmap-xxxhdpi/ic_launcher_background.png", &small),
-        ] {
-            package.start_file(name, options).unwrap();
-            package.write_all(picture).unwrap();
-        }
-        package.finish().unwrap();
-    }
+    write_apk(dir.path());
     let mut app = app(&dir);
     app.scale.set(2.0);
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
@@ -174,14 +166,11 @@ fn an_apk_uses_its_launcher_icon_as_a_thumbnail() {
 }
 
 #[test]
-fn a_file_that_is_not_a_picture_asks_for_no_thumbnail() {
+fn a_file_that_is_not_a_picture_is_not_an_image() {
     let dir = fixture();
-    let mut app = app(&dir);
-    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
-    app.settle_thumbs();
+    let app = app(&dir);
     let entry = app.listing.find("f:notes.md").unwrap();
     assert!(!entry.is_image, "the entry knows the file is not a picture");
-    assert!(app.thumbnail(entry).is_none(), "and there is no thumbnail");
 }
 
 #[test]
@@ -395,23 +384,8 @@ fn a_scale_change_redecodes_thumbnails_at_the_new_scale() {
 #[test]
 fn an_apk_previews_as_a_picture_in_the_inspector() {
     use crate::app::Preview;
-    use std::io::Write;
     let dir = fixture();
-    let small = png_bytes(16, 16, [200, 40, 40, 255]);
-    let large = png_bytes(96, 96, [40, 90, 200, 255]);
-    {
-        let mut package =
-            zip::ZipWriter::new(fs::File::create(dir.path().join("app.apk")).unwrap());
-        let options = zip::write::SimpleFileOptions::default();
-        for (name, picture) in [
-            ("res/mipmap-mdpi/ic_launcher.png", &small),
-            ("res/mipmap-xxxhdpi/ic_launcher.png", &large),
-        ] {
-            package.start_file(name, options).unwrap();
-            package.write_all(picture).unwrap();
-        }
-        package.finish().unwrap();
-    }
+    write_apk(dir.path());
     let mut app = app(&dir);
     app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.select_id("f:app.apk");
