@@ -328,7 +328,11 @@ impl Archive {
             // A match under a hidden folder is hidden itself, however plain its leaf name
             // reads — the listing filter only sees the leaf, so the search must skip it
             // here, as the disk walk never visits a hidden folder when they are off.
-            if !show_hidden && rest.split('/').any(|part| part.starts_with('.')) {
+            if !show_hidden
+                && rest
+                    .split(|ch| ch == '/' || (cfg!(windows) && ch == '\\'))
+                    .any(|part| part.starts_with('.'))
+            {
                 continue;
             }
             if entries.len() >= limit {
@@ -632,7 +636,11 @@ impl App {
         if rest.as_os_str().is_empty() {
             return Some(String::new());
         }
-        Some(rest.to_string_lossy().replace('\\', "/"))
+        Some(if cfg!(windows) {
+            rest.to_string_lossy().replace('\\', "/")
+        } else {
+            rest.to_string_lossy().into_owned()
+        })
     }
 
     /// Opens a row that names an archive, or an entry inside the open one. `false` leaves the row
@@ -1210,9 +1218,17 @@ fn has_children(items: &BTreeMap<String, Item>, inner: &str) -> bool {
 
 /// An archive's own path, with `/` separators and no `.` or `..` parts. An absolute path loses
 /// its root, so an entry can never name a place outside the archive; a Windows drive (`C:` in
-/// `C:\foo` or `C:/foo`) loses its drive the same way, so no part starts with one.
+/// `C:\foo` or `C:/foo`) loses its drive the same way, so no part starts with one. A backslash
+/// separates parts only on Windows, or in a path carrying a Windows drive; on Unix it is a
+/// character a name can carry.
 fn normalize(name: &str) -> String {
-    let name = name.replace('\\', "/");
+    let windows_drive =
+        name.len() >= 2 && name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[1] == b':';
+    let name = if cfg!(windows) || windows_drive {
+        name.replace('\\', "/")
+    } else {
+        name.to_owned()
+    };
     let mut parts = Vec::new();
     for part in name.split('/') {
         // A drive component is only a drive while nothing has been kept yet: past that, a
@@ -1339,10 +1355,12 @@ fn archive_path_unsafe(path: &str) -> bool {
             component,
             Component::Prefix(_) | Component::RootDir | Component::ParentDir
         )
-    }) || path.split('/').any(|part| {
-        let bytes = part.as_bytes();
-        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-    })
+    }) || path
+        .split(|ch| ch == '/' || (cfg!(windows) && ch == '\\'))
+        .any(|part| {
+            let bytes = part.as_bytes();
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+        })
 }
 
 /// The refusal for a destination an extraction was about to write over.
@@ -1850,6 +1868,33 @@ mod tests {
         assert!(archived_target_in(root, "dir/C:/evil").is_err());
         assert!(archived_target_in(root, "dir/C:evil").is_err());
         assert!(archived_target_in(root, "../escape").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_backslash_is_data_unless_the_path_carries_a_windows_drive() {
+        assert_eq!(normalize("a\\.b/file.txt"), "a\\.b/file.txt");
+        assert_eq!(normalize("C:\\bar\\baz.txt"), "bar/baz.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_backslash_folder_is_not_hidden_in_search() {
+        let path = temp("unix-backslash.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("a\\.b/file.txt", options).unwrap();
+            writer.write_all(b"data").unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        let root: Vec<String> = archive.listing().into_iter().map(|e| e.name).collect();
+        assert_eq!(root, vec!["a\\.b"]);
+        let found = archive.search("file.txt", 10, false);
+        assert_eq!(found.entries.len(), 1, "the file under a\\.b is not hidden");
+        assert_eq!(found.entries[0].relative.as_deref(), Some("a\\.b"));
+        std::fs::remove_file(&path).ok();
     }
 
     // Benchmarks for the archive index scans. Fixtures are built before any timing, and
