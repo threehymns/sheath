@@ -2,10 +2,17 @@ use super::helpers::*;
 use rune::WheelEvent;
 use std::fs;
 
-/// The inotify instances this process holds open; a count that keeps climbing means leaked
-/// watchers.
+/// The inotify instances this process holds open that watch any of `paths`; a count that
+/// keeps climbing means leaked watchers. Matching the watched inodes keeps watchers opened
+/// by other tests running in parallel out of the count.
 #[cfg(target_os = "linux")]
-fn inotify_instances() -> usize {
+fn inotify_instances_watching(paths: &[&std::path::Path]) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let watched: Vec<String> = paths
+        .iter()
+        .filter_map(|path| fs::metadata(path).ok())
+        .map(|meta| format!("ino:{:x} sdev:{:x}", meta.ino(), meta.dev()))
+        .collect();
     let Ok(fds) = fs::read_dir("/proc/self/fd") else {
         return 0;
     };
@@ -15,12 +22,19 @@ fn inotify_instances() -> usize {
                 .map(|target| target.to_string_lossy().contains("inotify"))
                 .unwrap_or(false)
         })
+        .filter(|fd| {
+            fs::read_to_string(format!(
+                "/proc/self/fdinfo/{}",
+                fd.file_name().to_string_lossy()
+            ))
+            .is_ok_and(|info| watched.iter().any(|needle| info.contains(needle)))
+        })
         .count()
 }
 
-fn shown(rt: &rune::Runtime<crate::app::App>, name: &str) -> bool {
-    (0..rt.state.listing.len())
-        .filter_map(|i| rt.state.listing.row(i))
+fn shown(app: &crate::app::App, name: &str) -> bool {
+    (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
         .any(|entry| entry.name == name)
 }
 
@@ -45,19 +59,16 @@ fn a_file_added_by_someone_else_lands_in_the_list() {
     app.watch(wake);
     let mut rt = runtime(app);
     rt.frame(0.0);
-    assert!(!shown(&rt, "dropped.txt"), "the folder starts without it");
+    assert!(
+        !shown(&rt.state, "dropped.txt"),
+        "the folder starts without it"
+    );
 
     fs::write(dir.path().join("dropped.txt"), "x").unwrap();
-    let mut landed = false;
-    for _ in 0..100 {
-        rt.frame(0.1);
-        if shown(&rt, "dropped.txt") {
-            landed = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(landed, "the watcher reloaded the folder the file landed in");
+    assert!(
+        until(&mut rt, |state| shown(state, "dropped.txt")),
+        "the watcher reloaded the folder the file landed in"
+    );
 }
 
 // A watch update above the reading position must not push the rows the reader is on.
@@ -85,16 +96,10 @@ fn a_file_added_above_the_view_leaves_the_rows_where_they_are() {
         .1;
 
     fs::write(dir.path().join("000-arrived.txt"), "x").unwrap();
-    let mut landed = false;
-    for _ in 0..100 {
-        rt.frame(0.1);
-        if shown(&rt, "000-arrived.txt") {
-            landed = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(landed, "the watcher landed a file above the view");
+    assert!(
+        until(&mut rt, |state| shown(state, "000-arrived.txt")),
+        "the watcher landed a file above the view"
+    );
     let after = rt
         .find("f:file20.txt")
         .expect("the same row is still on screen")
@@ -119,16 +124,10 @@ fn a_watcher_that_opens_during_a_search_reads_after_the_search_clears() {
     let wake: rune::Waker = std::sync::Arc::new(|| {});
     app.watch(wake);
     let mut rt = runtime(app);
-    let mut opened = false;
-    for _ in 0..100 {
-        rt.frame(0.1);
-        if rt.state.watchers() == 1 {
-            opened = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(opened, "the watcher opens while the search is showing");
+    assert!(
+        until(&mut rt, |state| state.watchers() == 1),
+        "the watcher opens while the search is showing"
+    );
     assert!(
         !rt.state.is_scanning(),
         "the read it asks for waits while the search owns the list"
@@ -137,21 +136,12 @@ fn a_watcher_that_opens_during_a_search_reads_after_the_search_clears() {
     rt.state.search.clear();
     rt.state.apply_filter();
     assert!(
-        !shown(&rt, "arrived-before.txt"),
+        !shown(&rt.state, "arrived-before.txt"),
         "the parked rows predate the file"
     );
 
-    let mut landed = false;
-    for _ in 0..100 {
-        rt.frame(0.1);
-        if shown(&rt, "arrived-before.txt") {
-            landed = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
     assert!(
-        landed,
+        until(&mut rt, |state| shown(state, "arrived-before.txt")),
         "the deferred read runs once the folder is on screen again"
     );
 }
@@ -164,19 +154,13 @@ fn a_file_removed_by_someone_else_leaves_the_list() {
     app.watch(wake);
     let mut rt = runtime(app);
     rt.frame(0.0);
-    assert!(shown(&rt, "notes.md"), "the folder starts with it");
+    assert!(shown(&rt.state, "notes.md"), "the folder starts with it");
 
     fs::remove_file(dir.path().join("notes.md")).unwrap();
-    let mut gone = false;
-    for _ in 0..100 {
-        rt.frame(0.1);
-        if !shown(&rt, "notes.md") {
-            gone = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(gone, "the watcher dropped the row the file left behind");
+    assert!(
+        until(&mut rt, |state| !shown(state, "notes.md")),
+        "the watcher dropped the row the file left behind"
+    );
 }
 
 #[test]
@@ -193,18 +177,12 @@ fn the_watcher_follows_the_window_to_another_folder() {
 
     fs::write(dir.path().join("left-behind.txt"), "x").unwrap();
     fs::write(other.path().join("arrived.txt"), "x").unwrap();
-    let mut landed = false;
-    for _ in 0..100 {
-        rt.frame(0.1);
-        if shown(&rt, "arrived.txt") {
-            landed = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(landed, "the new folder is watched");
     assert!(
-        !shown(&rt, "left-behind.txt"),
+        until(&mut rt, |state| shown(state, "arrived.txt")),
+        "the new folder is watched"
+    );
+    assert!(
+        !shown(&rt.state, "left-behind.txt"),
         "the folder left behind is not on screen"
     );
 }
@@ -218,8 +196,8 @@ fn switching_folders_leaves_no_watcher_behind() {
     let wake: rune::Waker = std::sync::Arc::new(|| {});
     app.watch(wake);
     app.settle_scan();
-    let first = inotify_instances();
-    assert!(first > 0, "the folder is watched to begin with");
+    let first = inotify_instances_watching(&[dir.path(), other.path()]);
+    assert_eq!(first, 1, "the folder is watched to begin with");
 
     for _ in 0..20 {
         app.navigate(other.path().to_path_buf());
@@ -232,18 +210,16 @@ fn switching_folders_leaves_no_watcher_behind() {
         1,
         "the app holds one watcher after twenty switches, not one per visit"
     );
-    // Other tests run in parallel and open their own watchers, so the process-wide count is only
-    // meaningful as a bound: a leak of one per switch would climb by forty, not by a few.
-    let mut left = inotify_instances();
+    let mut left = inotify_instances_watching(&[dir.path(), other.path()]);
     for _ in 0..100 {
         if left <= first {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
-        left = inotify_instances();
+        left = inotify_instances_watching(&[dir.path(), other.path()]);
     }
-    assert!(
-        left < first + 10,
+    assert_eq!(
+        left, first,
         "twenty switches hold one watcher, not twenty: {left} against {first}"
     );
 }
@@ -519,7 +495,10 @@ fn a_change_deep_in_the_tree_reaches_the_search_showing() {
     rt.state.search = rune::TextEdit::new("notes");
     rt.state.apply_filter();
     rt.state.settle_find();
-    assert!(shown(&rt, "notes-deep.md"), "the deep match is on screen");
+    assert!(
+        shown(&rt.state, "notes-deep.md"),
+        "the deep match is on screen"
+    );
     assert!(
         until(&mut rt, |state| state.watchers() == 1),
         "the search retargets the watch recursively and it opens"
@@ -531,11 +510,7 @@ fn a_change_deep_in_the_tree_reaches_the_search_showing() {
     )
     .unwrap();
     assert!(
-        until(&mut rt, |state| {
-            (0..state.listing.len())
-                .filter_map(|i| state.listing.row(i))
-                .any(|entry| entry.name == "notes-late.md")
-        }),
+        until(&mut rt, |state| shown(state, "notes-late.md")),
         "a deep change reaches the showing search through the recursive watch"
     );
 }
@@ -580,7 +555,7 @@ fn clearing_a_search_keeps_the_recursive_watcher() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(
-        !shown(&rt, "notes-late.md"),
+        !shown(&rt.state, "notes-late.md"),
         "a deep change does not reach the plain listing"
     );
 }
