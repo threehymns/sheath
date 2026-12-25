@@ -79,6 +79,8 @@ impl App {
             self.term
                 .measure(rune_theme_opencode::kit(dark).ty.mono, self.scale.get());
             let drain = self.term.drain(self.wake.as_ref(), theme);
+            // Taken before the copies and notifications move out of the drain below.
+            let wait = drain.wait();
             for text in drain.copies {
                 tx.copy(text);
             }
@@ -94,9 +96,11 @@ impl App {
                 self.term.close();
                 redraw = true;
             }
-            // A blinking cursor asks for the frame that shows its next half, and nothing else:
-            // a solid cursor leaves the loop idle.
-            if let Some(wait) = drain.blink {
+            // A blinking cursor asks for the frame that shows its next half, and a resize
+            // the poll deferred asks for the frame that applies it once its interval
+            // passes: the soonest of either wakes the loop under the blink key, and a
+            // solid cursor with nothing deferred leaves it idle (cancelling any pending).
+            if let Some(wait) = wait {
                 tx.wake_after_key(BLINK_WAKE, wait);
             } else {
                 tx.cancel_wake(BLINK_WAKE);
