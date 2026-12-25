@@ -9,14 +9,15 @@
 //! `-u` unsets the variable rather than setting it empty: an empty
 //! `AVAR_TERM_STATS=` still counts as set (the window checks
 //! `var_os(...).is_some()`), so it would turn the stats gate on. The bench
-//! itself never mutates the environment; it assumes the variable is unset.
+//! itself never mutates the environment; it assumes the variable is unset,
+//! so the stats gate is off and the numbers are the poll's own overhead.
 //!
 //! Headless: `Window::start()` leaves `wake` unset, and closing every pane
 //! leaves poll with no shell to drain and no GPU work, so the numbers are
-//! the poll's own overhead (the stats gate).
+//! the poll's own overhead.
 
 use std::hint::black_box;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rune::Tx;
 
@@ -24,10 +25,9 @@ use crate::{Window, poll};
 
 const ITERS: usize = 200_000;
 
-/// A window with nothing to drain, and the stats clock already past due, so
-/// every poll runs the stats gate the way a long-idle window's does. Assumes
-/// `AVAR_TERM_STATS` is unset (see the module doc for the run command); the
-/// bench does not mutate the environment to arrange that.
+/// A window with nothing to drain. Assumes `AVAR_TERM_STATS` is unset (see
+/// the module doc for the run command); the bench does not mutate the
+/// environment to arrange that.
 fn idle_window() -> (Window, Tx) {
     let mut window = Window::start();
     if let Some(id) = window.tabs.active_id()
@@ -35,7 +35,6 @@ fn idle_window() -> (Window, Tx) {
     {
         panes.close_all();
     }
-    window.logged = Instant::now() - Duration::from_secs(2);
     (window, Tx::default())
 }
 
