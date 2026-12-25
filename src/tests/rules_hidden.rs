@@ -271,6 +271,159 @@ fn a_mutated_rule_is_seen_by_the_next_plan_not_a_cached_one() {
     );
 }
 
+#[test]
+fn the_entry_plan_agrees_on_exact_names_extensions_and_simple_suffixes() {
+    let rules = Rules {
+        rules: vec![
+            rule(
+                Kind::Entry,
+                vec![matcher(None, None, None, Some("log"))],
+                Vec::new(),
+                Prop::Set(true),
+            ),
+            rule(
+                Kind::Entry,
+                vec![matcher(None, None, None, Some("log"))],
+                Vec::new(),
+                Prop::Set(false),
+            ),
+            rule(
+                Kind::Entry,
+                vec![matcher(None, Some("README"), None, None)],
+                Vec::new(),
+                Prop::Set(true),
+            ),
+            rule(
+                Kind::Entry,
+                vec![matcher(None, Some("*.tmp"), None, None)],
+                Vec::new(),
+                Prop::Set(true),
+            ),
+            rule(
+                Kind::Entry,
+                vec![matcher(None, Some("a.log"), None, None)],
+                Vec::new(),
+                Prop::Set(true),
+            ),
+            rule(
+                Kind::Entry,
+                vec![
+                    matcher(None, None, None, Some("txt")),
+                    matcher(None, Some("README"), None, None),
+                ],
+                Vec::new(),
+                Prop::Set(false),
+            ),
+            rule(
+                Kind::Entry,
+                vec![matcher(None, Some("*.md"), None, None)],
+                vec![matcher(None, Some("skip.md"), None, None)],
+                Prop::Set(true),
+            ),
+            rule(
+                Kind::Entry,
+                vec![matcher(None, Some("a.*"), None, None)],
+                Vec::new(),
+                Prop::Set(true),
+            ),
+            rule(
+                Kind::Entry,
+                vec![matcher(None, Some("file?.txt"), None, None)],
+                Vec::new(),
+                Prop::Set(true),
+            ),
+            rule(
+                Kind::Entry,
+                vec![matcher(None, None, None, Some("?"))],
+                Vec::new(),
+                Prop::Set(true),
+            ),
+            rule(
+                Kind::Entry,
+                vec![matcher(None, Some("*.tar.gz"), None, None)],
+                Vec::new(),
+                Prop::Set(true),
+            ),
+        ],
+    };
+    let entries = [
+        entry("/w/a.log", "a.log", false),
+        entry("/w/b.log", "b.log", false),
+        entry("/w/README", "README", false),
+        entry("/w/a.txt", "a.txt", false),
+        entry("/w/b.tmp", "b.tmp", false),
+        entry("/w/note.md", "note.md", false),
+        entry("/w/skip.md", "skip.md", false),
+        entry("/w/plain", "plain", true),
+        entry("/w/file1.txt", "file1.txt", false),
+        entry("/w/archive.tar.gz", "archive.tar.gz", false),
+        entry("/w/.log", ".log", false),
+        entry("/w/trailing.", "trailing.", false),
+        entry("/w/x.txt", "x.txt", false),
+    ];
+    assert_plan_agrees(&rules, &entries);
+    let plan = rules.entry_plan();
+    assert_eq!(
+        plan.hidden(&rules, &entry("/w/a.log", "a.log", false)),
+        Some(true),
+        "exact name overrides the earlier extension rule"
+    );
+    assert_eq!(
+        plan.hidden(&rules, &entry("/w/b.log", "b.log", false)),
+        Some(false),
+        "the later extension rule wins for other log files"
+    );
+    assert_eq!(
+        plan.hidden(&rules, &entry("/w/README", "README", false)),
+        Some(false),
+        "a multi-matcher OR rule indexed under each key still follows order"
+    );
+    assert_eq!(
+        plan.hidden(&rules, &entry("/w/skip.md", "skip.md", false)),
+        None,
+        "an excluded indexed rule does not hide its excluded name"
+    );
+}
+
+#[test]
+fn a_mutated_name_or_extension_rule_is_seen_by_the_next_plan() {
+    let mut rules = Rules {
+        rules: vec![
+            rule(
+                Kind::Entry,
+                vec![matcher(None, Some("*.log"), None, None)],
+                Vec::new(),
+                Prop::Set(true),
+            ),
+            rule(
+                Kind::Entry,
+                vec![matcher(None, None, None, Some("tmp"))],
+                Vec::new(),
+                Prop::Set(false),
+            ),
+        ],
+    };
+    assert_eq!(
+        rules
+            .entry_plan()
+            .hidden(&rules, &entry("/w/a.log", "a.log", false)),
+        Some(true)
+    );
+    rules.rules[0].matches[0] = matcher(None, Some("*.tmp"), None, None);
+    assert_eq!(
+        rules
+            .entry_plan()
+            .hidden(&rules, &entry("/w/a.log", "a.log", false)),
+        None
+    );
+    assert_eq!(
+        rules
+            .entry_plan()
+            .hidden(&rules, &entry("/w/b.tmp", "b.tmp", false)),
+        Some(false)
+    );
+}
+
 struct Lcg(u64);
 
 impl Lcg {

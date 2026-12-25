@@ -380,12 +380,15 @@ fn merge<T: Copy>(slot: &mut Option<T>, prop: Prop<T>) {
     }
 }
 
-/// The entry-rule work for one listing pass: exact literal path rules indexed by their
-/// normalized path, and every other entry rule in its original order as fallback. Built
-/// per pass and never cached on `Rules`, so in-place rule edits cannot leave it stale.
+/// The entry-rule work for one listing pass: rules that can be narrowed by an exact path,
+/// exact name, exact extension, or `*.ext` name suffix go into their buckets; every other
+/// active entry rule is scanned in original order as fallback. Built per pass and never
+/// cached on `Rules`, so in-place rule edits cannot leave it stale.
 #[derive(Default)]
 pub(crate) struct EntryPlan {
-    exact: HashMap<String, Vec<usize>>,
+    paths: HashMap<String, Vec<usize>>,
+    names: HashMap<String, Vec<usize>>,
+    extensions: HashMap<String, Vec<usize>>,
     fallback: Vec<usize>,
     has_entries: bool,
     needs_path: bool,
@@ -404,28 +407,40 @@ impl EntryPlan {
         if !self.has_entries {
             return None;
         }
-        let exact = if self.exact.is_empty() {
+        let path_key = (!self.paths.is_empty()).then(|| normalized_path(entry.path));
+        let path_list = path_key
+            .as_deref()
+            .and_then(|key| self.paths.get(key))
+            .map_or(&[][..], Vec::as_slice);
+        let name_list = self.names.get(entry.name).map_or(&[][..], Vec::as_slice);
+        let extension_list = if self.extensions.is_empty() {
             &[][..]
         } else {
-            let key = normalized_path(entry.path);
-            self.exact.get(key.as_ref()).map_or(&[][..], Vec::as_slice)
+            self.extensions
+                .get(entry.extension())
+                .map_or(&[][..], Vec::as_slice)
         };
+        let lists = [path_list, name_list, extension_list, &self.fallback[..]];
+        let mut at = [0usize; 4];
         let mut hidden = None;
-        let (mut exact_at, mut fallback_at) = (0, 0);
-        // Exact candidates and fallback indices are disjoint and each list is in rule order,
-        // so one merge walks both in the original order without allocating.
-        while exact_at < exact.len() || fallback_at < self.fallback.len() {
-            let index = if fallback_at >= self.fallback.len()
-                || (exact_at < exact.len() && exact[exact_at] < self.fallback[fallback_at])
-            {
-                let index = exact[exact_at];
-                exact_at += 1;
-                index
-            } else {
-                let index = self.fallback[fallback_at];
-                fallback_at += 1;
-                index
-            };
+        // Candidate lists are disjoint or may share a rule index, and every list is in rule
+        // order. Repeatedly pick the smallest next index, consume it from every list, and run
+        // the full rule check once, preserving original rule order without allocating.
+        loop {
+            let mut index = usize::MAX;
+            for (position, list) in lists.iter().enumerate() {
+                if at[position] < list.len() {
+                    index = index.min(list[at[position]]);
+                }
+            }
+            if index == usize::MAX {
+                break;
+            }
+            for (position, list) in lists.iter().enumerate() {
+                while at[position] < list.len() && list[at[position]] == index {
+                    at[position] += 1;
+                }
+            }
             let rule = &rules.rules[index];
             if rule.applies_to_entry(entry) {
                 merge(&mut hidden, rule.props.hidden);
@@ -435,16 +450,64 @@ impl EntryPlan {
     }
 }
 
-fn exact_matcher_key(matcher: &Matcher) -> Option<String> {
-    if matcher.name.is_some()
-        || matcher.kind.is_some()
-        || matcher.extension.is_some()
-        || matcher.min_items.is_some()
-        || matcher.max_items.is_some()
+#[derive(PartialEq, Eq)]
+enum EntryKey {
+    Path(String),
+    Name(String),
+    Extension(String),
+}
+
+fn exact_name(pattern: &str) -> Option<&str> {
+    (!pattern.bytes().any(|byte| byte == b'*' || byte == b'?')).then_some(pattern)
+}
+
+fn exact_extension(pattern: &str) -> Option<&str> {
+    (!pattern.bytes().any(|byte| byte == b'*' || byte == b'?')).then_some(pattern)
+}
+
+/// The extension of a simple `*.ext` name pattern. More unusual suffix globs stay in the
+/// linear fallback rather than risking a wrong bucket.
+fn name_suffix_extension(pattern: &str) -> Option<&str> {
+    let extension = pattern.strip_prefix("*.")?;
+    if extension.is_empty()
+        || extension
+            .bytes()
+            .any(|byte| matches!(byte, b'*' | b'?' | b'.' | b'/' | b'\\'))
     {
         return None;
     }
-    pattern::exact_literal_path(matcher.path.as_deref()?)
+    Some(extension)
+}
+
+/// One necessary-condition bucket key for a matcher. Any keyed field is enough because the
+/// full matcher still runs; pick the most selective available field to keep candidate lists
+/// short. A matcher with none of these keys puts its whole rule into the fallback list.
+fn matcher_key(matcher: &Matcher) -> Option<EntryKey> {
+    if let Some(path) = matcher.path.as_deref()
+        && let Some(key) = pattern::exact_literal_path(path)
+    {
+        return Some(EntryKey::Path(key));
+    }
+    if let Some(name) = matcher.name.as_deref() {
+        if let Some(key) = exact_name(name) {
+            return Some(EntryKey::Name(key.to_owned()));
+        }
+        if let Some(extension) = matcher.extension.as_deref()
+            && let Some(key) = exact_extension(extension)
+        {
+            return Some(EntryKey::Extension(key.to_owned()));
+        }
+        if let Some(extension) = name_suffix_extension(name) {
+            return Some(EntryKey::Extension(extension.to_owned()));
+        }
+        return None;
+    }
+    if let Some(extension) = matcher.extension.as_deref()
+        && let Some(key) = exact_extension(extension)
+    {
+        return Some(EntryKey::Extension(key.to_owned()));
+    }
+    None
 }
 
 impl Rules {
@@ -502,8 +565,9 @@ impl Rules {
     }
 
     /// Build the per-pass entry-rule plan. Rules whose hidden property is unset cannot change
-    /// `hidden`, so they are left out; exact literal path rules go into the path index and
-    /// every other active entry rule is scanned in order as fallback.
+    /// `hidden`, so they are left out. A rule whose positive matchers all have a narrow key
+    /// goes into the matching buckets; every other active entry rule is scanned in order as
+    /// fallback. Excludes and other fields are still checked by the full rule after lookup.
     pub(crate) fn entry_plan(&self) -> EntryPlan {
         let mut plan = EntryPlan::default();
         for (index, rule) in self.rules.iter().enumerate() {
@@ -516,16 +580,19 @@ impl Rules {
                 .iter()
                 .chain(&rule.excludes)
                 .any(|matcher| matcher.path.is_some());
-            let keys: Option<Vec<String>> = if rule.excludes.is_empty() && !rule.matches.is_empty()
-            {
-                rule.matches.iter().map(exact_matcher_key).collect()
-            } else {
+            let keys: Option<Vec<EntryKey>> = if rule.matches.is_empty() {
                 None
+            } else {
+                rule.matches.iter().map(matcher_key).collect()
             };
             match keys {
                 Some(keys) => {
                     for key in keys {
-                        let indices = plan.exact.entry(key).or_default();
+                        let indices = match key {
+                            EntryKey::Path(key) => plan.paths.entry(key).or_default(),
+                            EntryKey::Name(key) => plan.names.entry(key).or_default(),
+                            EntryKey::Extension(key) => plan.extensions.entry(key).or_default(),
+                        };
                         if indices.last() != Some(&index) {
                             indices.push(index);
                         }
