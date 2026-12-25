@@ -1,6 +1,7 @@
 use crate::app::App;
 use crate::vfs as fs;
 use rune::{TextEdit, Tx};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -95,6 +96,41 @@ fn windows_name_problem(name: &str) -> Option<&'static str> {
         return Some("That name is reserved.");
     }
     None
+}
+
+/// The path each planned row lands at after every rename in `order` (deepest first). An
+/// ancestor folder's rename carries its descendants, including descendants whose immediate
+/// parent was not itself renamed; resolving the nearest planned ancestor once per row keeps
+/// the replay linear in the number of rows rather than quadratic.
+fn renamed_paths(plan: &[(PathBuf, String)], order: &[usize]) -> Vec<PathBuf> {
+    let by_path: HashMap<&Path, usize> = plan
+        .iter()
+        .enumerate()
+        .map(|(index, (path, _))| (path.as_path(), index))
+        .collect();
+    let mut landed: Vec<PathBuf> = vec![PathBuf::new(); plan.len()];
+    for &index in order.iter().rev() {
+        let (path, candidate) = &plan[index];
+        let mut parent = path.parent();
+        let mut folder = path.parent().map(Path::to_path_buf);
+        while let Some(dir) = parent {
+            if let Some(&ancestor) = by_path.get(dir) {
+                let mut target = landed[ancestor].clone();
+                let rest = path.strip_prefix(dir).expect("a parent prefixes its child");
+                if let Some(between) = rest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    target.push(between);
+                }
+                folder = Some(target);
+                break;
+            }
+            parent = dir.parent();
+        }
+        landed[index] = match folder {
+            Some(folder) => folder.join(candidate),
+            None => PathBuf::from(candidate),
+        };
+    }
+    landed
 }
 
 fn destination_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
@@ -437,19 +473,11 @@ impl App {
                 ));
             }
         }
-        // Replay the renames as paths: an ancestor folder's rename carries everything
-        // under it, so a descendant's landed id must be built from its post-rename dir,
-        // not the original parent the plan started from.
-        let mut current: Vec<PathBuf> = plan.iter().map(|(path, _)| path.clone()).collect();
-        for &index in &order {
-            let from = current[index].clone();
-            let to = from.with_file_name(&plan[index].1);
-            for cur in &mut current {
-                if let Ok(rest) = cur.strip_prefix(&from) {
-                    *cur = to.join(rest);
-                }
-            }
-        }
+        // Work out each planned row's path after every rename, shallowest first so a
+        // descendant sees the folder its ancestors were renamed to. A lookup by original path
+        // replaces walking every planned row for every rename, which was quadratic for a
+        // large batch.
+        let current = renamed_paths(&plan, &order);
         self.pending_select = Some((
             plan.iter()
                 .zip(&current)
@@ -769,7 +797,163 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{batch_failure, windows_name_problem};
+    use super::{batch_failure, renamed_paths, windows_name_problem};
+    use std::path::PathBuf;
+
+    fn replay_renames(plan: &[(PathBuf, String)], order: &[usize]) -> Vec<PathBuf> {
+        let mut current: Vec<PathBuf> = plan.iter().map(|(path, _)| path.clone()).collect();
+        for &index in order {
+            let from = current[index].clone();
+            let to = from.with_file_name(&plan[index].1);
+            for cur in &mut current {
+                if let Ok(rest) = cur.strip_prefix(&from) {
+                    *cur = to.join(rest);
+                }
+            }
+        }
+        current
+    }
+
+    fn deepest_first(plan: &[(PathBuf, String)]) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..plan.len()).collect();
+        order.sort_by_key(|&index| std::cmp::Reverse(plan[index].0.components().count()));
+        order
+    }
+
+    #[test]
+    fn renames_carry_nested_paths_through_an_unrenamed_parent() {
+        let plan = vec![
+            (PathBuf::from("/root/a"), "Photo 1".to_owned()),
+            (
+                PathBuf::from("/root/a/b/deep.txt"),
+                "Photo 2.txt".to_owned(),
+            ),
+        ];
+        let order = [1, 0];
+        assert_eq!(
+            renamed_paths(&plan, &order),
+            [
+                PathBuf::from("/root/Photo 1"),
+                PathBuf::from("/root/Photo 1/b/Photo 2.txt")
+            ]
+        );
+    }
+
+    #[test]
+    fn flat_renames_keep_the_plan_order() {
+        let plan = vec![
+            (PathBuf::from("/root/one.txt"), "Item 1.txt".to_owned()),
+            (PathBuf::from("/root/two.txt"), "Item 2.txt".to_owned()),
+        ];
+        let order = [1, 0];
+        assert_eq!(
+            renamed_paths(&plan, &order),
+            [
+                PathBuf::from("/root/Item 1.txt"),
+                PathBuf::from("/root/Item 2.txt")
+            ]
+        );
+    }
+
+    #[test]
+    fn renamed_paths_match_the_old_replay_for_every_nested_subset() {
+        let paths = [
+            "/workspace/a",
+            "/workspace/a/b",
+            "/workspace/a/b/c.txt",
+            "/workspace/a/b/c/d.txt",
+            "/workspace/ab",
+            "/workspace/ab/a.txt",
+            "/workspace/x",
+            "/workspace/x/y",
+            "/workspace/x/y/z.txt",
+            "/workspace/z.txt",
+        ];
+        for mask in 1u32..(1 << paths.len()) {
+            for reverse in [false, true] {
+                let mut picked: Vec<&str> = paths
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| mask & (1 << index) != 0)
+                    .map(|(_, path)| *path)
+                    .collect();
+                if reverse {
+                    picked.reverse();
+                }
+                let plan: Vec<(PathBuf, String)> = picked
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        let extension = if *path == "/workspace/z.txt" {
+                            ".txt"
+                        } else {
+                            ""
+                        };
+                        (PathBuf::from(path), format!("Renamed {index}{extension}"))
+                    })
+                    .collect();
+                let order = deepest_first(&plan);
+                assert_eq!(
+                    renamed_paths(&plan, &order),
+                    replay_renames(&plan, &order),
+                    "mask {mask:#x}, reverse {reverse}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_rename_many_paths() {
+        use std::time::Instant;
+        fn measure(reps: usize, mut run: impl FnMut()) -> f64 {
+            let mut samples = Vec::with_capacity(reps);
+            for _ in 0..reps {
+                let at = Instant::now();
+                run();
+                samples.push(at.elapsed().as_secs_f64() * 1e3);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        }
+        let plan_for = |count: usize| -> Vec<(PathBuf, String)> {
+            (0..count)
+                .map(|index| {
+                    (
+                        PathBuf::from(format!("/workspace/folder/file{index:05}.txt")),
+                        format!("Item {:05}.txt", index + 1),
+                    )
+                })
+                .collect()
+        };
+        for count in [1_000usize, 4_000] {
+            let plan = plan_for(count);
+            let order: Vec<usize> = (0..count).rev().collect();
+            let new_landed = renamed_paths(&plan, &order);
+            assert_eq!(new_landed, replay_renames(&plan, &order));
+            assert_eq!(
+                new_landed[count - 1],
+                PathBuf::from(format!("/workspace/folder/Item {count:05}.txt"))
+            );
+            let old_ms = measure(if count <= 1_000 { 3 } else { 1 }, || {
+                std::hint::black_box(replay_renames(&plan, &order));
+            });
+            let new_ms = measure(7, || {
+                std::hint::black_box(renamed_paths(&plan, &order));
+            });
+            println!(
+                "perf_rename_many_paths n={count}: old {old_ms:.3} ms, new {new_ms:.3} ms, {:.0}x",
+                old_ms / new_ms
+            );
+        }
+        let count = 20_000usize;
+        let plan = plan_for(count);
+        let order: Vec<usize> = (0..count).rev().collect();
+        let new_ms = measure(7, || {
+            std::hint::black_box(renamed_paths(&plan, &order));
+        });
+        println!("perf_rename_many_paths n={count}: new {new_ms:.3} ms");
+    }
 
     #[test]
     fn a_batch_failure_with_nothing_done_keeps_the_single_error() {
