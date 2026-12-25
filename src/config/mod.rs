@@ -113,7 +113,10 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         .unwrap_or_else(|| "config".to_owned());
     let count = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp = dir.join(format!(".{name}.{}.{count}.tmp", std::process::id()));
-    fs::write(&temp, text).map_err(|err| format!("Couldn’t write {}: {err}", temp.display()))?;
+    if let Err(err) = fs::write(&temp, text) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("Couldn’t write {}: {err}", temp.display()));
+    }
     fs::rename(&temp, path).map_err(|err| {
         let _ = fs::remove_file(&temp);
         format!("Couldn’t replace {}: {err}", path.display())
@@ -161,6 +164,7 @@ impl State {
 
     pub fn write(&mut self, text: &str) {
         let Some(path) = self.path.clone() else {
+            self.error = Some("Couldn’t find a folder to save state in.".to_owned());
             return;
         };
         self.error = write_atomic(&path, text).err();
@@ -183,6 +187,7 @@ impl State {
 pub struct Problem {
     pub detail: String,
     pub report: String,
+    read: bool,
 }
 
 fn schema(name: &str) -> &'static str {
@@ -220,6 +225,7 @@ fn syntax_problem(name: &str, path: &Path, err: &kdl::KdlError) -> Problem {
                 path.display(),
                 schema(name)
             ),
+            read: false,
         };
     };
     let (line, column) = line_column(diagnostic.input.as_str(), diagnostic.span.offset());
@@ -245,6 +251,7 @@ fn syntax_problem(name: &str, path: &Path, err: &kdl::KdlError) -> Problem {
     Problem {
         detail: format!("line {line}, column {column}: {message}"),
         report,
+        read: false,
     }
 }
 
@@ -255,14 +262,15 @@ fn read_problem(name: &str, path: &Path, err: &std::io::Error) -> Problem {
             "{name} could not be read.\n\n  file:  {}\n  error: {err}\n",
             path.display()
         ),
+        read: true,
     }
 }
 
 fn line_column(input: &str, offset: usize) -> (usize, usize) {
     let mut line = 1;
     let mut column = 1;
-    for (seen, ch) in input.chars().enumerate() {
-        if seen >= offset {
+    for (at, ch) in input.char_indices() {
+        if at >= offset {
             break;
         }
         if ch == '\n' {
@@ -285,8 +293,16 @@ fn excerpt(input: &str, line: usize, column: usize, length: usize) -> String {
         out.push_str(&format!("  {at:>4} | {text}\n"));
         if at == line {
             let indent = column.saturating_sub(1);
-            let remaining = text.chars().count().saturating_sub(indent);
-            let carets = length.max(1).min(remaining.max(1));
+            let start = text
+                .char_indices()
+                .nth(indent)
+                .map(|(at, _)| at)
+                .unwrap_or(text.len());
+            let mut end = text.len().min(start.saturating_add(length.max(1)));
+            while end < text.len() && !text.is_char_boundary(end) {
+                end += 1;
+            }
+            let carets = text[start..end].chars().count().max(1);
             out.push_str(&format!(
                 "       | {}{}\n",
                 " ".repeat(indent),
@@ -309,10 +325,16 @@ struct Loaded {
     text: Option<String>,
 }
 
+enum WatchEvent {
+    Changed,
+    #[cfg(not(target_arch = "wasm32"))]
+    Error(String),
+}
+
 pub struct Store {
     dir: Option<PathBuf>,
     files: BTreeMap<&'static str, Loaded>,
-    changes: Option<Receiver<()>>,
+    changes: Option<Receiver<WatchEvent>>,
     _watcher: Option<WatchHandle>,
     /// Reads run on a worker, so `poll` never touches the disk; the newest request wins.
     reads: Latest<Vec<Readback>>,
@@ -429,10 +451,20 @@ impl Store {
             return Err(error);
         };
         if !self.writable(name) {
-            let error = format!(
-                "{} does not parse, so nothing is written to it",
-                path.display()
-            );
+            let error = match self.files.get(name).and_then(|file| file.problem.as_ref()) {
+                Some(problem) if problem.read => format!(
+                    "{} could not be read, so nothing is written to it",
+                    path.display()
+                ),
+                Some(_) => format!(
+                    "{} does not parse, so nothing is written to it",
+                    path.display()
+                ),
+                None => format!(
+                    "{} has not been read, so nothing is written to it",
+                    path.display()
+                ),
+            };
             self.write_error = Some(error.clone());
             return Err(error);
         }
@@ -444,18 +476,16 @@ impl Store {
         // disk is untouched either way (the closure runs before any write, and
         // `write_atomic` leaves the old file whole on failure) — and so an edit
         // that serializes back to that text is recognized below as a no-op.
-        let Some(mut doc) = self.files.get_mut(name).and_then(|file| file.doc.take()) else {
-            let error = format!(
-                "{} has not been read, so nothing is written to it",
-                path.display()
-            );
-            self.write_error = Some(error.clone());
-            return Err(error);
-        };
+        let mut doc = self
+            .files
+            .get_mut(name)
+            .and_then(|file| file.doc.take())
+            .expect("writable checked the stored document");
         if let Err(payload) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| edit(&mut doc)))
         {
-            self.restore_taken(name, doc);
+            drop(doc);
+            self.restore_taken(name);
             std::panic::resume_unwind(payload);
         }
         let text = doc.to_string();
@@ -466,32 +496,31 @@ impl Store {
         // and text already on record describe exactly this text, and no write
         // is counted, so a read already in flight stays valid. Like any
         // successful edit, it clears the last write error.
-        if self.files.get(name).and_then(|file| file.text.as_deref()) == Some(text.as_str()) {
+        let file = self.files.get_mut(name).expect("writable checked the file");
+        if file.text.as_deref() == Some(text.as_str()) {
             self.write_error = None;
-            if let Some(file) = self.files.get_mut(name) {
-                file.doc = Some(doc);
-            }
+            file.doc = Some(doc);
             return Ok(());
         }
         if let Err(err) = write_atomic(&path, &text) {
             self.write_error = Some(err.clone());
-            self.restore_taken(name, doc);
+            drop(doc);
+            self.restore_taken(name);
             return Err(err);
         }
         self.write_error = None;
         // A read that started before this write must not put the text it replaced back.
         self.writes += 1;
-        if let Some(file) = self.files.get_mut(name) {
-            file.doc = Some(doc);
-            // Stamped with the text just written, so the watcher read that follows this
-            // write compares hash-to-hash and is skipped as unchanged.
-            file.stamp = stamp_of(&path).map(|mut stamp| {
-                stamp.hash = Some(text_hash(&text));
-                stamp
-            });
-            file.text = Some(text);
-            file.problem = None;
-        }
+        let file = self.files.get_mut(name).expect("writable checked the file");
+        file.doc = Some(doc);
+        // Stamped with the text just written, so the watcher read that follows this
+        // write compares hash-to-hash and is skipped as unchanged.
+        file.stamp = stamp_of(&path).map(|mut stamp| {
+            stamp.hash = Some(text_hash(&text));
+            stamp
+        });
+        file.text = Some(text);
+        file.problem = None;
         Ok(())
     }
 
@@ -504,7 +533,7 @@ impl Store {
     /// rather than reinstalling the edited or half-edited document over text
     /// it does not match. The text is cleared with it, keeping the pair the
     /// invariant requires.
-    fn restore_taken(&mut self, name: &'static str, _taken: KdlDocument) {
+    fn restore_taken(&mut self, name: &'static str) {
         let pristine = self
             .files
             .get(name)
@@ -538,10 +567,16 @@ impl Store {
             let (tx, rx) = mpsc::channel();
             let watcher =
                 notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                    let Ok(event) = event else {
-                        return;
+                    let sent = match event {
+                        Ok(event) => {
+                            if !reports_change(&event) {
+                                return;
+                            }
+                            tx.send(WatchEvent::Changed)
+                        }
+                        Err(err) => tx.send(WatchEvent::Error(err.to_string())),
                     };
-                    if reports_change(&event) && tx.send(()).is_ok() {
+                    if sent.is_ok() {
                         wake();
                     }
                 });
@@ -659,10 +694,13 @@ impl Store {
         }
         let mut fired = false;
         let mut lost = false;
+        let mut watch_errors = Vec::new();
         if let Some(changes) = &self.changes {
             loop {
                 match changes.try_recv() {
-                    Ok(()) => fired = true,
+                    Ok(WatchEvent::Changed) => fired = true,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Ok(WatchEvent::Error(problem)) => watch_errors.push(problem),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         lost = true;
@@ -670,6 +708,9 @@ impl Store {
                     }
                 }
             }
+        }
+        for problem in watch_errors {
+            self.watch_failed(&problem);
         }
         if lost {
             self.changes = None;
@@ -688,6 +729,69 @@ impl Store {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_count_kdl_byte_offsets_as_bytes() {
+        let input = "// café\nsettings {\n    show-hidden #true\n}\n}\n";
+        let extra = input.rfind("}\n").expect("the extra brace");
+        assert_eq!(line_column(input, extra), (5, 1));
+        let excerpt = excerpt("café x\n", 1, 1, 5);
+        assert!(
+            excerpt.contains("| ^^^^\n"),
+            "a five-byte span over four characters draws four carets: {excerpt}"
+        );
+    }
+
+    #[test]
+    fn a_failed_atomic_rename_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG);
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_atomic(&path, "settings {}\n").is_err());
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn a_state_write_with_no_state_folder_reports_it() {
+        let mut state = State::default();
+        state.write("session {}\n");
+        assert!(state.error().is_some(), "the lost write is reported");
+    }
+
+    #[test]
+    fn a_watcher_runtime_error_is_reported() {
+        let (tx, rx) = mpsc::channel();
+        let mut store = Store::none();
+        store.changes = Some(rx);
+        tx.send(WatchEvent::Error("the watcher failed".to_owned()))
+            .unwrap();
+        assert!(!store.poll());
+        let reported = store
+            .write_error
+            .clone()
+            .expect("the watcher error is recorded");
+        assert!(reported.contains("the watcher failed"), "{reported}");
+    }
+
+    #[test]
+    fn editing_an_unreadable_config_says_it_could_not_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG);
+        std::fs::create_dir(&path).unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+        let error = store.edit(CONFIG, |_| {}).expect_err("the read failed");
+        assert!(error.contains("could not be read"), "{error}");
+        assert!(!error.contains("does not parse"), "{error}");
+    }
 
     /// A watcher that hung up is recorded in `write_error` — where settings and rules already
     /// show write problems — once, and polling again does not replace or repeat it.
