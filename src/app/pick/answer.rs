@@ -91,6 +91,7 @@ impl App {
 
     /// The file a Save's last Accept asked about, while the answer still names it.
     pub fn pick_replacing(&self) -> Option<&Path> {
+        self.pick.as_ref()?.confirm.as_deref()?;
         self.pick_replacing_in(&self.pick_answer())
     }
 
