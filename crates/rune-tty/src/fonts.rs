@@ -191,21 +191,33 @@ fn emoji_names() -> &'static [&'static str] {
     }
 }
 
-/// Reads the system's colour emoji font, the first candidate by name then by path so a machine
-/// with several always picks the same one. Rune loads the same file into its font collection.
+/// The emoji font files among `files`, in the documented preference order and then by path so a
+/// machine with several always picks the same one.
+#[cfg(all(has_engine, not(feature = "text-renderer")))]
+fn emoji_candidates(files: &[PathBuf], names: &[&str]) -> Vec<PathBuf> {
+    let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in files {
+        let Some(name) = file_name(path) else {
+            continue;
+        };
+        let Some(rank) = names.iter().position(|fragment| name.contains(fragment)) else {
+            continue;
+        };
+        if seen.insert(path.clone()) {
+            candidates.push((rank, path.clone()));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Reads the system's colour emoji font, the first candidate by the documented preference order
+/// and then by path so a machine with several always picks the same one. Rune loads the same
+/// file into its font collection.
 #[cfg(all(has_engine, not(feature = "text-renderer")))]
 fn find_emoji() -> Option<Face> {
-    let names = emoji_names();
-    let mut candidates: Vec<PathBuf> = font_files()
-        .iter()
-        .filter(|path| {
-            file_name(path).is_some_and(|name| names.iter().any(|fragment| name.contains(fragment)))
-        })
-        .cloned()
-        .collect();
-    candidates.sort();
-    candidates.dedup();
-    for path in candidates {
+    for path in emoji_candidates(font_files(), emoji_names()) {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
@@ -455,6 +467,26 @@ mod tests {
         assert_eq!(
             with_fallback("IBM Plex Mono", "JetBrainsMono Nerd Font Mono"),
             "IBM Plex Mono, \"JetBrainsMono Nerd Font Mono\""
+        );
+    }
+
+    #[cfg(all(has_engine, not(feature = "text-renderer")))]
+    #[test]
+    fn emoji_candidates_follow_the_documented_preference_order() {
+        use std::path::PathBuf;
+
+        let names = ["notocoloremoji", "twemoji"];
+        let files = [
+            PathBuf::from("/fonts/twemoji.ttf"),
+            PathBuf::from("/fonts/NotoColorEmoji.ttf"),
+            PathBuf::from("/fonts/other.ttf"),
+        ];
+        assert_eq!(
+            super::emoji_candidates(&files, &names),
+            vec![
+                PathBuf::from("/fonts/NotoColorEmoji.ttf"),
+                PathBuf::from("/fonts/twemoji.ttf"),
+            ]
         );
     }
 
