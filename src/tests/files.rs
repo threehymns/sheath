@@ -637,6 +637,171 @@ fn a_cut_paste_of_two_sources_with_one_name_moves_nothing() {
 }
 
 #[test]
+fn a_cut_paste_from_two_folders_reports_unique_collisions_in_order() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    let destination = dir.path().join("destination");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(first.join("clash.txt"), "first clash").unwrap();
+    fs::write(first.join("dup.txt"), "first dup").unwrap();
+    fs::write(second.join("dup.txt"), "second dup").unwrap();
+    fs::write(second.join("clash.txt"), "second clash").unwrap();
+    fs::write(destination.join("clash.txt"), "already here").unwrap();
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
+            first.join("clash.txt"),
+            first.join("dup.txt"),
+            second.join("dup.txt"),
+            second.join("clash.txt"),
+        ],
+        true,
+    ));
+    let mut rt = runtime(app);
+    rt.state.navigate(destination.clone());
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+    let error = rt.state.error.as_deref().unwrap_or("");
+    assert!(
+        error.contains("An item named “clash.txt” already exists"),
+        "the on-disk collision is named once: {error}"
+    );
+    assert!(
+        error.contains("Two items named “dup.txt” can’t both land"),
+        "the duplicate name is named once: {error}"
+    );
+    let existing_at = error
+        .find("clash.txt")
+        .expect("existing collision is named");
+    let duplicate_at = error.find("dup.txt").expect("duplicate collision is named");
+    assert!(
+        existing_at < duplicate_at,
+        "existing collisions are named before duplicates: {error}"
+    );
+    for (folder, name, text) in [
+        (&first, "clash.txt", "first clash"),
+        (&first, "dup.txt", "first dup"),
+        (&second, "dup.txt", "second dup"),
+        (&second, "clash.txt", "second clash"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(folder.join(name)).unwrap(),
+            text,
+            "{name} stays put"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(destination.join("clash.txt")).unwrap(),
+        "already here"
+    );
+    assert!(!destination.join("dup.txt").exists());
+    assert!(rt.state.clipboard.as_ref().is_some_and(|held| held.cut));
+}
+
+#[test]
+fn a_cut_paste_with_a_spelled_around_parent_still_sees_the_same_folder() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let alpha = dir.path().join("alpha");
+    fs::write(alpha.join("one.txt"), "one").unwrap();
+    fs::write(alpha.join("two.txt"), "two").unwrap();
+    let spelled = alpha.join("..").join("alpha");
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![spelled.join("one.txt"), spelled.join("two.txt")],
+        true,
+    ));
+    let mut rt = runtime(app);
+    rt.state.navigate(alpha.clone());
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+    let error = rt.state.error.as_deref().unwrap_or("");
+    assert!(
+        error.contains("“one.txt”") && error.contains("“two.txt”"),
+        "both files are named: {error}"
+    );
+    assert!(
+        error.contains("already in this folder"),
+        "the canonically equal parent is still refused: {error}"
+    );
+    assert_eq!(fs::read_to_string(alpha.join("one.txt")).unwrap(), "one");
+    assert_eq!(fs::read_to_string(alpha.join("two.txt")).unwrap(), "two");
+    assert!(rt.state.clipboard.as_ref().is_some_and(|held| held.cut));
+}
+
+#[test]
+fn a_cut_paste_caches_each_source_parent_independently() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let source = dir.path().join("source");
+    let destination = dir.path().join("destination");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(source.join("moved.txt"), "moved").unwrap();
+    fs::write(destination.join("stays.txt"), "stays").unwrap();
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![source.join("moved.txt"), destination.join("stays.txt")],
+        true,
+    ));
+    let mut rt = runtime(app);
+    rt.state.navigate(destination.clone());
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+    assert!(
+        rt.state.error.is_none(),
+        "the other parent lands: {:?}",
+        rt.state.error
+    );
+    assert!(!source.join("moved.txt").exists());
+    assert_eq!(
+        fs::read_to_string(destination.join("moved.txt")).unwrap(),
+        "moved"
+    );
+    assert_eq!(
+        fs::read_to_string(destination.join("stays.txt")).unwrap(),
+        "stays"
+    );
+}
+
+#[test]
+fn a_cut_paste_of_folded_twins_moves_nothing() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let other = dir.path().join("other");
+    let destination = dir.path().join("destination");
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(dir.path().join("Notes.txt"), "root").unwrap();
+    fs::write(other.join("notes.txt"), "other").unwrap();
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![dir.path().join("Notes.txt"), other.join("notes.txt")],
+        true,
+    ));
+    let mut rt = runtime(app);
+    rt.state.navigate(destination.clone());
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+    let error = rt.state.error.as_deref().unwrap_or("");
+    assert!(
+        error.contains("both land") && error.contains("notes.txt"),
+        "the folded twin is refused: {error}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("Notes.txt")).unwrap(),
+        "root"
+    );
+    assert_eq!(
+        fs::read_to_string(other.join("notes.txt")).unwrap(),
+        "other"
+    );
+    assert!(!destination.join("Notes.txt").exists());
+    assert!(!destination.join("notes.txt").exists());
+    assert!(rt.state.clipboard.as_ref().is_some_and(|held| held.cut));
+}
+
+#[test]
 fn a_copy_batch_numbers_a_name_claimed_earlier_in_the_batch() {
     let dir = fixture();
     let mut app = app(&dir);

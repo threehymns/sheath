@@ -15,7 +15,7 @@ use crate::rules::Rules;
 use rune::text::TextSystem;
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit, WheelEvent};
 use rune_kit::SortDir;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -1663,6 +1663,7 @@ fn perf_paste_plan_cut() {
             },
         );
         let mut claimed: HashSet<String> = HashSet::new();
+        let mut same_as_destination: HashMap<PathBuf, bool> = HashMap::new();
         let mut blocked = 0usize;
         let mut plan: Vec<(PathBuf, String)> = Vec::with_capacity(kept.len());
         for (path, index) in &kept {
@@ -1671,7 +1672,16 @@ fn perf_paste_plan_cut() {
                 continue;
             };
             if path.parent().is_some_and(|parent| {
-                crate::app::same_folder_canon(parent, &destination, canon_destination.as_deref())
+                if let Some(&same) = same_as_destination.get(parent) {
+                    return same;
+                }
+                let same = crate::app::same_folder_canon(
+                    parent,
+                    &destination,
+                    canon_destination.as_deref(),
+                );
+                same_as_destination.insert(parent.to_path_buf(), same);
+                same
             }) {
                 blocked += 1;
                 continue;
@@ -1685,12 +1695,11 @@ fn perf_paste_plan_cut() {
                 blocked += 1;
                 continue;
             }
-            if crate::vfs::lexists(&destination.join(&name))
-                || claimed.contains(&crate::app::folded_name(&name))
-            {
+            let folded = crate::app::folded_name(&name);
+            if crate::vfs::lexists(&destination.join(&name)) || claimed.contains(&folded) {
                 blocked += 1;
             }
-            claimed.insert(crate::app::folded_name(&name));
+            claimed.insert(folded);
             plan.push((path.clone(), name));
         }
         (plan, blocked)
