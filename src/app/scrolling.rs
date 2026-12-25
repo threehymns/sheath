@@ -244,6 +244,12 @@ impl App {
         self.request_thumbs();
         redraw |= self.land_folder_size(tx);
         let drive_poll = self.drives.poll();
+        if drive_poll.changed {
+            // A volume place follows its drive's mountpoint and a listed volume's row
+            // mirrors the drive list, so a drives change re-probes every place at once
+            // rather than letting a cached stat answer for a remount.
+            self.invalidate_place_probes();
+        }
         redraw |= drive_poll.changed;
         if drive_poll.cleared {
             // A working probe after a failed one takes the notice away; the list itself need not

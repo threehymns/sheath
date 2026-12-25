@@ -409,6 +409,61 @@ fn a_builtin_missing_at_open_appears_when_its_folder_is_created() {
     );
 }
 
+/// A place probe's stat is cached for its TTL, so a folder created or removed within
+/// that window does not change the row until the entry expires — or the cache is
+/// invalidated, as a places or drives change invalidates it.
+#[test]
+fn a_recreated_place_folder_reappears_once_its_probe_expires_or_is_invalidated() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("gone");
+    let gone_id = format!("folder:{}", gone.display());
+    let file = state.path().join("places.kdl");
+    write_places(&file, &[(gone_id.clone(), gone.display().to_string())], "");
+
+    let mut app = app(&dir);
+    app.places = Places::at(file);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    let key = format!("place-{gone_id}");
+    assert!(
+        rt.find(&key).is_none(),
+        "the place whose folder is not there is not drawn"
+    );
+
+    fs::create_dir(&gone).unwrap();
+    rt.invalidate();
+    rt.frame(0.05);
+    assert!(
+        rt.find(&key).is_none(),
+        "within the probe TTL the cached absence still answers"
+    );
+    for entry in rt.state.place_probes.borrow_mut().values_mut() {
+        entry.until = std::time::Instant::now();
+    }
+    rt.invalidate();
+    rt.frame(0.05);
+    assert!(
+        rt.find(&key).is_some(),
+        "once the probe expires the recreated folder's row is back"
+    );
+
+    fs::remove_dir(&gone).unwrap();
+    rt.invalidate();
+    rt.frame(0.05);
+    assert!(
+        rt.find(&key).is_some(),
+        "within the TTL the cached presence still answers"
+    );
+    rt.state.invalidate_place_probes();
+    rt.invalidate();
+    rt.frame(0.05);
+    assert!(
+        rt.find(&key).is_none(),
+        "invalidating the probes re-stats and the row goes at once"
+    );
+}
+
 #[test]
 fn a_place_highlights_for_a_folder_inside_it_but_a_closer_place_wins() {
     let dir = fixture();
