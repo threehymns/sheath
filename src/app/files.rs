@@ -1967,6 +1967,23 @@ mod tests {
         assert_eq!(fs::read_to_string(src.join("inner.txt")).unwrap(), "inside");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_directory_link_removes_only_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("inside.txt"), b"keep").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        remove_entry(&link).unwrap();
+        assert!(!fs::lexists(&link));
+        assert_eq!(
+            fs::read_to_string(target.join("inside.txt")).unwrap(),
+            "keep"
+        );
+    }
+
     /// Manual benchmark: copying a tree with `copy_entry`. Times only the copy
     /// of three fixtures built once outside the timed region (a flat folder of
     /// 2000 empty files, a nested folder of ~1100 folders, and a 60-deep
