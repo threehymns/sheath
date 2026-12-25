@@ -6,9 +6,10 @@ use rune_kit::{Kit, MenuItem, context_menu, glyphs};
 use rune_theme_opencode as theme;
 
 pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
-    let Some(open) = &s.place_menu else {
-        return;
-    };
+    let open = s
+        .place_menu
+        .as_ref()
+        .expect("the place menu is drawn only while open");
     let Some(place) = s.places.get(&open.id) else {
         return;
     };
@@ -78,9 +79,10 @@ pub(crate) fn place_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
 /// start a shell there. An unmounted drive gets no menu — pressing its row mounts it — and
 /// a picker gets no drive menu either.
 pub(crate) fn drive_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
-    let Some(open) = &s.drive_menu else {
-        return;
-    };
+    let open = s
+        .drive_menu
+        .as_ref()
+        .expect("the drive menu is drawn only while open");
     let Some(drive) = s.drives.find(&open.id) else {
         return;
     };
@@ -126,9 +128,9 @@ pub(crate) fn drive_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
 ///
 /// Name is always there, since a list of rows with no names says nothing.
 pub(crate) fn header_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
-    let Some(at) = s.header_menu else {
-        return;
-    };
+    let at = s
+        .header_menu
+        .expect("the header menu is drawn only while open");
     let column = |on: bool, label: &str| MenuItem::new(label).checked(on);
     context_menu("header-menu", el(), Some(at))
         .label("View Options")
@@ -166,9 +168,9 @@ pub(crate) fn header_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
 
 /// The menu behind a right click that landed past the last row: what the folder itself offers.
 pub(crate) fn empty_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
-    let Some(at) = s.empty_menu else {
-        return;
-    };
+    let at = s
+        .empty_menu
+        .expect("the empty-space menu is drawn only while open");
     let any = !s.listing.is_empty();
     // A picker only looks: the folder actions that would make, paste or remember something are
     // left out, and what stays is the browsing a dialog still does.
