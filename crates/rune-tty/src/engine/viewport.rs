@@ -5,8 +5,7 @@
 use ghostty_vt::terminal::ScrollViewport;
 use portable_pty::PtySize;
 
-use super::Engine;
-use crate::shapes::Metrics;
+use super::{Engine, device_cell, grid_metrics};
 
 impl Engine {
     /// The rows just above and just below the viewport, fetched when a fractional scroll shows
@@ -31,9 +30,12 @@ impl Engine {
     pub fn fetch_edges(&mut self) {
         self.lead = None;
         self.trail = None;
-        self.vt.scroll_viewport(ScrollViewport::Delta(-1));
-        self.lead = self.read_edge(false);
-        self.vt.scroll_viewport(ScrollViewport::Delta(1));
+        let scrollback = self.vt.scrollback_rows().unwrap_or(self.history);
+        if self.applied < scrollback {
+            self.vt.scroll_viewport(ScrollViewport::Delta(-1));
+            self.lead = self.read_edge(false);
+            self.vt.scroll_viewport(ScrollViewport::Delta(1));
+        }
         // The row below the last line, which is only there when the viewport is scrolled back.
         if self.applied > 0 {
             self.vt.scroll_viewport(ScrollViewport::Delta(1));
@@ -46,14 +48,7 @@ impl Engine {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell: (f32, f32), scale: f32) -> bool {
-        let cols = cols.max(2);
-        let rows = rows.max(1);
-        let scale = if scale > 0.0 { scale } else { 1.0 };
-        let metrics = Metrics {
-            cell: cell.0.max(1.0),
-            line: cell.1.max(1.0),
-            scale,
-        };
+        let (cols, rows, metrics) = grid_metrics(cols, rows, cell, scale);
         if cols == self.cols && rows == self.rows && self.metrics == metrics {
             return false;
         }
@@ -61,19 +56,19 @@ impl Engine {
         self.rows = rows;
         // The VT and the PTY count whole device pixels: the same unit the mouse encoder places
         // the pointer in and the raster composes in. A logical cell is not that at scale != 1.
-        let cell_px = (metrics.cell * metrics.scale).round().max(1.0) as u32;
-        let line_px = (metrics.line * metrics.scale).round().max(1.0) as u32;
-        self.cell = (cell_px, line_px);
+        let (cell_px, line_px) = device_cell(metrics);
         // A cell that moved by less than a point, or a display at another scale, changes the
         // shapes even though the grid's size is the same, so every row is read again.
         self.metrics = metrics;
-        let _ = self.vt.resize(cols, rows, self.cell.0, self.cell.1);
+        let _ = self.vt.resize(cols, rows, cell_px, line_px);
         if let Some(master) = self.master.as_mut() {
             let _ = master.resize(PtySize {
                 rows,
                 cols,
-                pixel_width: (u32::from(cols) * cell_px).min(u32::from(u16::MAX)) as u16,
-                pixel_height: (u32::from(rows) * line_px).min(u32::from(u16::MAX)) as u16,
+                pixel_width: (u32::from(cols).saturating_mul(cell_px)).min(u32::from(u16::MAX))
+                    as u16,
+                pixel_height: (u32::from(rows).saturating_mul(line_px)).min(u32::from(u16::MAX))
+                    as u16,
             });
         }
         self.applied = 0;
