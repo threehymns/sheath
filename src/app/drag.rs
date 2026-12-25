@@ -334,7 +334,7 @@ impl App {
                     drag.terminal = false;
                 }
                 if let Some(path) = &drag.row_path
-                    && !(0..self.listing.len()).any(|index| {
+                    && !self.drop_row_for(drag.row, path).is_some_and(|index| {
                         self.listing
                             .row(index)
                             .is_some_and(|entry| entry.is_dir && &entry.path == path)

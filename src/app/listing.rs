@@ -157,6 +157,10 @@ impl Listing {
             .collect()
     }
 
+    pub(crate) fn first_selected_id(&self) -> Option<String> {
+        self.selected_rows().next().map(|entry| entry.id.clone())
+    }
+
     pub(crate) fn selected_rows(&self) -> impl Iterator<Item = &Entry> + '_ {
         self.order.iter().filter_map(move |&row| {
             let entry = &self.rows[row];
@@ -460,7 +464,7 @@ impl Listing {
             self.focused = None;
             return;
         }
-        let first = self.selected_ids().first().cloned();
+        let first = self.first_selected_id();
         self.anchor = first.clone();
         self.focused = first;
     }
@@ -479,7 +483,7 @@ impl Listing {
             .as_deref()
             .is_none_or(|id| !self.selection.contains(id))
         {
-            self.focused = self.selected_ids().first().cloned();
+            self.focused = self.first_selected_id();
         }
     }
 

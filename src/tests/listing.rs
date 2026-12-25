@@ -80,6 +80,10 @@ fn selected_rows_follow_the_view_order() {
             .collect::<Vec<_>>(),
         ["alpha", "bravo"]
     );
+    assert_eq!(listing.first_selected_id().as_deref(), Some("f:alpha"));
+
+    listing.clear_selection();
+    assert_eq!(listing.first_selected_id(), None);
 }
 
 #[test]

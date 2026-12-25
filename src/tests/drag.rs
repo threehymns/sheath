@@ -500,6 +500,104 @@ fn a_stale_drop_row_follows_a_readopted_and_resorted_listing() {
 }
 
 #[test]
+fn follow_drag_keeps_a_reordered_folder_and_clears_a_row_replaced_by_a_file() {
+    fn index_of(app: &crate::app::App, path: &std::path::Path) -> Option<usize> {
+        (0..app.listing.len()).find(|&i| app.listing.row(i).is_some_and(|entry| entry.path == path))
+    }
+
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    let (x1, y1) = rt.find("f:alpha").expect("the folder row is on screen");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+
+    let alpha = dir.path().join("alpha");
+    assert_eq!(
+        rt.state
+            .file_drag
+            .as_ref()
+            .and_then(|drag| drag.row_path.as_deref()),
+        Some(alpha.as_path())
+    );
+
+    let mut rows: Vec<_> = (0..rt.state.listing.len())
+        .rev()
+        .map(|i| {
+            let entry = rt.state.listing.row(i).expect("a shown row");
+            let mut row = crate::app::Entry::fixture(&entry.name, entry.is_dir);
+            row.path = entry.path.clone();
+            row
+        })
+        .collect();
+    rt.state.listing.adopt(rows.clone());
+    let alpha_moved = index_of(&rt.state, &alpha).expect("alpha survives the reload");
+    rt.frame(0.0);
+    {
+        let drag = rt.state.file_drag.as_ref().expect("the drag is still held");
+        assert_eq!(
+            drag.row_path.as_deref(),
+            Some(alpha.as_path()),
+            "a reordered listing keeps aiming at the same folder"
+        );
+    }
+    assert_eq!(rt.state.drop_row(), Some(alpha_moved));
+
+    for row in &mut rows {
+        if row.path == alpha {
+            row.is_dir = false;
+        }
+    }
+    rt.state.listing.adopt(rows);
+    rt.frame(0.0);
+    let drag = rt.state.file_drag.as_ref().expect("the drag is still held");
+    assert_eq!(
+        drag.row_path, None,
+        "a file at the aimed path clears the target"
+    );
+    assert_eq!(drag.row, None);
+    assert_eq!(drag.target_name, None);
+    assert_eq!(rt.state.drop_row(), None);
+}
+
+#[test]
+fn drag_preview_reads_the_first_selected_row_in_view_order() {
+    let dir = fixture();
+    let mut rt = runtime(app(&dir));
+    rt.frame(0.0);
+
+    rt.state.listing.select_all();
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    let (x1, y1) = rt.find("f:alpha").expect("the folder row is on screen");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    let preview = rt.state.drag_preview().expect("a drag preview is shown");
+    assert!(
+        std::ptr::eq(preview.icon, &rune_kit::glyphs::FOLDER),
+        "the first selected row is the folder in view order"
+    );
+
+    rt.state.config.folders_first = false;
+    rt.state.sort = ("name".to_owned(), rune_kit::SortDir::Descending);
+    rt.state.sort_entries();
+    let preview = rt
+        .state
+        .drag_preview()
+        .expect("a drag preview is still shown");
+    assert!(
+        std::ptr::eq(preview.icon, &rune_kit::glyphs::FILE),
+        "the preview follows the first selected row after a re-sort"
+    );
+}
+
+#[test]
 fn resolve_transfer_reads_the_first_selected_row_not_the_first_row() {
     let dir = fixture();
     let mut rt = runtime(app(&dir));
