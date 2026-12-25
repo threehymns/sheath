@@ -558,14 +558,18 @@ fn file_uri(path: &Path) -> String {
 
 /// The offer a Copy or Cut writes to the system clipboard: the files as a URI list, the
 /// cut/copy markers other file managers read, and the paths as text for a terminal paste.
-fn clipboard_offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
-    // Resolve home once for the whole batch: `home_dir` stats the folder, and tilde
-    // shortening every path would otherwise pay that stat per path.
-    let home = crate::app::home_dir().map(|home| {
+fn home_text() -> Option<String> {
+    crate::app::home_dir().map(|home| {
         home.to_string_lossy()
             .trim_end_matches(['/', '\\'])
             .to_owned()
-    });
+    })
+}
+
+fn clipboard_offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
+    // Resolve home once for the whole batch: `home_dir` stats the folder, and tilde
+    // shortening every path would otherwise pay that stat per path.
+    let home = home_text();
     let text_paths: Vec<String> = paths
         .iter()
         .map(|path| copy_path_with_home(path, home.as_deref()))
@@ -641,6 +645,27 @@ pub(super) fn copy_path_with_home(path: &Path, home: Option<&str>) -> String {
 #[cfg(target_os = "windows")]
 pub(super) fn copy_path_with_home(path: &Path, _home: Option<&str>) -> String {
     path.display().to_string()
+}
+
+/// Appends `copy_path_with_home`'s text without allocating a String per path.
+#[cfg(not(target_os = "windows"))]
+fn push_copy_path_with_home(out: &mut String, path: &Path, home: Option<&str>) {
+    let text = path.to_string_lossy();
+    if let Some(home) = home
+        && let Some(rest) = text.strip_prefix(home)
+        && (rest.is_empty() || rest.starts_with(['/', '\\']))
+    {
+        out.push('~');
+        out.push_str(rest);
+        return;
+    }
+    out.push_str(&text);
+}
+
+#[cfg(target_os = "windows")]
+fn push_copy_path_with_home(out: &mut String, path: &Path, _home: Option<&str>) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "{}", path.display());
 }
 
 /// A link at `to` storing `target` exactly as given. `target_is_dir` is the one thing a
@@ -1014,15 +1039,32 @@ impl App {
     }
 
     pub fn copy_paths(&mut self, tx: &mut Tx) {
-        let mut text = String::new();
+        // Resolve home once for the whole batch: `home_dir` stats the folder, and tilde
+        // shortening every selected path would otherwise pay that stat per row.
+        #[cfg(not(target_os = "windows"))]
+        let home = home_text();
+        #[cfg(target_os = "windows")]
+        let home: Option<String> = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let archive_file = if self.in_archive() {
+            self.archive.as_ref().map(|archive| archive.file.as_path())
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let archive_file: Option<&Path> = None;
+        let mut text = String::with_capacity(self.listing.selection_len().saturating_mul(48));
         let mut first = true;
         for entry in self.listing.selected_rows() {
             if !first {
                 text.push('\n');
             }
             first = false;
-            let path = self.copied_path(&entry.path);
-            text.push_str(&copy_path(&path));
+            let path = match archive_file {
+                Some(archive) if entry.path.strip_prefix(archive).is_ok() => archive,
+                _ => entry.path.as_path(),
+            };
+            push_copy_path_with_home(&mut text, path, home.as_deref());
         }
         if first {
             return;
@@ -2033,5 +2075,26 @@ mod tests {
             std::hint::black_box(&offer);
             paths.len()
         });
+    }
+
+    #[test]
+    fn push_copy_path_with_home_matches_copy_path_with_home() {
+        let home = Some("/home/you");
+        for path in [
+            Path::new("/home/you"),
+            Path::new("/home/you/notes.txt"),
+            Path::new("/home/you/folder/a b.txt"),
+            Path::new("/home/your/notes.txt"),
+            Path::new("/tmp/notes.txt"),
+        ] {
+            let mut text = String::from("before ");
+            push_copy_path_with_home(&mut text, path, home);
+            assert_eq!(
+                text,
+                format!("before {}", copy_path_with_home(path, home)),
+                "path {}",
+                path.display()
+            );
+        }
     }
 }
