@@ -338,7 +338,7 @@ fn file_rows(s: &App, k: &'static Kit, style: TableStyle) -> El {
         })
         .virtual_rows(
             s.listing.len(),
-            ROW_HEIGHT,
+            style.row_height,
             |s: &App, i| Cow::Borrowed(s.listing.row_id(i).unwrap_or_default()),
             move |s: &App, i| file_row(s, i, k, style, now),
         )
@@ -405,7 +405,7 @@ fn file_row(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime
     let version = row_version(s, entry, i, &style, now);
     let picked = version.picked;
     memo(entry.id.clone(), version, || {
-        file_row_body(s, i, k, style, now, picked)
+        file_row_body(s, entry, i, k, style, now, picked)
     })
 }
 
@@ -491,22 +491,20 @@ fn row_version<'a>(
 
 fn file_row_body(
     s: &App,
+    entry: &crate::app::Entry,
     i: usize,
     k: &'static Kit,
     style: TableStyle,
     now: DateTime<Local>,
     picked: bool,
 ) -> El {
-    let Some(entry) = s.listing.row(i) else {
-        return row().key(format!("row-{i}"));
-    };
     let mut line = row()
         .key(entry.id.clone())
         .role("row")
         .focus_selected(s.is_selected(&entry.id))
         .row_index(i + 2)
         .w_full()
-        .h(ROW_HEIGHT)
+        .h(style.row_height)
         .center_y()
         .transition(Transition::none())
         .hover_motion(Spring::NONE, Spring::NONE);
@@ -535,18 +533,18 @@ fn file_row_body(
         line = line.outline(1.0, -1.0, k.c.border_focus);
     }
     let mut column = 1;
-    line = line.child(name_cell(s, i, k, style, now));
+    line = line.child(name_cell(s, entry, i, k, style, now));
     if s.config.show_kind {
         column += 1;
-        line = line.child(kind_cell(s, i, style, s.kind_width, column));
+        line = line.child(kind_cell(entry, i, style, s.kind_width, column));
     }
     if s.config.show_size {
         column += 1;
-        line = line.child(size_cell(s, i, style, s.size_width, column));
+        line = line.child(size_cell(entry, i, style, s.size_width, column));
     }
     if s.config.show_modified {
         column += 1;
-        line = line.child(modified_cell(s, i, style, s.date_width, now, column));
+        line = line.child(modified_cell(entry, i, style, s.date_width, now, column));
     }
     // A folder row takes files dropped from another app into itself; a file row takes none,
     // and the drop falls through to the folder on screen around it.
@@ -566,10 +564,14 @@ fn file_row_body(
     line
 }
 
-fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime<Local>) -> El {
-    let Some(entry) = s.listing.row(i) else {
-        return row();
-    };
+fn name_cell(
+    s: &App,
+    entry: &crate::app::Entry,
+    i: usize,
+    k: &'static Kit,
+    style: TableStyle,
+    now: DateTime<Local>,
+) -> El {
     let glyph = if entry.is_dir {
         &glyphs::FOLDER
     } else {
@@ -704,74 +706,93 @@ pub(super) fn drag_handle(pic: El, id: &str) -> El {
         })
 }
 
-fn kind_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) -> El {
-    let Some(entry) = s.listing.row(i) else {
-        return row();
-    };
-    row()
-        .key(format!("cell-kind-{}", entry.id))
+#[allow(clippy::too_many_arguments)]
+fn text_cell(
+    entry: &crate::app::Entry,
+    i: usize,
+    style: TableStyle,
+    width: f32,
+    column: usize,
+    kind: &str,
+    body: impl rune::IntoTextStr,
+    font: rune::TextStyle,
+    align_end: bool,
+) -> El {
+    let mut cell = row()
+        .key(format!("cell-{kind}-{}", entry.id))
         .role("gridcell")
         .row_index(i + 2)
         .column_index(column)
         .w(width)
         .h_full()
         .px(style.cell_pad)
-        .center_y()
-        .child(
-            text(entry.kind().to_owned())
-                .font(style.font)
-                .color(style.muted)
-                .truncate()
-                .shrink(),
-        )
+        .center_y();
+    if align_end {
+        cell = cell.justify_end();
+    }
+    cell.child(text(body).font(font).color(style.muted).truncate().shrink())
 }
 
-fn size_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) -> El {
-    let Some(entry) = s.listing.row(i) else {
-        return row();
-    };
-    let body = entry_size_text(entry);
+fn kind_cell(
+    entry: &crate::app::Entry,
+    i: usize,
+    style: TableStyle,
+    width: f32,
+    column: usize,
+) -> El {
+    text_cell(
+        entry,
+        i,
+        style,
+        width,
+        column,
+        "kind",
+        entry.kind(),
+        style.font,
+        false,
+    )
+}
+
+fn size_cell(
+    entry: &crate::app::Entry,
+    i: usize,
+    style: TableStyle,
+    width: f32,
+    column: usize,
+) -> El {
     let font = if entry.is_dir { style.font } else { style.mono };
-    row()
-        .key(format!("cell-size-{}", entry.id))
-        .role("gridcell")
-        .row_index(i + 2)
-        .column_index(column)
-        .w(width)
-        .h_full()
-        .px(style.cell_pad)
-        .justify_end()
-        .center_y()
-        .child(text(body).font(font).color(style.muted).truncate().shrink())
+    text_cell(
+        entry,
+        i,
+        style,
+        width,
+        column,
+        "size",
+        entry_size_text(entry),
+        font,
+        true,
+    )
 }
 
 fn modified_cell(
-    s: &App,
+    entry: &crate::app::Entry,
     i: usize,
     style: TableStyle,
     width: f32,
     now: DateTime<Local>,
     column: usize,
 ) -> El {
-    let Some(entry) = s.listing.row(i) else {
-        return row();
-    };
-    row()
-        .key(format!("cell-modified-{}", entry.id))
-        .role("gridcell")
-        .row_index(i + 2)
-        .column_index(column)
-        .w(width)
-        .h_full()
-        .px(style.cell_pad)
-        .center_y()
-        .child(
-            text(format::table_time(entry.modified, now))
-                .font(style.font)
-                .color(style.muted)
-                .truncate()
-                .shrink(),
-        )
+    text_cell(
+        entry,
+        i,
+        style,
+        width,
+        column,
+        "modified",
+        format::table_time(entry.modified, now),
+        style.font,
+        false,
+    )
 }
 
 pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
