@@ -5,9 +5,68 @@ use rune::Icon;
 use rune_kit::glyphs;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy)]
+enum UserFolder {
+    Desktop,
+    Documents,
+    Downloads,
+    Pictures,
+}
+
+impl UserFolder {
+    fn default_name(self) -> &'static str {
+        match self {
+            UserFolder::Desktop => "Desktop",
+            UserFolder::Documents => "Documents",
+            UserFolder::Downloads => "Downloads",
+            UserFolder::Pictures => "Pictures",
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn xdg_key(self) -> &'static str {
+        match self {
+            UserFolder::Desktop => "XDG_DESKTOP_DIR",
+            UserFolder::Documents => "XDG_DOCUMENTS_DIR",
+            UserFolder::Downloads => "XDG_DOWNLOAD_DIR",
+            UserFolder::Pictures => "XDG_PICTURES_DIR",
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn known_folder(self) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::UI::Shell::{
+            FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures,
+            SHGetKnownFolderPath,
+        };
+        let id = match self {
+            UserFolder::Desktop => &FOLDERID_Desktop,
+            UserFolder::Documents => &FOLDERID_Documents,
+            UserFolder::Downloads => &FOLDERID_Downloads,
+            UserFolder::Pictures => &FOLDERID_Pictures,
+        };
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw) };
+        if hr < 0 || raw.is_null() {
+            return None;
+        }
+        let len = unsafe { (0..).take_while(|&i| *raw.add(i) != 0).count() };
+        let path = std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(raw, len) });
+        unsafe { CoTaskMemFree(raw as *const std::ffi::c_void) };
+        Some(PathBuf::from(path))
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoTaskMemFree(pv: *const std::ffi::c_void);
+}
+
 enum Anchor {
     Home,
-    UnderHome(&'static str),
+    User(UserFolder),
     Root,
     Temp,
 }
@@ -33,28 +92,28 @@ pub(super) const BUILTINS: [Builtin; 7] = [
         name: "Desktop",
         icon: &icons::DESKTOP,
         section: Section::Favourites,
-        anchor: Anchor::UnderHome("Desktop"),
+        anchor: Anchor::User(UserFolder::Desktop),
     },
     Builtin {
         id: "documents",
         name: "Documents",
         icon: &icons::DOCUMENTS,
         section: Section::Favourites,
-        anchor: Anchor::UnderHome("Documents"),
+        anchor: Anchor::User(UserFolder::Documents),
     },
     Builtin {
         id: "downloads",
         name: "Downloads",
         icon: &icons::DOWNLOADS,
         section: Section::Favourites,
-        anchor: Anchor::UnderHome("Downloads"),
+        anchor: Anchor::User(UserFolder::Downloads),
     },
     Builtin {
         id: "pictures",
         name: "Pictures",
         icon: &icons::PICTURES,
         section: Section::Favourites,
-        anchor: Anchor::UnderHome("Pictures"),
+        anchor: Anchor::User(UserFolder::Pictures),
     },
     Builtin {
         id: "root",
@@ -82,7 +141,7 @@ impl Builtin {
     pub(super) fn path_with(&self, home: Option<&Path>) -> Option<PathBuf> {
         match self.anchor {
             Anchor::Home => home.map(Path::to_path_buf),
-            Anchor::UnderHome(folder) => home.map(|home| home.join(folder)),
+            Anchor::User(folder) => user_folder(folder, home),
             Anchor::Root => Some(root_dir()),
             // `std::env::temp_dir` panics on wasm; the web build's tree has a `/tmp` instead.
             Anchor::Temp => {
@@ -112,6 +171,95 @@ impl Builtin {
     }
 }
 
+fn user_folder(folder: UserFolder, home: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    if let Some(path) = folder.known_folder() {
+        return Some(path);
+    }
+    let home = home?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(path) = xdg_user_dir(folder, home) {
+        return Some(path);
+    }
+    Some(home.join(folder.default_name()))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn xdg_user_dir(folder: UserFolder, home: &Path) -> Option<PathBuf> {
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    let text = std::fs::read_to_string(config_home.join("user-dirs.dirs")).ok()?;
+    parse_xdg_user_dir(&text, folder.xdg_key(), home)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn parse_xdg_user_dir(text: &str, key: &str, home: &Path) -> Option<PathBuf> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if name.trim() != key {
+            continue;
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .unwrap_or(value);
+        let home_text = home.to_string_lossy();
+        let expanded = value
+            .replace("${HOME}", &home_text)
+            .replace("$HOME", &home_text);
+        let path = if let Some(rest) = expanded.strip_prefix("~/") {
+            home.join(rest)
+        } else if expanded == "~" {
+            home.to_path_buf()
+        } else {
+            PathBuf::from(expanded)
+        };
+        if !path.is_absolute() || path == home {
+            return None;
+        }
+        return Some(path);
+    }
+    None
+}
+
 pub(super) fn builtin(id: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|builtin| builtin.id == id)
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdg_user_dirs_override_the_english_defaults() {
+        let home = Path::new("/home/me");
+        let text = "# comment\nXDG_DESKTOP_DIR=\"$HOME/Bureau\"\nXDG_DOWNLOAD_DIR=\"/mnt/data/Téléchargements\"\n";
+        assert_eq!(
+            parse_xdg_user_dir(text, "XDG_DESKTOP_DIR", home),
+            Some(PathBuf::from("/home/me/Bureau"))
+        );
+        assert_eq!(
+            parse_xdg_user_dir(text, "XDG_DOWNLOAD_DIR", home),
+            Some(PathBuf::from("/mnt/data/Téléchargements"))
+        );
+        assert_eq!(parse_xdg_user_dir(text, "XDG_PICTURES_DIR", home), None);
+    }
+
+    #[test]
+    fn a_disabled_xdg_folder_falls_back_to_the_english_name() {
+        let home = Path::new("/home/me");
+        assert_eq!(
+            parse_xdg_user_dir("XDG_DESKTOP_DIR=\"$HOME\"\n", "XDG_DESKTOP_DIR", home),
+            None
+        );
+    }
 }
