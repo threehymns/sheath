@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
-fn zip_with(dir: &TempDir, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+pub(super) fn zip_with(dir: &TempDir, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
     let path = dir.path().join(name);
     let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
     for (inner, body) in files {
@@ -47,7 +47,6 @@ fn apk_bytes() -> Vec<u8> {
 }
 
 fn gzipped(bytes: &[u8]) -> Vec<u8> {
-    use std::io::Write as _;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(bytes).unwrap();
     encoder.finish().unwrap()
@@ -168,13 +167,7 @@ fn extracting_a_file_and_a_folder_writes_them_beside_the_archive() {
     app.select_id("f:readme.txt");
     app.listing.toggle("f:src");
     app.sync_focus();
-    app.begin_extract();
-    app.sheet
-        .as_mut()
-        .unwrap()
-        .edit
-        .replace_text(out.display().to_string());
-    app.submit_sheet(&mut rune::Tx::default());
+    extract_to(&mut app, &out);
 
     assert!(app.sheet.is_none(), "the sheet closes");
     assert_eq!(
@@ -331,14 +324,7 @@ fn a_tar_gz_lists_its_folders_and_previews_a_file() {
 
 #[test]
 fn a_picture_inside_an_archive_previews_from_its_bytes() {
-    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
-
-    let picture = RgbaImage::from_pixel(64, 48, Rgba([10, 20, 30, 255]));
-    let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(picture.as_raw(), 64, 48, ExtendedColorType::Rgba8)
-        .unwrap();
-
+    let png = png_bytes(64, 48, [10, 20, 30, 255]);
     let dir = fixture();
     let archive = zip_with(&dir, "pictures.zip", &[("photo.png", &png)]);
     let mut app = app(&dir);
@@ -688,13 +674,7 @@ fn extracting_a_zip_entry_keeps_its_mode_and_time() {
     fs::create_dir(&out).unwrap();
 
     app.select_id("f:run.sh");
-    app.begin_extract();
-    app.sheet
-        .as_mut()
-        .unwrap()
-        .edit
-        .replace_text(out.display().to_string());
-    app.submit_sheet(&mut rune::Tx::default());
+    extract_to(&mut app, &out);
 
     assert!(app.sheet.is_none(), "the sheet closes");
     let extracted = out.join("run.sh");
@@ -1116,13 +1096,39 @@ fn refreshing_an_archive_shows_the_entries_it_changed_to() {
     assert_eq!(names(&app), ["a.txt"]);
 
     // The archive file changes under the window, then Refresh re-reads it.
-    // Note: deleting the `mark_stale()` calls would not fail this test — the showing
-    // read in `open_archive` above already cleared `fresh`, so this Refresh re-reads
-    // regardless. Those calls are defensive: they cover a Refresh or watcher change
-    // that arrives while `fresh` is still set, before that first read can clear it.
     zip_with(&dir, "bundle.zip", &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
     app.refresh();
     assert_eq!(names(&app), ["a.txt", "b.txt"]);
+}
+
+#[test]
+fn a_watcher_change_to_an_archive_shows_its_new_entries() {
+    let dir = fixture();
+    let archive = zip_with(&dir, "bundle.zip", &[("a.txt", b"a\n")]);
+    let mut app = app(&dir);
+    app.open_archive(archive);
+    assert_eq!(names(&app), ["a.txt"]);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.state.settle_scan();
+
+    zip_with(&dir, "bundle.zip", &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
+    let mut landed = false;
+    for _ in 0..100 {
+        rt.frame(0.1);
+        if names(&rt.state).contains(&"b.txt") {
+            landed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        landed,
+        "the watcher reloaded the archive it saw change: {:?}",
+        names(&rt.state)
+    );
 }
 
 /// Manual benchmark: navigating inside an archive. Times alternating `open_id`/`up`
