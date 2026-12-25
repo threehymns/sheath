@@ -116,7 +116,6 @@ impl Incoming {
             return;
         };
         queue.extend(bytes);
-        drop(queue);
         if let Ok(mut arrivals) = self.arrivals.lock() {
             arrivals.push_back((bytes.len(), Instant::now()));
         }
@@ -318,15 +317,15 @@ pub fn spawn(
     dir: &Path,
     cols: u16,
     rows: u16,
-    cell: (f32, f32),
+    cell: (u32, u32),
     wake: Waker,
 ) -> Result<Session, String> {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows,
             cols,
-            pixel_width: (cols as f32 * cell.0) as u16,
-            pixel_height: (rows as f32 * cell.1) as u16,
+            pixel_width: (u32::from(cols).saturating_mul(cell.0)).min(u32::from(u16::MAX)) as u16,
+            pixel_height: (u32::from(rows).saturating_mul(cell.1)).min(u32::from(u16::MAX)) as u16,
         })
         .map_err(|err| format!("Couldn't open a terminal: {err}"))?;
     let shell = shell(
@@ -377,19 +376,27 @@ pub fn spawn(
         "TERM_PROGRAM_VERSION",
         ghostty_vt::build_info::pinned_version(),
     );
-    let child = pair
+    let mut child = pair
         .slave
         .spawn_command(command)
         .map_err(|err| format!("Couldn't start {}: {err}", shell.to_string_lossy()))?;
     drop(pair.slave);
-    let reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|err| format!("Couldn't read the terminal: {err}"))?;
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|err| format!("Couldn't write the terminal: {err}"))?;
+    let reader = match pair.master.try_clone_reader() {
+        Ok(reader) => reader,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Couldn't read the terminal: {err}"));
+        }
+    };
+    let writer = match pair.master.take_writer() {
+        Ok(writer) => writer,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Couldn't write the terminal: {err}"));
+        }
+    };
 
     let incoming = Arc::new(Incoming::new());
     let pending = Arc::new(AtomicBool::new(false));

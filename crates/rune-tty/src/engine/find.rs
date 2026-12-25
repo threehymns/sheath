@@ -26,19 +26,22 @@ impl Engine {
         if self.find.is_none() {
             match Search::new(&self.vt) {
                 Ok(find) => self.find = Some(find),
-                Err(_) => return false,
+                Err(_) => {
+                    self.end_search();
+                    return false;
+                }
             }
         }
-        {
-            let Some(find) = self.find.as_mut() else {
-                return false;
-            };
+        let failed = {
+            let find = self.find.as_mut().expect("search was just created");
             // The pane owns the scroll: it draws a fractional offset the terminal knows nothing
             // about, so a match is scrolled to from here once the search lands.
             let _ = find.set_select_scroll(Some(Scroll::None));
-            if find.set_needle(&self.vt, Some(needle)).is_err() {
-                return false;
-            }
+            find.set_needle(&self.vt, Some(needle)).is_err()
+        };
+        if failed {
+            self.end_search();
+            return false;
         }
         self.search_pending = true;
         // No full readback: the grid did not move, and `fill_matches` redraws the highlights
@@ -50,29 +53,39 @@ impl Engine {
 
     /// Walks to the next match, toward older content, and shows it.
     pub fn search_next(&mut self) -> bool {
-        let moved = match self.find.as_mut() {
-            Some(find) => find.select_next(&self.vt).unwrap_or(false),
-            None => false,
-        };
-        if moved {
-            // A match already on screen has nowhere to scroll, which is not a failure to move:
-            // `scroll_to_match` forces a full readback only when it actually scrolls, and the
-            // highlights are redrawn from the search either way.
-            let _ = self.scroll_to_match();
-        }
-        moved
+        self.step_search(true)
     }
 
     /// Walks to the previous match, toward newer content, and shows it.
     pub fn search_prev(&mut self) -> bool {
-        let moved = match self.find.as_mut() {
-            Some(find) => find.select_prev(&self.vt).unwrap_or(false),
-            None => false,
+        self.step_search(false)
+    }
+
+    fn step_search(&mut self, next: bool) -> bool {
+        let result = match self.find.as_mut() {
+            Some(find) => {
+                if next {
+                    find.select_next(&self.vt)
+                } else {
+                    find.select_prev(&self.vt)
+                }
+            }
+            None => return false,
         };
-        if moved {
-            let _ = self.scroll_to_match();
+        match result {
+            Ok(true) => {
+                // A match already on screen has nowhere to scroll, which is not a failure to
+                // move: `scroll_to_match` forces a full readback only when it actually scrolls,
+                // and the highlights are redrawn from the search either way.
+                let _ = self.scroll_to_match();
+                true
+            }
+            Ok(false) => false,
+            Err(_) => {
+                self.end_search();
+                false
+            }
         }
-        moved
     }
 
     /// Whether a search is running or has run since the query was set.
@@ -84,19 +97,17 @@ impl Engine {
     /// "3/12". The count grows while a long search is still stepping.
     pub fn search_count(&self) -> Option<(usize, Option<usize>)> {
         let find = self.find.as_ref()?;
-        Some((
-            find.total_matches().ok()?,
-            find.selected_index().ok().flatten(),
-        ))
+        let total = find.total_matches().ok()?;
+        let selected = find.selected_index().ok()?;
+        Some((total, selected))
     }
 
     /// Ends the search: the field, the matches and the highlight go.
     pub fn end_search(&mut self) {
-        if self.find.take().is_some() {
-            self.search_pending = false;
-            // No full readback: the viewport did not move, and `fill_matches` clears the
-            // marks on the next fill now that there is no search to read them from.
-        }
+        // No full readback: the viewport did not move, and `fill_matches` clears the marks on
+        // the next fill now that there is no search to read them from.
+        self.find = None;
+        self.search_pending = false;
     }
 
     /// Moves the search forward by at most `budget`, so a big scrollback is searched over
@@ -104,11 +115,13 @@ impl Engine {
     pub fn search_step(&mut self, budget: Duration) {
         let until = Instant::now() + budget;
         let mut complete = false;
+        let mut failed = false;
+        if self.find.is_none() {
+            self.search_pending = false;
+            return;
+        }
         {
-            let Some(find) = self.find.as_mut() else {
-                self.search_pending = false;
-                return;
-            };
+            let find = self.find.as_mut().expect("search exists");
             loop {
                 match find.tick() {
                     Ok(Status::Running) => {
@@ -118,12 +131,16 @@ impl Engine {
                     }
                     Ok(Status::FeedRequired) => {
                         if find.feed(&self.vt).is_err() {
-                            complete = true;
+                            failed = true;
                             break;
                         }
                     }
-                    Ok(Status::Complete) | Err(_) => {
+                    Ok(Status::Complete) => {
                         complete = true;
+                        break;
+                    }
+                    Err(_) => {
+                        failed = true;
                         break;
                     }
                 }
@@ -131,9 +148,21 @@ impl Engine {
             // A fresh query starts on the newest match, the way a terminal's search does.
             // Selecting it changes only the highlights, which `fill_matches` redraws; the
             // scroll below forces a full readback only when the viewport actually moves.
-            if complete && find.selected_index().ok().flatten().is_none() {
-                let _ = find.select_next(&self.vt);
+            if !failed && complete {
+                match find.selected_index() {
+                    Ok(None) => {
+                        if find.select_next(&self.vt).is_err() {
+                            failed = true;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Err(_) => failed = true,
+                }
             }
+        }
+        if failed {
+            self.end_search();
+            return;
         }
         if complete {
             self.search_pending = false;
@@ -159,7 +188,9 @@ impl Engine {
                 return false;
             };
             let total = self.vt.total_rows().unwrap_or(0);
-            total.saturating_sub(1).saturating_sub(point.y as usize)
+            total
+                .saturating_sub(usize::from(self.rows))
+                .saturating_sub(point.y as usize)
         };
         self.set_scroll(back)
     }
@@ -232,9 +263,6 @@ fn push(out: &mut Frame, top: usize, row: u32, start: u16, end: u16, current: bo
     let Some(line) = out.lines.get_mut(index) else {
         return;
     };
-    if start > end {
-        return;
-    }
     line.matches.push(Highlight {
         cols: (start, end),
         current,

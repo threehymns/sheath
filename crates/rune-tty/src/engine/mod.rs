@@ -19,13 +19,11 @@ mod selection;
 mod stats;
 mod viewport;
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use buffers::Buffers;
@@ -70,6 +68,113 @@ const PARSE_BUDGET: Duration = Duration::from_millis(6);
 /// hold and never ends it would otherwise freeze the pane for good.
 const HOLD_LIMIT: Duration = Duration::from_secs(1);
 
+/// Wakes the app when a synchronized-output hold runs past [`HOLD_LIMIT`]: the terminal has no
+/// clock of its own, so a silent hold would otherwise freeze the pane until the next event.
+struct HoldTimer {
+    deadline: Mutex<Option<Instant>>,
+    signal: Condvar,
+    stopped: AtomicBool,
+}
+
+impl HoldTimer {
+    fn start(wake: Waker) -> Arc<HoldTimer> {
+        let timer = Arc::new(HoldTimer {
+            deadline: Mutex::new(None),
+            signal: Condvar::new(),
+            stopped: AtomicBool::new(false),
+        });
+        let worker = Arc::clone(&timer);
+        std::thread::spawn(move || {
+            let Ok(mut deadline) = worker.deadline.lock() else {
+                return;
+            };
+            loop {
+                if worker.stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                match *deadline {
+                    Some(at) => {
+                        let now = Instant::now();
+                        if now >= at {
+                            *deadline = None;
+                            drop(deadline);
+                            wake();
+                            let Ok(guard) = worker.deadline.lock() else {
+                                return;
+                            };
+                            deadline = guard;
+                        } else {
+                            let Ok((guard, _)) = worker.signal.wait_timeout(deadline, at - now)
+                            else {
+                                return;
+                            };
+                            deadline = guard;
+                        }
+                    }
+                    None => {
+                        let Ok(guard) = worker.signal.wait(deadline) else {
+                            return;
+                        };
+                        deadline = guard;
+                    }
+                }
+            }
+        });
+        timer
+    }
+
+    fn arm(&self, at: Instant) {
+        if let Ok(mut deadline) = self.deadline.lock() {
+            *deadline = Some(at);
+            self.signal.notify_all();
+        }
+    }
+
+    fn disarm(&self) {
+        if let Ok(mut deadline) = self.deadline.lock() {
+            *deadline = None;
+            self.signal.notify_all();
+        }
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.disarm();
+    }
+}
+
+/// Clamps a requested grid and cell to the sizes the terminal and the shapes can draw in.
+fn grid_metrics(cols: u16, rows: u16, cell: (f32, f32), scale: f32) -> (u16, u16, Metrics) {
+    (
+        cols.max(2),
+        rows.max(1),
+        Metrics {
+            cell: cell.0.max(1.0),
+            line: cell.1.max(1.0),
+            scale: if scale > 0.0 { scale } else { 1.0 },
+        },
+    )
+}
+
+/// The cell box in whole device pixels, the unit the VT, the PTY and the mouse encoder count.
+fn device_cell(metrics: Metrics) -> (u32, u32) {
+    (
+        (metrics.cell * metrics.scale).round().max(1.0) as u32,
+        (metrics.line * metrics.scale).round().max(1.0) as u32,
+    )
+}
+
+/// Applies the theme's default colours and light/dark answer to the terminal.
+fn apply_theme(vt: &mut Vt, theme: Theme) {
+    let _ = vt
+        .set_default_fg_color(Some(theme.fg))
+        .and_then(|vt| vt.set_default_bg_color(Some(theme.bg)))
+        .and_then(|vt| vt.set_default_cursor_color(Some(theme.cursor)));
+    // Programs ask which side of the theme they are drawing on (CSI ? 996 n) and pick their
+    // own colours from the answer, as they do in Ghostty.
+    vt.set_color_scheme(Some(parse::scheme(theme)));
+}
+
 pub struct Engine {
     /// The shell family running behind the pane, for the commands the pane types itself.
     kind: ShellKind,
@@ -89,12 +194,11 @@ pub struct Engine {
     /// Time in the parser and in the readback, so a frame can be split by phase.
     parse_time: Duration,
     readback_time: Duration,
-    bell: Rc<Cell<bool>>,
+    bell: bool,
     /// How many rows back from the bottom the viewport is drawn, as last told to libghostty.
     applied: usize,
     cols: u16,
     rows: u16,
-    cell: (u32, u32),
     /// The cell box and display scale the shapes are computed in, so the cell-filling characters
     /// are drawn one device pixel thick at whatever size the pane is showing.
     metrics: Metrics,
@@ -151,6 +255,8 @@ pub struct Engine {
     /// When the running program started holding the screen for synchronized output (mode 2026),
     /// or `None` when it is not holding it.
     hold: Option<Instant>,
+    /// Wakes the app when [`hold`](Engine::hold) runs past [`HOLD_LIMIT`].
+    hold_timer: Arc<HoldTimer>,
     /// The directory the running program reported (OSC 7), for the header to fall back to when
     /// the program sets no title. Seeded with the spawn folder, which is only a guess once the
     /// user `cd`s by hand: a shell that never reports OSC 7 keeps the seed stale, so
@@ -182,7 +288,7 @@ pub struct Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        pty::close(&self.incoming);
+        self.kill();
     }
 }
 
@@ -196,22 +302,14 @@ impl Engine {
         theme: Theme,
         wake: Waker,
     ) -> Result<Engine, String> {
-        let cols = cols.max(2);
-        let rows = rows.max(1);
-        let scale = if scale > 0.0 { scale } else { 1.0 };
+        let (cols, rows, metrics) = grid_metrics(cols, rows, cell, scale);
         let mut vt = Vt::new(TerminalOptions {
             cols,
             rows,
             max_scrollback: MAX_SCROLLBACK,
         })
         .map_err(|err| err.to_string())?;
-        let _ = vt
-            .set_default_fg_color(Some(theme.fg))
-            .and_then(|vt| vt.set_default_bg_color(Some(theme.bg)))
-            .and_then(|vt| vt.set_default_cursor_color(Some(theme.cursor)));
-        // Programs ask which side of the theme they are drawing on (CSI ? 996 n) and pick their
-        // own colours from the answer, as they do in Ghostty.
-        vt.set_color_scheme(Some(parse::scheme(theme)));
+        apply_theme(&mut vt, theme);
         // Programs identify the terminal by the name in its XTVERSION answer before they trust it
         // with anything beyond the basics: notcurses, for one, recognizes `ghostty ` and picks
         // its Ghostty heuristics from it. Answering as the core's own `libghostty` looked like an
@@ -223,7 +321,8 @@ impl Engine {
         // The pixel size of a cell as well as the grid's: image placements and the pixel size a
         // program can query (CSI 14/16/18 t, and the in-band reports of mode 2048) are answered
         // in these units, and a terminal that never resized has a cell of no pixels at all.
-        let _ = vt.resize(cols, rows, cell.0.max(1.0) as u32, cell.1.max(1.0) as u32);
+        let (cell_px, line_px) = device_cell(metrics);
+        let _ = vt.resize(cols, rows, cell_px, line_px);
         // Kitty graphics: the image storage, every transmission medium the protocol defines (the
         // escape-code payload, files, temporary files and shared memory), the PNG decoder
         // libghostty calls for `f=100` payloads, and the same storage limit Ghostty sets. The
@@ -242,17 +341,22 @@ impl Engine {
             ghostty_vt::kitty::graphics::RustPngDecoder::new(),
         )));
 
-        let bell = Rc::new(Cell::new(false));
-        let session = pty::spawn(dir, cols, rows, cell, wake.clone())?;
+        let render = RenderState::new().map_err(|err| err.to_string())?;
+        let keys = KeyEncoder::new().map_err(|err| err.to_string())?;
+        let mouse = mouse::Encoder::new().map_err(|err| err.to_string())?;
+        let key_event = EncoderEvent::new().map_err(|err| err.to_string())?;
+        let buffers = Buffers::new().map_err(|err| err.to_string())?;
+        let session = pty::spawn(dir, cols, rows, (cell_px, line_px), wake.clone())?;
+        let hold_timer = HoldTimer::start(wake.clone());
 
         let history = vt.scrollback_rows().unwrap_or(0);
         let tracking = vt.is_mouse_tracking().unwrap_or(false);
         Ok(Engine {
             kind: session.kind,
             vt,
-            render: RenderState::new().map_err(|err| err.to_string())?,
-            keys: KeyEncoder::new().map_err(|err| err.to_string())?,
-            mouse: mouse::Encoder::new().map_err(|err| err.to_string())?,
+            render,
+            keys,
+            mouse,
             master: Some(session.master),
             writer: Some(session.writer),
             child: Some(session.child),
@@ -260,16 +364,11 @@ impl Engine {
             parsed: 0,
             parse_time: Duration::ZERO,
             readback_time: Duration::ZERO,
-            bell,
+            bell: false,
             applied: 0,
             cols,
             rows,
-            cell: (cell.0.max(1.0) as u32, cell.1.max(1.0) as u32),
-            metrics: Metrics {
-                cell: cell.0.max(1.0),
-                line: cell.1.max(1.0),
-                scale,
-            },
+            metrics,
             title: String::new(),
             exited: false,
             anchor: None,
@@ -277,9 +376,9 @@ impl Engine {
             block: false,
             theme,
             scratch: String::new(),
-            key_event: EncoderEvent::new().map_err(|err| err.to_string())?,
+            key_event,
             keybuf: Vec::new(),
-            buffers: Buffers::new().map_err(|err| err.to_string())?,
+            buffers,
             lead: None,
             trail: None,
             edges_at: None,
@@ -295,6 +394,7 @@ impl Engine {
             progress: None,
             notes: Vec::new(),
             hold: None,
+            hold_timer,
             // The shell starts in `dir`, so that is its folder until an OSC 7 says otherwise:
             // the header and a later "open here" follow from a known place, not a guess.
             pwd: Some(dir.to_path_buf()),
@@ -327,6 +427,7 @@ impl Engine {
             && started.elapsed() >= HOLD_LIMIT
         {
             self.hold = None;
+            self.hold_timer.disarm();
             let _ = self.vt.set_mode(Mode::SYNC_OUTPUT, false);
             self.force_full = true;
             changed = true;
@@ -335,6 +436,7 @@ impl Engine {
         let mut replies = std::mem::take(&mut self.buffers.replies);
         replies.clear();
         changed |= self.parse(&mut replies, at + PARSE_BUDGET);
+        self.parse_time += at.elapsed();
         if let Some(writer) = self.writer.as_mut() {
             if !replies.is_empty() {
                 let _ = writer.write_all(&replies);
@@ -379,7 +481,6 @@ impl Engine {
             (self.wake)();
         }
 
-        self.parse_time += at.elapsed();
         changed
     }
 
@@ -391,6 +492,7 @@ impl Engine {
     /// thread, which signals the shell and closes the descriptors there. Waiting for a process
     /// to go is what a close would otherwise block the press on.
     pub fn kill(&mut self) {
+        self.hold_timer.stop();
         pty::close(&self.incoming);
         let master = self.master.take();
         let writer = self.writer.take();
@@ -401,14 +503,15 @@ impl Engine {
         std::thread::spawn(move || {
             if let Some(mut child) = child {
                 let _ = child.kill();
+                let _ = child.wait();
             }
             drop(writer);
             drop(master);
         });
     }
 
-    pub fn take_bell(&self) -> bool {
-        self.bell.replace(false)
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.bell)
     }
 
     /// Text the program put on the clipboard (OSC 52).
@@ -505,12 +608,7 @@ impl Engine {
             return;
         }
         self.theme = theme;
-        let _ = self
-            .vt
-            .set_default_fg_color(Some(theme.fg))
-            .and_then(|vt| vt.set_default_bg_color(Some(theme.bg)))
-            .and_then(|vt| vt.set_default_cursor_color(Some(theme.cursor)));
-        self.vt.set_color_scheme(Some(parse::scheme(theme)));
+        apply_theme(&mut self.vt, theme);
         self.force_full = true;
     }
 
@@ -563,7 +661,13 @@ mod tests {
         assert!(!engine.pwd_reported(), "a seed is not a report");
 
         let other = dir.join("elsewhere");
-        engine.feed(format!("\x1b]7;file://{}\x07", other.display()).as_bytes());
+        let path = other.display().to_string().replace('\\', "/");
+        let uri = if path.starts_with('/') {
+            format!("file://{path}")
+        } else {
+            format!("file:///{path}")
+        };
+        engine.feed(format!("\x1b]7;{uri}\x07").as_bytes());
         assert_eq!(engine.pwd(), Some(other.as_path()));
         assert!(engine.pwd_reported(), "OSC 7 replaced the seed");
         engine.kill();
@@ -590,6 +694,117 @@ mod tests {
         assert!(engine.at_prompt(), "the next empty prompt reopens it");
         assert!(engine.send_key(&key(Key::Enter)));
         assert!(!engine.at_prompt(), "Enter counts as input too");
+        engine.kill();
+    }
+
+    /// A key the encoder has no glyph for is still consumed by the pane, so it never falls
+    /// through to the handlers behind it.
+    #[test]
+    fn send_key_consumes_unmapped_keys() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        assert!(
+            engine.send_key(&key(Key::Function(26))),
+            "past F25 is still consumed"
+        );
+        engine.kill();
+    }
+
+    /// The public readiness predicate counts input typed since the prompt began, before its
+    /// echo arrives, the same way `at_prompt` does.
+    #[test]
+    fn shell_input_ready_counts_input_since_the_prompt() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(
+            engine.shell_input_ready(),
+            "an empty marked prompt is ready"
+        );
+        assert!(engine.prompt_probe().ready, "and the probe agrees");
+        assert!(engine.send_key(&key(Key::Text("x".to_owned()))));
+        assert!(!engine.shell_input_ready(), "typed input closes the gate");
+        assert!(
+            !engine.prompt_probe().ready,
+            "and the probe's ready is false too"
+        );
+        engine.kill();
+    }
+
+    /// Windows drive URIs arrive as `file:///C:/...` or `file://C:/...`, and the drive is the
+    /// root of the path rather than a host or a directory under `/`.
+    #[test]
+    fn windows_drive_file_uris_decode_to_the_drive_path() {
+        for uri in [
+            "file:///C:/Users/me",
+            "file://C:/Users/me",
+            "file://localhost/C:/Users/me",
+        ] {
+            assert_eq!(
+                directory(uri).as_deref(),
+                Some(Path::new("C:/Users/me")),
+                "{uri}"
+            );
+        }
+    }
+
+    /// The hold timer wakes the app once its deadline passes, not before.
+    #[test]
+    fn hold_timer_wakes_at_its_deadline() {
+        use std::sync::atomic::AtomicUsize;
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        let wake: Waker = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let timer = HoldTimer::start(wake);
+        let at = Instant::now() + Duration::from_millis(50);
+        timer.arm(at);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wakes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(wakes.load(Ordering::SeqCst) > 0, "the timer woke the app");
+        assert!(Instant::now() >= at, "not before the deadline");
+        timer.stop();
+    }
+
+    /// A silent synchronized-output hold is released after its limit and asks for the frame
+    /// that shows the screen, even though no more bytes arrive.
+    #[test]
+    fn a_silent_hold_wakes_the_pane_when_its_limit_passes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        let wake: Waker = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut engine = Engine::spawn(&dir, 40, 10, (8.0, 16.0), 2.0, crate::theme(true), wake)
+            .expect("a shell on a pty");
+        // Settle the shell's startup output so the only wake left is the hold timer's.
+        for _ in 0..100 {
+            if !engine.drain() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before = wakes.load(Ordering::SeqCst);
+        engine.feed(b"\x1b[?2026h");
+        assert!(engine.holding(), "the program holds the screen");
+        let started = engine.hold.expect("the hold started");
+        let deadline = started + HOLD_LIMIT + Duration::from_millis(50);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            wakes.load(Ordering::SeqCst) > before,
+            "the hold timeout asked for a frame"
+        );
+        assert!(engine.drain(), "the drain releases the expired hold");
+        assert!(!engine.holding(), "the hold is over");
         engine.kill();
     }
 
@@ -636,6 +851,81 @@ mod tests {
             .as_ref()
             .expect("fetch_edges reads a trail row");
         assert_eq!(trail.text.trim_end(), "line-23", "row below the viewport");
+        engine.kill();
+    }
+
+    /// A search puts the selected match at the top of the viewport, not at its bottom.
+    #[test]
+    fn search_scrolls_the_match_to_the_top_of_the_viewport() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        let mut screen = String::from("\x1b[2J\x1b[H");
+        for row in 0..25 {
+            if row > 0 {
+                screen.push_str("\r\n");
+            }
+            if row == 5 {
+                screen.push_str("needle here");
+            } else {
+                screen.push_str(&format!("line-{row:02}"));
+            }
+        }
+        engine.feed(screen.as_bytes());
+        assert!(engine.search("needle"));
+        engine.search_step(Duration::from_secs(5));
+        assert_eq!(
+            engine.scroll_position(),
+            10,
+            "a match at screen row 5 sits at the top of a 10-row viewport"
+        );
+        let frame = engine.frame();
+        assert!(
+            frame.lines[0].text.contains("needle"),
+            "the match is on the first row"
+        );
+        engine.end_search();
+        engine.kill();
+    }
+
+    /// At the top of the scrollback there is no row above the viewport, and reading the edges
+    /// must leave the viewport at the top rather than one row below it.
+    #[test]
+    fn fetch_edges_at_the_top_of_scrollback_keeps_the_viewport_there() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        let mut screen = String::from("\x1b[2J\x1b[H");
+        for row in 0..25 {
+            if row > 0 {
+                screen.push_str("\r\n");
+            }
+            screen.push_str(&format!("line-{row:02}"));
+        }
+        engine.feed(screen.as_bytes());
+        let top = engine.scrollback();
+        assert!(top >= 2, "25 lines at 10 rows leave scrollback");
+        assert!(engine.set_scroll(top), "scroll to the top");
+        let first = engine.read_edge(false).expect("top row reads back");
+        assert_eq!(first.text.trim_end(), "line-00");
+        engine.fetch_edges();
+        assert!(
+            engine.lead.is_none(),
+            "nothing sits above the top of scrollback"
+        );
+        let trail = engine
+            .trail
+            .as_ref()
+            .expect("the row below the viewport is read");
+        assert_eq!(
+            trail.text.trim_end(),
+            "line-10",
+            "row below the 10-row viewport at top"
+        );
+        let still = engine.read_edge(false).expect("top row still reads back");
+        assert_eq!(
+            still.text.trim_end(),
+            "line-00",
+            "the viewport stayed at the top"
+        );
         engine.kill();
     }
 
