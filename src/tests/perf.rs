@@ -52,11 +52,11 @@ fn measure(
         .iter()
         .map(|d: &Duration| d.as_secs_f64() * 1e3)
         .collect();
-    ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let (median, p95) = median_p95(&mut ms);
     Report {
         label: label.to_owned(),
-        median: ms[ms.len() / 2],
-        p95: ms[(ms.len() as f64 * 0.95) as usize],
+        median,
+        p95,
         mean: ms.iter().sum::<f64>() / ms.len() as f64,
         rows: rt
             .elements()
@@ -83,6 +83,19 @@ fn print(reports: &[Report]) {
         );
     }
     println!();
+}
+
+fn median(samples: &mut [f64]) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+fn median_p95(samples: &mut [f64]) -> (f64, f64) {
+    samples.sort_by(f64::total_cmp);
+    (
+        samples[samples.len() / 2],
+        samples[(samples.len() as f64 * 0.95) as usize],
+    )
 }
 
 fn list_runtime(count: usize) -> (TempDir, Runtime<App>) {
@@ -197,18 +210,7 @@ fn perf_filter_parts() {
         }),
     );
     time(
-        "name lowercase (the old way)",
-        Box::new(|| {
-            black_box(
-                (0..shown)
-                    .filter_map(|i| app.listing.row(i))
-                    .filter(|entry| entry.name.to_lowercase().starts_with('m'))
-                    .count(),
-            );
-        }),
-    );
-    time(
-        "name folded (what runs)",
+        "name folded",
         Box::new(|| {
             black_box(
                 (0..shown)
@@ -273,8 +275,7 @@ fn perf_listing_apply() {
             listing.apply("", None, rules, false);
             samples.push(at.elapsed().as_secs_f64() * 1e3);
         }
-        samples.sort_by(f64::total_cmp);
-        let median = samples[samples.len() / 2];
+        let median = median(&mut samples);
         let mean = samples.iter().sum::<f64>() / samples.len() as f64;
         println!(
             "perf_listing_apply {label:<16} median {median:.3} ms mean {mean:.3} ms \
@@ -389,24 +390,16 @@ fn perf_coast() {
     print(&reports);
 }
 
-// Recursive search on every keystroke: the fff index and supplement are warm (via
-// `settle_find`), then the query types forward n -> no -> not -> note, so each keystroke
-// re-finds largely the same paths. Before the fix every hit on both the ranked and the
-// supplement path paid an `Entry::at` stat per keystroke; after it, surviving hits clone
-// the row cached for the search session. The warm repeats must serve exactly the cold
-// first result for the same query — same count, same set of names — or the cache is
-// answering from rows the uncached search would not have returned.
-#[test]
-#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
-fn perf_search_entry_at() {
-    let dir = TempDir::new().unwrap();
-    for sub in 0..100 {
-        let folder = dir.path().join(format!("sub{sub:03}"));
+// The folder tree the search benchmarks walk: `subs` subfolders of 150 non-matching files,
+// `notes` matching files, and 25 hidden matching files each.
+fn search_tree(dir: &std::path::Path, subs: usize, notes: usize) {
+    for sub in 0..subs {
+        let folder = dir.join(format!("sub{sub:03}"));
         std::fs::create_dir(&folder).unwrap();
         for i in 0..150 {
             std::fs::write(folder.join(format!("zz-{sub:03}-{i:03}.txt")), "x").unwrap();
         }
-        for i in 0..25 {
+        for i in 0..notes {
             std::fs::write(folder.join(format!("notes-{sub:03}-{i:02}.txt")), "x").unwrap();
         }
         for i in 0..25 {
@@ -417,6 +410,118 @@ fn perf_search_entry_at() {
             .unwrap();
         }
     }
+}
+
+fn deep_notes(dir: &std::path::Path) {
+    let deep = dir.join("sub000").join("nested").join("inner");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("notes-deep.txt"), "x").unwrap();
+}
+
+type RowTriple = (Option<String>, String, PathBuf);
+
+// Unsorted (relative, name, path) triples: names alone would miss a row landing in the wrong
+// folder, under the wrong path, or in a different order on a later find.
+fn triples(app: &App) -> Vec<RowTriple> {
+    (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .map(|entry| {
+            (
+                entry.relative.clone(),
+                entry.name.clone(),
+                entry.path.clone(),
+            )
+        })
+        .collect()
+}
+
+struct SearchTimings {
+    cold: Vec<f64>,
+    landed: Vec<f64>,
+    warm: Vec<f64>,
+    rows: usize,
+}
+
+// The first search on a fresh app against `dir`: the first `apply_filter` is the keystroke
+// frame that starts the index and supplement walks, `settle_find` waits for both to land and
+// applies them, and the warm reps re-run `apply_filter` against the cached supplement. Each
+// cold rep checks the landed rows with `check` and compares them with the first rep's.
+fn bench_supplement_search(dir: &TempDir, check: impl Fn(&App, &[RowTriple])) -> SearchTimings {
+    let mut expected: Option<Vec<RowTriple>> = None;
+    let mut cold = Vec::with_capacity(5);
+    let mut landed = Vec::with_capacity(5);
+    let mut settled = None;
+    for _ in 0..5 {
+        let mut app = app(dir);
+        app.show_hidden = true;
+        app.search = TextEdit::new("notes");
+        let started = Instant::now();
+        app.apply_filter();
+        cold.push(started.elapsed().as_secs_f64() * 1e3);
+        app.settle_find();
+        landed.push(started.elapsed().as_secs_f64() * 1e3);
+        let got = triples(&app);
+        check(&app, &got);
+        match &expected {
+            None => {
+                assert!(
+                    !got.is_empty(),
+                    "the first find beside the index finds the notes files"
+                );
+                expected = Some(got);
+            }
+            Some(want) => assert_eq!(&got, want, "every cold first find sees the same rows"),
+        }
+        settled = Some(app);
+    }
+    let mut settled = settled.unwrap();
+    let mut warm = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let at = Instant::now();
+        settled.apply_filter();
+        warm.push(at.elapsed().as_secs_f64() * 1e3);
+        std::hint::black_box(settled.listing.len());
+    }
+    assert_eq!(
+        Some(&triples(&settled)),
+        expected.as_ref(),
+        "the warm cached find sees the same rows as the cold enumeration"
+    );
+    SearchTimings {
+        cold,
+        landed,
+        warm,
+        rows: settled.listing.len(),
+    }
+}
+
+fn print_supplement_search(label: &str, timings: &mut SearchTimings) {
+    eprintln!(
+        "{label} cold first find (~19600 paths): {:.3} ms median",
+        median(&mut timings.cold)
+    );
+    eprintln!(
+        "{label} warm cached find: {:.3} ms median ({} rows)",
+        median(&mut timings.warm),
+        timings.rows
+    );
+    eprintln!(
+        "{label} time-to-supplement-landed: {:.3} ms median",
+        median(&mut timings.landed)
+    );
+}
+
+// Recursive search on every keystroke: the fff index and supplement are warm (via
+// `settle_find`), then the query types forward n -> no -> not -> note, so each keystroke
+// re-finds largely the same paths. Surviving hits clone the row cached for the search
+// session instead of paying an `Entry::at` stat per keystroke. The warm repeats must serve
+// exactly the cold first result for the same query — same count, same set of names — or
+// the cache is answering from rows the uncached search would not have returned.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_search_entry_at() {
+    let dir = TempDir::new().unwrap();
+    search_tree(dir.path(), 100, 25);
     let sorted_names = |app: &App| {
         let mut got: Vec<String> = names(app).iter().map(|name| (*name).to_owned()).collect();
         got.sort();
@@ -451,27 +556,23 @@ fn perf_search_entry_at() {
             warm, cold,
             "warm `{query}` serves the cold set of names from cache"
         );
-        samples.sort_by(f64::total_cmp);
+        let (median, p95) = median_p95(&mut samples);
         eprintln!(
-            "perf_search_entry_at `{query}` 20000 files: {:.3} ms median, {:.3} ms p95 per apply_filter ({} rows)",
-            samples[samples.len() / 2],
-            samples[(samples.len() as f64 * 0.95) as usize],
+            "perf_search_entry_at `{query}` 20000 files: {median:.3} ms median, {p95:.3} ms p95 per apply_filter ({} rows)",
             app.listing.len()
         );
     }
 }
 
-// A header-click sort: `sort_rows` over shuffled rows, the work a sort click used to do on
-// the UI thread in the frame that took the key. The name column pays a locale collation
-// (`natural_cmp`) per comparison; the size column is a scalar compare, so the pair says how
-// much of the stall is collation. 2,000 rows is the size the worker sort gates on. Named
-// `perf_sort_rows` because `perf_sort` below (from the parked-only sort) times `Listing::sort`.
+// A header-click sort: `sort_rows` over shuffled rows, the work a sort click does on the
+// worker. The name column pays a locale collation (`natural_cmp`) per comparison; the size
+// column is a scalar compare, so the pair says how much of the stall is collation. 2,000
+// rows is the size the worker sort gates on. Named `perf_sort_rows` because `perf_sort`
+// below (from the parked-only sort) times `Listing::sort`.
 #[test]
 #[ignore]
 fn perf_sort_rows() {
-    use crate::app::Entry;
     use crate::app::listing::sort_rows;
-    use rune_kit::SortDir;
 
     fn shuffled(count: usize) -> Vec<String> {
         let mut names: Vec<String> = (0..count).map(|i| format!("file{i}.txt")).collect();
@@ -517,20 +618,19 @@ fn perf_sort_rows() {
                 black_box(&entries[0].name);
                 black_box(&entries[entries.len() - 1].name);
             }
-            samples.sort_by(f64::total_cmp);
             println!(
                 "sort_rows {column} {count}: median {:.2} ms (reps={reps})",
-                samples[samples.len() / 2]
+                median(&mut samples)
             );
         }
     }
 }
 
-// A closed pane's content used to be built every frame and thrown away in its 0-width slot:
-// the inspector copied up to 6,000 preview characters and formatted times for a pane nobody
-// could see, and the sidebar rebuilt every section. This times whole frames with both panes
-// shut against both open, on a 10k listing with a full 6,000-character preview loaded. Each
-// frame invalidates first, so it rebuilds the view instead of coasting on the last one.
+// A closed pane's content is skipped instead of built and thrown away in its 0-width slot:
+// the inspector would copy up to 6,000 preview characters and format times for a pane nobody
+// could see, and the sidebar would rebuild every section. This times whole frames with both
+// panes shut against both open, on a 10k listing with a full 6,000-character preview loaded.
+// Each frame invalidates first, so it rebuilds the view instead of coasting on the last one.
 // Report only: no timing assertion, CI noise is not a gate.
 #[test]
 #[ignore]
@@ -568,9 +668,6 @@ fn perf_closed_panes() {
         Runtime::invalidate,
     ));
     print(&reports);
-    for r in &reports {
-        println!("{}: {:.2} ms median", r.label, r.median);
-    }
 }
 
 // External-drag feedback on every pointer move: `ext_drop_feedback` runs per target under the
@@ -622,11 +719,9 @@ fn perf_ext_drop_feedback_move() {
                 samples.push(at.elapsed().as_secs_f64() * 1e3);
             }
             black_box(&paths);
-            samples.sort_by(f64::total_cmp);
+            let (median, p95) = median_p95(&mut samples);
             println!(
-                "ext_drop_feedback move {kind} {count}: median {:.3} ms, p95 {:.3} ms",
-                samples[samples.len() / 2],
-                samples[(samples.len() as f64 * 0.95) as usize]
+                "ext_drop_feedback move {kind} {count}: median {median:.3} ms, p95 {p95:.3} ms"
             );
         }
     }
@@ -678,13 +773,10 @@ fn perf_listing_scan() {
         assert_eq!(app.listing.folder_len(), expected_rows);
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
-    let median = samples[samples.len() / 2];
-    let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+    let (median, p95) = median_p95(&mut samples);
     eprintln!(
         "perf_listing_scan {rows} rows ({contents}): \
-         median {:.3} ms, p95 {:.3} ms per scan",
-        median, p95
+         median {median:.3} ms, p95 {p95:.3} ms per scan"
     );
 }
 
@@ -740,10 +832,6 @@ fn perf_palette_keystroke() {
             all.push(ms);
         }
     }
-    let median = |values: &mut [f64]| {
-        values.sort_by(f64::total_cmp);
-        values[values.len() / 2]
-    };
     for ((label, _), values) in steps.iter().zip(samples.iter_mut()) {
         println!(
             "perf_palette_keystroke {label:<16} {:.3} ms median over {} keystrokes",
@@ -787,20 +875,20 @@ fn perf_typeahead() {
             rt.frame(1.0 / 60.0);
             samples.push(at.elapsed().as_secs_f64() * 1e3);
         }
-        samples.sort_by(f64::total_cmp);
         println!(
             "typeahead `{letter}` 20000: {:.2} ms for the frame that takes the key",
-            samples[samples.len() / 2]
+            median(&mut samples)
         );
     }
 }
 
-// A width change that keeps the grid's column count still reflows nothing, yet the resize
-// path queues a reveal of the focused tile, whose scan walks the whole listing on the next
-// poll. This alternates the viewport between two widths inside one column band (no reflow,
-// reveal still queued) and between widths either side of the band's edge (reflow, reveal
-// genuinely owed), with the last of 20,000 rows focused so the owed scan is at its longest.
-// The crossing scenario is the control: it pays the reveal on either side of the gate.
+// A width change that keeps the grid's column count reflows nothing and queues no reveal;
+// a change across the band's edge changes the column count and queues a reveal of the
+// focused tile, whose scan walks the whole listing on the next poll. This alternates the
+// viewport between two widths inside one column band (no reflow, no reveal) and between
+// widths either side of the band's edge (reflow, reveal owed), with the last of 20,000 rows
+// focused so the owed scan is at its longest. The crossing scenario is the control: it pays
+// the reveal on either side of the gate.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_grid_reflow() {
@@ -864,36 +952,18 @@ fn perf_grid_reflow() {
     print(&reports);
 }
 
-// The supplement enumeration on the first search beside a ready index: fff's walker never
-// visits hidden names, so the first `find` after the index lands enumerates every path below
-// the folder synchronously in that keystroke's frame, then caches the paths and matches them
-// in memory. Each cold rep rebuilds the app (fixture and index settle stay outside the timed
-// region) so the timed first `find` pays the enumeration; the warm reps re-run the same
-// `apply_filter` against the cached supplement.
+// The supplement enumeration on the first search: fff's walker never visits hidden names,
+// so the supplement enumerates every path below the folder on a worker beside the index
+// build, then caches the paths and matches them in memory. Each cold rep rebuilds the app
+// and times the first `apply_filter` (the keystroke frame that starts the build) and the
+// wait from build start until the search lands (`settle_find`); the warm reps re-run the
+// same `apply_filter` against the cached supplement.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_supplement_walk() {
     let dir = TempDir::new().unwrap();
-    for sub in 0..100 {
-        let folder = dir.path().join(format!("sub{sub:03}"));
-        std::fs::create_dir(&folder).unwrap();
-        for i in 0..150 {
-            std::fs::write(folder.join(format!("zz-{sub:03}-{i:03}.txt")), "x").unwrap();
-        }
-        for i in 0..20 {
-            std::fs::write(folder.join(format!("notes-{sub:03}-{i:02}.txt")), "x").unwrap();
-        }
-        for i in 0..25 {
-            std::fs::write(
-                folder.join(format!(".notes-hidden-{sub:03}-{i:02}.txt")),
-                "x",
-            )
-            .unwrap();
-        }
-    }
-    let deep = dir.path().join("sub000").join("nested").join("inner");
-    std::fs::create_dir_all(&deep).unwrap();
-    std::fs::write(deep.join("notes-deep.txt"), "x").unwrap();
+    search_tree(dir.path(), 100, 20);
+    deep_notes(dir.path());
     #[cfg(unix)]
     {
         let first = dir.path().join("sub000");
@@ -904,205 +974,63 @@ fn perf_supplement_walk() {
         std::os::unix::fs::symlink(dir.path().join("sub001"), first.join("notes-dir-link"))
             .unwrap();
     }
-    // Unsorted (relative, name, path) triples: names alone would miss a row landing in the
-    // wrong folder, under the wrong path, or in a different order on a later find.
-    let triples = |app: &App| -> Vec<(Option<String>, String, std::path::PathBuf)> {
-        (0..app.listing.len())
-            .filter_map(|i| app.listing.row(i))
-            .map(|entry| {
-                (
-                    entry.relative.clone(),
-                    entry.name.clone(),
-                    entry.path.clone(),
-                )
-            })
-            .collect()
-    };
     let deep_relative = format!(
         "sub000{}nested{}inner",
         std::path::MAIN_SEPARATOR,
         std::path::MAIN_SEPARATOR
     );
-    let mut expected: Option<Vec<(Option<String>, String, std::path::PathBuf)>> = None;
-    let mut cold = Vec::with_capacity(5);
-    let mut settled = None;
-    for _ in 0..5 {
-        let mut app = app(&dir);
-        app.show_hidden = true;
-        app.search = TextEdit::new("notes");
-        app.apply_filter();
-        app.settle_find();
-        let at = Instant::now();
-        app.apply_filter();
-        cold.push(at.elapsed().as_secs_f64() * 1e3);
-        std::hint::black_box(app.listing.len());
-        let got = triples(&app);
-        match &expected {
-            None => {
-                assert!(
-                    !got.is_empty(),
-                    "the first find beside the index finds the notes files"
-                );
-                assert!(
-                    got.iter().any(|(relative, name, _)| {
-                        relative.as_deref() == Some(deep_relative.as_str())
-                            && name == "notes-deep.txt"
-                    }),
-                    "the sub-subfolder entry is found under its nested folder"
-                );
-                expected = Some(got);
-            }
-            Some(want) => assert_eq!(&got, want, "every cold first find sees the same rows"),
-        }
-        settled = Some(app);
-    }
-    let mut settled = settled.unwrap();
-    let mut warm = Vec::with_capacity(20);
-    for _ in 0..20 {
-        let at = Instant::now();
-        settled.apply_filter();
-        warm.push(at.elapsed().as_secs_f64() * 1e3);
-        std::hint::black_box(settled.listing.len());
-    }
-    let got = triples(&settled);
-    assert_eq!(
-        Some(&got),
-        expected.as_ref(),
-        "the warm cached find sees the same rows as the cold enumeration"
-    );
-    cold.sort_by(f64::total_cmp);
-    warm.sort_by(f64::total_cmp);
-    eprintln!(
-        "perf_supplement_walk cold first find (~19600 paths): {:.3} ms median",
-        cold[cold.len() / 2]
-    );
-    eprintln!(
-        "perf_supplement_walk warm cached find: {:.3} ms median ({} rows)",
-        warm[warm.len() / 2],
-        settled.listing.len()
-    );
+    let mut timings = bench_supplement_search(&dir, |_, got| {
+        assert!(
+            got.iter().any(|(relative, name, _)| {
+                relative.as_deref() == Some(deep_relative.as_str()) && name == "notes-deep.txt"
+            }),
+            "the sub-subfolder entry is found under its nested folder"
+        );
+    });
+    print_supplement_search("perf_supplement_walk", &mut timings);
 }
 
-// The first find beside a settled index, on a ~19,600-path tree whose heavy folder is
-// gitignored (`ignored-heavy/`, which fff's walker skips and the supplement walks). On the
-// unfixed code that first `apply_filter` enumerates the supplement synchronously inside the
-// keystroke frame; fixed, the enumeration runs on a worker beside the index build, so the
-// first find after the index settles is warm-cost ranked-only until the supplement lands.
-// Each cold rep rebuilds the app and settles the search outside the timed region, then times
-// the first `apply_filter` beside the ready index; `landed` separately times from the build
-// starting until a supplement-only row (a hidden notes file) is on screen, which before the
-// fix includes the in-frame enumeration and after it is just the overlapped worker walks.
+// The first find on a ~19,600-path tree whose heavy folder is gitignored
+// (`ignored-heavy/`, which fff's walker skips and the supplement walks). The first
+// `apply_filter` starts the index and supplement walks on workers and returns empty; the
+// search lands when `settle_find` takes both, and a supplement-only row (a hidden notes
+// file) is on screen only after the supplement lands. Each cold rep rebuilds the app and
+// times the first `apply_filter` (the keystroke frame) and separately from the build
+// starting until the search lands; the warm cached find is the same `apply_filter` after
+// the search has settled.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_supplement_first() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join(".gitignore"), "ignored-heavy/\n").unwrap();
-    for sub in 0..80 {
-        let folder = dir.path().join(format!("sub{sub:03}"));
-        std::fs::create_dir(&folder).unwrap();
-        for i in 0..150 {
-            std::fs::write(folder.join(format!("zz-{sub:03}-{i:03}.txt")), "x").unwrap();
-        }
-        for i in 0..20 {
-            std::fs::write(folder.join(format!("notes-{sub:03}-{i:02}.txt")), "x").unwrap();
-        }
-        for i in 0..25 {
-            std::fs::write(
-                folder.join(format!(".notes-hidden-{sub:03}-{i:02}.txt")),
-                "x",
-            )
-            .unwrap();
-        }
-    }
+    search_tree(dir.path(), 80, 20);
     let ignored = dir.path().join("ignored-heavy");
     std::fs::create_dir(&ignored).unwrap();
     for i in 0..1_950 {
         std::fs::write(ignored.join(format!("zz-ignored-{i:04}.txt")), "x").unwrap();
         std::fs::write(ignored.join(format!("notes-ignored-{i:04}.txt")), "x").unwrap();
     }
-    let deep = dir.path().join("sub000").join("nested").join("inner");
-    std::fs::create_dir_all(&deep).unwrap();
-    std::fs::write(deep.join("notes-deep.txt"), "x").unwrap();
+    deep_notes(dir.path());
     let has = |app: &App, name: &str| {
         (0..app.listing.len())
             .filter_map(|i| app.listing.row(i))
             .any(|entry| entry.name == name)
     };
-    let triples = |app: &App| -> Vec<(Option<String>, String, std::path::PathBuf)> {
-        (0..app.listing.len())
-            .filter_map(|i| app.listing.row(i))
-            .map(|entry| {
-                (
-                    entry.relative.clone(),
-                    entry.name.clone(),
-                    entry.path.clone(),
-                )
-            })
-            .collect()
-    };
-    let mut expected: Option<Vec<(Option<String>, String, std::path::PathBuf)>> = None;
-    let mut cold = Vec::with_capacity(5);
-    let mut landed = Vec::with_capacity(5);
-    let mut settled = None;
-    for _ in 0..5 {
-        let mut app = app(&dir);
-        app.show_hidden = true;
-        app.search = TextEdit::new("notes");
-        let started = Instant::now();
-        app.apply_filter();
-        app.settle_find();
-        let at = Instant::now();
-        app.apply_filter();
-        cold.push(at.elapsed().as_secs_f64() * 1e3);
-        landed.push(started.elapsed().as_secs_f64() * 1e3);
+    let mut timings = bench_supplement_search(&dir, |app, _| {
         assert!(
-            has(&app, ".notes-hidden-000-00.txt"),
+            has(app, ".notes-hidden-000-00.txt"),
             "a hidden supplement row is found"
         );
         assert!(
-            has(&app, "notes-ignored-0000.txt"),
+            has(app, "notes-ignored-0000.txt"),
             "an ignored-dir supplement row is found"
         );
         assert!(
-            has(&app, "notes-deep.txt"),
+            has(app, "notes-deep.txt"),
             "the deep supplement row is found"
         );
-        let got = triples(&app);
-        match &expected {
-            None => expected = Some(got),
-            Some(want) => assert_eq!(&got, want, "every cold first find sees the same rows"),
-        }
-        settled = Some(app);
-    }
-    let mut settled = settled.unwrap();
-    let mut warm = Vec::with_capacity(20);
-    for _ in 0..20 {
-        let at = Instant::now();
-        settled.apply_filter();
-        warm.push(at.elapsed().as_secs_f64() * 1e3);
-        std::hint::black_box(settled.listing.len());
-    }
-    assert_eq!(
-        Some(&triples(&settled)),
-        expected.as_ref(),
-        "the warm cached find sees the same rows as the cold first find"
-    );
-    cold.sort_by(f64::total_cmp);
-    warm.sort_by(f64::total_cmp);
-    landed.sort_by(f64::total_cmp);
-    eprintln!(
-        "perf_supplement_first cold first find (~19600 paths): {:.3} ms median",
-        cold[cold.len() / 2]
-    );
-    eprintln!(
-        "perf_supplement_first warm cached find: {:.3} ms median ({} rows)",
-        warm[warm.len() / 2],
-        settled.listing.len()
-    );
-    eprintln!(
-        "perf_supplement_first time-to-supplement-landed: {:.3} ms median",
-        landed[landed.len() / 2]
-    );
+    });
+    print_supplement_search("perf_supplement_first", &mut timings);
 }
 
 // A header sort while a recursive search shows: the shown rows are search
@@ -1154,17 +1082,8 @@ fn perf_sort() {
             samples.push(at.elapsed().as_secs_f64() * 1e3);
             black_box(&listing);
         }
-        samples.sort_by(f64::total_cmp);
-        println!(
-            "perf_sort {column} {COUNT}: {:.3} ms",
-            samples[samples.len() / 2]
-        );
+        println!("perf_sort {column} {COUNT}: {:.3} ms", median(&mut samples));
     }
-}
-
-fn median(samples: &mut [f64]) -> f64 {
-    samples.sort_by(f64::total_cmp);
-    samples[samples.len() / 2]
 }
 
 // A pointer press on a row name, left held: the file drag exists but is not travelling, which
@@ -1179,6 +1098,8 @@ fn pressed_drag(rt: &mut Runtime<App>) {
 // Mid-drag, a reload reorders the rows under the cached index: `drop_row` rescans the whole
 // listing for the aimed path, and every visible row's version and body ask it again. The aim
 // is staged on the last of 20k rows with the cached index at 0, so each call scans all 20k.
+// The memo caches one aimed path at a time, so alternating between the last two rows keeps
+// every call on the scan path instead of timing the cache hit.
 #[test]
 #[ignore]
 fn perf_drop_row_stale() {
@@ -1190,6 +1111,13 @@ fn perf_drop_row_stale() {
         .listing
         .row(last)
         .expect("the last row")
+        .path
+        .clone();
+    let mut alternate = rt
+        .state
+        .listing
+        .row(last - 1)
+        .expect("the second-to-last row")
         .path
         .clone();
     let drag = rt
@@ -1206,6 +1134,15 @@ fn perf_drop_row_stale() {
     for _ in 0..15 {
         let at = Instant::now();
         for _ in 0..1_000 {
+            let drag = rt
+                .state
+                .file_drag
+                .as_mut()
+                .expect("the press starts a drag");
+            std::mem::swap(
+                drag.row_path.as_mut().expect("the aim is staged"),
+                &mut alternate,
+            );
             black_box(rt.state.drop_row());
         }
         samples.push(at.elapsed().as_secs_f64() * 1e3);
@@ -1218,7 +1155,7 @@ fn perf_drop_row_stale() {
 
 // `resolve_transfer` runs on every pointer move while dragging: it only needs the first
 // selected row's path, to ask whether the drop stays on this volume. With all 20k rows
-// selected, collecting every selected id just to take the first shows up in full.
+// selected, the first selected row's lookup is what the pointer move pays.
 #[test]
 #[ignore]
 fn perf_resolve_transfer_first() {
@@ -1284,14 +1221,13 @@ fn assert_suggestions(app: &App, prefix: &str) {
 }
 
 // One simulated keystroke in the picker's field: the text lands, completion begins, and the
-// next poll's sync is timed. Beginning clears what the list was built for on the unfixed code,
-// so the sync always rebuilds it; a fix that keeps that gate honest times accordingly.
-fn pick_keystroke(app: &mut App, prefix: &str, samples: &mut Vec<f64>) {
+// next poll's sync is timed.
+fn pick_keystroke(app: &mut App, prefix: &str) -> f64 {
     app.pick_name().text = prefix.to_owned();
     app.begin_pick_suggestions();
     let at = Instant::now();
     black_box(app.sync_pick_suggestions());
-    samples.push(at.elapsed().as_secs_f64() * 1e3);
+    at.elapsed().as_secs_f64() * 1e3
 }
 
 // Typing in the picker's field completes against the folder the typed prefix points into. The
@@ -1320,21 +1256,10 @@ fn perf_pick_completion() {
         parent_window: None,
         choices: Vec::new(),
     }));
-    let mut warm = Vec::new();
-    pick_keystroke(&mut app, "f", &mut warm);
-    assert_eq!(
-        suggestion_texts(&app),
-        (0..8)
-            .map(|i| format!("file{i:02}.txt"))
-            .collect::<Vec<_>>(),
-        "the first eight names `f` completes to, in panel order"
-    );
-    pick_keystroke(&mut app, "file1999", &mut warm);
-    assert_eq!(
-        suggestion_texts(&app),
-        file1999_suggestions(),
-        "the first eight names `file1999` completes to, in panel order"
-    );
+    pick_keystroke(&mut app, "f");
+    assert_suggestions(&app, "f");
+    pick_keystroke(&mut app, "file1999");
+    assert_suggestions(&app, "file1999");
     let scenarios: [(&str, &[&str]); 3] = [
         ("f, text unchanged", &["f"]),
         ("file1999, text unchanged", &["file1999"]),
@@ -1345,7 +1270,7 @@ fn perf_pick_completion() {
         let mut last = "";
         for i in 0..20 {
             let prefix = prefixes[i % prefixes.len()];
-            pick_keystroke(&mut app, prefix, &mut samples);
+            samples.push(pick_keystroke(&mut app, prefix));
             // Outside the timed sync in `pick_keystroke`: pin every step, the alternating
             // `f` steps included, not only the warm-up and the final state.
             assert_suggestions(&app, prefix);
@@ -1353,17 +1278,11 @@ fn perf_pick_completion() {
         }
         // Again after the loop, outside its timing, for the prefix it ended on.
         assert_suggestions(&app, last);
-        samples.sort_by(f64::total_cmp);
         println!(
             "pick completion {label:<28} {:.3} ms/keystroke",
-            samples[samples.len() / 2]
+            median(&mut samples)
         );
     }
-    assert_eq!(
-        suggestion_texts(&app),
-        file1999_suggestions(),
-        "the last alternating keystroke still completes `file1999` the same way"
-    );
 }
 
 // The picker's per-row filter check over a folder nothing matches: a `*.txt` folder under the
@@ -1421,10 +1340,10 @@ fn perf_pick_glob_matches() {
     assert_eq!(matched, 0, "no .txt row matches an image filter");
 }
 
-// Every row's version computation probes for a thumbnail, and only images and APKs are ever
-// queued one, so on an all-text folder every probe is a path allocation and a hash that can
-// only miss. This times 100k has_thumbnail calls on such entries through the App entry point
-// the row versions use, with thumbnails on (the default).
+// Every row's version computation asks whether it has a thumbnail, and only images and APKs
+// are ever queued one, so on an all-text folder every ask is a type check that can only miss.
+// This times 100k has_thumbnail calls on such entries through the App entry point the row
+// versions use, with thumbnails on (the default).
 //
 // Run with:
 //
@@ -1462,11 +1381,9 @@ fn perf_thumb_probe_text_entries() {
         black_box(probe(&app));
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
+    let (median, p95) = median_p95(&mut samples);
     println!(
-        "thumb probe has_thumbnail on text entries, 100k calls: median {:.3} ms, p95 {:.3} ms",
-        samples[samples.len() / 2],
-        samples[(samples.len() as f64 * 0.95) as usize]
+        "thumb probe has_thumbnail on text entries, 100k calls: median {median:.3} ms, p95 {p95:.3} ms"
     );
 }
 
@@ -1551,13 +1468,6 @@ fn perf_watcher_storm() {
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_paste_plan_without_descendants() {
-    fn median_p95(mut samples: Vec<f64>) -> (f64, f64) {
-        samples.sort_by(f64::total_cmp);
-        (
-            samples[samples.len() / 2],
-            samples[(samples.len() as f64 * 0.95) as usize],
-        )
-    }
     for count in [200usize, 1_000, 10_000] {
         let dir = tempfile::tempdir().unwrap();
         let mut items: Vec<PathBuf> = (0..count)
@@ -1591,8 +1501,7 @@ fn perf_paste_plan_without_descendants() {
             kept,
             "a folder and its inner file land once, under the folder"
         );
-        // Fewer repetitions at 10k, where the pairwise rule this replaced took
-        // seconds per run; three samples still pin a median.
+        // Fewer repetitions at 10k to keep the run short; three samples still pin a median.
         let (warmups, sample_count) = if count >= 10_000 { (1, 3) } else { (2, 5) };
         for _ in 0..warmups {
             black_box(run());
@@ -1603,7 +1512,7 @@ fn perf_paste_plan_without_descendants() {
             black_box(run());
             samples.push(at.elapsed().as_secs_f64() * 1e3);
         }
-        let (median, p95) = median_p95(samples);
+        let (median, p95) = median_p95(&mut samples);
         eprintln!(
             "without_descendants paste-plan {count} files + 10 folders: \
              median {median:.3} ms, p95 {p95:.3} ms (kept {kept})"
@@ -1707,23 +1616,19 @@ fn perf_paste_plan_cut() {
         black_box(plan_once());
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
-    let median = samples[samples.len() / 2];
-    let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+    let (median, p95) = median_p95(&mut samples);
     eprintln!(
         "paste-plan cut {count} files same-volume: median {median:.3} ms, p95 {p95:.3} ms \
          (planned {count})"
     );
 }
 
-// Native proxy for the redundant scan an OPFS save completion used to trigger on the web
+// Native proxy for the redundant scan an OPFS save completion would trigger on the web
 // build: `opfs_done` marked the browser state dirty, the next poll saw `take_dirty()` and
 // called `reload()`, which runs a full `Scan::read` and applies it — even though navigation
 // (`show`) already reloads, and a settings/keybind save changes no folder listing. There is
 // no OPFS in a native test, so this times one such scan directly: `reload()` + `settle_scan()`
-// is exactly that `Scan::read` plus its apply. Code-traced counts: before the fix, 1 redundant
-// scan per OPFS save/removal completion (2 scans per navigation that saved session first);
-// after, 0. The median below is the per-scan cost that count multiplies.
+// is exactly that `Scan::read` plus its apply. The median below is the per-scan cost.
 #[test]
 #[ignore]
 fn perf_opfs_second_scan() {
@@ -1742,11 +1647,10 @@ fn perf_opfs_second_scan() {
             rt.state.settle_scan();
             samples.push(at.elapsed().as_secs_f64() * 1e3);
         }
-        samples.sort_by(f64::total_cmp);
-        let median = samples[samples.len() / 2];
+        let median = median(&mut samples);
         let mean = samples.iter().sum::<f64>() / samples.len() as f64;
         println!(
-            "perf_opfs_second_scan count={count} rows={rows} scans=1_per_iter iterations={iterations} entries_scanned={} median_ms={median:.3} mean_ms={mean:.3} redundant_scans_per_opfs_save_before=1 after=0",
+            "perf_opfs_second_scan count={count} rows={rows} scans=1_per_iter iterations={iterations} entries_scanned={} median_ms={median:.3} mean_ms={mean:.3}",
             rows * iterations
         );
     }
@@ -1884,12 +1788,13 @@ fn perf_watch_retarget() {
     }
 }
 
-// A column drag lands at display rate with sub-pixel deltas: `Phase::Move` stores the raw
-// float width, so a 100/101pt wobble changed the memo key of every materialized row. The
-// resize runs inside a drag handler in the app, which marks state changed; `invalidate`
-// plays that part here, since a direct state write alone does not re-run the view. The
-// constant-width run is the floor a rebuilding frame pays when the stored width does not
-// change.
+// A column drag lands at display rate with sub-pixel deltas: `resize_column` snaps the stored
+// width to a 4pt grid, so a 100/101pt wobble stores 100 both times and the memo key of every
+// materialized row stays put. The resize runs inside a drag handler in the app, which marks
+// state changed; `invalidate` plays that part here, since a direct state write alone does not
+// re-run the view. The constant-width run is the floor a rebuilding frame pays when the stored
+// width does not change; the alternate run crosses a snap step (100/104pt) so the memo key
+// changes every frame.
 #[test]
 #[ignore]
 fn perf_column_drag() {
@@ -1914,7 +1819,7 @@ fn perf_column_drag() {
                 let width = if tick.get().is_multiple_of(2) {
                     100.0
                 } else {
-                    101.0
+                    104.0
                 };
                 tick.set(tick.get() + 1);
                 rt.state.resize_column("size", width);
@@ -1925,8 +1830,8 @@ fn perf_column_drag() {
     print(&reports);
 }
 
-// Copy and drag-out with every row selected: resolving each selected id with a linear
-// find over the listing makes both quadratic in the row count.
+// Copy and drag-out with every row selected: resolving the selected rows in one walk over
+// the listing keeps both linear in the row count.
 //
 // Run with:
 // cargo test --release perf_copy_selection_large -- --ignored --nocapture --test-threads=1
@@ -1960,10 +1865,9 @@ fn perf_copy_selection_large() {
         black_box(&rt.state.clipboard);
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
     println!(
         "perf_copy_selection_large copy_selection 20000 selected: {:.3} ms (median of 9)",
-        samples[samples.len() / 2]
+        median(&mut samples)
     );
     let mut samples = Vec::with_capacity(9);
     for _ in 0..9 {
@@ -1971,18 +1875,17 @@ fn perf_copy_selection_large() {
         black_box(rt.state.drag_out_item(&pressed));
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
     println!(
         "perf_copy_selection_large drag_out_item 20000 selected: {:.3} ms (median of 9)",
-        samples[samples.len() / 2]
+        median(&mut samples)
     );
 }
 
 // `is_cut` answers per row whether the held cut contains the row's path, and the table and
 // grid ask it twice per row per frame (the memo version and the body): a 20k cut makes
-// every visible row scan the clipboard Vec, in full when the window has browsed away from
-// the folder the cut came from. The frame reports rebuild the real view 120 times; the
-// direct passes time one full listing's worth of the same two asks per row.
+// every visible row hash its path against the clipboard's lookup set, hit or miss. The
+// frame reports rebuild the real view 120 times; the direct passes time one full listing's
+// worth of the same two asks per row.
 //
 // Run with:
 // cargo test --release perf_is_cut_large -- --ignored --nocapture --test-threads=1
@@ -2028,7 +1931,7 @@ fn perf_is_cut_large() {
     println!("perf_is_cut_large hit all rows x2 asks: {hit_ms:.3} ms per pass (median of 9)");
 
     // Navigated away: a same-sized folder whose rows all miss the held cut, so every ask
-    // scans the whole clipboard on the unfixed code.
+    // hashes its path against the clipboard's lookup set.
     let elsewhere = dir.path().join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
     for i in 0..20_000 {
@@ -2058,8 +1961,8 @@ fn perf_is_cut_large() {
     println!("perf_is_cut_large miss all rows x2 asks: {miss_ms:.3} ms per pass (median of 9)");
 }
 
-// Copy Path with every row selected: cloning every selected id and resolving each
-// one with a linear find over the listing made it quadratic in the row count.
+// Copy Path with every row selected: copying the selected rows' paths in one pass over the
+// listing keeps it linear in the row count.
 //
 // Run with:
 // cargo test --release perf_copy_paths -- --ignored --nocapture --test-threads=1
@@ -2072,7 +1975,7 @@ fn perf_copy_paths() {
     rt.state.listing.select_all();
     assert_eq!(rt.state.listing.len(), 20_000);
     assert_eq!(rt.state.listing.selection_len(), 20_000);
-    // The old semantics, spelled out: selected ids in view order, each resolved
+    // The expected text, spelled out: selected ids in view order, each resolved
     // back to its row, paths joined with "\n".
     let expected_paths = rt
         .state
@@ -2110,9 +2013,8 @@ fn perf_copy_paths() {
         black_box(&tx);
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
     println!(
         "perf_copy_paths copy_paths 20000 selected: {:.3} ms (median of 9)",
-        samples[samples.len() / 2]
+        median(&mut samples)
     );
 }
