@@ -439,6 +439,17 @@ struct Parsed {
 }
 
 fn parse(text: &str) -> Result<Parsed, String> {
+    // Sheath owns this file and writes it in one canonical shape. Read that shape directly
+    // so a large saved sidebar does not pay the general KDL parser; anything outside the
+    // shape (hand edits, extra nodes, odd escapes, malformed lines) takes the full parser
+    // below, which keeps all its old semantics and errors.
+    if let Some(parsed) = parse_canonical(text) {
+        return Ok(parsed);
+    }
+    parse_kdl(text)
+}
+
+fn parse_kdl(text: &str) -> Result<Parsed, String> {
     let doc: KdlDocument = text.parse().map_err(|err: kdl::KdlError| err.to_string())?;
     let mut parsed = Parsed::default();
     for node in doc.nodes() {
@@ -460,6 +471,160 @@ fn parse(text: &str) -> Result<Parsed, String> {
         }
     }
     Ok(parsed)
+}
+
+/// The exact header `render` writes before the KDL document.
+const HEADER: &str = "// The sidebar's places, in the order they are shown. Sheath owns this file:\n\
+                      // a place is its id, and `path` and `name` override what the app derives.\n";
+
+/// Reads the canonical file `render` writes: header, then `favourites` and `locations` blocks
+/// whose only children are `place` nodes with the field order and KDL formatting the
+/// formatter emits. Returns None for anything else, so the caller uses the full KDL parser.
+fn parse_canonical(text: &str) -> Option<Parsed> {
+    let lines = text.strip_prefix(HEADER)?.split_terminator('\n');
+    let mut parsed = Parsed::default();
+    let mut section: Option<Section> = None;
+    for line in lines {
+        if section.is_none() {
+            if line.is_empty() {
+                continue;
+            }
+            let (section_now, empty) = match line {
+                "favourites {" => (Section::Favourites, false),
+                "favourites {}" => (Section::Favourites, true),
+                "locations {" => (Section::Locations, false),
+                "locations {}" => (Section::Locations, true),
+                _ => return None,
+            };
+            if !empty {
+                section = Some(section_now);
+            }
+            continue;
+        }
+        let current = section?;
+        if line.is_empty() {
+            continue;
+        }
+        if line == "}" {
+            section = None;
+            continue;
+        }
+        let rest = line.strip_prefix("    place ")?;
+        let stored = parse_canonical_place(rest)?;
+        match current {
+            Section::Favourites => parsed.favourites.push(stored),
+            Section::Locations => parsed.locations.push(stored),
+        }
+    }
+    if section.is_some() {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn parse_canonical_place(line: &str) -> Option<Stored> {
+    let (id, mut rest) = take_canonical_string(line)?;
+    let mut path = None;
+    let mut name = None;
+    let mut hidden = false;
+    let mut saw_hidden = false;
+    while !rest.is_empty() {
+        rest = rest.strip_prefix(' ')?;
+        if rest.is_empty() {
+            return None;
+        }
+        let (key, after_key) = rest.split_once('=')?;
+        let tail = match key {
+            "path" => {
+                if path.is_some() {
+                    return None;
+                }
+                let (value, tail) = take_canonical_string(after_key)?;
+                path = Some(PathBuf::from(value));
+                tail
+            }
+            "name" => {
+                if name.is_some() {
+                    return None;
+                }
+                let (value, tail) = take_canonical_string(after_key)?;
+                name = Some(value);
+                tail
+            }
+            "hidden" => {
+                if saw_hidden {
+                    return None;
+                }
+                saw_hidden = true;
+                let tail = after_key.strip_prefix("#true")?;
+                hidden = true;
+                tail
+            }
+            _ => return None,
+        };
+        if !tail.is_empty() && !tail.starts_with(' ') {
+            return None;
+        }
+        rest = tail;
+    }
+    Some(Stored {
+        id,
+        path,
+        name,
+        hidden,
+    })
+}
+
+/// Reads one canonical value: a quoted KDL string with the formatter's escapes, or a plain
+/// ASCII identifier. Returns the text and the remainder after it.
+fn take_canonical_string(input: &str) -> Option<(String, &str)> {
+    if let Some(rest) = input.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            match ch {
+                '"' => return Some((out, &rest[index + 1..])),
+                '\\' => {
+                    let (_, escaped) = chars.next()?;
+                    out.push(match escaped {
+                        '\\' => '\\',
+                        '"' => '"',
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        'b' => '\u{08}',
+                        'f' => '\u{0c}',
+                        _ => return None,
+                    });
+                }
+                ch if ch.is_control() => return None,
+                other => out.push(other),
+            }
+        }
+        None
+    } else {
+        let end = input.find([' ', '=']).unwrap_or(input.len());
+        let token = &input[..end];
+        if !is_canonical_bare(token) {
+            return None;
+        }
+        Some((token.to_owned(), &input[end..]))
+    }
+}
+
+/// A conservative subset of KDL's identifiers: enough for builtin ids and ordinary names,
+/// while anything unusual falls back to the full parser.
+fn is_canonical_bare(token: &str) -> bool {
+    if token.is_empty()
+        || token.as_bytes()[0].is_ascii_digit()
+        || matches!(token, "inf" | "-inf" | "nan" | "true" | "false" | "null")
+    {
+        return false;
+    }
+    token.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'_' | b'-' | b':' | b'.' | b'+' | b'%' | b'@')
+    })
 }
 
 /// The places a `favourites`/`locations` block names, with how many `place` entries were
@@ -574,6 +739,132 @@ fn place_node(place: &Place) -> KdlNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type StoredShape = (String, Option<PathBuf>, Option<String>, bool);
+    type ParsedShape = (Vec<StoredShape>, Vec<StoredShape>, usize, usize);
+
+    fn parsed_shape(parsed: &Parsed) -> ParsedShape {
+        let shape = |stored: &[Stored]| {
+            stored
+                .iter()
+                .map(|place| {
+                    (
+                        place.id.clone(),
+                        place.path.clone(),
+                        place.name.clone(),
+                        place.hidden,
+                    )
+                })
+                .collect::<Vec<StoredShape>>()
+        };
+        (
+            shape(&parsed.favourites),
+            shape(&parsed.locations),
+            parsed.extra.len(),
+            parsed.skipped,
+        )
+    }
+
+    fn assert_canonical_parity(places: &Places) {
+        let text = render(places);
+        let fast = parse_canonical(&text).expect("canonical render takes the fast path");
+        let full = parse_kdl(&text).expect("canonical render parses with KDL");
+        assert_eq!(parsed_shape(&fast), parsed_shape(&full));
+        assert_eq!(parsed_shape(&parse(&text).unwrap()), parsed_shape(&full));
+    }
+
+    #[test]
+    fn canonical_fast_path_matches_kdl_for_render_output() {
+        let mut places = Places::default();
+        assert_canonical_parity(&places);
+        places.favourites.push(Place {
+            id: "home".to_owned(),
+            name: builtin("home").unwrap().name.to_owned(),
+            icon: builtin("home").unwrap().icon,
+            path: PathBuf::from("/home/you"),
+            hidden: false,
+        });
+        places.favourites.push(Place {
+            id: "folder:/tmp/a b".to_owned(),
+            name: "A name\nwith \"quotes\"\\and\ttabs".to_owned(),
+            icon: icon_for("folder:/tmp/a b"),
+            path: PathBuf::from("/tmp/a b\\path"),
+            hidden: true,
+        });
+        places.locations.push(Place {
+            id: "folder:/tmp/caf\u{e9}".to_owned(),
+            name: "Caf\u{e9} \u{2603}".to_owned(),
+            icon: icon_for("folder:/tmp/caf\u{e9}"),
+            path: PathBuf::from("/tmp/caf\u{e9}"),
+            hidden: false,
+        });
+        places.locations.push(Place {
+            id: "volume:1A2B-3C4D".to_owned(),
+            name: "Backup".to_owned(),
+            icon: &icons::DRIVE,
+            path: PathBuf::from("/run/media/you/Backup"),
+            hidden: true,
+        });
+        assert_canonical_parity(&places);
+    }
+
+    #[test]
+    fn noncanonical_input_falls_back_to_the_full_parser() {
+        let extra = "favourites {\n    place home\n}\ncustom 1\nlocations {\n    place \"folder:/tmp/x\" path=123\n}\n";
+        assert!(parse_canonical(extra).is_none());
+        let parsed = parse(extra).unwrap();
+        assert_eq!(parsed.favourites.len(), 1);
+        assert_eq!(parsed.extra.len(), 1);
+        assert_eq!(parsed.skipped, 1);
+        let canonical = format!("{HEADER}{extra}");
+        assert!(
+            parse_canonical(&canonical).is_none(),
+            "extra nodes fall back"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_places_parse_canonical() {
+        for count in [1_000usize, 5_000, 10_000] {
+            let mut places = Places::default();
+            for index in 0..count {
+                let place = Place {
+                    id: format!("folder:/home/you/projects/project-{index}/sub"),
+                    name: format!("Project {index}"),
+                    icon: icon_for("folder:/home/you/projects"),
+                    path: PathBuf::from(format!("/home/you/projects/project-{index}/sub")),
+                    hidden: index % 7 == 0,
+                };
+                if index % 2 == 0 {
+                    places.favourites.push(place);
+                } else {
+                    places.locations.push(place);
+                }
+            }
+            let text = render(&places);
+            let median = |mut samples: Vec<f64>| {
+                samples.sort_by(f64::total_cmp);
+                samples[samples.len() / 2]
+            };
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for _ in 0..7 {
+                let at = std::time::Instant::now();
+                std::hint::black_box(parse_kdl(&text).unwrap());
+                old.push(at.elapsed().as_secs_f64() * 1e3);
+                let at = std::time::Instant::now();
+                std::hint::black_box(parse(&text).unwrap());
+                new.push(at.elapsed().as_secs_f64() * 1e3);
+            }
+            let old = median(old);
+            let new = median(new);
+            println!(
+                "perf_places_parse_canonical {count} places: old {old:.3} ms, fast {new:.3} ms ({:.1}x)",
+                old / new
+            );
+        }
+    }
 
     #[test]
     fn duplicate_blocks_merge_and_wrong_typed_entries_are_reported_skipped() {
