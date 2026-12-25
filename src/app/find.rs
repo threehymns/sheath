@@ -5,7 +5,7 @@
 //! so neither walk stalls a keystroke. Web: cached in-memory walk.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -28,6 +28,14 @@ mod supplement;
 use self::supplement::Supplement;
 #[cfg(not(target_arch = "wasm32"))]
 use self::supplement::{Hit, TaggedSupplement, merge_hits};
+
+/// Hit rows statted on the worker, tagged with the served generation they belong to.
+#[cfg(not(target_arch = "wasm32"))]
+struct ResolvedBatch {
+    root: PathBuf,
+    generation: u64,
+    rows: Vec<(PathBuf, Option<Entry>)>,
+}
 
 /// The search below the folder on screen, and the index fff keeps for it.
 pub(super) struct Finder {
@@ -53,9 +61,18 @@ pub(super) struct Finder {
     supplement: Option<Supplement>,
     // Rows built for hits of the served index, by path: a keystroke that
     // re-finds a path clones its row instead of paying `Entry::at`'s stat
-    // again. Cleared with its index generation (see `resolve_hit`).
+    // again. Cleared with its index generation.
     #[cfg(not(target_arch = "wasm32"))]
     hits: HashMap<PathBuf, Entry>,
+    // Paths the worker found gone, so they are not statted again this generation.
+    #[cfg(not(target_arch = "wasm32"))]
+    misses: HashSet<PathBuf>,
+    // Hit rows still being read on the worker; the keystroke frame never stats them.
+    #[cfg(not(target_arch = "wasm32"))]
+    resolve_jobs: Latest<ResolvedBatch>,
+    // Signature of the batch in flight, so repeated frames do not restart it.
+    #[cfg(not(target_arch = "wasm32"))]
+    resolve_pending: Option<(u64, u64, usize)>,
     // Landed beside its index build, held until that index lands (generation-checked).
     #[cfg(not(target_arch = "wasm32"))]
     pending_supplement: Option<TaggedSupplement>,
@@ -87,6 +104,12 @@ impl Default for Finder {
             #[cfg(not(target_arch = "wasm32"))]
             hits: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            misses: HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            resolve_jobs: Latest::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            resolve_pending: None,
+            #[cfg(not(target_arch = "wasm32"))]
             pending_supplement: None,
             #[cfg(not(target_arch = "wasm32"))]
             supplement_generation: 0,
@@ -101,7 +124,8 @@ impl Finder {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.jobs.set_waker(waker.clone());
-            self.supplement_jobs.set_waker(waker);
+            self.supplement_jobs.set_waker(waker.clone());
+            self.resolve_jobs.set_waker(waker);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = waker;
@@ -113,7 +137,12 @@ impl Finder {
     /// the opening gap are dropped here and the next find re-stats them.
     pub(super) fn clear_hits(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.hits.clear();
+        {
+            self.hits.clear();
+            self.misses.clear();
+            self.resolve_jobs.cancel();
+            self.resolve_pending = None;
+        }
     }
 
     /// Marks the index for `root` stale, so the next search rebuilds it in the
@@ -132,20 +161,23 @@ impl Finder {
                 self.supplement_generation = 0;
                 self.pending_supplement = None;
                 self.hits.clear();
+                self.misses.clear();
+                self.resolve_jobs.cancel();
+                self.resolve_pending = None;
                 self.jobs.cancel();
                 self.supplement_jobs.cancel();
                 return;
             }
-            // The supplement is kept beside its index and cleared when the
-            // rebuild lands clean; cached hit rows belong to the generation
-            // being replaced, so they drop with the invalidation. Cancelling
-            // both jobs forgets the root key `build` asked with
+            // The supplement and cached hit rows are kept beside the stale
+            // index and cleared when the rebuild lands clean: old matches stay
+            // on screen while the rebuild runs, and a new path is resolved on
+            // the worker before its row replaces them. Cancelling both walk
+            // jobs forgets the root key `build` asked with
             // (`request_if_changed`), so the next search legitimately re-asks
             // for this folder instead of being deduped against the stale
             // generation; an answer still in flight is stale for the same
             // reason and is dropped with it.
             self.stale = true;
-            self.hits.clear();
             self.jobs.cancel();
             self.supplement_jobs.cancel();
             // Clearing `building` with the cancelled jobs is what lets the
@@ -167,11 +199,11 @@ impl Finder {
         }
     }
 
-    /// Whether the folder is still being walked for the search (index or supplement).
-    pub(super) fn is_building(&self) -> bool {
+    /// Whether a worker batch is still resolving hit rows for the served index.
+    pub(super) fn resolving(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            (self.building.is_some() && self.jobs.is_pending()) || self.supplement_jobs.is_pending()
+            self.resolve_pending.is_some()
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -179,18 +211,43 @@ impl Finder {
         }
     }
 
-    /// The folder an index (or its supplement) that just finished covers, so
-    /// the caller searches again over it.
+    /// Whether the folder is still being walked for the search (index or supplement).
+    pub(super) fn is_building(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            (self.building.is_some() && self.jobs.is_pending())
+                || self.supplement_jobs.is_pending()
+                || (self.resolve_pending.is_some() && self.resolve_jobs.is_pending())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// The folder an index, supplement or hit-row batch that just finished
+    /// covers, so the caller searches again over it.
     pub(super) fn land(&mut self) -> Option<PathBuf> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             // Supplement first: held pending beside a build still in flight,
             // promoted beside its served index. Neither crosses generations.
-            let landed = match self.supplement_jobs.take() {
+            let mut landed = match self.supplement_jobs.take() {
                 Some(tagged) => self.land_supplement(tagged),
                 None => None,
             };
+            let resolved = self.resolve_jobs.take();
             let Some(index) = self.jobs.take() else {
+                if let Some(batch) = resolved {
+                    self.resolve_pending = None;
+                    if let Some(root) = self.apply_resolved(batch) {
+                        landed = Some(root);
+                    }
+                } else if self.resolve_pending.is_some() && !self.resolve_jobs.is_pending() {
+                    // A hit-row worker that vanished left no answer: forget the
+                    // signature so the next search asks again instead of waiting.
+                    self.resolve_pending = None;
+                }
                 // A build whose worker vanished is neither pending nor
                 // landable: clear it and mark stale, so the next `find`
                 // rebuilds instead of waiting.
@@ -213,6 +270,9 @@ impl Finder {
             let generation = index.generation;
             self.index = Some(index);
             self.hits.clear();
+            self.misses.clear();
+            self.resolve_jobs.cancel();
+            self.resolve_pending = None;
             self.stale = false;
             // The supplement enumerated beside this index promotes with it; a
             // pending one from another generation is dropped.
@@ -286,6 +346,27 @@ impl Finder {
         }
     }
 
+    /// The statted rows for hit paths that just came back from the worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_resolved(&mut self, batch: ResolvedBatch) -> Option<PathBuf> {
+        let served = matches!(&self.index, Some(index)
+            if index.generation == batch.generation && index.root == batch.root);
+        if !served {
+            return None;
+        }
+        for (path, entry) in batch.rows {
+            match entry {
+                Some(entry) => {
+                    self.hits.insert(path, entry);
+                }
+                None => {
+                    self.misses.insert(path);
+                }
+            }
+        }
+        Some(batch.root)
+    }
+
     /// Every entry under `root` matching `query`, best first. The first
     /// search in a folder starts the walk and returns empty; the caller
     /// searches again when [`land`](Finder::land) says it is ready.
@@ -342,15 +423,23 @@ impl Finder {
             if self.stale && self.building.is_none() {
                 self.build(root);
             }
-            let Some(index) = &self.index else {
-                return Found::default();
+            let (primary, primary_truncated, served_root, generation) = {
+                let Some(index) = &self.index else {
+                    return Found::default();
+                };
+                let (primary, primary_truncated) = index.search(query, fetch);
+                (
+                    primary,
+                    primary_truncated,
+                    index.root.clone(),
+                    index.generation,
+                )
             };
-            let (primary, primary_truncated) = index.search(query, fetch);
             // fff's walker skips hidden and ignored names, so the supplement
             // adds the ones it never visited. Both sides yield paths first:
             // dedupe (and the hidden filter, when hidden rows are off) runs
-            // on paths, so `Entry::at` is paid only for survivors, once per
-            // generation. An ignored (not hidden) name surfaces either way.
+            // on paths. Surviving paths read their rows from the hit cache or
+            // resolve on the worker, once per generation, never on this frame.
             let (extra, extra_truncated) = self.supplement_matches(root, query, fetch);
             let (hits, truncated) = merge_hits(
                 primary,
@@ -361,9 +450,35 @@ impl Finder {
                 show_hidden,
             );
             let mut entries = Vec::with_capacity(hits.len());
+            let mut unresolved = Vec::new();
             for hit in hits {
-                if let Some(entry) = self.resolve_hit(hit) {
-                    entries.push(entry);
+                if let Some(entry) = self.hits.get(&hit.path) {
+                    entries.push(entry.clone());
+                } else if !self.misses.contains(&hit.path) {
+                    unresolved.push(hit);
+                }
+            }
+            if !unresolved.is_empty() {
+                let signature = hit_signature(generation, &unresolved);
+                let up_to_date =
+                    self.resolve_pending == Some(signature) && self.resolve_jobs.is_pending();
+                if !up_to_date {
+                    self.resolve_jobs.request(unresolved, move |hits| {
+                        let rows = hits
+                            .into_iter()
+                            .map(|hit| {
+                                let path = hit.path;
+                                let entry = Entry::at(path.clone(), hit.relative);
+                                (path, entry)
+                            })
+                            .collect();
+                        ResolvedBatch {
+                            root: served_root,
+                            generation,
+                            rows,
+                        }
+                    });
+                    self.resolve_pending = Some(signature);
                 }
             }
             Found { entries, truncated }
@@ -413,19 +528,21 @@ impl Finder {
             _ => (Vec::new(), false),
         }
     }
+}
 
-    /// The row for a surviving hit: cached clone, else statted once and
-    /// cached. Rows freeze within a generation until invalidation drops the
-    /// cache; re-validating per keystroke would defeat the saving.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn resolve_hit(&mut self, hit: Hit) -> Option<Entry> {
-        if let Some(entry) = self.hits.get(&hit.path) {
-            return Some(entry.clone());
-        }
-        let entry = Entry::at(hit.path.clone(), hit.relative)?;
-        self.hits.insert(hit.path, entry.clone());
-        Some(entry)
+/// A cheap identity of the unresolved hit set, so repeated frames with the
+/// same hits do not restart the worker batch.
+#[cfg(not(target_arch = "wasm32"))]
+fn hit_signature(generation: u64, hits: &[Hit]) -> (u64, u64, usize) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    generation.hash(&mut hasher);
+    hits.len().hash(&mut hasher);
+    for hit in hits {
+        hit.path.hash(&mut hasher);
+        hit.relative.hash(&mut hasher);
     }
+    (generation, hasher.finish(), hits.len())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -202,7 +202,13 @@ impl App {
                     .collect()
             };
             if !ids.is_empty() {
-                self.select_after_read(ids, reveal);
+                if self.finder.resolving() {
+                    // The worker has not statted the new search rows yet; keep
+                    // the selection owed until the next landing brings them.
+                    self.pending_select = Some((ids, reveal));
+                } else {
+                    self.select_after_read(ids, reveal);
+                }
             }
         }
         true

@@ -881,6 +881,7 @@ fn a_hidden_match_below_stays_out_until_hidden_rows_are_shown() {
     );
 
     app.toggle_hidden();
+    app.settle_find();
     assert!(
         names(&app).contains(&".notes-hidden.md"),
         "with hidden rows shown the hidden match appears: {:?}",
@@ -977,6 +978,7 @@ fn an_archive_search_skips_matches_under_hidden_folders_when_hidden_rows_are_off
     );
 
     app.toggle_hidden();
+    app.settle_find();
     let found = matching(&app);
     assert!(
         found
@@ -1021,6 +1023,7 @@ fn a_disk_search_hit_under_a_hidden_folder_stays_out_until_hidden_rows_are_shown
     );
 
     app.toggle_hidden();
+    app.settle_find();
     let found = matching(&app);
     assert!(
         found

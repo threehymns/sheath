@@ -1,7 +1,7 @@
 //! Finder tests: landing a vanished build, the supplement beside an index,
 //! and the hit-row cache's lifecycle.
 
-use super::{Finder, Hit, Supplement, merge_hits};
+use super::{Finder, Hit, Index, Supplement, merge_hits};
 use crate::app::Entry;
 use std::fs;
 use std::path::PathBuf;
@@ -125,14 +125,12 @@ fn cached_hit_rows_are_dropped_when_the_index_is_invalidated() {
 
     finder.invalidate(&root);
     assert!(
-        finder.hits.is_empty(),
-        "the same folder drops the cached rows with the invalidation"
+        finder
+            .hits
+            .contains_key(&PathBuf::from("/some/root/notes.md")),
+        "the same folder keeps stale cached rows while its index is rebuilt"
     );
 
-    finder.hits.insert(
-        PathBuf::from("/some/root/notes.md"),
-        Entry::fixture("notes.md", false),
-    );
     finder.clear_hits();
     assert!(finder.hits.is_empty(), "clear_hits drops the cached rows");
 
@@ -186,6 +184,111 @@ fn supplement_matches_its_cached_candidates_without_rewalking() {
     assert!(
         capped_truncated,
         "the cut drops matches, so the count is a floor"
+    );
+}
+
+/// Uncached hits are statted on the worker, not on the keystroke frame, and
+/// then served from the cache once the batch lands.
+#[test]
+fn uncached_hits_resolve_on_the_worker_and_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("alpha")).unwrap();
+    fs::write(dir.path().join("alpha/notes.md"), "x").unwrap();
+    let root = dir.path().to_path_buf();
+    let mut finder = Finder {
+        index: Some(Index::read(root.clone(), 1)),
+        ..Finder::default()
+    };
+
+    let started = finder.find(&root, "notes", 10, true);
+    assert!(
+        started.entries.is_empty(),
+        "hit metadata is not statted on the keystroke frame"
+    );
+    assert!(
+        finder.resolve_pending.is_some(),
+        "the uncached hits are scheduled on a worker batch"
+    );
+
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while finder.resolve_jobs.is_pending() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the hit-row batch did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        finder.land().as_deref(),
+        Some(root.as_path()),
+        "the resolved batch lands as a search change"
+    );
+    assert!(finder.resolve_pending.is_none());
+
+    let found = finder.find(&root, "notes", 10, true);
+    let names: Vec<&str> = found
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["notes.md"]);
+    assert!(
+        finder.hits.contains_key(&root.join("alpha/notes.md")),
+        "the resolved row is cached for later keystrokes"
+    );
+}
+
+/// A hit that vanished before its worker read is remembered as missing for
+/// the generation instead of being scheduled on every later frame.
+#[test]
+fn a_gone_hit_is_cached_as_missing_after_worker_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("notes.md"), "x").unwrap();
+    let root = dir.path().to_path_buf();
+    let mut finder = Finder {
+        index: Some(Index::read(root.clone(), 1)),
+        ..Finder::default()
+    };
+
+    let _ = finder.find(&root, "notes", 10, true);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while finder.resolve_jobs.is_pending() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    finder.land();
+    assert_eq!(
+        finder
+            .find(&root, "notes", 10, true)
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["notes.md"]
+    );
+
+    fs::remove_file(root.join("notes.md")).unwrap();
+    finder.clear_hits();
+    let pending = finder.find(&root, "notes", 10, true);
+    assert!(pending.entries.is_empty());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while finder.resolve_jobs.is_pending() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    finder.land();
+    let after = finder.find(&root, "notes", 10, true);
+    assert!(
+        after.entries.is_empty(),
+        "a vanished hit is not served after its worker read fails"
+    );
+    assert!(
+        finder.misses.contains(&root.join("notes.md")),
+        "the vanished path is remembered as missing for this generation"
+    );
+    assert!(
+        finder.resolve_pending.is_none(),
+        "the miss does not leave a batch pending"
     );
 }
 
