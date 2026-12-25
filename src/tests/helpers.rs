@@ -36,27 +36,18 @@ pub(super) fn populate(dir: &TempDir) {
 
 pub(super) fn app(dir: &TempDir) -> App {
     let mut app = App::open_with(dir.path().to_path_buf(), Settings::default());
-    app.store = crate::config::Store::none();
-    app.keybinds = Keybinds::defaults();
-    app.recorders = Keybinds::recorders();
-    app.inspector.set_open(app.config.inspector);
-    app.views = crate::views::Views::default();
-    app.rules = crate::rules::Rules::default();
-    app.rule_error = None;
-    app.reload();
     app.settle_scan();
     app
 }
 
 pub(super) fn app_in_config_dir(dir: &TempDir) -> (App, std::path::PathBuf) {
-    let path = dir.path().join("keybinds.kdl");
+    let path = dir.path().join(crate::config::KEYBINDS);
     let mut app = app(dir);
     app.store = crate::config::Store::at(dir.path().to_path_buf());
     app.keybinds = actions_kdl::keybinds::read(app.store.doc(crate::config::KEYBINDS));
-    app.recorders = Keybinds::recorders();
     app.config = Settings::from_doc(app.store.doc(crate::config::CONFIG));
     app.inspector.set_open(app.config.inspector);
-    app.views = crate::views::Views::at(dir.path().join("views.kdl"));
+    app.views = crate::views::Views::at(dir.path().join(crate::views::FILE));
     app.reload_rules();
     app.reload();
     app.settle_scan();
@@ -259,13 +250,23 @@ pub(super) fn write_places(path: &std::path::Path, rows: &[(String, String)], ex
     let mut text = String::from(extra);
     text.push_str("favourites {\n");
     for (id, folder) in rows {
+        let name = std::path::Path::new(folder.as_str())
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(folder);
         text.push_str(&format!(
             "    place {} name={} path={}\n",
             crate::rules::quote(id),
-            crate::rules::quote(folder.rsplit('/').next().unwrap_or(folder)),
+            crate::rules::quote(name),
             crate::rules::quote(folder),
         ));
     }
     text.push_str("}\n");
     fs::write(path, text).unwrap();
+}
+
+/// The middle sample of a sorted copy, for the timing benches.
+pub(super) fn median(samples: &mut [f64]) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
 }

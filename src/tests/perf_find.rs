@@ -64,26 +64,19 @@ fn timed_build_ms(dir: &TempDir, query: &str) -> f64 {
     ms
 }
 
-fn median_ms(mut samples: Vec<f64>) -> f64 {
-    samples.sort_by(f64::total_cmp);
-    samples[samples.len() / 2]
-}
-
 fn bench(label: &str, dir: &TempDir, query: &str) {
     timed_build_ms(dir, query);
     let samples: Vec<f64> = (0..7).map(|_| timed_build_ms(dir, query)).collect();
+    let mut sorted = samples.clone();
+    let median = median(&mut sorted);
     println!(
-        "perf_find_index_git {label}: {:.2} ms median (samples {:?})",
-        median_ms(samples.clone()),
+        "perf_find_index_git {label}: {median:.2} ms median (samples {:?})",
         samples
             .iter()
             .map(|s| format!("{s:.1}"))
             .collect::<Vec<_>>()
     );
-    println!(
-        "perf_find_index_git {label} MEDIAN_MS {:.2}",
-        median_ms(samples)
-    );
+    println!("perf_find_index_git {label} MEDIAN_MS {median:.2}");
 }
 
 /// A git repo with one commit and 5,000 untracked files landed after it, the flat 20,000-file
@@ -277,8 +270,7 @@ fn perf_find_rebuild_churn() {
         "after the churn settles, the search sees the same rows as before it"
     );
     let cycles = samples.len();
-    samples.sort_by(f64::total_cmp);
-    let median = samples[samples.len() / 2];
+    let median = median(&mut samples);
     let mean = samples.iter().sum::<f64>() / cycles as f64;
     eprintln!(
         "perf_find_rebuild_churn: cycles={cycles} window={elapsed:.2}s \
