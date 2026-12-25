@@ -392,23 +392,18 @@ impl Archive {
     /// entry; links that could not be made are reported as one skipped count in the
     /// error, with the rest left in place.
     pub(super) fn write_entry(&self, inner: &str, to: &Path) -> Result<(), String> {
-        let existed = fs::lexists(to);
-        match self.write_entry_inner(inner, to) {
-            Ok(0) => Ok(()),
-            Ok(skipped) => Err(format!(
+        match self.write_entry_inner(inner, to)? {
+            0 => Ok(()),
+            skipped => Err(format!(
                 "Extracted “{}”, but {skipped} link(s) were skipped.",
                 to.display()
             )),
-            Err(error) => {
-                if !existed {
-                    remove_created(to);
-                }
-                Err(error)
-            }
         }
     }
 
     /// [`write_entry`](Self::write_entry)'s work, returning how many links were skipped.
+    /// Cleanup on failure happens only after this call has claimed `to` exclusively, so a
+    /// destination another process created first is never removed.
     fn write_entry_inner(&self, inner: &str, to: &Path) -> Result<usize, String> {
         let item = self
             .item(inner)
@@ -445,8 +440,13 @@ impl Archive {
                 fs::create_dir_all(parent)
                     .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
             }
-            self.stream_entry_to_file_exclusive(inner, to)?;
-            apply_metadata(to, item.mode, item.modified)?;
+            let mut out = create_out(to)?;
+            let result = self.stream_entry_into(inner, &mut out, to);
+            drop(out);
+            if let Err(error) = result.and_then(|()| apply_metadata(to, item.mode, item.modified)) {
+                remove_created(to);
+                return Err(error);
+            }
             return Ok(0);
         }
         // The folder's members first, every relative path checked before anything is
@@ -484,23 +484,41 @@ impl Archive {
                 format!("Couldn’t create “{}”: {err}", to.display())
             }
         })?;
+        match self.write_folder_contents(inner, to, item, &subs) {
+            Ok(skipped) => Ok(skipped),
+            Err(error) => {
+                remove_created(to);
+                Err(error)
+            }
+        }
+    }
+
+    /// Writes a folder's members into `to`, which this call has already claimed exclusively.
+    fn write_folder_contents(
+        &self,
+        inner: &str,
+        to: &Path,
+        item: &Item,
+        subs: &[(&Item, String)],
+    ) -> Result<usize, String> {
+        let prefix = format!("{inner}/");
         let mut folders: Vec<(PathBuf, Option<u32>, Option<SystemTime>)> =
             vec![(to.to_path_buf(), item.mode, item.modified)];
-        let mut hardlinks: Vec<&Item> = Vec::new();
-        let mut symlinks: Vec<&Item> = Vec::new();
+        let mut hardlinks: Vec<(&Item, &String)> = Vec::new();
+        let mut symlinks: Vec<(&Item, &String)> = Vec::new();
         let mut regulars: Vec<(&Item, String)> = Vec::new();
-        for (sub, rel) in &subs {
+        for (sub, rel) in subs {
             if sub.symlink_target.is_some() {
-                symlinks.push(sub);
+                symlinks.push((*sub, rel));
             } else if sub.hardlink_target.is_some() {
-                hardlinks.push(sub);
+                hardlinks.push((*sub, rel));
             } else if sub.is_dir {
                 let target = to.join(rel);
                 fs::create_dir_all(&target)
                     .map_err(|err| format!("Couldn’t create “{}”: {err}", target.display()))?;
                 folders.push((target, sub.mode, sub.modified));
             } else {
-                regulars.push((sub, rel.clone()));
+                regulars.push((*sub, rel.clone()));
             }
         }
         // Regular content lands first, streamed in bounded chunks and claimed
@@ -537,8 +555,7 @@ impl Archive {
             None => return Err("That file is not an archive.".into()),
         }
         let mut skipped = 0;
-        for sub in hardlinks {
-            let rel = sub.inner.strip_prefix(&prefix).unwrap_or_default();
+        for (sub, rel) in hardlinks {
             let dest = to.join(rel);
             let target_inner = sub.hardlink_target.as_deref().unwrap_or_default();
             let Some(target_rel) = target_inner.strip_prefix(&prefix) else {
@@ -567,8 +584,7 @@ impl Archive {
                 .map_err(|err| format!("Couldn’t write “{}”: {err}", dest.display()))?;
             apply_metadata(&dest, sub.mode, sub.modified)?;
         }
-        for sub in &symlinks {
-            let rel = sub.inner.strip_prefix(&prefix).unwrap_or_default();
+        for (sub, rel) in symlinks {
             let dest = to.join(rel);
             if fs::lexists(&dest) {
                 return Err(already_exists(&dest));
@@ -591,34 +607,17 @@ impl Archive {
         Ok(skipped)
     }
 
-    /// Streams one entry's bytes to `to` in bounded chunks, however large the entry
-    /// declares itself: the declared size is checked against what arrived, but no total
-    /// cap is imposed, so a large entry extracts without ever being held whole in memory.
-    /// An existing file at `to` is replaced — this is the cache path `open_archived`
-    /// writes, where the same entry is opened again and again.
-    fn stream_entry_to_file(&self, inner: &str, to: &Path) -> Result<(), String> {
-        self.stream_entry_to_file_inner(inner, to, false)
-    }
-
-    /// [`stream_entry_to_file`](Self::stream_entry_to_file) as an extraction writes it:
-    /// the destination is claimed exclusively, so a name taken since it was chosen is a
-    /// collision to report, never a file to replace underneath its owner.
-    fn stream_entry_to_file_exclusive(&self, inner: &str, to: &Path) -> Result<(), String> {
-        self.stream_entry_to_file_inner(inner, to, true)
-    }
-
-    fn stream_entry_to_file_inner(
-        &self,
-        inner: &str,
-        to: &Path,
-        exclusive: bool,
-    ) -> Result<(), String> {
+    /// Streams one entry's bytes into `out`, which the caller has already claimed at `to`,
+    /// in bounded chunks however large the entry declares itself: the declared size is
+    /// checked against what arrived, but no total cap is imposed, so a large entry extracts
+    /// without ever being held whole in memory.
+    fn stream_entry_into(&self, inner: &str, out: &mut File, to: &Path) -> Result<(), String> {
         let source = self
             .source_of(inner)
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
         match kind(&self.file) {
-            Some(Format::Zip) => stream_zip_entry(&self.file, &source, to, exclusive),
-            Some(Format::Tar(gz)) => stream_tar_entry(&self.file, gz, &source, to, exclusive),
+            Some(Format::Zip) => stream_zip_entry(&self.file, &source, out, to),
+            Some(Format::Tar(gz)) => stream_tar_entry(&self.file, gz, &source, out, to),
             None => Err("That file is not an archive.".into()),
         }
     }
@@ -756,16 +755,22 @@ impl App {
             ));
         }
         let file = archive.file.clone();
-        let mut target = extracted_dir(&file);
-        for part in inner.split('/').filter(|part| !part.is_empty()) {
-            target.push(part);
-        }
+        let root = extracted_dir(&file)?;
+        let target = archived_target_in(&root, inner)?;
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
         }
-        if let Err(error) = archive.stream_entry_to_file(inner, &target) {
-            remove_created(&target);
+        let (temp, mut out) = create_cache_file(&target)?;
+        let result = archive.stream_entry_into(inner, &mut out, &temp);
+        drop(out);
+        if let Err(error) = result {
+            let _ = fs::remove_file(&temp);
             return Err(error);
+        }
+        if let Err(error) = fs::rename(&temp, &target) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("Couldn’t write “{}”: {error}", target.display()));
         }
         super::paths::open_external(&target)
     }
@@ -850,8 +855,14 @@ fn apply_metadata(
 }
 
 /// Where an archive's entry is extracted, one folder per archive so two packages with the same
-/// inner name never overwrite each other.
-fn extracted_dir(file: &Path) -> PathBuf {
+/// inner name never overwrite each other. The cache lives under the user's state folder, never
+/// the shared temp folder, and is created private to the user.
+fn extracted_dir(file: &Path) -> Result<PathBuf, String> {
+    let root = archive_cache_root()?;
+    extracted_dir_in(&root, file)
+}
+
+fn extracted_dir_in(root: &Path, file: &Path) -> Result<PathBuf, String> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     file.hash(&mut hasher);
@@ -859,9 +870,114 @@ fn extracted_dir(file: &Path) -> PathBuf {
         .file_stem()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "archive".into());
-    std::env::temp_dir()
-        .join("sheath-archives")
-        .join(format!("{:016x}-{name}", hasher.finish()))
+    let dir = root.join(format!("{:016x}-{name}", hasher.finish()));
+    create_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// The per-user folder extracted archive entries are cached under.
+fn archive_cache_root() -> Result<PathBuf, String> {
+    let base = crate::config::state_dir()
+        .ok_or_else(|| "Couldn’t find a folder to cache extracted archive entries.".to_owned())?;
+    let root = base.join("archives");
+    create_private_dir(&root)?;
+    Ok(root)
+}
+
+/// Creates `dir` as a folder only this user can enter, refusing a link or a file in its place.
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|err| format!("Couldn’t read “{}”: {err}", dir.display()))?;
+            if !meta.is_dir() {
+                return Err(format!("“{}” is not a folder.", dir.display()));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|err| format!("Couldn’t secure “{}”: {err}", dir.display()))?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(format!("Couldn’t create “{}”: {err}", dir.display())),
+    }
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|err| format!("Couldn’t read “{}”: {err}", dir.display()))?;
+            if !meta.is_dir() {
+                return Err(format!("“{}” is not a folder.", dir.display()));
+            }
+            Ok(())
+        }
+        Err(err) => Err(format!("Couldn’t create “{}”: {err}", dir.display())),
+    }
+}
+
+/// The cache path an archived entry opens from, refusing a path that would leave `root`.
+fn archived_target_in(root: &Path, inner: &str) -> Result<PathBuf, String> {
+    if archive_path_unsafe(inner) {
+        return Err(format!(
+            "“{inner}” names a place outside the extraction folder."
+        ));
+    }
+    let mut target = root.to_path_buf();
+    for part in inner.split('/').filter(|part| !part.is_empty()) {
+        target.push(part);
+    }
+    Ok(target)
+}
+
+static CACHE_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Creates a fresh temporary file beside `target` for the cache write to stream into, then
+/// rename over `target`; an existing file or link at `target` is replaced, never followed.
+fn create_cache_file(target: &Path) -> Result<(PathBuf, File), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("“{}” has no folder.", target.display()))?;
+    for _ in 0..16 {
+        let count = CACHE_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!(
+            ".sheath-{}-{count}-{:016x}.tmp",
+            std::process::id(),
+            random_token()
+        );
+        let temp = parent.join(name);
+        match create_new_file(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Couldn’t write “{}”: {err}", temp.display())),
+        }
+    }
+    Err(format!(
+        "Couldn’t write “{}”: no free temporary name.",
+        target.display()
+    ))
+}
+
+/// A per-call value from the standard library's randomly seeded hasher, for cache temp names.
+fn random_token() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(std::process::id() as u64);
+    hasher.finish()
 }
 
 fn read_items(file: &Path) -> Result<Vec<Item>, String> {
@@ -1256,12 +1372,9 @@ fn create_new_file(target: &Path) -> std::io::Result<File> {
     }
 }
 
-/// The file an entry streams into: claimed exclusively where an extraction writes it,
-/// created fresh where the cache path reopens the same entry.
-fn create_out(to: &Path, exclusive: bool) -> Result<File, String> {
-    if !exclusive {
-        return File::create(to).map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()));
-    }
+/// The file an entry streams into, claimed exclusively so an existing file or link at `to`
+/// is never replaced or followed.
+fn create_out(to: &Path) -> Result<File, String> {
     match create_new_file(to) {
         Ok(file) => Ok(file),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(already_exists(to)),
@@ -1300,7 +1413,7 @@ fn stream_tar_matches(
         } else {
             Some(declared)
         };
-        let mut out = create_out(target, true)?;
+        let mut out = create_out(target)?;
         copy_entry_chunks(&mut entry, &mut out, declared, target)?;
         drop(out);
         apply_metadata(target, *mode, *modified)?;
@@ -1363,7 +1476,7 @@ fn stream_zip_matches(file: &Path, targets: &[ZipTarget]) -> Result<(), String> 
             return Err(format!("“{source}” is no longer in the archive."));
         }
         let declared = entry.size();
-        let mut out = create_out(target, true)?;
+        let mut out = create_out(target)?;
         copy_entry_chunks(&mut entry, &mut out, Some(declared), target)?;
         drop(out);
         apply_metadata(target, *mode, *modified)?;
@@ -1371,21 +1484,20 @@ fn stream_zip_matches(file: &Path, targets: &[ZipTarget]) -> Result<(), String> 
     Ok(())
 }
 
-fn stream_zip_entry(file: &Path, name: &str, to: &Path, exclusive: bool) -> Result<(), String> {
+fn stream_zip_entry(file: &Path, name: &str, out: &mut File, to: &Path) -> Result<(), String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
     let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
     let declared = entry.size();
-    let mut out = create_out(to, exclusive)?;
-    copy_entry_chunks(&mut entry, &mut out, Some(declared), to)
+    copy_entry_chunks(&mut entry, out, Some(declared), to)
 }
 
 fn stream_tar_entry(
     file: &Path,
     gz: bool,
     name: &str,
+    out: &mut File,
     to: &Path,
-    exclusive: bool,
 ) -> Result<(), String> {
     let reader = open_reader(file, gz)?;
     let mut archive = tar::Archive::new(reader);
@@ -1402,8 +1514,7 @@ fn stream_tar_entry(
         } else {
             Some(declared)
         };
-        let mut out = create_out(to, exclusive)?;
-        return copy_entry_chunks(&mut entry, &mut out, declared, to);
+        return copy_entry_chunks(&mut entry, out, declared, to);
     }
     Err(format!("“{name}” is no longer in the archive."))
 }
@@ -1627,6 +1738,115 @@ mod tests {
         assert!(!out.join("pkg/C:").exists());
         std::fs::remove_dir_all(&out).ok();
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_failed_extraction_leaves_a_destination_it_did_not_claim() {
+        let path = temp("existing-dest.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("file.txt", options).unwrap();
+            writer.write_all(b"new").unwrap();
+            writer.start_file("pkg/a.txt", options).unwrap();
+            writer.write_all(b"a").unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        let out = temp("existing-dest-out");
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let dest = out.join("file.txt");
+        std::fs::write(&dest, "old").unwrap();
+        let error = archive.write_entry("file.txt", &dest).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
+
+        let folder_dest = out.join("pkg");
+        std::fs::create_dir(&folder_dest).unwrap();
+        std::fs::write(folder_dest.join("keep.txt"), "keep").unwrap();
+        let error = archive.write_entry("pkg", &folder_dest).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(folder_dest.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        std::fs::remove_dir_all(&out).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_writes_do_not_follow_a_symlink_at_the_destination() {
+        use std::os::unix::fs::symlink;
+        let dir = temp("symlink-cache");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "precious").unwrap();
+        let link = dir.join("entry.txt");
+        symlink(&victim, &link).unwrap();
+        let error = create_out(&link).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+
+        let (temp, mut out) = create_cache_file(&link).unwrap();
+        out.write_all(b"new").unwrap();
+        drop(out);
+        std::fs::rename(&temp, &link).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "new");
+        assert!(
+            !std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the rename replaced the link itself"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_archive_cache_folder_is_private_and_never_a_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = temp("private-cache");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.join("link");
+        symlink(&real, &link).unwrap();
+        assert!(create_private_dir(&link).is_err(), "a symlink is refused");
+        let cache = dir.join("cache");
+        create_private_dir(&cache).unwrap();
+        let mode = std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn extracted_entries_live_under_the_private_cache_root() {
+        let root = temp("cache-root");
+        let _ = std::fs::remove_dir_all(&root);
+        let first = extracted_dir_in(&root, Path::new("/tmp/some/bundle.zip")).unwrap();
+        let second = extracted_dir_in(&root, Path::new("/tmp/other/bundle.zip")).unwrap();
+        assert!(first.starts_with(&root));
+        assert!(first.is_dir());
+        assert_ne!(first, second);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn archived_targets_refuse_paths_that_leave_the_cache() {
+        let root = Path::new("/cache/root");
+        assert_eq!(
+            archived_target_in(root, "dir/file.txt").unwrap(),
+            root.join("dir").join("file.txt")
+        );
+        assert!(archived_target_in(root, "dir/C:/evil").is_err());
+        assert!(archived_target_in(root, "dir/C:evil").is_err());
+        assert!(archived_target_in(root, "../escape").is_err());
     }
 
     // Benchmarks for the archive index scans. Fixtures are built before any timing, and
