@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 
 use kdl::{KdlDocument, KdlNode};
 
+/// Counts atomic writes in this process, so each temporary name is unique to its write:
+/// two Avar windows must never share one temp file and rename each other's half-written text
+/// into place.
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The file the editor writes, under the platform's config folder for this app.
 pub const KEYBINDS: &str = "keybinds.kdl";
 /// The file the settings window writes, beside it.
@@ -152,15 +157,34 @@ impl Store {
     }
 
     /// Changes the document and writes it back through a temporary file, keeping the last
-    /// failure for the editor's footer.
+    /// failure for the editor's footer. A file that failed to read or parse is left alone: a
+    /// fresh document would overwrite the user's broken file and hide the error.
     pub fn edit(&mut self, change: impl FnOnce(&mut KdlDocument)) {
+        if self.doc.is_none() && self.error.is_some() {
+            return;
+        }
+        let existed = self.doc.is_some();
         let mut doc = self.doc.take().unwrap_or_default();
         change(&mut doc);
+        if !existed && doc.nodes().is_empty() {
+            return;
+        }
         self.doc = Some(doc);
         match self.write() {
             Ok(()) => self.error = None,
             Err(error) => self.error = Some(error),
         }
+    }
+
+    fn temporary_path(&self) -> PathBuf {
+        let name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config".to_owned());
+        let count = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.path
+            .with_file_name(format!(".{name}.{}.{count}.tmp", std::process::id()))
     }
 
     fn write(&self) -> Result<(), String> {
@@ -174,7 +198,7 @@ impl Store {
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_default();
-        let temporary = self.path.with_extension("kdl.tmp");
+        let temporary = self.temporary_path();
         fs::write(&temporary, text).map_err(|error| {
             let _ = fs::remove_file(&temporary);
             error.to_string()
@@ -211,26 +235,21 @@ fn write_setting(doc: &mut KdlDocument, name: &str, value: &str) {
         .position(|node| node.name().value() == "settings")
     else {
         let text = format!("\nsettings {{\n    {body}\n}}\n");
-        if let Ok(parsed) = text.parse::<KdlDocument>()
-            && let Some(node) = parsed.nodes().first()
-        {
-            doc.nodes_mut().push(node.clone());
-        }
+        let parsed: KdlDocument = text.parse().expect("a settings block is valid KDL");
+        doc.nodes_mut().push(parsed.nodes()[0].clone());
         return;
     };
     if doc.nodes()[index].children().is_none() {
         let text = format!("settings {{\n    {body}\n}}\n");
-        if let Ok(parsed) = text.parse::<KdlDocument>() {
-            doc.nodes_mut()[index] = parsed.nodes()[0].clone();
-        }
+        let parsed: KdlDocument = text.parse().expect("a settings block is valid KDL");
+        doc.nodes_mut()[index] = parsed.nodes()[0].clone();
         return;
     }
-    let Ok(node) = body.parse::<KdlNode>() else {
-        return;
-    };
-    let Some(children) = doc.nodes_mut()[index].children_mut().as_mut() else {
-        return;
-    };
+    let node: KdlNode = body.parse().expect("a setting line is valid KDL");
+    let children = doc.nodes_mut()[index]
+        .children_mut()
+        .as_mut()
+        .expect("the settings node has children");
     if let Some(slot) = children
         .nodes_mut()
         .iter_mut()
@@ -299,12 +318,71 @@ mod tests {
         };
 
         assert!(store.write().is_err());
-        let temporary = path.with_extension("kdl.tmp");
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
         assert!(
-            !temporary.exists(),
-            "no half-written temporary litters the config folder: {}",
-            temporary.display()
+            leftovers.is_empty(),
+            "no half-written temporary litters the config folder: {leftovers:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_write_gets_its_own_temporary_name() {
+        let store = Store {
+            path: PathBuf::from("/tmp/settings.kdl"),
+            doc: None,
+            error: None,
+        };
+        assert_ne!(store.temporary_path(), store.temporary_path());
+    }
+
+    #[test]
+    fn an_unparseable_file_is_left_alone_and_keeps_its_error() {
+        let dir =
+            std::env::temp_dir().join(format!("avar-config-test-{}-malformed", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.kdl");
+        let broken = "settings {\n    broken\n";
+        fs::write(&path, broken).unwrap();
+        let mut store = Store {
+            path: path.clone(),
+            doc: None,
+            error: None,
+        };
+        store.read();
+        assert!(
+            store.error().is_some(),
+            "the malformed file reports its error"
+        );
+        store.edit(|doc| write_setting(doc, TAB_TRANSITION, "fade"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        assert!(store.error().is_some(), "the error stays for the footer");
+        assert!(
+            store.doc().is_none(),
+            "no fresh document replaces the broken one"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_no_op_edit_on_a_missing_file_creates_nothing() {
+        let dir =
+            std::env::temp_dir().join(format!("avar-config-test-{}-noop", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.kdl");
+        let mut store = Store {
+            path: path.clone(),
+            doc: None,
+            error: None,
+        };
+        store.edit(|doc| remove_setting(doc, TAB_TRANSITION));
+        assert!(!path.exists(), "a no-op edit does not create an empty file");
         let _ = fs::remove_dir_all(&dir);
     }
 
