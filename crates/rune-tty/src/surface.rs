@@ -8,7 +8,7 @@ use crate::grid::CursorShape;
 use crate::pane::MouseAction;
 #[cfg(all(has_engine, not(feature = "text-renderer")))]
 use rune::SurfaceFit;
-use rune::{Cursor, Drag, El, Phase, Spring, Transition, Tx, col, el, text};
+use rune::{Cursor, Drag, El, Phase, Spring, Transition, Tx, col, el, row, text};
 use rune_kit::Kit;
 
 /// The rows, the cursor and the notice, with no input attached: the app's pane and the standalone
@@ -45,6 +45,13 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
     }
     #[cfg(any(feature = "text-renderer", not(has_engine)))]
     {
+        let style = crate::rows::RowStyle {
+            background: t.frame.background.unwrap_or(k.c.bg_base),
+            mono,
+            cell,
+            height,
+            scale,
+        };
         // Rows are reused from the terminal's cache when the line and everything it was built
         // from are unchanged, so a blink, a hover or a wheel over the same frame costs only
         // the rows that moved.
@@ -52,24 +59,16 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
         // The row above the viewport, hung one line up so the fraction of it the scroll shows
         // fills the top edge instead of background that fills in when the viewport steps.
         if let Some(lead) = &t.frame.lead {
-            lines = lines.child(
-                cache
-                    .lead(lead, mono, cell, height, scale, k)
-                    .absolute(0.0, -height),
-            );
+            lines = lines.child(cache.lead(lead, style, k).absolute(0.0, -height));
         }
         for (index, line) in t.frame.lines.iter().enumerate() {
-            lines = lines.child(cache.row(index, line, mono, cell, height, scale, k));
+            lines = lines.child(cache.row(index, line, style, k));
         }
         // The row below the viewport, hung under the last line: the pane is seldom a whole
         // number of lines tall, and the strip the last row does not reach is this row's top.
         if let Some(trail) = &t.frame.trail {
             let top = t.frame.rows as f32 * height;
-            lines = lines.child(
-                cache
-                    .trail(trail, mono, cell, height, scale, k)
-                    .absolute(0.0, top),
-            );
+            lines = lines.child(cache.trail(trail, style, k).absolute(0.0, top));
         }
     }
 
@@ -155,28 +154,47 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
                 .wrap()
                 .transition(Transition::none()),
         );
-    } else if let Some(error) = &t.error {
-        // The shell did not start, so no rows will ever arrive: the reason the pane stays empty
-        // belongs in the pane itself, where a window that draws no headers still shows it,
-        // instead of "Starting the shell…" forever.
-        view = view.child(
-            text(error.clone())
-                .key("terminal-start-error")
-                .font(k.ty.caption())
-                .color(k.c.danger.fg)
-                .wrap()
-                .transition(Transition::none()),
-        );
     } else if t.frame.lines.is_empty() {
-        view = view.child(
-            text("Starting the shell…")
-                .key("terminal-starting")
-                .font(k.ty.caption())
-                .color(k.c.text_faint)
-                .transition(Transition::none()),
-        );
+        if let Some(error) = &t.error {
+            // The shell did not start, so no rows will ever arrive: the reason the pane stays empty
+            // belongs in the pane itself, where a window that draws no headers still shows it,
+            // instead of "Starting the shell…" forever.
+            view = view.child(
+                text(error.clone())
+                    .key("terminal-start-error")
+                    .font(k.ty.caption())
+                    .color(k.c.danger.fg)
+                    .wrap()
+                    .transition(Transition::none()),
+            );
+        } else {
+            view = view.child(
+                text("Starting the shell…")
+                    .key("terminal-starting")
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint)
+                    .transition(Transition::none()),
+            );
+        }
     } else {
         view = view.child(lines);
+        if let Some(error) = &t.error {
+            // A link that failed to open leaves the grid in place and reports itself over it.
+            view = view.child(
+                row()
+                    .key("terminal-error")
+                    .fill(k.c.bg_base)
+                    .w_full()
+                    .absolute(0.0, 0.0)
+                    .transition(Transition::none())
+                    .child(
+                        text(error.clone())
+                            .font(k.ty.caption())
+                            .color(k.c.danger.fg)
+                            .wrap(),
+                    ),
+            );
+        }
     }
     if t.hovered().is_some() {
         // A link under the pointer reads as something to click, the way Ghostty shows it.
@@ -321,12 +339,15 @@ pub fn terminal_drag(t: &mut Terminal, drag: &Drag, tx: &mut Tx) {
             t.set_focus(true);
             // Cmd+click (Ctrl+click off macOS) opens the OSC 8 link under the pointer, the way
             // Ghostty does. The rest of this gesture belongs to the link, not to a selection.
-            if (mods.cmd || mods.ctrl)
+            if mods.cmd
                 && !tracking
                 && let Some(uri) = t.hyperlink_at(at)
             {
                 t.link_press = true;
-                let _ = crate::open_url(&uri);
+                match crate::open_url(&uri) {
+                    Ok(()) => t.error = None,
+                    Err(err) => t.error = Some(err),
+                }
                 return;
             }
             if tracking {
@@ -336,7 +357,6 @@ pub fn terminal_drag(t: &mut Terminal, drag: &Drag, tx: &mut Tx) {
                 // it, and a third takes its line, as they do in Ghostty. Alt turns the drag into
                 // a block over the columns between its ends.
                 let clicks = t.click_count(at);
-                t.clear_selection();
                 t.begin_selection(at, clicks, mods.alt);
             }
         }
