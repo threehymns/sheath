@@ -67,6 +67,9 @@ pub struct Entry {
     // The row's name element key, built once so a scrolling frame need not format it.
     pub name_key: String,
     pub name: String,
+    // Lowercase name for non-ASCII names, taken once so a keystroke's filter does not allocate
+    // a copy of every row's name.
+    folded_name: Option<Box<str>>,
     pub path: PathBuf,
     // Read once, so sorting and the Kind column need no per-frame work.
     kind: String,
@@ -188,10 +191,12 @@ impl Entry {
         } else {
             (modified, created)
         };
+        let folded_name = super::scan::folded_name(&name);
         Some(Entry {
             name_key: format!("name-{id}"),
             id,
             name,
+            folded_name,
             path,
             kind,
             is_dir,
@@ -224,10 +229,12 @@ impl Entry {
         // A search hit from below carries its folder in its id, as Entry::at does on disk: a
         // name is only unique within its own folder.
         let id = row_id(relative.as_deref(), &name);
+        let folded_name = super::scan::folded_name(&name);
         Entry {
             name_key: format!("name-{id}"),
             id,
             name,
+            folded_name,
             path,
             kind,
             is_dir,
@@ -258,6 +265,17 @@ impl Entry {
     pub fn kind(&self) -> &str {
         &self.kind
     }
+
+    /// Whether this row's name holds `query`, using the cached lowercase name when there is one.
+    pub(crate) fn contains_folded(&self, query: &str) -> bool {
+        super::scan::contains_folded_cached(&self.name, self.folded_name.as_deref(), query)
+    }
+
+    /// Whether this row's name starts with `query`, using the cached lowercase name when there
+    /// is one.
+    pub(crate) fn starts_with_folded(&self, query: &str) -> bool {
+        super::scan::starts_with_folded_cached(&self.name, self.folded_name.as_deref(), query)
+    }
 }
 
 pub enum Preview {
@@ -284,10 +302,12 @@ impl Entry {
     /// A row for tests that exercise the Listing without a filesystem.
     pub(crate) fn fixture(name: &str, is_dir: bool) -> Entry {
         let id = row_id(None, name);
+        let folded_name = super::scan::folded_name(name);
         Entry {
             name_key: format!("name-{id}"),
             id,
             name: name.to_owned(),
+            folded_name,
             path: PathBuf::from(name),
             kind: if is_dir {
                 "Folder".into()

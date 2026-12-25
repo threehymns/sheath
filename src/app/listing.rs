@@ -5,8 +5,8 @@
 //! search parks the folder's rows here while its matches are shown.
 
 use super::Entry;
+use super::scan::Found;
 pub(crate) use super::scan::sort_rows;
-use super::scan::{Found, contains_folded};
 use crate::rules::{EntryRef, Rules};
 use rune_kit::SortDir;
 use std::cell::RefCell;
@@ -250,7 +250,7 @@ impl Listing {
                 continue;
             }
             unhidden += 1;
-            if query.is_empty() || searching || contains_folded(&entry.name, query) {
+            if query.is_empty() || searching || entry.contains_folded(query) {
                 order.push(index);
             }
         }

@@ -7,7 +7,6 @@ use std::time::Duration;
 use super::listing::SelectMode;
 use super::paths::open_external;
 use super::preview::Finished;
-use super::scan::starts_with_folded;
 
 use super::*;
 
@@ -358,7 +357,7 @@ impl App {
             .filter(|&i| {
                 self.listing
                     .row(i)
-                    .is_some_and(|entry| starts_with_folded(&entry.name, &query))
+                    .is_some_and(|entry| entry.starts_with_folded(&query))
             })
             .collect();
         let Some(&index) = matches.get(skip % matches.len().max(1)) else {

@@ -47,7 +47,7 @@ impl Supplement {
         let mut hits = Vec::new();
         let mut truncated = self.truncated;
         for candidate in &self.candidates {
-            if !super::super::scan::contains_folded(&candidate.name, query) {
+            if !candidate.contains_folded(query) {
                 continue;
             }
             if hits.len() >= limit {
