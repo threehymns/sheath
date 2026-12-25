@@ -73,7 +73,6 @@ pub(super) fn validate_name(name: &str) -> Result<(), String> {
 /// the stem before the first dot, so `con.txt` is reserved too. Compiled under test on every
 /// platform so the rule is exercised where it does not run.
 #[cfg(any(target_os = "windows", test))]
-#[allow(dead_code)]
 fn windows_name_problem(name: &str) -> Option<&'static str> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Some("Names can’t end with a dot or a space on Windows.");
@@ -84,7 +83,7 @@ fn windows_name_problem(name: &str) -> Option<&'static str> {
     {
         return Some("That name contains an invalid character.");
     }
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
     let upper = stem.to_ascii_uppercase();
     let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (upper.len() == 4
@@ -95,6 +94,43 @@ fn windows_name_problem(name: &str) -> Option<&'static str> {
         return Some("That name is reserved.");
     }
     None
+}
+
+/// Whether renaming `old_path` to `new_path` lands on a free name: a name already held by
+/// another entry refuses, while the same entry spelled another way (a case-only rename on a
+/// folding volume) passes.
+pub(super) fn rename_target_free(old_path: &Path, new_path: &Path) -> bool {
+    if !fs::lexists(new_path) {
+        return true;
+    }
+    fs::canonicalize(new_path)
+        .ok()
+        .zip(fs::canonicalize(old_path).ok())
+        .is_some_and(|(a, b)| a == b)
+}
+
+/// `path` with its `.` and `..` steps resolved lexically: a destination typed with `..`
+/// lands on the folder it names, so crumbs, Up and prefix checks see the same spelling the
+/// disk does. A `..` at the root stays at the root.
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let absolute = path.is_absolute();
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !absolute {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn destination_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
@@ -110,11 +146,12 @@ fn destination_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
     } else {
         PathBuf::from(raw)
     };
-    Ok(if expanded.is_absolute() {
+    let joined = if expanded.is_absolute() {
         expanded
     } else {
         cwd.join(expanded)
-    })
+    };
+    Ok(normalize_path(&joined))
 }
 
 impl App {
@@ -232,7 +269,7 @@ impl App {
         });
     }
 
-    pub fn begin_trash(&mut self) {
+    fn begin_removal(&mut self, kind: SheetKind, confirm: bool) {
         if self.archive_read_only() {
             return;
         }
@@ -240,14 +277,22 @@ impl App {
         let Some(name) = self.sheet_name(&targets) else {
             return;
         };
-        if !self.config.confirm_trash {
-            if let Err(message) = self.trash_targets(&targets) {
+        if !confirm {
+            let result = match kind {
+                SheetKind::Trash => self.trash_targets(&targets),
+                SheetKind::Delete => self.delete_targets(&targets),
+                _ => unreachable!("only Trash and Delete ask before removing"),
+            };
+            if let Err(message) = result {
+                if self.is_scanning() {
+                    self.deferred_error = Some((self.cwd.clone(), message.clone()));
+                }
                 self.error = Some(message);
             }
             return;
         }
         self.sheet = Some(Sheet {
-            kind: SheetKind::Trash,
+            kind,
             targets,
             name,
             edit: TextEdit::new(""),
@@ -255,27 +300,14 @@ impl App {
         });
     }
 
+    pub fn begin_trash(&mut self) {
+        let confirm = self.config.confirm_trash;
+        self.begin_removal(SheetKind::Trash, confirm);
+    }
+
     pub fn begin_delete(&mut self) {
-        if self.archive_read_only() {
-            return;
-        }
-        let targets = self.selected_ids();
-        let Some(name) = self.sheet_name(&targets) else {
-            return;
-        };
-        if !self.config.confirm_delete {
-            if let Err(message) = self.delete_targets(&targets) {
-                self.error = Some(message);
-            }
-            return;
-        }
-        self.sheet = Some(Sheet {
-            kind: SheetKind::Delete,
-            targets,
-            name,
-            edit: TextEdit::new(""),
-            error: None,
-        });
+        let confirm = self.config.confirm_delete;
+        self.begin_removal(SheetKind::Delete, confirm);
     }
 
     pub fn begin_go_to(&mut self) {
@@ -334,14 +366,13 @@ impl App {
         }
     }
 
-    fn sheet_entries(&self, sheet: &Sheet) -> Result<Vec<(PathBuf, String, bool)>, String> {
-        let items: Vec<_> = sheet
-            .targets
+    fn entries_for(&self, targets: &[String]) -> Result<Vec<(PathBuf, String, bool)>, String> {
+        let items: Vec<_> = targets
             .iter()
             .filter_map(|id| self.entry_snapshot(id))
             .collect();
         if items.is_empty() {
-            return Err(if sheet.many() {
+            return Err(if targets.len() > 1 {
                 "Those items are no longer in this folder.".into()
             } else {
                 "That item is no longer in this folder.".into()
@@ -367,14 +398,8 @@ impl App {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.cwd.clone());
         let new_path = folder.join(&new_name);
-        if fs::lexists(&new_path) {
-            let same = fs::canonicalize(&new_path)
-                .ok()
-                .zip(fs::canonicalize(&old_path).ok())
-                .is_some_and(|(a, b)| a == b);
-            if !same {
-                return Err(format!("An item named “{new_name}” already exists."));
-            }
+        if !rename_target_free(&old_path, &new_path) {
+            return Err(format!("An item named “{new_name}” already exists."));
         }
         fs::rename(&old_path, &new_path)
             .map_err(|err| format!("Couldn’t rename “{old_name}”: {err}"))?;
@@ -469,15 +494,9 @@ impl App {
     }
 
     fn move_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        self.sheet_entries(sheet)?;
-        let targets: Vec<String> = sheet
-            .targets
-            .iter()
-            .filter(|id| self.entry_snapshot(id).is_some())
-            .cloned()
-            .collect();
+        self.entries_for(&sheet.targets)?;
         let destination = destination_path(&sheet.edit.text, &self.cwd)?;
-        self.move_targets(&targets, &destination)
+        self.move_targets(&sheet.targets, &destination)
     }
 
     pub(super) fn move_targets(
@@ -485,23 +504,22 @@ impl App {
         targets: &[String],
         destination: &Path,
     ) -> Result<(), String> {
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err(if targets.len() > 1 {
-                "Those items are no longer in this folder.".into()
-            } else {
-                "That item is no longer in this folder.".into()
-            });
-        }
+        let items = self.entries_for(targets)?;
         let destination = fs::canonicalize(destination)
             .map_err(|_| format!("“{}” isn’t a folder.", destination.display()))?;
         if !fs::is_dir(&destination) {
             return Err(format!("“{}” isn’t a folder.", destination.display()));
         }
         let many = items.len() > 1;
+        // A folder and something inside it chosen together move once, under the folder: the
+        // descendant's own move would fail on the path the folder's move took away. Remove
+        // descendants before dropping same-folder items, so a folder already in the
+        // destination still suppresses its descendant instead of letting it move out.
+        let items = super::files::without_descendants(
+            &items,
+            |(path, _, _)| path.as_path(),
+            |(_, _, is_dir)| *is_dir,
+        );
         // Moving an item to the folder it already sits in is nothing to do, not a collision
         // with itself: the sheet opens prefilled with that folder, and submitting it unchanged
         // must not refuse.
@@ -513,13 +531,6 @@ impl App {
                     .is_some_and(|dir| super::files::same_folder(dir, &destination))
             })
             .collect();
-        // A folder and something inside it chosen together move once, under the folder: the
-        // descendant's own move would fail on the path the folder's move took away.
-        let items = super::files::without_descendants(
-            &items,
-            |(path, _, _)| path.as_path(),
-            |(_, _, is_dir)| *is_dir,
-        );
         let mut planned: Vec<String> = Vec::new();
         for (path, name, _) in &items {
             if super::files::into_itself(path, &destination) {
@@ -566,81 +577,67 @@ impl App {
     }
 
     fn trash_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        self.sheet_entries(sheet)?;
         self.trash_targets(&sheet.targets)
     }
 
     fn trash_targets(&mut self, targets: &[String]) -> Result<(), String> {
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err(if targets.len() > 1 {
-                "Those items are no longer in this folder.".into()
+        self.remove_targets(
+            targets,
+            |path, name, _| {
+                // A browser tab has no system Trash, so the web build removes the item instead.
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    trash::delete(path)
+                        .map_err(|err| format!("Couldn’t move “{name}” to the Trash: {err}"))
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    fs::remove_all(path).map_err(|err| format!("Couldn’t delete “{name}”: {err}"))
+                }
+            },
+            if cfg!(target_arch = "wasm32") {
+                "Deleted"
             } else {
-                "That item is no longer in this folder.".into()
-            });
-        }
-        // A folder and something inside it chosen together go once, under the folder.
-        let items = super::files::without_descendants(
-            &items,
-            |(path, _, _)| path.as_path(),
-            |(_, _, is_dir)| *is_dir,
-        );
-        let total = items.len();
-        for (done, (path, name, _)) in items.iter().enumerate() {
-            // A browser tab has no system Trash, so the web build removes the item instead.
-            #[cfg(not(target_arch = "wasm32"))]
-            let removed = trash::delete(path)
-                .map_err(|err| format!("Couldn’t move “{name}” to the Trash: {err}"));
-            #[cfg(target_arch = "wasm32")]
-            let removed =
-                fs::remove_all(path).map_err(|err| format!("Couldn’t delete “{name}”: {err}"));
-            if let Err(failure) = removed {
-                // Stop at the first failure, but reload first: the items already moved are
-                // gone from this folder, and leaving the old listing up would show them
-                // still sitting there beside the error.
-                self.reload();
-                return Err(batch_failure(
-                    done,
-                    total,
-                    if cfg!(target_arch = "wasm32") {
-                        "Deleted"
-                    } else {
-                        "Moved"
-                    },
-                    if cfg!(target_arch = "wasm32") {
-                        ""
-                    } else {
-                        " to Trash"
-                    },
-                    failure,
-                ));
-            }
-        }
-        self.reload();
-        self.clear_error();
-        Ok(())
+                "Moved"
+            },
+            if cfg!(target_arch = "wasm32") {
+                ""
+            } else {
+                " to Trash"
+            },
+        )
     }
 
     fn delete_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        self.sheet_entries(sheet)?;
         self.delete_targets(&sheet.targets)
     }
 
     fn delete_targets(&mut self, targets: &[String]) -> Result<(), String> {
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err(if targets.len() > 1 {
-                "Those items are no longer in this folder.".into()
-            } else {
-                "That item is no longer in this folder.".into()
-            });
-        }
+        self.remove_targets(
+            targets,
+            |path, name, is_dir| {
+                // A link to a folder is removed as a link: following it would delete the
+                // target's contents instead of the row that was chosen.
+                let removed = if fs::is_symlink(path) || !is_dir {
+                    fs::remove_file(path)
+                } else {
+                    fs::remove_dir_all(path)
+                };
+                removed.map_err(|err| format!("Couldn’t delete “{name}”: {err}"))
+            },
+            "Deleted",
+            "",
+        )
+    }
+
+    fn remove_targets(
+        &mut self,
+        targets: &[String],
+        remove: impl Fn(&Path, &str, bool) -> Result<(), String>,
+        verb: &str,
+        rest: &str,
+    ) -> Result<(), String> {
+        let items = self.entries_for(targets)?;
         // A folder and something inside it chosen together go once, under the folder.
         let items = super::files::without_descendants(
             &items,
@@ -649,25 +646,12 @@ impl App {
         );
         let total = items.len();
         for (done, (path, name, is_dir)) in items.iter().enumerate() {
-            // A link to a folder is removed as a link: following it would delete the target's
-            // contents instead of the row that was chosen.
-            let removed = if fs::is_symlink(path) || !*is_dir {
-                fs::remove_file(path)
-            } else {
-                fs::remove_dir_all(path)
-            };
-            if let Err(err) = removed {
-                // Stop at the first failure, but reload first: the items already deleted are
+            if let Err(failure) = remove(path, name, *is_dir) {
+                // Stop at the first failure, but reload first: the items already removed are
                 // gone from this folder, and leaving the old listing up would show them still
                 // sitting there beside the error.
                 self.reload();
-                return Err(batch_failure(
-                    done,
-                    total,
-                    "Deleted",
-                    "",
-                    format!("Couldn’t delete “{name}”: {err}"),
-                ));
+                return Err(batch_failure(done, total, verb, rest, failure));
             }
         }
         self.reload();
@@ -687,7 +671,7 @@ impl App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.sheet_entries(sheet)?;
+            self.entries_for(&sheet.targets)?;
             let destination = destination_path(&sheet.edit.text, &self.cwd)?;
             if !fs::is_dir(&destination) {
                 return Err(format!("“{}” isn’t a folder.", destination.display()));
@@ -769,7 +753,26 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{batch_failure, windows_name_problem};
+    use super::{batch_failure, destination_path, normalize_path, windows_name_problem};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn destination_paths_resolve_dot_and_dot_dot_steps() {
+        let cwd = Path::new("/home/me/project");
+        assert_eq!(
+            destination_path("alpha/../beta", cwd).unwrap(),
+            PathBuf::from("/home/me/project/beta")
+        );
+        assert_eq!(
+            destination_path("./alpha", cwd).unwrap(),
+            PathBuf::from("/home/me/project/alpha")
+        );
+        assert_eq!(
+            destination_path("/tmp/a/../b", cwd).unwrap(),
+            PathBuf::from("/tmp/b")
+        );
+        assert_eq!(normalize_path(Path::new("/../..")), PathBuf::from("/"));
+    }
 
     #[test]
     fn a_batch_failure_with_nothing_done_keeps_the_single_error() {
