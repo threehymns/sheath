@@ -1331,14 +1331,61 @@ impl App {
         // same refusal an internal move makes. A copy numbers a taken name below, as a
         // paste does, and a move of an item already in the destination is the no-op the
         // source-side cleanup already guards, not a collision with itself.
+        fn same_as_destination(
+            dir: &Path,
+            destination: &Path,
+            canon_destination: Option<&Path>,
+            parent_canon: &mut std::collections::HashMap<PathBuf, Option<PathBuf>>,
+        ) -> bool {
+            if dir == destination {
+                return true;
+            }
+            if let Some(canon) = parent_canon.get(dir) {
+                return matches!(
+                    (canon.as_deref(), canon_destination),
+                    (Some(a), Some(b)) if a == b
+                );
+            }
+            let canon = crate::vfs::canonicalize(dir).ok();
+            let same = matches!(
+                (canon.as_deref(), canon_destination),
+                (Some(a), Some(b)) if a == b
+            );
+            parent_canon.insert(dir.to_path_buf(), canon);
+            same
+        }
         let mut missing: Vec<String> = Vec::new();
         let mut colliding: Vec<String> = Vec::new();
+        let mut colliding_seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut planned: std::collections::HashSet<String> = std::collections::HashSet::new();
         // One stat per source answers existence and the into-itself check, and the
         // destination and each source folder are canonicalized once instead of per source.
         let canon_destination = crate::vfs::canonicalize(destination).ok();
         let mut parent_canon: std::collections::HashMap<PathBuf, Option<PathBuf>> =
             std::collections::HashMap::new();
+        // A move refuses the whole batch on any name already in the destination. Snapshot
+        // the destination once so the preflight checks names by hash instead of statting
+        // every source's target. Exact names come from the directory listing; folded twins
+        // and unreadable directories fall back to the probing `lexists`, which also keeps
+        // case-folding volumes exact.
+        let destination_names = if op == Transfer::Move {
+            crate::vfs::read_dir(destination).ok().and_then(|entries| {
+                let mut exact: std::collections::HashSet<std::ffi::OsString> =
+                    std::collections::HashSet::new();
+                let mut folded: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for entry in entries {
+                    let entry = entry.ok()?;
+                    let file_name = entry.file_name();
+                    folded.insert(super::files::folded_name(&file_name.to_string_lossy()));
+                    exact.insert(file_name);
+                }
+                Some((exact, folded))
+            })
+        } else {
+            None
+        };
         for source in sources {
             let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
@@ -1359,23 +1406,25 @@ impl App {
                 );
             }
             let own_folder = source.parent().is_some_and(|dir| {
-                if dir == destination {
-                    return true;
-                }
-                let canon = parent_canon
-                    .entry(dir.to_path_buf())
-                    .or_insert_with(|| crate::vfs::canonicalize(dir).ok());
-                match (canon.as_deref(), canon_destination.as_deref()) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => false,
-                }
+                same_as_destination(
+                    dir,
+                    destination,
+                    canon_destination.as_deref(),
+                    &mut parent_canon,
+                )
             });
             if op == Transfer::Move && !own_folder {
                 let folded = super::files::folded_name(&name);
+                let taken = match &destination_names {
+                    Some((exact, folded_names)) => {
+                        exact.contains(std::ffi::OsStr::new(&name))
+                            || (folded_names.contains(&folded)
+                                && crate::vfs::lexists(&destination.join(&name)))
+                    }
+                    None => crate::vfs::lexists(&destination.join(&name)),
+                };
                 let repeated = !planned.insert(folded);
-                if (crate::vfs::lexists(&destination.join(&name)) || repeated)
-                    && !colliding.contains(&name)
-                {
+                if (taken || repeated) && colliding_seen.insert(name.clone()) {
                     colliding.push(name);
                 }
             }
@@ -1431,9 +1480,14 @@ impl App {
                 break;
             }
             if op == Transfer::Move
-                && source
-                    .parent()
-                    .is_some_and(|dir| super::files::same_folder(dir, destination))
+                && source.parent().is_some_and(|dir| {
+                    same_as_destination(
+                        dir,
+                        destination,
+                        canon_destination.as_deref(),
+                        &mut parent_canon,
+                    )
+                })
             {
                 self.record_drop_left(std::slice::from_ref(source));
                 continue;
