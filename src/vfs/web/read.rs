@@ -34,6 +34,8 @@ pub fn invalidate(path: &Path) {
             tree.repo.pending.remove(&dir);
             tree.repo.failed.remove(&dir);
         }
+        tree.read_failed
+            .retain(|failed| failed != &path && !failed.starts_with(&path));
     });
 }
 
@@ -180,16 +182,26 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     let path = normalize(path);
     if let Some((id, rel)) = grant_for(&path) {
         let state = with(|tree| {
-            tree.find(&path)
-                .map(|item| (item.is_dir, item.content.clone(), item.fetched))
+            tree.find(&path).map(|item| {
+                (
+                    item.is_dir,
+                    item.content.clone(),
+                    item.fetched,
+                    tree.read_failed.contains(&path),
+                )
+            })
         });
         return match state {
             Some((true, ..)) => Err(io::Error::new(
                 io::ErrorKind::IsADirectory,
                 format!("{}: is a folder", path.display()),
             )),
-            Some((false, content, true)) => Ok(content),
-            Some((false, _, false)) => {
+            Some((false, content, true, _)) => Ok(content),
+            Some((false, _, false, true)) => Err(io::Error::other(format!(
+                "couldn’t read {}",
+                path.display()
+            ))),
+            Some((false, _, false, false)) => {
                 if !rel.is_empty() {
                     request_grant_file(path.clone(), id, rel);
                 }
@@ -204,16 +216,26 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     // A mirrored repository carries a path and a size; its bytes arrive when a file is read.
     if let Some((_, repo, branch, rel)) = repo_for(&path) {
         let state = with(|tree| {
-            tree.find(&path)
-                .map(|item| (item.is_dir, item.content.clone(), item.fetched))
+            tree.find(&path).map(|item| {
+                (
+                    item.is_dir,
+                    item.content.clone(),
+                    item.fetched,
+                    tree.read_failed.contains(&path),
+                )
+            })
         });
         return match state {
             Some((true, ..)) => Err(io::Error::new(
                 io::ErrorKind::IsADirectory,
                 format!("{}: is a folder", path.display()),
             )),
-            Some((false, content, true)) => Ok(content),
-            Some((false, _, false)) => {
+            Some((false, content, true, _)) => Ok(content),
+            Some((false, _, false, true)) => Err(io::Error::other(format!(
+                "couldn’t read {}",
+                path.display()
+            ))),
+            Some((false, _, false, false)) => {
                 if !rel.is_empty() {
                     request_repo_file(path.clone(), repo, branch, rel);
                 }

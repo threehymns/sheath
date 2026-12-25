@@ -49,7 +49,8 @@ pub struct EntryInfo {
     pub dir: bool,
     pub size: u64,
     pub modified: Option<f64>,
-    /// Small text files arrive with the listing, so their preview needs no second trip.
+    /// Optional inline text. Shared-folder listings leave this empty; previews read text on
+    /// demand through the file read path.
     pub text: Option<String>,
 }
 

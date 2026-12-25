@@ -354,8 +354,18 @@ pub(super) fn read_preview(path: &Path) -> Option<Preview> {
     if meta.len() > PREVIEW_LIMIT {
         return Some(Preview::TooLarge);
     }
-    let bytes = fs::read(path).ok()?;
-    Some(preview_bytes(&bytes))
+    preview_read(fs::read(path))
+}
+
+/// Decides a file preview from the read result. A browser-backed file whose bytes are still
+/// being fetched reports `WouldBlock`; keep the Reading placeholder so the frame after the
+/// fetch lands can ask again. A failed read has nothing to show.
+fn preview_read(result: std::io::Result<Vec<u8>>) -> Option<Preview> {
+    match result {
+        Ok(bytes) => Some(preview_bytes(&bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Some(Preview::Reading),
+        Err(_) => None,
+    }
 }
 
 /// The preview a file's bytes make: text when they decode, otherwise a binary note. The full
@@ -428,6 +438,17 @@ mod tests {
             bytes.extend_from_slice(&pair);
         }
         bytes
+    }
+
+    #[test]
+    fn a_would_block_read_keeps_the_reading_placeholder() {
+        let error = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        assert!(matches!(preview_read(Err(error)), Some(Preview::Reading)));
+        assert!(preview_read(Err(std::io::Error::other("no"))).is_none());
+        assert!(matches!(
+            preview_read(Ok(b"hello".to_vec())),
+            Some(Preview::Text(text)) if text == "hello"
+        ));
     }
 
     #[test]

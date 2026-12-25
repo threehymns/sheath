@@ -53,10 +53,6 @@ export function removeFile(name, cb) {
         });
 }
 
-// Text files small enough for the inspector's preview, read while the folder is listed.
-const TEXT = /\.(txt|md|markdown|rs|toml|json|kdl|js|mjs|ts|css|html|sh|py|c|h|cpp|yml|yaml|log|csv)$/i;
-const PREVIEW_LIMIT = 24 * 1024;
-
 export function pickFolder(cb) {
     if (!window.showDirectoryPicker) {
         cb(JSON.stringify({ error: "This browser has no folder picker; try Chrome or Edge." }));
@@ -83,9 +79,9 @@ export function listFolder(id, path, cb) {
                 out.push({ name: entry.name, dir: true, size: 0, modified: 0, text: null });
             } else {
                 const file = await entry.getFile();
-                const text =
-                    file.size <= PREVIEW_LIMIT && TEXT.test(entry.name) ? await file.text() : null;
-                out.push({ name: entry.name, dir: false, size: file.size, modified: file.lastModified, text });
+                // File text is fetched on demand when the inspector previews a row, not for
+                // every text file in the folder. `text` stays null so older parsers still work.
+                out.push({ name: entry.name, dir: false, size: file.size, modified: file.lastModified, text: null });
             }
         }
         cb(JSON.stringify(out));
