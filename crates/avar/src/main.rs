@@ -59,6 +59,8 @@ pub struct Window {
     tabs: Tabs,
     /// The tab rail's own width, which hides like the app's sidebar.
     rail: PaneState,
+    /// Whether the rail was open when its grip drag started, so a cancel restores it.
+    rail_drag_open: bool,
     /// The appearance the last frame drew in, so the shell starts in the colours on screen.
     dark: Cell<bool>,
     /// The device scale: a terminal's cell is a whole number of its pixels.
@@ -142,6 +144,7 @@ impl Window {
         Window {
             tabs: Tabs::new(start_dir()),
             rail: PaneState::new(tabs::RAIL).range(tabs::RAIL_MIN, tabs::RAIL_MAX),
+            rail_drag_open: true,
             dark: Cell::new(true),
             scale: Cell::new(1.0),
             wake: None,

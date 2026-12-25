@@ -155,6 +155,7 @@ fn rail(s: &Window, k: &Kit) -> El {
         .transition(rune::Transition::none())
         .on_drag(|s: &mut Window, d: &mut Drag, tx: &mut Tx| match d.phase {
             Phase::Down => {
+                s.rail_drag_open = s.rail.is_open();
                 d.data = s.rail.width();
                 tx.instant();
             }
@@ -163,7 +164,7 @@ fn rail(s: &Window, k: &Kit) -> El {
                 s.rail.drag_to(d.data + d.dx);
             }
             Phase::Up if d.cancelled() => {
-                s.rail.set_open(true);
+                s.rail.set_open(s.rail_drag_open);
                 s.rail.set_width(d.data);
                 tx.instant();
             }
@@ -188,4 +189,51 @@ fn rail(s: &Window, k: &Kit) -> El {
                 .child(s.tabs.rail(k)),
         )
         .child(grip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::text::TextSystem;
+    use rune::{Env, Runtime};
+
+    fn rail_window() -> crate::Window {
+        let mut window = crate::Window::start();
+        window.tabs.open(std::env::temp_dir());
+        window.horizontal = false;
+        window.top_bar = false;
+        window.headers = false;
+        window.palette = None;
+        window.settings = None;
+        window
+    }
+
+    fn runtime(window: crate::Window) -> Runtime<crate::Window> {
+        let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
+        let mut rt = Runtime::with_text(window, view, (1000.0, 700.0), Env::new(true, 1.0), text);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn a_cancelled_rail_grip_drag_restores_the_starting_width_and_open_state() {
+        for open in [true, false] {
+            let mut window = rail_window();
+            if !open {
+                window.rail.drag_to(0.0);
+            }
+            let width = window.rail.width();
+            let mut rt = runtime(window);
+            let (x, y) = rt.find("rail-grip").expect("the rail grip");
+            rt.pointer_down(x, y);
+            rt.frame(0.0);
+            rt.pointer_move(x + 40.0, y);
+            rt.frame(0.0);
+            rt.cancel_pointer();
+            rt.frame(0.0);
+            assert_eq!(rt.state.rail.is_open(), open, "open state restored");
+            assert_eq!(rt.state.rail.width(), width, "width restored");
+        }
+    }
 }
