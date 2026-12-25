@@ -7,6 +7,7 @@ use rune::{
     DropInfo, Icon, Tx,
 };
 use rune_kit::glyphs;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -704,177 +705,296 @@ impl App {
         if self.archive_read_only() {
             return false;
         }
-        let targets = self.selected_ids();
-        if targets.is_empty() {
-            return false;
-        }
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return false;
-        }
-        // A folder and something inside it chosen together copy once, under the folder.
-        // A selection of only files has no folder to anchor a descendant, so it skips the
-        // helper's clone and ancestor walk.
-        let items = if items.iter().any(|(_, _, is_dir)| *is_dir) {
-            super::files::without_descendants(
-                &items,
-                |(path, _, _)| path.as_path(),
-                |(_, _, is_dir)| *is_dir,
-            )
-        } else {
-            items
-        };
-        let many = items.len() > 1;
-        // Names are planned against the batch as well as the disk: two same-named hits from a
-        // search would otherwise overwrite (or, for folders, half-delete) each other. The
-        // target claims are folded names, as a paste's are.
-        let mut planned: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut planned_targets: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut plan: Vec<(PathBuf, String, String)> = Vec::new();
-        let mut existing: Option<std::collections::HashSet<String>> = None;
-        // The destination is canonicalized once, and each source folder once, instead of
-        // paying two canonicalize calls per selected row. Each source's link metadata is
-        // read fresh so a stale listing flag cannot skip the containment check when a
-        // file became a folder.
-        let canon_destination = crate::vfs::canonicalize(destination).ok();
-        let mut parent_canon: std::collections::HashMap<PathBuf, Option<PathBuf>> =
-            std::collections::HashMap::new();
-        for (path, name, is_dir) in &items {
-            if let Ok(meta) = crate::vfs::symlink_metadata(path)
-                && super::files::into_itself_canon(
-                    path,
-                    destination,
-                    canon_destination.as_deref(),
-                    &meta,
-                )
-            {
-                self.error = Some(if many {
-                    format!("The folder “{name}” can’t copy into itself or one of its folders.")
+        fn folded_cow(name: &str) -> Cow<'_, str> {
+            if name.is_ascii() {
+                if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    Cow::Owned(name.to_ascii_lowercase())
                 } else {
-                    "A folder can’t copy into itself or one of its folders.".into()
-                });
-                return false;
-            }
-            let own_folder = path.parent().is_some_and(|dir| {
-                if dir == destination {
-                    return true;
+                    Cow::Borrowed(name)
                 }
-                let canon = parent_canon
-                    .entry(dir.to_path_buf())
-                    .or_insert_with(|| crate::vfs::canonicalize(dir).ok());
-                match (canon.as_deref(), canon_destination.as_deref()) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => false,
-                }
-            });
-            let folded = super::files::folded_name(name);
-            if !own_folder && crate::vfs::lexists(&destination.join(name)) {
-                self.error = Some(format!(
-                    "An item named “{name}” already exists in “{}”.",
-                    destination.display()
-                ));
+            } else {
+                Cow::Owned(super::files::folded_name(name))
+            }
+        }
+        enum CopyFailure {
+            Planning(String),
+            Copy { message: String, deferred: bool },
+        }
+        let outcome: Result<(), CopyFailure> = {
+            // Selection is pruned to the shown rows, so a selection as large as the shown
+            // order is every row: skip a tree lookup per row when all are chosen.
+            let selected: Vec<&super::Entry> = if self.listing.selection_len() == self.listing.len()
+            {
+                (0..self.listing.len())
+                    .filter_map(|index| self.listing.row(index))
+                    .collect()
+            } else {
+                self.listing.selected_rows().collect()
+            };
+            if selected.is_empty() {
                 return false;
             }
-            if !planned.insert(folded) {
-                self.error = Some(format!(
-                    "Two items named “{name}” can’t both land in “{}”.",
-                    destination.display()
-                ));
-                return false;
-            }
-            let target_name = if own_folder {
-                let existing =
-                    existing.get_or_insert_with(|| super::files::exact_listing(destination));
-                super::files::paste_name_claimed_snapshot(
-                    destination,
-                    name,
-                    *is_dir,
-                    &planned_targets,
-                    existing,
+            // A folder and something inside it chosen together copy once, under the folder.
+            // A selection of only files has no folder to anchor a descendant, so it skips the
+            // helper's ancestor walk.
+            let selected = if selected.iter().any(|entry| entry.is_dir) {
+                super::files::without_descendants(
+                    &selected,
+                    |&entry| entry.path.as_path(),
+                    |&entry| entry.is_dir,
                 )
             } else {
-                name.clone()
+                selected
             };
-            let folded_target = super::files::folded_name(&target_name);
-            if planned_targets.contains(&folded_target) {
-                self.error = Some(format!(
-                    "Two items named “{name}” can’t both land in “{}”.",
-                    destination.display()
-                ));
-                return false;
-            }
-            planned_targets.insert(folded_target);
-            plan.push((path.clone(), name.clone(), target_name));
-        }
-        let total = plan.len();
-        let mut made: Vec<PathBuf> = Vec::new();
-        for (path, name, target_name) in &plan {
-            let target = destination.join(target_name);
-            match super::files::copy_entry(path, &target) {
-                Ok(()) => made.push(target),
-                Err(err) => {
-                    // All-or-nothing: remove only the copies this batch made, and name
-                    // any that could not be removed instead of leaving the batch's
-                    // half-landing ambiguous. The failed item's own partial copy, if
-                    // its cleanup failed, is stuck alongside the earlier ones.
-                    let mut stuck: Vec<String> = Vec::new();
-                    if err
-                        .to_string()
-                        .contains("could not remove the partial copy")
-                        && crate::vfs::lexists(&target)
-                    {
-                        stuck.push(target_name.clone());
+            let many = selected.len() > 1;
+            // Names are planned against the batch as well as the disk: two same-named hits from a
+            // search would otherwise overwrite (or, for folders, half-delete) each other. The
+            // target claims are folded names, as a paste's are.
+            let capacity = selected.len();
+            let mut planned: std::collections::HashSet<Cow<'_, str>> =
+                std::collections::HashSet::with_capacity(capacity);
+            let mut planned_targets: Option<std::collections::HashSet<String>> = None;
+            let mut plan: Vec<Option<String>> = Vec::with_capacity(capacity);
+            let mut existing: Option<std::collections::HashSet<String>> = None;
+            // The destination is canonicalized once, and each source folder once, instead of
+            // paying two canonicalize calls per selected row. A non-folder source can only
+            // contain the destination if the destination's path lies under the source path, so
+            // only those rows re-read their link metadata; a snapshot file that became a folder
+            // still gets its containment check whenever that is possible.
+            let canon_destination = crate::vfs::canonicalize(destination).ok();
+            let destination_exists = crate::vfs::lexists(destination);
+            let destination_bytes = destination.as_os_str().as_encoded_bytes();
+            let raw_starts = |path: &Path| {
+                let bytes = path.as_os_str().as_encoded_bytes();
+                destination_bytes.starts_with(bytes) && destination.starts_with(path)
+            };
+            let mut parent_canon: std::collections::HashMap<PathBuf, Option<PathBuf>> =
+                std::collections::HashMap::new();
+            let mut last_parent: Option<(PathBuf, Option<PathBuf>)> = None;
+            let mut planning_error: Option<String> = None;
+            for &entry in &selected {
+                let path = entry.path.as_path();
+                let name = entry.name.as_str();
+                let is_dir = entry.is_dir;
+                let (own_folder, may_contain_destination) = match path.parent() {
+                    Some(dir) if dir == destination => (true, is_dir || raw_starts(path)),
+                    Some(dir) => {
+                        if last_parent
+                            .as_ref()
+                            .is_none_or(|(last, _)| last.as_path() != dir)
+                        {
+                            let canon = parent_canon.get(dir).cloned().unwrap_or_else(|| {
+                                let canon = crate::vfs::canonicalize(dir).ok();
+                                parent_canon.insert(dir.to_path_buf(), canon.clone());
+                                canon
+                            });
+                            last_parent = Some((dir.to_path_buf(), canon));
+                        }
+                        let canon = &last_parent.as_ref().expect("just set").1;
+                        let own = match (canon.as_deref(), canon_destination.as_deref()) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => false,
+                        };
+                        let may = is_dir
+                            || raw_starts(path)
+                            || match canon_destination.as_deref() {
+                                Some(dest) => canon.as_ref().is_none_or(|canon_parent| {
+                                    path.file_name().is_none_or(|file| {
+                                        dest.strip_prefix(canon_parent)
+                                            .is_ok_and(|rest| rest.starts_with(file))
+                                    })
+                                }),
+                                None => false,
+                            };
+                        (own, may)
                     }
-                    stuck.extend(
-                        made.iter()
-                            .filter(|target| super::files::remove_copied_entry(target).is_err())
-                            .map(|target| {
-                                target
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| target.display().to_string())
-                            }),
-                    );
-                    let failure = if stuck.is_empty() {
-                        format!("Couldn’t copy “{name}”: {err}")
+                    None => (false, is_dir || raw_starts(path)),
+                };
+                if may_contain_destination
+                    && let Ok(meta) = crate::vfs::symlink_metadata(path)
+                    && super::files::into_itself_canon(
+                        path,
+                        destination,
+                        canon_destination.as_deref(),
+                        &meta,
+                    )
+                {
+                    planning_error = Some(if many {
+                        format!("The folder “{name}” can’t copy into itself or one of its folders.")
                     } else {
-                        format!(
-                            "Couldn’t copy “{name}”: {err}. These copies could not be removed: {}.",
-                            stuck.join(", ")
-                        )
-                    };
-                    // The count names only the copies still standing: the rest of the
-                    // batch was rolled back above, so saying they copied would lie.
-                    let standing = stuck.len();
-                    let message =
-                        super::sheets::batch_failure(standing, total, "Copied", "", failure);
-                    self.error = Some(message.clone());
-                    // The error is deferred only when a reload starts (so it survives
-                    // that read landing); with nothing left behind, it simply shows.
-                    if !stuck.is_empty() {
-                        self.deferred_error = Some((self.cwd.clone(), message));
-                        self.reload();
+                        "A folder can’t copy into itself or one of its folders.".into()
+                    });
+                    break;
+                }
+                let folded = folded_cow(name);
+                if !own_folder && destination_exists && crate::vfs::lexists(&destination.join(name))
+                {
+                    planning_error = Some(format!(
+                        "An item named “{name}” already exists in “{}”.",
+                        destination.display()
+                    ));
+                    break;
+                }
+                if own_folder && planned_targets.is_none() {
+                    planned_targets = Some(
+                        planned
+                            .iter()
+                            .map(|name| name.as_ref().to_owned())
+                            .collect(),
+                    );
+                }
+                if !planned.insert(folded) {
+                    planning_error = Some(format!(
+                        "Two items named “{name}” can’t both land in “{}”.",
+                        destination.display()
+                    ));
+                    break;
+                }
+                let target_name = if own_folder {
+                    let existing =
+                        existing.get_or_insert_with(|| super::files::exact_listing(destination));
+                    let targets = planned_targets.as_mut().expect("initialized above");
+                    let target = super::files::paste_name_claimed_snapshot(
+                        destination,
+                        name,
+                        is_dir,
+                        targets,
+                        existing,
+                    );
+                    if !targets.insert(super::files::folded_name(&target)) {
+                        planning_error = Some(format!(
+                            "Two items named “{name}” can’t both land in “{}”.",
+                            destination.display()
+                        ));
+                        break;
                     }
-                    return false;
+                    Some(target)
+                } else {
+                    if let Some(targets) = planned_targets.as_mut()
+                        && !targets.insert(super::files::folded_name(name))
+                    {
+                        planning_error = Some(format!(
+                            "Two items named “{name}” can’t both land in “{}”.",
+                            destination.display()
+                        ));
+                        break;
+                    }
+                    None
+                };
+                plan.push(target_name);
+            }
+            if let Some(message) = planning_error {
+                Err(CopyFailure::Planning(message))
+            } else {
+                // A destination that did not exist during planning could have appeared since; if
+                // it did, a planned name may now collide and must be refused before anything copies.
+                let collision = if !destination_exists && crate::vfs::lexists(destination) {
+                    selected.iter().find_map(|entry| {
+                        crate::vfs::lexists(&destination.join(&entry.name))
+                            .then(|| entry.name.clone())
+                    })
+                } else {
+                    None
+                };
+                if let Some(name) = collision {
+                    Err(CopyFailure::Planning(format!(
+                        "An item named “{name}” already exists in “{}”.",
+                        destination.display()
+                    )))
+                } else {
+                    let total = plan.len();
+                    let mut made: Vec<PathBuf> = Vec::new();
+                    let mut copy_failure: Option<CopyFailure> = None;
+                    for (entry, target_name) in selected.into_iter().zip(plan) {
+                        let name = entry.name.as_str();
+                        let target_name = target_name.as_deref().unwrap_or(name);
+                        let target = destination.join(target_name);
+                        match super::files::copy_entry(&entry.path, &target) {
+                            Ok(()) => made.push(target),
+                            Err(err) => {
+                                // All-or-nothing: remove only the copies this batch made, and name
+                                // any that could not be removed instead of leaving the batch's
+                                // half-landing ambiguous. The failed item's own partial copy, if
+                                // its cleanup failed, is stuck alongside the earlier ones.
+                                let mut stuck: Vec<String> = Vec::new();
+                                if err
+                                    .to_string()
+                                    .contains("could not remove the partial copy")
+                                    && crate::vfs::lexists(&target)
+                                {
+                                    stuck.push(target_name.to_owned());
+                                }
+                                stuck.extend(
+                                    made.iter()
+                                        .filter(|target| {
+                                            super::files::remove_copied_entry(target).is_err()
+                                        })
+                                        .map(|target| {
+                                            target
+                                                .file_name()
+                                                .map(|name| name.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| target.display().to_string())
+                                        }),
+                                );
+                                let failure = if stuck.is_empty() {
+                                    format!("Couldn’t copy “{name}”: {err}")
+                                } else {
+                                    format!(
+                                        "Couldn’t copy “{name}”: {err}. These copies could not be removed: {}.",
+                                        stuck.join(", ")
+                                    )
+                                };
+                                // The count names only the copies still standing: the rest of the
+                                // batch was rolled back above, so saying they copied would lie.
+                                let standing = stuck.len();
+                                let message = super::sheets::batch_failure(
+                                    standing, total, "Copied", "", failure,
+                                );
+                                copy_failure = Some(CopyFailure::Copy {
+                                    message,
+                                    deferred: standing > 0,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    match copy_failure {
+                        Some(failure) => Err(failure),
+                        None => Ok(()),
+                    }
                 }
             }
+        };
+        match outcome {
+            Ok(()) => {
+                self.clear_error();
+                // A successful copy settles this folder's last failure: clear its deferred
+                // error so the reload this starts cannot restore the stale one.
+                if self
+                    .deferred_error
+                    .as_ref()
+                    .is_some_and(|(folder, _)| folder == &self.cwd)
+                {
+                    self.deferred_error = None;
+                }
+                self.reload();
+                true
+            }
+            Err(CopyFailure::Planning(message)) => {
+                self.error = Some(message);
+                false
+            }
+            Err(CopyFailure::Copy { message, deferred }) => {
+                self.error = Some(message.clone());
+                // The error is deferred only when a reload starts (so it survives
+                // that read landing); with nothing left behind, it simply shows.
+                if deferred {
+                    self.deferred_error = Some((self.cwd.clone(), message));
+                    self.reload();
+                }
+                false
+            }
         }
-        self.clear_error();
-        // A successful copy settles this folder's last failure: clear its deferred
-        // error so the reload this starts cannot restore the stale one.
-        if self
-            .deferred_error
-            .as_ref()
-            .is_some_and(|(folder, _)| folder == &self.cwd)
-        {
-            self.deferred_error = None;
-        }
-        self.reload();
-        true
     }
 
     pub fn move_selection_into(&mut self, destination: &Path) -> bool {
