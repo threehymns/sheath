@@ -1,7 +1,7 @@
 use crate::app::App;
 use crate::vfs as fs;
 use rune::{ClipboardOffer, Tx};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -1256,15 +1256,23 @@ impl App {
         let mut plan: Vec<(PathBuf, String)> = Vec::new();
         if clipboard.cut {
             let mut claimed: HashSet<String> = HashSet::new();
+            let mut same_as_destination: HashMap<PathBuf, bool> = HashMap::new();
             let mut existing: Vec<String> = Vec::new();
+            let mut existing_seen: HashSet<String> = HashSet::new();
             let mut duplicates: Vec<String> = Vec::new();
+            let mut duplicates_seen: HashSet<String> = HashSet::new();
             for (path, index) in &kept {
                 let Some(meta) = metas[*index].as_ref() else {
                     missing.push(label(path));
                     continue;
                 };
                 if path.parent().is_some_and(|dir| {
-                    same_folder_canon(dir, &destination, canon_destination.as_deref())
+                    if let Some(&same) = same_as_destination.get(dir) {
+                        return same;
+                    }
+                    let same = same_folder_canon(dir, &destination, canon_destination.as_deref());
+                    same_as_destination.insert(dir.to_path_buf(), same);
+                    same
                 }) {
                     already_here.push(label(path));
                     continue;
@@ -1278,14 +1286,15 @@ impl App {
                         Some("A folder can’t move into itself or one of its folders.".to_owned());
                     continue;
                 }
+                let folded = folded_name(&name);
                 if fs::lexists(&destination.join(&name)) {
-                    if !existing.contains(&name) {
+                    if existing_seen.insert(name.clone()) {
                         existing.push(name.clone());
                     }
-                } else if claimed.contains(&folded_name(&name)) && !duplicates.contains(&name) {
+                } else if claimed.contains(&folded) && duplicates_seen.insert(name.clone()) {
                     duplicates.push(name.clone());
                 }
-                claimed.insert(folded_name(&name));
+                claimed.insert(folded);
                 plan.push((path.clone(), name));
             }
             if error.is_none() && (!existing.is_empty() || !duplicates.is_empty()) {
