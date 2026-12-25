@@ -210,18 +210,7 @@ fn perf_filter_parts() {
         }),
     );
     time(
-        "name lowercase (the old way)",
-        Box::new(|| {
-            black_box(
-                (0..shown)
-                    .filter_map(|i| app.listing.row(i))
-                    .filter(|entry| entry.name.to_lowercase().starts_with('m'))
-                    .count(),
-            );
-        }),
-    );
-    time(
-        "name folded (what runs)",
+        "name folded",
         Box::new(|| {
             black_box(
                 (0..shown)
@@ -286,8 +275,7 @@ fn perf_listing_apply() {
             listing.apply("", None, rules, false);
             samples.push(at.elapsed().as_secs_f64() * 1e3);
         }
-        samples.sort_by(f64::total_cmp);
-        let median = samples[samples.len() / 2];
+        let median = median(&mut samples);
         let mean = samples.iter().sum::<f64>() / samples.len() as f64;
         println!(
             "perf_listing_apply {label:<16} median {median:.3} ms mean {mean:.3} ms \
@@ -630,20 +618,19 @@ fn perf_sort_rows() {
                 black_box(&entries[0].name);
                 black_box(&entries[entries.len() - 1].name);
             }
-            samples.sort_by(f64::total_cmp);
             println!(
                 "sort_rows {column} {count}: median {:.2} ms (reps={reps})",
-                samples[samples.len() / 2]
+                median(&mut samples)
             );
         }
     }
 }
 
-// A closed pane's content used to be built every frame and thrown away in its 0-width slot:
-// the inspector copied up to 6,000 preview characters and formatted times for a pane nobody
-// could see, and the sidebar rebuilt every section. This times whole frames with both panes
-// shut against both open, on a 10k listing with a full 6,000-character preview loaded. Each
-// frame invalidates first, so it rebuilds the view instead of coasting on the last one.
+// A closed pane's content is skipped instead of built and thrown away in its 0-width slot:
+// the inspector would copy up to 6,000 preview characters and format times for a pane nobody
+// could see, and the sidebar would rebuild every section. This times whole frames with both
+// panes shut against both open, on a 10k listing with a full 6,000-character preview loaded.
+// Each frame invalidates first, so it rebuilds the view instead of coasting on the last one.
 // Report only: no timing assertion, CI noise is not a gate.
 #[test]
 #[ignore]
@@ -681,9 +668,6 @@ fn perf_closed_panes() {
         Runtime::invalidate,
     ));
     print(&reports);
-    for r in &reports {
-        println!("{}: {:.2} ms median", r.label, r.median);
-    }
 }
 
 // External-drag feedback on every pointer move: `ext_drop_feedback` runs per target under the
@@ -735,11 +719,9 @@ fn perf_ext_drop_feedback_move() {
                 samples.push(at.elapsed().as_secs_f64() * 1e3);
             }
             black_box(&paths);
-            samples.sort_by(f64::total_cmp);
+            let (median, p95) = median_p95(&mut samples);
             println!(
-                "ext_drop_feedback move {kind} {count}: median {:.3} ms, p95 {:.3} ms",
-                samples[samples.len() / 2],
-                samples[(samples.len() as f64 * 0.95) as usize]
+                "ext_drop_feedback move {kind} {count}: median {median:.3} ms, p95 {p95:.3} ms"
             );
         }
     }
@@ -791,13 +773,10 @@ fn perf_listing_scan() {
         assert_eq!(app.listing.folder_len(), expected_rows);
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
-    let median = samples[samples.len() / 2];
-    let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+    let (median, p95) = median_p95(&mut samples);
     eprintln!(
         "perf_listing_scan {rows} rows ({contents}): \
-         median {:.3} ms, p95 {:.3} ms per scan",
-        median, p95
+         median {median:.3} ms, p95 {p95:.3} ms per scan"
     );
 }
 
@@ -853,10 +832,6 @@ fn perf_palette_keystroke() {
             all.push(ms);
         }
     }
-    let median = |values: &mut [f64]| {
-        values.sort_by(f64::total_cmp);
-        values[values.len() / 2]
-    };
     for ((label, _), values) in steps.iter().zip(samples.iter_mut()) {
         println!(
             "perf_palette_keystroke {label:<16} {:.3} ms median over {} keystrokes",
@@ -900,20 +875,20 @@ fn perf_typeahead() {
             rt.frame(1.0 / 60.0);
             samples.push(at.elapsed().as_secs_f64() * 1e3);
         }
-        samples.sort_by(f64::total_cmp);
         println!(
             "typeahead `{letter}` 20000: {:.2} ms for the frame that takes the key",
-            samples[samples.len() / 2]
+            median(&mut samples)
         );
     }
 }
 
-// A width change that keeps the grid's column count still reflows nothing, yet the resize
-// path queues a reveal of the focused tile, whose scan walks the whole listing on the next
-// poll. This alternates the viewport between two widths inside one column band (no reflow,
-// reveal still queued) and between widths either side of the band's edge (reflow, reveal
-// genuinely owed), with the last of 20,000 rows focused so the owed scan is at its longest.
-// The crossing scenario is the control: it pays the reveal on either side of the gate.
+// A width change that keeps the grid's column count reflows nothing and queues no reveal;
+// a change across the band's edge changes the column count and queues a reveal of the
+// focused tile, whose scan walks the whole listing on the next poll. This alternates the
+// viewport between two widths inside one column band (no reflow, no reveal) and between
+// widths either side of the band's edge (reflow, reveal owed), with the last of 20,000 rows
+// focused so the owed scan is at its longest. The crossing scenario is the control: it pays
+// the reveal on either side of the gate.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_grid_reflow() {
@@ -977,36 +952,18 @@ fn perf_grid_reflow() {
     print(&reports);
 }
 
-// The supplement enumeration on the first search beside a ready index: fff's walker never
-// visits hidden names, so the first `find` after the index lands enumerates every path below
-// the folder synchronously in that keystroke's frame, then caches the paths and matches them
-// in memory. Each cold rep rebuilds the app (fixture and index settle stay outside the timed
-// region) so the timed first `find` pays the enumeration; the warm reps re-run the same
-// `apply_filter` against the cached supplement.
+// The supplement enumeration on the first search: fff's walker never visits hidden names,
+// so the supplement enumerates every path below the folder on a worker beside the index
+// build, then caches the paths and matches them in memory. Each cold rep rebuilds the app
+// and times the first `apply_filter` (the keystroke frame that starts the build) and the
+// wait from build start until the search lands (`settle_find`); the warm reps re-run the
+// same `apply_filter` against the cached supplement.
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_supplement_walk() {
     let dir = TempDir::new().unwrap();
-    for sub in 0..100 {
-        let folder = dir.path().join(format!("sub{sub:03}"));
-        std::fs::create_dir(&folder).unwrap();
-        for i in 0..150 {
-            std::fs::write(folder.join(format!("zz-{sub:03}-{i:03}.txt")), "x").unwrap();
-        }
-        for i in 0..20 {
-            std::fs::write(folder.join(format!("notes-{sub:03}-{i:02}.txt")), "x").unwrap();
-        }
-        for i in 0..25 {
-            std::fs::write(
-                folder.join(format!(".notes-hidden-{sub:03}-{i:02}.txt")),
-                "x",
-            )
-            .unwrap();
-        }
-    }
-    let deep = dir.path().join("sub000").join("nested").join("inner");
-    std::fs::create_dir_all(&deep).unwrap();
-    std::fs::write(deep.join("notes-deep.txt"), "x").unwrap();
+    search_tree(dir.path(), 100, 20);
+    deep_notes(dir.path());
     #[cfg(unix)]
     {
         let first = dir.path().join("sub000");
@@ -1198,7 +1155,7 @@ fn perf_drop_row_stale() {
 
 // `resolve_transfer` runs on every pointer move while dragging: it only needs the first
 // selected row's path, to ask whether the drop stays on this volume. With all 20k rows
-// selected, collecting every selected id just to take the first shows up in full.
+// selected, the first selected row's lookup is what the pointer move pays.
 #[test]
 #[ignore]
 fn perf_resolve_transfer_first() {
@@ -1264,14 +1221,13 @@ fn assert_suggestions(app: &App, prefix: &str) {
 }
 
 // One simulated keystroke in the picker's field: the text lands, completion begins, and the
-// next poll's sync is timed. Beginning clears what the list was built for on the unfixed code,
-// so the sync always rebuilds it; a fix that keeps that gate honest times accordingly.
-fn pick_keystroke(app: &mut App, prefix: &str, samples: &mut Vec<f64>) {
+// next poll's sync is timed.
+fn pick_keystroke(app: &mut App, prefix: &str) -> f64 {
     app.pick_name().text = prefix.to_owned();
     app.begin_pick_suggestions();
     let at = Instant::now();
     black_box(app.sync_pick_suggestions());
-    samples.push(at.elapsed().as_secs_f64() * 1e3);
+    at.elapsed().as_secs_f64() * 1e3
 }
 
 // Typing in the picker's field completes against the folder the typed prefix points into. The
@@ -1300,21 +1256,10 @@ fn perf_pick_completion() {
         parent_window: None,
         choices: Vec::new(),
     }));
-    let mut warm = Vec::new();
-    pick_keystroke(&mut app, "f", &mut warm);
-    assert_eq!(
-        suggestion_texts(&app),
-        (0..8)
-            .map(|i| format!("file{i:02}.txt"))
-            .collect::<Vec<_>>(),
-        "the first eight names `f` completes to, in panel order"
-    );
-    pick_keystroke(&mut app, "file1999", &mut warm);
-    assert_eq!(
-        suggestion_texts(&app),
-        file1999_suggestions(),
-        "the first eight names `file1999` completes to, in panel order"
-    );
+    pick_keystroke(&mut app, "f");
+    assert_suggestions(&app, "f");
+    pick_keystroke(&mut app, "file1999");
+    assert_suggestions(&app, "file1999");
     let scenarios: [(&str, &[&str]); 3] = [
         ("f, text unchanged", &["f"]),
         ("file1999, text unchanged", &["file1999"]),
@@ -1325,7 +1270,7 @@ fn perf_pick_completion() {
         let mut last = "";
         for i in 0..20 {
             let prefix = prefixes[i % prefixes.len()];
-            pick_keystroke(&mut app, prefix, &mut samples);
+            samples.push(pick_keystroke(&mut app, prefix));
             // Outside the timed sync in `pick_keystroke`: pin every step, the alternating
             // `f` steps included, not only the warm-up and the final state.
             assert_suggestions(&app, prefix);
@@ -1333,17 +1278,11 @@ fn perf_pick_completion() {
         }
         // Again after the loop, outside its timing, for the prefix it ended on.
         assert_suggestions(&app, last);
-        samples.sort_by(f64::total_cmp);
         println!(
             "pick completion {label:<28} {:.3} ms/keystroke",
-            samples[samples.len() / 2]
+            median(&mut samples)
         );
     }
-    assert_eq!(
-        suggestion_texts(&app),
-        file1999_suggestions(),
-        "the last alternating keystroke still completes `file1999` the same way"
-    );
 }
 
 // The picker's per-row filter check over a folder nothing matches: a `*.txt` folder under the
@@ -1401,10 +1340,10 @@ fn perf_pick_glob_matches() {
     assert_eq!(matched, 0, "no .txt row matches an image filter");
 }
 
-// Every row's version computation probes for a thumbnail, and only images and APKs are ever
-// queued one, so on an all-text folder every probe is a path allocation and a hash that can
-// only miss. This times 100k has_thumbnail calls on such entries through the App entry point
-// the row versions use, with thumbnails on (the default).
+// Every row's version computation asks whether it has a thumbnail, and only images and APKs
+// are ever queued one, so on an all-text folder every ask is a type check that can only miss.
+// This times 100k has_thumbnail calls on such entries through the App entry point the row
+// versions use, with thumbnails on (the default).
 //
 // Run with:
 //
@@ -1442,11 +1381,9 @@ fn perf_thumb_probe_text_entries() {
         black_box(probe(&app));
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
+    let (median, p95) = median_p95(&mut samples);
     println!(
-        "thumb probe has_thumbnail on text entries, 100k calls: median {:.3} ms, p95 {:.3} ms",
-        samples[samples.len() / 2],
-        samples[(samples.len() as f64 * 0.95) as usize]
+        "thumb probe has_thumbnail on text entries, 100k calls: median {median:.3} ms, p95 {p95:.3} ms"
     );
 }
 
@@ -1531,13 +1468,6 @@ fn perf_watcher_storm() {
 #[test]
 #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
 fn perf_paste_plan_without_descendants() {
-    fn median_p95(mut samples: Vec<f64>) -> (f64, f64) {
-        samples.sort_by(f64::total_cmp);
-        (
-            samples[samples.len() / 2],
-            samples[(samples.len() as f64 * 0.95) as usize],
-        )
-    }
     for count in [200usize, 1_000, 10_000] {
         let dir = tempfile::tempdir().unwrap();
         let mut items: Vec<PathBuf> = (0..count)
@@ -1571,8 +1501,7 @@ fn perf_paste_plan_without_descendants() {
             kept,
             "a folder and its inner file land once, under the folder"
         );
-        // Fewer repetitions at 10k, where the pairwise rule this replaced took
-        // seconds per run; three samples still pin a median.
+        // Fewer repetitions at 10k to keep the run short; three samples still pin a median.
         let (warmups, sample_count) = if count >= 10_000 { (1, 3) } else { (2, 5) };
         for _ in 0..warmups {
             black_box(run());
@@ -1583,7 +1512,7 @@ fn perf_paste_plan_without_descendants() {
             black_box(run());
             samples.push(at.elapsed().as_secs_f64() * 1e3);
         }
-        let (median, p95) = median_p95(samples);
+        let (median, p95) = median_p95(&mut samples);
         eprintln!(
             "without_descendants paste-plan {count} files + 10 folders: \
              median {median:.3} ms, p95 {p95:.3} ms (kept {kept})"
@@ -1687,23 +1616,19 @@ fn perf_paste_plan_cut() {
         black_box(plan_once());
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
-    let median = samples[samples.len() / 2];
-    let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+    let (median, p95) = median_p95(&mut samples);
     eprintln!(
         "paste-plan cut {count} files same-volume: median {median:.3} ms, p95 {p95:.3} ms \
          (planned {count})"
     );
 }
 
-// Native proxy for the redundant scan an OPFS save completion used to trigger on the web
+// Native proxy for the redundant scan an OPFS save completion would trigger on the web
 // build: `opfs_done` marked the browser state dirty, the next poll saw `take_dirty()` and
 // called `reload()`, which runs a full `Scan::read` and applies it — even though navigation
 // (`show`) already reloads, and a settings/keybind save changes no folder listing. There is
 // no OPFS in a native test, so this times one such scan directly: `reload()` + `settle_scan()`
-// is exactly that `Scan::read` plus its apply. Code-traced counts: before the fix, 1 redundant
-// scan per OPFS save/removal completion (2 scans per navigation that saved session first);
-// after, 0. The median below is the per-scan cost that count multiplies.
+// is exactly that `Scan::read` plus its apply. The median below is the per-scan cost.
 #[test]
 #[ignore]
 fn perf_opfs_second_scan() {
@@ -1722,11 +1647,10 @@ fn perf_opfs_second_scan() {
             rt.state.settle_scan();
             samples.push(at.elapsed().as_secs_f64() * 1e3);
         }
-        samples.sort_by(f64::total_cmp);
-        let median = samples[samples.len() / 2];
+        let median = median(&mut samples);
         let mean = samples.iter().sum::<f64>() / samples.len() as f64;
         println!(
-            "perf_opfs_second_scan count={count} rows={rows} scans=1_per_iter iterations={iterations} entries_scanned={} median_ms={median:.3} mean_ms={mean:.3} redundant_scans_per_opfs_save_before=1 after=0",
+            "perf_opfs_second_scan count={count} rows={rows} scans=1_per_iter iterations={iterations} entries_scanned={} median_ms={median:.3} mean_ms={mean:.3}",
             rows * iterations
         );
     }
@@ -1906,8 +1830,8 @@ fn perf_column_drag() {
     print(&reports);
 }
 
-// Copy and drag-out with every row selected: resolving each selected id with a linear
-// find over the listing makes both quadratic in the row count.
+// Copy and drag-out with every row selected: resolving the selected rows in one walk over
+// the listing keeps both linear in the row count.
 //
 // Run with:
 // cargo test --release perf_copy_selection_large -- --ignored --nocapture --test-threads=1
@@ -1941,10 +1865,9 @@ fn perf_copy_selection_large() {
         black_box(&rt.state.clipboard);
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
     println!(
         "perf_copy_selection_large copy_selection 20000 selected: {:.3} ms (median of 9)",
-        samples[samples.len() / 2]
+        median(&mut samples)
     );
     let mut samples = Vec::with_capacity(9);
     for _ in 0..9 {
@@ -1952,18 +1875,17 @@ fn perf_copy_selection_large() {
         black_box(rt.state.drag_out_item(&pressed));
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
     println!(
         "perf_copy_selection_large drag_out_item 20000 selected: {:.3} ms (median of 9)",
-        samples[samples.len() / 2]
+        median(&mut samples)
     );
 }
 
 // `is_cut` answers per row whether the held cut contains the row's path, and the table and
 // grid ask it twice per row per frame (the memo version and the body): a 20k cut makes
-// every visible row scan the clipboard Vec, in full when the window has browsed away from
-// the folder the cut came from. The frame reports rebuild the real view 120 times; the
-// direct passes time one full listing's worth of the same two asks per row.
+// every visible row hash its path against the clipboard's lookup set, hit or miss. The
+// frame reports rebuild the real view 120 times; the direct passes time one full listing's
+// worth of the same two asks per row.
 //
 // Run with:
 // cargo test --release perf_is_cut_large -- --ignored --nocapture --test-threads=1
@@ -2009,7 +1931,7 @@ fn perf_is_cut_large() {
     println!("perf_is_cut_large hit all rows x2 asks: {hit_ms:.3} ms per pass (median of 9)");
 
     // Navigated away: a same-sized folder whose rows all miss the held cut, so every ask
-    // scans the whole clipboard on the unfixed code.
+    // hashes its path against the clipboard's lookup set.
     let elsewhere = dir.path().join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
     for i in 0..20_000 {
@@ -2039,8 +1961,8 @@ fn perf_is_cut_large() {
     println!("perf_is_cut_large miss all rows x2 asks: {miss_ms:.3} ms per pass (median of 9)");
 }
 
-// Copy Path with every row selected: cloning every selected id and resolving each
-// one with a linear find over the listing made it quadratic in the row count.
+// Copy Path with every row selected: copying the selected rows' paths in one pass over the
+// listing keeps it linear in the row count.
 //
 // Run with:
 // cargo test --release perf_copy_paths -- --ignored --nocapture --test-threads=1
@@ -2053,7 +1975,7 @@ fn perf_copy_paths() {
     rt.state.listing.select_all();
     assert_eq!(rt.state.listing.len(), 20_000);
     assert_eq!(rt.state.listing.selection_len(), 20_000);
-    // The old semantics, spelled out: selected ids in view order, each resolved
+    // The expected text, spelled out: selected ids in view order, each resolved
     // back to its row, paths joined with "\n".
     let expected_paths = rt
         .state
@@ -2091,9 +2013,8 @@ fn perf_copy_paths() {
         black_box(&tx);
         samples.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    samples.sort_by(f64::total_cmp);
     println!(
         "perf_copy_paths copy_paths 20000 selected: {:.3} ms (median of 9)",
-        samples[samples.len() / 2]
+        median(&mut samples)
     );
 }
