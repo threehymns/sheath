@@ -270,9 +270,11 @@ impl Places {
         paths: &[PathBuf],
         drives: &Drives,
     ) -> bool {
+        let mut seen: std::collections::HashSet<&Path> =
+            std::collections::HashSet::with_capacity(paths.len());
         let mut fresh = Vec::new();
         for path in paths {
-            if !crate::vfs::exists(path) || fresh.iter().any(|place: &Place| place.path == *path) {
+            if !crate::vfs::exists(path) || !seen.insert(path.as_path()) {
                 continue;
             }
             match self.find_path(path).cloned() {
@@ -310,9 +312,7 @@ impl Places {
                 .unwrap_or(list.len())
         };
         let list = section.list_mut(self);
-        for (offset, place) in fresh.into_iter().enumerate() {
-            list.insert(at + offset, place);
-        }
+        list.splice(at..at, fresh);
         true
     }
 
