@@ -50,9 +50,6 @@ pub(super) fn decode(key: &Key) -> Decoded {
 /// from metadata before opening, sniff format from its first bytes, then stream-decode
 /// the raster. A small PNG/JPEG still goes to Rune by path if its header fits whole.
 fn decode_file(key: &Key, extension: &str) -> Decoded {
-    if key.size > MAX_ALLOC {
-        return Decoded::Failed("That picture is too large to preview.".into());
-    }
     let meta = match std::fs::metadata(&key.path) {
         Ok(meta) => meta,
         Err(err) => return Decoded::Failed(err.to_string()),
@@ -60,16 +57,20 @@ fn decode_file(key: &Key, extension: &str) -> Decoded {
     if !meta.is_file() {
         return Decoded::Failed(format!("{}: not a regular file", key.path.display()));
     }
+    // An APK is a ZIP: read only the manifest, resource table and icon entries rather than
+    // copying the whole package. A large package still has a small icon.
+    if extension == "apk" {
+        return apk::icon_file(&key.path, key.pixels);
+    }
+    if key.size > MAX_ALLOC {
+        return Decoded::Failed("That picture is too large to preview.".into());
+    }
     if meta.len() > MAX_ALLOC {
         return Decoded::Failed("That picture is too large to preview.".into());
     }
-    // APK (ZIP launcher icon) and AVIF/HEIC (codecs the image crate lacks) keep their
-    // byte-based decoders, fed by the bounded read.
+    // AVIF/HEIC (codecs the image crate lacks) keep their byte-based decoders, fed by the
+    // bounded read.
     match extension {
-        "apk" => match read_bounded(&key.path) {
-            Ok(bytes) => apk::icon(&bytes, key.pixels),
-            Err(err) => Decoded::Failed(err),
-        },
         "avif" => match read_bounded(&key.path) {
             Ok(bytes) => avif(&bytes, key),
             Err(err) => Decoded::Failed(err),
@@ -514,3 +515,6 @@ where
         .and_then(|mut decoder| decoder.orientation().ok())
         .unwrap_or(Orientation::NoTransforms)
 }
+
+#[cfg(test)]
+mod tests;

@@ -13,8 +13,13 @@ mod vector;
 
 use super::Decoded;
 use super::decode::shrink;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek};
+use std::path::Path;
 use table::Value as Resource;
+
+/// Upper bound for any one package entry read for the icon. A real manifest, resource table,
+/// or launcher icon is far smaller; this keeps a crafted entry from expanding without bound.
+const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 
 enum Icon {
     Rgba {
@@ -26,7 +31,29 @@ enum Icon {
 }
 
 pub(super) fn icon(bytes: &[u8], max: u32) -> Decoded {
-    match extract(bytes, max) {
+    let mut archive = match zip::ZipArchive::new(Cursor::new(bytes)) {
+        Ok(archive) => archive,
+        Err(err) => return Decoded::Failed(err.to_string()),
+    };
+    finish(extract(&mut archive, max))
+}
+
+/// Read the launcher icon straight from an APK on disk. Only the manifest, resource table and
+/// icon entries are read, so a large package never has its whole payload copied on the worker.
+pub(super) fn icon_file(path: &Path, max: u32) -> Decoded {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) => return Decoded::Failed(err.to_string()),
+    };
+    let mut archive = match zip::ZipArchive::new(file) {
+        Ok(archive) => archive,
+        Err(err) => return Decoded::Failed(err.to_string()),
+    };
+    finish(extract(&mut archive, max))
+}
+
+fn finish(result: Result<Icon, String>) -> Decoded {
+    match result {
         Ok(Icon::Rgba {
             width,
             height,
@@ -41,17 +68,16 @@ pub(super) fn icon(bytes: &[u8], max: u32) -> Decoded {
     }
 }
 
-fn extract(bytes: &[u8], max: u32) -> Result<Icon, String> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|err| err.to_string())?;
-    match named(&mut archive, max) {
+fn extract<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, max: u32) -> Result<Icon, String> {
+    match named(archive, max) {
         Ok(icon) => Ok(icon),
-        Err(error) => listed(&mut archive, max).map_err(|_| error),
+        Err(error) => listed(archive, max).map_err(|_| error),
     }
 }
 
 /// The icon the manifest names, through the resource table. This is the path that survives
 /// resource shrinking and adaptive icons.
-fn named(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, max: u32) -> Result<Icon, String> {
+fn named<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, max: u32) -> Result<Icon, String> {
     let manifest = read(archive, "AndroidManifest.xml").ok_or("the APK has no manifest")?;
     let manifest = axml::parse(&manifest).ok_or("the APK's manifest will not parse")?;
     let application = manifest
@@ -77,8 +103,8 @@ fn named(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, max: u32) -> Result<Icon,
 
 /// An adaptive icon is a background and a foreground layer, each a drawable reference. Draw the
 /// layers that are vectors on one canvas in order; a bitmap layer is left out.
-fn drawing(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+fn drawing<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
     table: &table::Table,
     bytes: &[u8],
 ) -> Result<Icon, String> {
@@ -122,7 +148,7 @@ fn drawing(
 
 /// The old shape: a package with no readable table, or a table id that names nothing, is
 /// searched by entry name. This is what ordinary, unshrunk Android packages carry.
-fn listed(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, max: u32) -> Result<Icon, String> {
+fn listed<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, max: u32) -> Result<Icon, String> {
     let mut best: Option<(Rank, usize)> = None;
     for index in 0..archive.len() {
         let Ok(entry) = archive.by_index(index) else {
@@ -140,10 +166,8 @@ fn listed(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, max: u32) -> Result<Icon
     }
     let (_, index) = best.ok_or("the APK carries no launcher icon")?;
     let mut entry = archive.by_index(index).map_err(|err| err.to_string())?;
-    let mut picture = Vec::new();
-    entry
-        .read_to_end(&mut picture)
-        .map_err(|err| err.to_string())?;
+    let declared = entry.size();
+    let picture = read_zip_entry(&mut entry, declared, MAX_ENTRY_BYTES)?;
     raster(&picture, max)
 }
 
@@ -160,11 +184,27 @@ fn raster(bytes: &[u8], max: u32) -> Result<Icon, String> {
     })
 }
 
-fn read(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<Vec<u8>> {
+fn read<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
     let mut entry = archive.by_name(name).ok()?;
+    let declared = entry.size();
+    read_zip_entry(&mut entry, declared, MAX_ENTRY_BYTES).ok()
+}
+
+/// Read one package entry, refusing both a declared size and actual expanded bytes above
+/// `limit`. `take(limit + 1)` catches a central directory that understates the real size.
+fn read_zip_entry<R: Read>(entry: &mut R, declared: u64, limit: u64) -> Result<Vec<u8>, String> {
+    if declared > limit {
+        return Err("an APK entry is too large".into());
+    }
     let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    entry
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("an APK entry is too large".into());
+    }
+    Ok(bytes)
 }
 
 /// How good a named package entry is as the app's icon: a name that says it is the launcher
@@ -229,22 +269,4 @@ fn density(name: &str) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_densest_launcher_icon_wins_and_other_resources_do_not() {
-        let small = rank("res/mipmap-mdpi/ic_launcher.png").unwrap();
-        let large = rank("res/mipmap-xxxhdpi-v4/ic_launcher.png").unwrap();
-        assert!(large > small, "the densest launcher icon wins");
-        assert!(
-            rank("res/mipmap-hdpi/app_logo.png").is_some(),
-            "an unnamed mipmap is a last resort"
-        );
-        assert!(rank("res/mipmap-anydpi-v26/ic_launcher.xml").is_none());
-        assert!(rank("res/mipmap-hdpi/ic_launcher_background.png").is_none());
-        assert!(rank("res/drawable-hdpi/splash.png").is_none());
-        assert!(rank("res/drawable-hdpi/panel.9.png").is_none());
-        assert!(rank("assets/photo.png").is_none());
-    }
-}
+mod tests;
