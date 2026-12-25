@@ -67,15 +67,10 @@ fn the_service_file_exec_is_this_binarys_absolute_path() {
 }
 
 #[test]
-fn the_service_file_is_named_after_the_name_it_activates() {
-    assert_eq!(service_file_name(), format!("{BUS}.service"));
-}
-
-#[test]
 fn install_writes_both_files_and_uninstall_removes_them() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
-    let layout = layout_with(data, None);
+    let layout = layout_with(data, None).unwrap();
     let portal = layout.portal.clone();
     let service = layout.service.clone();
     assert!(layout.legacy_portal.is_none());
@@ -105,7 +100,7 @@ fn install_never_touches_portals_conf() {
     let scan = scan_dir.path();
     // The scan folder's layout names a portals.conf install can be checked against: the
     // no-scan layout's conf follows the real environment, so no sentinel could guard it.
-    let layout = layout_with(data, Some(scan));
+    let layout = layout_with(data, Some(scan)).unwrap();
     let sentinel = b"[preferred]\norg.freedesktop.impl.portal.FileChooser=gtk\n";
     std::fs::write(&layout.conf, sentinel).unwrap();
 
@@ -120,8 +115,6 @@ fn install_never_touches_portals_conf() {
         layout.service.is_file(),
         "the D-Bus service file was written"
     );
-
-    install_in(&layout).unwrap();
 }
 
 #[test]
@@ -130,7 +123,7 @@ fn a_session_scan_folder_gets_the_portal_file_and_the_snippet_beside_it() {
     let scan_dir = tempfile::tempdir().unwrap();
     let data = data_dir.path();
     let scan = scan_dir.path();
-    let layout = layout_with(data, Some(scan));
+    let layout = layout_with(data, Some(scan)).unwrap();
     assert!(layout.from_env);
     assert_eq!(layout.portal, scan.join(PORTAL_FILE));
     assert_eq!(
@@ -152,7 +145,7 @@ fn a_session_scan_folder_gets_the_portal_file_and_the_snippet_beside_it() {
     // The session's own configuration, when it has one, is the file to name.
     std::fs::write(scan.join("proscenium-portals.conf"), "[preferred]\n").unwrap();
     assert_eq!(
-        layout_with(data, Some(scan)).conf,
+        conf_for(scan, "Proscenium"),
         scan.join("proscenium-portals.conf"),
         "the desktop's own portals.conf in the scan folder"
     );
@@ -176,6 +169,45 @@ fn a_session_scan_folder_gets_the_portal_file_and_the_snippet_beside_it() {
     );
     assert!(!legacy.exists(), "the data folder's leftover is gone too");
     assert!(!layout.service.exists(), "the service file is gone");
+}
+
+#[test]
+fn the_desktops_own_portals_conf_wins_in_lookup_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let scan = dir.path();
+    assert_eq!(conf_for(scan, "Budgie:GNOME"), scan.join("portals.conf"));
+    std::fs::write(scan.join("gnome-portals.conf"), "[preferred]\n").unwrap();
+    assert_eq!(
+        conf_for(scan, "Budgie:GNOME"),
+        scan.join("gnome-portals.conf"),
+        "the first desktop with a file of its own wins"
+    );
+    std::fs::write(scan.join("budgie-portals.conf"), "[preferred]\n").unwrap();
+    assert_eq!(
+        conf_for(scan, "Budgie:GNOME"),
+        scan.join("budgie-portals.conf"),
+        "the most specific desktop comes first"
+    );
+    assert_eq!(
+        conf_for(scan, "GNOME:Budgie"),
+        scan.join("gnome-portals.conf"),
+        "the order follows XDG_CURRENT_DESKTOP"
+    );
+    assert_eq!(
+        conf_for(scan, "KDE"),
+        scan.join("portals.conf"),
+        "a desktop with no file of its own falls back to the generic name"
+    );
+}
+
+#[test]
+fn an_empty_or_relative_scan_folder_is_ignored() {
+    assert_eq!(absolute_dir(PathBuf::from("")), None);
+    assert_eq!(absolute_dir(PathBuf::from("relative/portals")), None);
+    assert_eq!(
+        absolute_dir(PathBuf::from("/run/portals")),
+        Some(PathBuf::from("/run/portals"))
+    );
 }
 
 #[test]

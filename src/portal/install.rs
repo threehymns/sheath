@@ -31,13 +31,13 @@ fn service_file_name() -> String {
 
 /// Writes both files, replacing any earlier install, and prints what to add to `portals.conf`.
 pub fn install() -> Result<(), String> {
-    install_in(&layout(&data_dir()?))
+    install_in(&layout(&data_dir()?)?)
 }
 
 /// Removes both files. A file that is already gone is not an error: the install may have been
 /// removed by hand, and the request still did what it asked.
 pub fn uninstall() -> Result<(), String> {
-    uninstall_in(&layout(&data_dir()?))
+    uninstall_in(&layout(&data_dir()?)?)
 }
 
 /// Where an install puts its files, and where its `portals.conf` snippet belongs.
@@ -57,33 +57,33 @@ struct Layout {
 }
 
 /// The layout for a data folder, under the session as it stands.
-fn layout(data: &Path) -> Layout {
+fn layout(data: &Path) -> Result<Layout, String> {
     layout_with(data, portal_dir_env().as_deref())
 }
 
 /// The layout for a data folder and a scan folder: `Some` is the folder
 /// `XDG_DESKTOP_PORTAL_DIR` names, `None` the data folder's own portals folder.
-fn layout_with(data: &Path, scan: Option<&Path>) -> Layout {
+fn layout_with(data: &Path, scan: Option<&Path>) -> Result<Layout, String> {
     let service = service_file(data);
     let legacy = portal_file(data);
     match scan {
         Some(dir) => {
             let portal = dir.join(PORTAL_FILE);
-            Layout {
+            Ok(Layout {
                 legacy_portal: (portal != legacy).then_some(legacy),
                 portal,
                 service,
                 conf: conf_in(dir),
                 from_env: true,
-            }
+            })
         }
-        None => Layout {
+        None => Ok(Layout {
             portal: legacy,
             service,
-            conf: portals_conf(),
+            conf: portals_conf()?,
             legacy_portal: None,
             from_env: false,
-        },
+        }),
     }
 }
 
@@ -105,7 +105,7 @@ fn portal_dir_env() -> Option<PathBuf> {
 }
 
 fn absolute_dir(dir: PathBuf) -> Option<PathBuf> {
-    (!dir.as_os_str().is_empty() && dir.is_absolute()).then_some(dir)
+    dir.is_absolute().then_some(dir)
 }
 
 /// The scan folder in the systemd user manager's environment, when it can be asked.
@@ -128,23 +128,21 @@ fn portal_dir_of(environment: &str) -> Option<PathBuf> {
 
 /// The `portals.conf` in a scan folder: the session's own `<desktop>-portals.conf` when one is
 /// there, since the portal reads that one instead of the generic name, else `portals.conf`
-/// itself. A folder that cannot be listed names the generic file.
+/// itself. `XDG_CURRENT_DESKTOP` is a colon-separated list, most specific first, and each
+/// desktop's file name is lower-case.
 fn conf_in(dir: &Path) -> PathBuf {
-    let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.file_name())
-        .filter(|name| {
-            let name = name.to_string_lossy();
-            name != "portals.conf" && name.ends_with("-portals.conf")
-        })
-        .collect();
-    names.sort();
-    names
-        .first()
-        .map(|name| dir.join(name))
-        .unwrap_or_else(|| dir.join("portals.conf"))
+    let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    conf_for(dir, &desktops)
+}
+
+fn conf_for(dir: &Path, desktops: &str) -> PathBuf {
+    for desktop in desktops.split(':').filter(|desktop| !desktop.is_empty()) {
+        let path = dir.join(format!("{}-portals.conf", desktop.to_ascii_lowercase()));
+        if path.is_file() {
+            return path;
+        }
+    }
+    dir.join("portals.conf")
 }
 
 /// The install, against a chosen layout, so a test can run it without touching the real folders.
@@ -239,14 +237,13 @@ fn data_dir() -> Result<PathBuf, String> {
 
 /// The `portals.conf` the desktop portal reads: under the session's config home, not always
 /// `~/.config`.
-fn portals_conf() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
+fn portals_conf() -> Result<PathBuf, String> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("~/.config"))
-        .join("xdg-desktop-portal")
-        .join("portals.conf")
+        .or_else(|| crate::app::home_dir().map(|home| home.join(".config")))
+        .ok_or_else(|| "neither XDG_CONFIG_HOME nor a home folder is set".to_owned())?;
+    Ok(conf_in(&config.join("xdg-desktop-portal")))
 }
 
 /// The installed `xdg-desktop-portal`'s version, when it can say.
