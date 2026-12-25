@@ -148,13 +148,7 @@ impl Listing {
     }
 
     pub(crate) fn selected_ids(&self) -> Vec<String> {
-        self.order
-            .iter()
-            .filter_map(|&row| {
-                let entry = &self.rows[row];
-                self.selection.contains(&entry.id).then(|| entry.id.clone())
-            })
-            .collect()
+        self.selected_rows().map(|entry| entry.id.clone()).collect()
     }
 
     pub(crate) fn selected_rows(&self) -> impl Iterator<Item = &Entry> + '_ {
@@ -288,10 +282,17 @@ impl Listing {
     pub(crate) fn sort(&mut self, sort: &(String, SortDir), folders_first: bool) {
         if let Some(parked) = &mut self.parked {
             sort_rows(parked, &sort.0, sort.1, folders_first);
+            self.version = self.version.wrapping_add(1);
         } else {
-            sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
-            self.rows_version = self.rows_version.wrapping_add(1);
+            self.sort_shown(sort, folders_first);
         }
+    }
+
+    /// Sorts the shown rows themselves, whatever set they are: the worker-sort fallback for
+    /// the set a permutation failed to reorder.
+    pub(crate) fn sort_shown(&mut self, sort: &(String, SortDir), folders_first: bool) {
+        sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
+        self.rows_version = self.rows_version.wrapping_add(1);
         self.version = self.version.wrapping_add(1);
     }
 
@@ -354,15 +355,21 @@ impl Listing {
             mix(row.kind().as_bytes());
             mix(&[0xff, u8::from(row.is_dir)]);
             mix(&row.size.to_le_bytes());
-            match row
-                .modified
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            {
-                Some(during) => {
-                    mix(&during.as_secs().to_le_bytes());
-                    mix(&during.subsec_nanos().to_le_bytes());
-                }
-                None => mix(&[0xff]),
+            match row.modified {
+                Some(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(during) => {
+                        mix(&[1]);
+                        mix(&during.as_secs().to_le_bytes());
+                        mix(&during.subsec_nanos().to_le_bytes());
+                    }
+                    Err(before) => {
+                        let before = before.duration();
+                        mix(&[2]);
+                        mix(&before.as_secs().to_le_bytes());
+                        mix(&before.subsec_nanos().to_le_bytes());
+                    }
+                },
+                None => mix(&[0]),
             }
         }
         hash
@@ -641,4 +648,26 @@ fn permute(rows: &mut Vec<Entry>, permutation: &[usize]) -> bool {
             .map(|&index| taken[index].take().expect("the permutation was checked")),
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn the_fingerprint_tells_a_pre_epoch_time_from_no_time() {
+        let mut none = Entry::fixture("notes.txt", false);
+        none.modified = None;
+        let mut before = Entry::fixture("notes.txt", false);
+        before.modified = Some(UNIX_EPOCH - Duration::from_secs(60));
+        let mut epoch = Entry::fixture("notes.txt", false);
+        epoch.modified = Some(UNIX_EPOCH);
+        let none = Listing::fingerprint(&[none]);
+        let before = Listing::fingerprint(&[before]);
+        let epoch = Listing::fingerprint(&[epoch]);
+        assert_ne!(none, before);
+        assert_ne!(before, epoch);
+        assert_ne!(none, epoch);
+    }
 }
