@@ -60,9 +60,9 @@ impl App {
             self.error = Some(error);
             return;
         }
-        let Some(path) = finished.path else {
-            return;
-        };
+        let path = finished
+            .path
+            .expect("a finished drive command without an error names its folder");
         self.clear_error();
         match finished.action {
             DriveAction::Mount => {
