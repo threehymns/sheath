@@ -1,9 +1,11 @@
 use crate::app::App;
-use crate::vfs as fs;
 use rune::{TextEdit, Tx};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::*;
+
+mod submit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SheetKind {
@@ -21,8 +23,18 @@ pub struct Sheet {
     pub kind: SheetKind,
     pub targets: Vec<String>,
     pub name: String,
+    // The names a many-item sheet lists, taken when the sheet opened: the first five
+    // selected names and a count of the rest, already joined. A reload under the open
+    // sheet does not rewrite them; they are the names the user confirmed.
+    pub names: String,
     pub edit: TextEdit,
     pub error: Option<String>,
+    // How many of `targets` a reload since the sheet opened has removed from the
+    // listing (trash and delete sheets): the names snapshot stays as opened, the
+    // sheet says so, and Confirm first refreshes to the remaining targets for
+    // review instead of silently acting on the subset. Zero while the snapshot
+    // still matches.
+    pub missing: usize,
 }
 
 impl Sheet {
@@ -117,6 +129,20 @@ fn destination_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
     })
 }
 
+// The listed names for `names` remaining targets, in the sheet_names shape: the first
+// five and a count of the rest, and nothing for a single item (its heading names it).
+fn snapshot_names(names: &[String]) -> String {
+    if names.len() <= 1 {
+        return String::new();
+    }
+    let shown = &names[..names.len().min(5)];
+    let mut text = shown.join("\n");
+    if names.len() > shown.len() {
+        text.push_str(&format!("\nand {} more", names.len() - shown.len()));
+    }
+    text
+}
+
 impl App {
     pub fn begin_rename(&mut self) {
         if self.archive_read_only() {
@@ -132,8 +158,10 @@ impl App {
                 kind: SheetKind::RenameMany,
                 targets: ids,
                 name: String::new(),
+                names: String::new(),
                 edit,
                 error: None,
+                missing: 0,
             });
             return;
         }
@@ -157,8 +185,10 @@ impl App {
             kind: SheetKind::Rename,
             targets: vec![id.clone()],
             name,
+            names: String::new(),
             edit,
             error: None,
+            missing: 0,
         });
     }
 
@@ -187,8 +217,10 @@ impl App {
                 kind: SheetKind::Extract,
                 targets,
                 name,
+                names: String::new(),
                 edit,
                 error: None,
+                missing: 0,
             });
         }
     }
@@ -227,8 +259,10 @@ impl App {
             kind: SheetKind::Move,
             targets,
             name,
+            names: String::new(),
             edit,
             error: None,
+            missing: 0,
         });
     }
 
@@ -246,12 +280,15 @@ impl App {
             }
             return;
         }
+        let names = self.sheet_names(&targets);
         self.sheet = Some(Sheet {
             kind: SheetKind::Trash,
             targets,
             name,
+            names,
             edit: TextEdit::new(""),
             error: None,
+            missing: 0,
         });
     }
 
@@ -269,12 +306,15 @@ impl App {
             }
             return;
         }
+        let names = self.sheet_names(&targets);
         self.sheet = Some(Sheet {
             kind: SheetKind::Delete,
             targets,
             name,
+            names,
             edit: TextEdit::new(""),
             error: None,
+            missing: 0,
         });
     }
 
@@ -286,8 +326,10 @@ impl App {
             kind: SheetKind::Navigate,
             targets: Vec::new(),
             name: String::new(),
+            names: String::new(),
             edit,
             error: None,
+            missing: 0,
         });
     }
 
@@ -297,6 +339,101 @@ impl App {
             [id] => self.entry_name(id).map(str::to_owned),
             many => Some(format!("{} items", many.len())),
         }
+    }
+
+    // The names a many-item sheet lists, taken from the selection the sheet's targets
+    // were just snapshotted from: one walk of the shown rows, here at open time, instead
+    // of a listing scan per target on every paint. A single target lists no names.
+    fn sheet_names(&self, targets: &[String]) -> String {
+        if targets.len() > 1 {
+            self.listing.selected_names_snapshot()
+        } else {
+            String::new()
+        }
+    }
+
+    // Recomputes how many targets an open trash/delete sheet has lost to a reload, so
+    // the sheet can say the opening snapshot is out of date before Confirm is pressed.
+    // One set built from the current rows per landing read, never per paint: painting
+    // stays the snapshot clone that made the sheet cheap. Confirm re-checks anyway.
+    pub(super) fn refresh_sheet_missing(&mut self) {
+        let missing = match &self.sheet {
+            Some(sheet) if matches!(sheet.kind, SheetKind::Trash | SheetKind::Delete) => {
+                let present: HashSet<&str> = self
+                    .listing
+                    .rows()
+                    .iter()
+                    .map(|entry| entry.id.as_str())
+                    .collect();
+                sheet
+                    .targets
+                    .iter()
+                    .filter(|id| !present.contains(id.as_str()))
+                    .count()
+            }
+            _ => return,
+        };
+        if let Some(sheet) = &mut self.sheet {
+            sheet.missing = missing;
+        }
+    }
+
+    // A trash/delete Confirm whose targets a reload has since removed must not act
+    // silently on the subset that remains: narrow the sheet to those still here,
+    // refresh its heading and names to them, and make the user confirm the refreshed
+    // sheet. An unchanged batch returns `None` and proceeds on the fast path; a batch
+    // with nothing left also returns `None`, so the submit handlers keep reporting
+    // every target gone. Resolution mirrors `entry_snapshot` (the listing's rows),
+    // built as one map here instead of a scan per target.
+    fn review_missing_targets(&mut self, sheet: &mut Sheet) -> Option<String> {
+        if !matches!(sheet.kind, SheetKind::Trash | SheetKind::Delete) {
+            return None;
+        }
+        let names_by_id: HashMap<&str, &str> = self
+            .listing
+            .rows()
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.name.as_str()))
+            .collect();
+        let mut remaining: Vec<String> = Vec::new();
+        let mut remaining_names: Vec<String> = Vec::new();
+        for id in &sheet.targets {
+            if let Some(name) = names_by_id.get(id.as_str()) {
+                remaining.push(id.clone());
+                remaining_names.push((*name).to_owned());
+            }
+        }
+        let missing = sheet.targets.len() - remaining.len();
+        if missing == 0 {
+            sheet.missing = 0;
+            return None;
+        }
+        if remaining.is_empty() {
+            sheet.missing = missing;
+            return None;
+        }
+        sheet.name = if remaining.len() == 1 {
+            remaining_names[0].clone()
+        } else {
+            format!("{} items", remaining.len())
+        };
+        sheet.names = snapshot_names(&remaining_names);
+        sheet.targets = remaining;
+        sheet.missing = 0;
+        let gone = if missing == 1 {
+            "1 item is".to_owned()
+        } else {
+            format!("{missing} items are")
+        };
+        let left = if sheet.targets.len() == 1 {
+            "item"
+        } else {
+            "items"
+        };
+        Some(format!(
+            "{gone} no longer in this folder and won’t be removed. \
+             Review the remaining {left}, then confirm again."
+        ))
     }
 
     pub fn close_sheet(&mut self) {
@@ -312,9 +449,15 @@ impl App {
     }
 
     pub fn submit_sheet(&mut self, _tx: &mut Tx) {
-        let Some(sheet) = self.sheet.take() else {
+        let Some(mut sheet) = self.sheet.take() else {
             return;
         };
+        if let Some(message) = self.review_missing_targets(&mut sheet) {
+            sheet.error = Some(message);
+            sheet.edit.focused = sheet.kind != SheetKind::Trash;
+            self.sheet = Some(sheet);
+            return;
+        }
         let result = match sheet.kind {
             SheetKind::Rename => self.rename_entry(&sheet),
             SheetKind::RenameMany => self.rename_many(&sheet),
@@ -327,7 +470,6 @@ impl App {
         };
         if let Err(message) = result {
             let refocus = sheet.kind != SheetKind::Trash;
-            let mut sheet = sheet;
             sheet.error = Some(message);
             sheet.edit.focused = refocus;
             self.sheet = Some(sheet);
@@ -348,422 +490,6 @@ impl App {
             });
         }
         Ok(items)
-    }
-
-    fn rename_entry(&mut self, sheet: &Sheet) -> Result<(), String> {
-        let Some(id) = sheet.targets.first() else {
-            return Err("That item is no longer in this folder.".into());
-        };
-        let Some((old_path, old_name, _)) = self.entry_snapshot(id) else {
-            return Err("That item is no longer in this folder.".into());
-        };
-        let new_name = sheet.edit.text.trim().to_owned();
-        validate_name(&new_name)?;
-        if new_name == old_name {
-            return Ok(());
-        }
-        let folder = old_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.cwd.clone());
-        let new_path = folder.join(&new_name);
-        if fs::lexists(&new_path) {
-            let same = fs::canonicalize(&new_path)
-                .ok()
-                .zip(fs::canonicalize(&old_path).ok())
-                .is_some_and(|(a, b)| a == b);
-            if !same {
-                return Err(format!("An item named “{new_name}” already exists."));
-            }
-        }
-        fs::rename(&old_path, &new_path)
-            .map_err(|err| format!("Couldn’t rename “{old_name}”: {err}"))?;
-        self.pending_select = Some((vec![self.id_for_made(&folder, &new_name)], true));
-        self.reload();
-        self.clear_error();
-        Ok(())
-    }
-
-    fn rename_many(&mut self, sheet: &Sheet) -> Result<(), String> {
-        let base = sheet.edit.text.trim().to_owned();
-        validate_name(&base)?;
-        let items: Vec<(PathBuf, String, bool)> = sheet
-            .targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err("Those items are no longer in this folder.".into());
-        }
-        // Every name is worked out before the disk is touched, so a clash renames nothing.
-        let width = items.len().to_string().len();
-        let mut plan: Vec<(PathBuf, String)> = Vec::new();
-        for (index, (path, name, is_dir)) in items.iter().enumerate() {
-            let extension = if *is_dir {
-                ""
-            } else {
-                name.rfind('.')
-                    .filter(|at| *at > 0)
-                    .map(|at| &name[at..])
-                    .unwrap_or("")
-            };
-            let candidate = format!("{base} {:0width$}{extension}", index + 1);
-            let target = path.with_file_name(&candidate);
-            if target != *path && fs::lexists(&target) {
-                return Err(format!("An item named “{candidate}” already exists."));
-            }
-            plan.push((path.clone(), candidate));
-        }
-        // Deepest first: a folder and something inside it chosen together (a search can select
-        // both) rename the descendant while its path still stands, then the folder — the
-        // ancestor's own rename is what would strand the descendant's planned path.
-        let mut order: Vec<usize> = (0..plan.len()).collect();
-        order.sort_by_key(|&index| std::cmp::Reverse(plan[index].0.components().count()));
-        for (done, &index) in order.iter().enumerate() {
-            let (path, candidate) = &plan[index];
-            if let Err(err) = fs::rename(path, path.with_file_name(candidate)) {
-                self.reload();
-                return Err(batch_failure(
-                    done,
-                    plan.len(),
-                    "Renamed",
-                    "",
-                    format!(
-                        "Couldn’t rename “{}”: {err}",
-                        path.file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    ),
-                ));
-            }
-        }
-        // Replay the renames as paths: an ancestor folder's rename carries everything
-        // under it, so a descendant's landed id must be built from its post-rename dir,
-        // not the original parent the plan started from.
-        let mut current: Vec<PathBuf> = plan.iter().map(|(path, _)| path.clone()).collect();
-        for &index in &order {
-            let from = current[index].clone();
-            let to = from.with_file_name(&plan[index].1);
-            for cur in &mut current {
-                if let Ok(rest) = cur.strip_prefix(&from) {
-                    *cur = to.join(rest);
-                }
-            }
-        }
-        self.pending_select = Some((
-            plan.iter()
-                .zip(&current)
-                .map(|((_, name), landed)| {
-                    let dir = landed
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| self.cwd.clone());
-                    self.id_for_made(&dir, name)
-                })
-                .collect(),
-            true,
-        ));
-        self.reload();
-        self.clear_error();
-        Ok(())
-    }
-
-    fn move_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        self.sheet_entries(sheet)?;
-        let targets: Vec<String> = sheet
-            .targets
-            .iter()
-            .filter(|id| self.entry_snapshot(id).is_some())
-            .cloned()
-            .collect();
-        let destination = destination_path(&sheet.edit.text, &self.cwd)?;
-        self.move_targets(&targets, &destination)
-    }
-
-    pub(super) fn move_targets(
-        &mut self,
-        targets: &[String],
-        destination: &Path,
-    ) -> Result<(), String> {
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err(if targets.len() > 1 {
-                "Those items are no longer in this folder.".into()
-            } else {
-                "That item is no longer in this folder.".into()
-            });
-        }
-        let destination = fs::canonicalize(destination)
-            .map_err(|_| format!("“{}” isn’t a folder.", destination.display()))?;
-        if !fs::is_dir(&destination) {
-            return Err(format!("“{}” isn’t a folder.", destination.display()));
-        }
-        let many = items.len() > 1;
-        // Moving an item to the folder it already sits in is nothing to do, not a collision
-        // with itself: the sheet opens prefilled with that folder, and submitting it unchanged
-        // must not refuse.
-        let items: Vec<(PathBuf, String, bool)> = items
-            .into_iter()
-            .filter(|(path, _, _)| {
-                !path
-                    .parent()
-                    .is_some_and(|dir| super::files::same_folder(dir, &destination))
-            })
-            .collect();
-        // A folder and something inside it chosen together move once, under the folder: the
-        // descendant's own move would fail on the path the folder's move took away.
-        let items = super::files::without_descendants(
-            &items,
-            |(path, _, _)| path.as_path(),
-            |(_, _, is_dir)| *is_dir,
-        );
-        let mut planned: Vec<String> = Vec::new();
-        for (path, name, _) in &items {
-            if super::files::into_itself(path, &destination) {
-                return Err(if many {
-                    format!("The folder “{name}” can’t move into itself or one of its folders.")
-                } else {
-                    "A folder can’t move into itself or one of its folders.".into()
-                });
-            }
-            let folded = super::files::folded_name(name);
-            if fs::lexists(&destination.join(name)) {
-                return Err(format!(
-                    "An item named “{name}” already exists in “{}”.",
-                    destination.display()
-                ));
-            }
-            if planned.contains(&folded) {
-                return Err(format!(
-                    "Two items named “{name}” can’t both land in “{}”.",
-                    destination.display()
-                ));
-            }
-            planned.push(folded);
-        }
-        let total = items.len();
-        for (done, (path, name, _)) in items.iter().enumerate() {
-            if let Err(err) = super::files::rename_or_copy(path, &destination.join(name)) {
-                // Stop at the first failure, but reload first: the items already moved are
-                // gone from here, and leaving the old listing up would show them still
-                // sitting there beside the error.
-                self.reload();
-                return Err(batch_failure(
-                    done,
-                    total,
-                    "Moved",
-                    "",
-                    format!("Couldn’t move “{name}”: {err}"),
-                ));
-            }
-        }
-        self.reload();
-        self.clear_error();
-        Ok(())
-    }
-
-    fn trash_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        self.sheet_entries(sheet)?;
-        self.trash_targets(&sheet.targets)
-    }
-
-    fn trash_targets(&mut self, targets: &[String]) -> Result<(), String> {
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err(if targets.len() > 1 {
-                "Those items are no longer in this folder.".into()
-            } else {
-                "That item is no longer in this folder.".into()
-            });
-        }
-        // A folder and something inside it chosen together go once, under the folder.
-        let items = super::files::without_descendants(
-            &items,
-            |(path, _, _)| path.as_path(),
-            |(_, _, is_dir)| *is_dir,
-        );
-        let total = items.len();
-        for (done, (path, name, _)) in items.iter().enumerate() {
-            // A browser tab has no system Trash, so the web build removes the item instead.
-            #[cfg(not(target_arch = "wasm32"))]
-            let removed = trash::delete(path)
-                .map_err(|err| format!("Couldn’t move “{name}” to the Trash: {err}"));
-            #[cfg(target_arch = "wasm32")]
-            let removed =
-                fs::remove_all(path).map_err(|err| format!("Couldn’t delete “{name}”: {err}"));
-            if let Err(failure) = removed {
-                // Stop at the first failure, but reload first: the items already moved are
-                // gone from this folder, and leaving the old listing up would show them
-                // still sitting there beside the error.
-                self.reload();
-                return Err(batch_failure(
-                    done,
-                    total,
-                    if cfg!(target_arch = "wasm32") {
-                        "Deleted"
-                    } else {
-                        "Moved"
-                    },
-                    if cfg!(target_arch = "wasm32") {
-                        ""
-                    } else {
-                        " to Trash"
-                    },
-                    failure,
-                ));
-            }
-        }
-        self.reload();
-        self.clear_error();
-        Ok(())
-    }
-
-    fn delete_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        self.sheet_entries(sheet)?;
-        self.delete_targets(&sheet.targets)
-    }
-
-    fn delete_targets(&mut self, targets: &[String]) -> Result<(), String> {
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err(if targets.len() > 1 {
-                "Those items are no longer in this folder.".into()
-            } else {
-                "That item is no longer in this folder.".into()
-            });
-        }
-        // A folder and something inside it chosen together go once, under the folder.
-        let items = super::files::without_descendants(
-            &items,
-            |(path, _, _)| path.as_path(),
-            |(_, _, is_dir)| *is_dir,
-        );
-        let total = items.len();
-        for (done, (path, name, is_dir)) in items.iter().enumerate() {
-            // A link to a folder is removed as a link: following it would delete the target's
-            // contents instead of the row that was chosen.
-            let removed = if fs::is_symlink(path) || !*is_dir {
-                fs::remove_file(path)
-            } else {
-                fs::remove_dir_all(path)
-            };
-            if let Err(err) = removed {
-                // Stop at the first failure, but reload first: the items already deleted are
-                // gone from this folder, and leaving the old listing up would show them still
-                // sitting there beside the error.
-                self.reload();
-                return Err(batch_failure(
-                    done,
-                    total,
-                    "Deleted",
-                    "",
-                    format!("Couldn’t delete “{name}”: {err}"),
-                ));
-            }
-        }
-        self.reload();
-        self.clear_error();
-        Ok(())
-    }
-
-    /// Writes the chosen archive entries out to the destination folder, keeping each entry's
-    /// name (numbered only where the name is taken, as a paste numbers). The archive itself
-    /// is untouched — extraction is the one write an archive allows, because it writes
-    /// beside it, not in it.
-    fn extract_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = sheet;
-            Err("Archives open only in the desktop build.".into())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.sheet_entries(sheet)?;
-            let destination = destination_path(&sheet.edit.text, &self.cwd)?;
-            if !fs::is_dir(&destination) {
-                return Err(format!("“{}” isn’t a folder.", destination.display()));
-            }
-            let mut plan: Vec<(String, String, bool)> = Vec::new();
-            for id in &sheet.targets {
-                let Some((path, name, is_dir)) = self.entry_snapshot(id) else {
-                    continue;
-                };
-                let Some(inner) = self.archive_inner(&path) else {
-                    continue;
-                };
-                plan.push((inner, name, is_dir));
-            }
-            if plan.is_empty() {
-                return Err("Those items are no longer in this archive.".into());
-            }
-            // A folder and something inside it chosen together (a search can select both)
-            // extract once, under the folder: the descendant's own copy would stray to the
-            // destination's top level. Only a selected directory suppresses its
-            // descendants — a selected file that merely shares a prefix (`match` beside
-            // `match/match.txt`) leaves the descendant to extract on its own. The inner
-            // paths are virtual, but the component rule is the same one the disk batches use.
-            let plan = super::files::without_descendants(
-                &plan,
-                |(inner, _, _)| Path::new(inner.as_str()),
-                |(_, _, is_dir)| *is_dir,
-            );
-            let archive = self
-                .archive
-                .as_ref()
-                .ok_or_else(|| "That archive is no longer open.".to_owned())?;
-            let total = plan.len();
-            for (done, (inner, name, is_dir)) in plan.iter().enumerate() {
-                let new_name = super::files::paste_name(&destination, name, *is_dir);
-                if let Err(failure) = archive.write_entry(inner, &destination.join(&new_name)) {
-                    self.reload();
-                    return Err(batch_failure(done, total, "Extracted", "", failure));
-                }
-            }
-            // No selection is owed: the made items are outside the archive on screen, and
-            // their bare names could re-select a same-named archive entry instead.
-            self.reload();
-            self.clear_error();
-            Ok(())
-        }
-    }
-
-    fn go_to(&mut self, sheet: &Sheet) -> Result<(), String> {
-        let destination = destination_path(&sheet.edit.text, &self.cwd)?;
-        if fs::is_file(&destination) {
-            // A file path goes to the file, as the command line's does: its folder opens with
-            // the file chosen.
-            let name = destination
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let parent = destination
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.cwd.clone());
-            // Same-folder navigation only reloads, so an active search would survive and
-            // filter the revealed file out of its own results: clear it first (a
-            // different folder's show() clears it anyway).
-            if parent == self.cwd {
-                self.search.clear();
-            }
-            self.navigate(parent);
-            self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
-            return Ok(());
-        }
-        if !fs::is_dir(&destination) {
-            return Err(format!("“{}” isn’t a folder.", destination.display()));
-        }
-        self.navigate(destination);
-        Ok(())
     }
 }
 

@@ -12,6 +12,7 @@ use rune_kit::SortDir;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+mod names;
 mod stats;
 
 #[derive(Clone, Copy)]

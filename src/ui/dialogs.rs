@@ -171,7 +171,7 @@ fn prompt_sheet(
         .build(k, layers);
 }
 
-fn trash_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
+fn trash_sheet(_s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
     let mut body = col()
         .key("trash-body")
         .w_full()
@@ -186,7 +186,7 @@ fn trash_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
                 .w_full(),
         );
     if sheet.many() {
-        body = body.child(selection_names(s, &sheet.targets, k));
+        body = body.child(selection_names(sheet, k));
     }
     if let Some(error) = &sheet.error {
         body = body.child(error_text(k, error));
@@ -247,7 +247,7 @@ fn trash_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
     .build(k, layers);
 }
 
-fn delete_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
+fn delete_sheet(_s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
     let mut body = col()
         .key("delete-body")
         .w_full()
@@ -262,7 +262,7 @@ fn delete_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
                 .w_full(),
         );
     if sheet.many() {
-        body = body.child(selection_names(s, &sheet.targets, k));
+        body = body.child(selection_names(sheet, k));
     }
     if let Some(error) = &sheet.error {
         body = body.child(error_text(k, error));
