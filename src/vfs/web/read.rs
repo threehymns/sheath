@@ -24,9 +24,7 @@ pub fn invalidate(path: &Path) {
     }
     with(|tree| {
         if granted {
-            tree.listed
-                .retain(|listed| listed != &path && !listed.starts_with(&path));
-            tree.remove_subtree(&path, false);
+            tree.invalidate_folder(&path);
         }
         if let Some(dir) = repo_dir {
             tree.repo.listed.remove(&dir);

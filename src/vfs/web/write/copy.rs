@@ -95,6 +95,9 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
         })?;
         match grant_for(&to) {
             Some((to_id, to_rel)) if to_id == id => {
+                // The app's wasm `copy_file` refuses a taken name before calling here. Do the
+                // same before the browser write so a direct caller cannot cause the side effect
+                // and the tree never ends up with two rows at one path.
                 if with(|tree| tree.find(&to).is_some()) {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,

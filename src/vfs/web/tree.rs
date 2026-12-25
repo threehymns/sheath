@@ -324,6 +324,13 @@ impl Tree {
         true
     }
 
+    /// Drops a folder's cached listing mark and every row below it, keeping the folder itself.
+    pub(super) fn invalidate_folder(&mut self, path: &Path) {
+        self.listed
+            .retain(|listed| listed != path && !listed.starts_with(path));
+        self.remove_subtree(path, false);
+    }
+
     /// Removes every row at or below `root`, or only rows strictly below it.
     pub(super) fn remove_subtree(&mut self, root: &Path, include_root: bool) -> Vec<PathBuf> {
         self.remove_matching(|item| {
