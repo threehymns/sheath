@@ -1,6 +1,6 @@
 use crate::app::{App, SettingsTab};
 use crate::config;
-use crate::rules::{EntryRef, Kind, Matcher, Prop, Props, Rule, SortKey};
+use crate::rules::{EntryRef, Kind, Rule};
 use kdl::KdlNode;
 use std::path::Path;
 
@@ -37,44 +37,13 @@ impl App {
     }
 
     pub fn save_layout_rule(&mut self) {
-        let rule = Rule {
-            name: None,
-            kind: Kind::Folder,
-            matches: vec![Matcher {
-                path: Some(App::short_path(&self.cwd)),
-                ..Matcher::default()
-            }],
-            excludes: Vec::new(),
-            props: Props {
-                layout: Prop::Set(self.layout),
-                sort: Prop::Set(SortKey::from_column(&self.sort.0).unwrap_or(SortKey::Name)),
-                direction: Prop::Set(self.sort.1),
-                show_hidden: Prop::Set(self.show_hidden),
-                hidden: Prop::Unset,
-            },
-        };
+        let rule = self.new_rule(Kind::Folder);
         self.append_rule(&rule);
     }
 
     pub fn pin_entry(&mut self, hidden: bool) {
-        let Some(id) = self.listing.focused().map(str::to_owned) else {
+        let Some(rule) = self.focused_entry_rule(hidden) else {
             return;
-        };
-        let Some(entry) = self.listing.find(&id) else {
-            return;
-        };
-        let rule = Rule {
-            name: None,
-            kind: Kind::Entry,
-            matches: vec![Matcher {
-                path: Some(App::short_path(&entry.path)),
-                ..Matcher::default()
-            }],
-            excludes: Vec::new(),
-            props: Props {
-                hidden: Prop::Set(hidden),
-                ..Props::default()
-            },
         };
         self.append_rule(&rule);
     }
@@ -110,43 +79,50 @@ impl App {
             _ => rule,
         };
         let text = rule.to_kdl();
-        let written = match text.parse::<KdlNode>() {
-            Ok(node) => self.store.edit(config::CONFIG, |doc| {
-                let replaced = existing
-                    .and_then(|index| rule_positions(doc).get(index).copied())
-                    .map(|at| {
-                        let leading = doc.nodes()[at]
-                            .format()
-                            .map(|format| format.leading.clone())
-                            .unwrap_or_default();
-                        let replacement = format!("{leading}{text}")
-                            .parse::<KdlNode>()
-                            .unwrap_or_else(|_| node.clone());
-                        doc.nodes_mut()[at] = replacement;
-                    });
-                if replaced.is_none() {
-                    let at = rule_insertion(doc, kind);
-                    // Break the line first: a last node with no terminator or trailing newline
-                    // would run into the new rule and stop parsing.
-                    if at > 0
-                        && let Some(format) = doc
-                            .nodes_mut()
-                            .get_mut(at - 1)
-                            .and_then(KdlNode::format_mut)
-                        && !format.terminator.contains('\n')
-                        && !format.trailing.contains('\n')
-                    {
-                        format.trailing.push('\n');
-                    }
-                    doc.nodes_mut().insert(at, node.clone());
+        let node = match text.parse::<KdlNode>() {
+            Ok(node) => node,
+            Err(err) => {
+                let error = format!("Couldn’t write the rule: {err}");
+                self.store.write_error = Some(error.clone());
+                if let Some(edit) = self.rule_edit.as_mut() {
+                    edit.error = Some(error);
                 }
-            }),
-            Err(err) => Err(format!("Couldn’t write the rule: {err}")),
+                return false;
+            }
         };
+        let written = self.store.edit(config::CONFIG, |doc| {
+            let replaced = existing
+                .and_then(|index| rule_positions(doc).get(index).copied())
+                .map(|at| {
+                    let leading = doc.nodes()[at]
+                        .format()
+                        .map(|format| format.leading.clone())
+                        .unwrap_or_default();
+                    let replacement = format!("{leading}{text}")
+                        .parse::<KdlNode>()
+                        .unwrap_or_else(|_| node.clone());
+                    doc.nodes_mut()[at] = replacement;
+                });
+            if replaced.is_none() {
+                let at = rule_insertion(doc, kind);
+                // Break the line first: a last node with no terminator or trailing newline
+                // would run into the new rule and stop parsing.
+                if at > 0
+                    && let Some(format) = doc
+                        .nodes_mut()
+                        .get_mut(at - 1)
+                        .and_then(KdlNode::format_mut)
+                    && !format.terminator.contains('\n')
+                    && !format.trailing.contains('\n')
+                {
+                    format.trailing.push('\n');
+                }
+                doc.nodes_mut().insert(at, node.clone());
+            }
+        });
         self.after_rule_change();
         if written.is_ok() && self.settings == Some(SettingsTab::Rules) {
-            self.rule_reveal = rule_key(&self.rules.rules, index).map(|key| (key, 1));
-            self.rule_query = None;
+            self.reveal_rule(index);
         }
         written.is_ok()
     }
@@ -167,13 +143,27 @@ impl App {
         if self.rules_read_only() {
             return;
         }
-        self.close_rule_edit();
+        // Deleting the rule being edited closes its form; deleting another rule keeps a dirty
+        // draft open and moves its index when the removed rule was above it.
+        if self
+            .rule_edit
+            .as_ref()
+            .is_some_and(|edit| !edit.new && edit.index == index)
+        {
+            self.close_rule_edit();
+        }
         let _ = self.store.edit(config::CONFIG, |doc| {
             if let Some(&at) = rule_positions(doc).get(index) {
                 doc.nodes_mut().remove(at);
             }
         });
         self.after_rule_change();
+        if let Some(edit) = self.rule_edit.as_mut()
+            && !edit.new
+            && edit.index > index
+        {
+            edit.index -= 1;
+        }
     }
 
     pub fn move_rule(&mut self, from: usize, to: usize) {
@@ -223,8 +213,7 @@ impl App {
     pub fn choose_rule(&mut self, index: usize) {
         self.rule_picker = None;
         if index < self.rules.rules.len() {
-            self.rule_reveal = rule_key(&self.rules.rules, index).map(|key| (key, 1));
-            self.rule_query = None;
+            self.reveal_rule(index);
             self.settings = Some(SettingsTab::Rules);
             // Read-only rules are no way around: the picker still reveals the rule, but opens
             // no form.
@@ -245,13 +234,7 @@ impl App {
         // measures the folder, as it does for the layout the rows are painted with.
         let count = self.listing.folder_len();
         let focus = self.rules.last_folder(&self.cwd, count);
-        self.rule_reveal = focus
-            .and_then(|index| rule_key(&self.rules.rules, index))
-            .map(|key| (key, 1));
-        self.rule_query = focus
-            .is_none()
-            .then(|| "No rule matches this folder.".to_owned());
-        self.settings = Some(SettingsTab::Rules);
+        self.show_rule(focus, "No rule matches this folder.");
     }
 
     pub fn show_entry_rules(&mut self) {
@@ -264,12 +247,22 @@ impl App {
                 is_dir: entry.is_dir,
             })
         });
-        self.rule_reveal = focus
-            .and_then(|index| rule_key(&self.rules.rules, index))
-            .map(|key| (key, 1));
-        self.rule_query = focus
-            .is_none()
-            .then(|| "No rule matches the selected entry.".to_owned());
+        self.show_rule(focus, "No rule matches the selected entry.");
+    }
+
+    fn reveal_rule(&mut self, index: usize) {
+        self.rule_reveal = rule_key(&self.rules.rules, index).map(|key| (key, 1));
+        self.rule_query = None;
+    }
+
+    fn show_rule(&mut self, focus: Option<usize>, missing: &str) {
+        match focus {
+            Some(index) => self.reveal_rule(index),
+            None => {
+                self.rule_reveal = None;
+                self.rule_query = Some(missing.to_owned());
+            }
+        }
         self.settings = Some(SettingsTab::Rules);
     }
 }

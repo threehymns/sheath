@@ -17,24 +17,17 @@ pub struct RuleEdit {
 
 impl RuleEdit {
     pub(super) fn opened(index: usize, rule: &Rule) -> RuleEdit {
-        let mut edit = RuleEdit {
-            index,
-            new: false,
-            draft: rule.clone(),
-            fields: BTreeMap::new(),
-            original: rule.clone(),
-            error: None,
-            shown_dirty: false,
-            menu: None,
-        };
-        edit.reseed();
-        edit
+        RuleEdit::new(index, false, rule.clone())
     }
 
     pub(super) fn added(index: usize, rule: Rule) -> RuleEdit {
+        RuleEdit::new(index, true, rule)
+    }
+
+    fn new(index: usize, new: bool, rule: Rule) -> RuleEdit {
         let mut edit = RuleEdit {
             index,
-            new: true,
+            new,
             draft: rule.clone(),
             fields: BTreeMap::new(),
             original: rule,
@@ -59,12 +52,6 @@ impl RuleEdit {
                 .get(key)
                 .is_none_or(|field| field.text != seeded.text)
         })
-    }
-
-    pub fn discard(&mut self) {
-        self.draft = self.original.clone();
-        self.error = None;
-        self.reseed();
     }
 
     pub(super) fn reseed(&mut self) {

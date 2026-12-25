@@ -23,7 +23,7 @@ mod apk;
 #[cfg(not(target_arch = "wasm32"))]
 mod decode;
 #[cfg(not(target_arch = "wasm32"))]
-use decode::decode;
+pub(super) use decode::decode;
 use rune::{Image, ImageCache, ImageId, Latest, Waker};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -52,7 +52,42 @@ pub(super) struct ArchiveSource {
     pub(super) source: String,
 }
 
-#[derive(Clone, Debug)]
+/// The device scale a decode was asked for, kept as a value that can be compared and hashed
+/// by its bits: `f32` has neither `Eq` nor `Hash`, and a scale change is a new key.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Scale(f32);
+
+impl Scale {
+    fn new(scale: f32) -> Scale {
+        Scale(scale.max(1.0))
+    }
+
+    pub(super) fn get(self) -> f32 {
+        self.0
+    }
+}
+
+impl PartialEq for Scale {
+    fn eq(&self, other: &Scale) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for Scale {}
+
+impl Hash for Scale {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl PartialEq<f32> for Scale {
+    fn eq(&self, other: &f32) -> bool {
+        self.0.to_bits() == other.to_bits()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Key {
     pub(super) path: PathBuf,
     // An edited file has a new key, so an old preview is never shown for it. Time alone is not
@@ -63,7 +98,7 @@ pub(super) struct Key {
     pub(super) pixels: u32,
     // The device scale the decode was asked for, so Rune rasterizes SVGs at the same scale and
     // a scale change is a new key rather than a stale-resolution hit.
-    pub(super) scale: f32,
+    pub(super) scale: Scale,
     // An entry inside an archive has no path a decoder could read; this names where its bytes
     // are fetched from on the worker.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -83,7 +118,7 @@ impl Key {
             modified,
             size,
             pixels,
-            scale: scale.max(1.0),
+            scale: Scale::new(scale),
             archive: None,
         }
     }
@@ -103,36 +138,12 @@ impl Key {
             modified,
             size,
             pixels,
-            scale: scale.max(1.0),
+            scale: Scale::new(scale),
             archive: Some(ArchiveSource {
                 file: file.to_path_buf(),
                 source,
             }),
         }
-    }
-}
-
-impl PartialEq for Key {
-    fn eq(&self, other: &Key) -> bool {
-        self.path == other.path
-            && self.modified == other.modified
-            && self.size == other.size
-            && self.pixels == other.pixels
-            && self.scale.to_bits() == other.scale.to_bits()
-            && self.archive == other.archive
-    }
-}
-
-impl Eq for Key {}
-
-impl Hash for Key {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.path.hash(state);
-        self.modified.hash(state);
-        self.size.hash(state);
-        self.pixels.hash(state);
-        self.scale.to_bits().hash(state);
-        self.archive.hash(state);
     }
 }
 
@@ -181,7 +192,7 @@ impl Decoded {
             },
             Decoded::ViaRune(path) => match cache {
                 Some(cache) => {
-                    let size_pt = key.pixels as f32 / key.scale;
+                    let size_pt = key.pixels as f32 / key.scale.get();
                     // Rune keys `file` by path and pixel size alone, so handing it a rewritten
                     // file whose identity differs from a hand-off it still holds would recall
                     // the old picture. That hand-off takes the keyed-bytes route instead.
@@ -194,7 +205,10 @@ impl Decoded {
                     if stale && let Some(image) = stale_rune_image(cache, &path, key, size_pt) {
                         return (Some(settle(image)), None);
                     }
-                    (Some(settle(cache.file(&path, size_pt, key.scale))), None)
+                    (
+                        Some(settle(cache.file(&path, size_pt, key.scale.get()))),
+                        None,
+                    )
                 }
                 None => (None, None),
             },
@@ -202,8 +216,8 @@ impl Decoded {
                 Some(cache) => (
                     Some(settle(cache.svg(
                         svg,
-                        key.pixels as f32 / key.scale,
-                        key.scale,
+                        key.pixels as f32 / key.scale.get(),
+                        key.scale.get(),
                     ))),
                     None,
                 ),
@@ -225,7 +239,7 @@ fn stale_rune_image(cache: &ImageCache, path: &Path, key: &Key, size_pt: f32) ->
         path,
         keyed_id(path, key.size, key.modified),
         size_pt,
-        key.scale,
+        key.scale.get(),
     )
 }
 
@@ -331,13 +345,6 @@ fn keyed_id(path: &Path, size: u64, modified: Option<SystemTime>) -> ImageId {
     id
 }
 
-/// Decode a file at a chosen longest side, for the thumbnails, which share the preview's
-/// decoders but not its size. The key already carries the file's time and size, so a thumbnail
-/// decode is the same identity the cache keeps it under.
-pub(super) fn decode_at(key: &Key) -> Decoded {
-    decode(key)
-}
-
 pub(super) struct Previewer {
     jobs: Latest<Finished>,
     recent: VecDeque<(Key, Image)>,
@@ -375,22 +382,17 @@ impl Previewer {
         scale: f32,
     ) -> Option<Image> {
         let key = Key::file(path, modified, size, preview_pixels(scale), scale);
-        if let Some(image) = self.recall(&key) {
-            // The kept handle is newer than anything still decoding.
-            self.jobs.cancel();
+        if let Some(image) = self.recall_or_cancel(&key) {
             return Some(image);
         }
         // A shared folder's bytes only reach the page through the browser, which decodes the
         // picture itself; `take` lands its pixels once they arrive.
         #[cfg(target_arch = "wasm32")]
-        if crate::vfs::request_preview(path, modified, size, key.pixels, key.scale) {
+        if crate::vfs::request_preview(path, modified, size, key.pixels, key.scale.get()) {
             self.jobs.cancel();
             return None;
         }
-        let cache = self.cache.clone();
-        let handed = self.handed.clone();
-        self.jobs
-            .request_opt(key, move |key| render(&key, cache.as_deref(), &handed));
+        self.submit(key);
         None
     }
 
@@ -418,15 +420,26 @@ impl Previewer {
             file,
             source,
         );
-        if let Some(image) = self.recall(&key) {
-            self.jobs.cancel();
+        if let Some(image) = self.recall_or_cancel(&key) {
             return Some(image);
         }
+        self.submit(key);
+        None
+    }
+
+    /// A kept render for `key`, cancelling anything still decoding since the kept handle is
+    /// newer than it.
+    fn recall_or_cancel(&mut self, key: &Key) -> Option<Image> {
+        let image = self.recall(key)?;
+        self.jobs.cancel();
+        Some(image)
+    }
+
+    fn submit(&mut self, key: Key) {
         let cache = self.cache.clone();
         let handed = self.handed.clone();
         self.jobs
             .request_opt(key, move |key| render(&key, cache.as_deref(), &handed));
-        None
     }
 
     pub(super) fn take(&mut self) -> Option<Finished> {
@@ -506,7 +519,11 @@ pub(crate) fn bench_decode(path: &Path, max: u32) -> Result<(u32, u32, Vec<u8>),
 /// `request_opt` settles it without landing or waking the window; a failure returns its
 /// `Finished` with the error, and still lands. Asking again once a cache is attached (the
 /// next selection of the file) decodes it for real.
-fn render(key: &Key, cache: Option<&ImageCache>, handed: &HandedOffs) -> Option<Finished> {
+pub(super) fn render(
+    key: &Key,
+    cache: Option<&ImageCache>,
+    handed: &HandedOffs,
+) -> Option<Finished> {
     let (image, error) = decode(key).into_image(cache, key, handed);
     if image.is_none() && error.is_none() {
         return None;
@@ -879,6 +896,16 @@ mod tests {
             "photo.png".into(),
         );
         assert_ne!(one, other_archive);
+        let other_source = Key::archive(
+            path,
+            None,
+            10,
+            pixels,
+            2.0,
+            Path::new("a.zip"),
+            "other.png".into(),
+        );
+        assert_ne!(one, other_source);
     }
 
     /// `into_image` hands Rune the point size and scale behind the key's pixel size, so an SVG
@@ -919,7 +946,7 @@ mod tests {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn decode(key: &Key) -> Decoded {
+pub(super) fn decode(key: &Key) -> Decoded {
     // Shared pictures are decoded by the browser, which `Previewer::request` asks first; this
     // only runs when that declined, so the browser is also the one that said no.
     if crate::vfs::is_granted(&key.path) {
