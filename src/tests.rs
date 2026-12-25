@@ -17,6 +17,7 @@ mod perf_drop;
 mod perf_find;
 mod perf_lookup;
 mod perf_preview;
+mod perf_remove;
 mod perf_rules_glob;
 mod perf_selection;
 mod perf_startup;
