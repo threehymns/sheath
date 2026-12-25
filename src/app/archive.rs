@@ -69,6 +69,12 @@ pub(super) struct Archive {
     /// The folder inside the archive on screen, empty at its root.
     pub(super) inner: String,
     items: Vec<Item>,
+    /// Lowercased entry names packed back to back with NUL separators, in `items` order:
+    /// searching one contiguous byte range is cheaper than walking every `Item` and folding
+    /// each name. NUL cannot appear in a normal search query, so a match never crosses names.
+    folded_names: String,
+    /// The byte offset in `folded_names` where each item's name starts, parallel to `items`.
+    folded_starts: Vec<usize>,
     // Per-folder counts derived from `items`, rebuilt whenever they are: how many
     // immediate children a folder holds, and the bytes and item count below it.
     stats: HashMap<String, DirStat>,
@@ -169,16 +175,39 @@ struct Item {
     zip_index: Option<usize>,
 }
 
+/// The search view of `items`: each name lowercased the way `contains_folded` folds it,
+/// packed into one buffer with NUL separators, plus each name's starting offset.
+fn folded_names(items: &[Item]) -> (String, Vec<usize>) {
+    let total: usize = items.iter().map(|item| item.name.len() + 1).sum();
+    let mut folded = String::with_capacity(total);
+    let mut starts = Vec::with_capacity(items.len());
+    for item in items {
+        starts.push(folded.len());
+        if item.name.is_ascii() {
+            for byte in item.name.bytes() {
+                folded.push(byte.to_ascii_lowercase() as char);
+            }
+        } else {
+            folded.extend(item.name.chars().flat_map(char::to_lowercase));
+        }
+        folded.push('\0');
+    }
+    (folded, starts)
+}
+
 impl Archive {
     pub(super) fn open(file: PathBuf, inner: String) -> Result<Archive, String> {
         let items = read_items(&file)?;
         debug_assert_sorted(&items);
         let stats = dir_stats(&items);
+        let (folded_names, folded_starts) = folded_names(&items);
         let inner = normalize(&inner);
         Ok(Archive {
             file,
             inner,
             items,
+            folded_names,
+            folded_starts,
             stats,
             fresh: true,
         })
@@ -198,7 +227,10 @@ impl Archive {
         let items = read_items(&self.file)?;
         debug_assert_sorted(&items);
         self.stats = dir_stats(&items);
+        let (folded_names, folded_starts) = folded_names(&items);
         self.items = items;
+        self.folded_names = folded_names;
+        self.folded_starts = folded_starts;
         self.drop_missing_inner();
         Ok(())
     }
@@ -244,16 +276,21 @@ impl Archive {
         self.item(inner).filter(|item| !item.is_dir)
     }
 
-    /// The items under `prefix`: one contiguous range of the sorted items, found by two
-    /// binary searches instead of a scan of every entry.
-    fn prefix_range(&self, prefix: &str) -> &[Item] {
+    /// The indices of the items under `prefix`: one contiguous range of the sorted items,
+    /// found by two binary searches instead of a scan of every entry.
+    fn prefix_bounds(&self, prefix: &str) -> std::ops::Range<usize> {
         let lo = self
             .items
             .partition_point(|item| item.inner.as_str() < prefix);
         let hi = self
             .items
             .partition_point(|item| item.inner.as_str() < prefix || item.inner.starts_with(prefix));
-        &self.items[lo..hi]
+        lo..hi
+    }
+
+    /// The items under `prefix`.
+    fn prefix_range(&self, prefix: &str) -> &[Item] {
+        &self.items[self.prefix_bounds(prefix)]
     }
 
     /// The folder above the one on screen, or None at the archive's root.
@@ -307,18 +344,95 @@ impl Archive {
         } else {
             format!("{}/", self.inner)
         };
+        // The folded buffer is lowercased, so an uppercase ASCII query would not match the
+        // same names the per-name fold does on non-ASCII entries: those rare queries take the
+        // original scan. Empty and NUL-bearing queries also do, since NUL separates the names.
+        if query.is_empty()
+            || query.contains('\0')
+            || (query.is_ascii() && query.bytes().any(|byte| byte.is_ascii_uppercase()))
+        {
+            return self.search_scan(&prefix, query, limit, show_hidden);
+        }
+        let bounds = self.prefix_bounds(&prefix);
+        if bounds.start >= bounds.end {
+            return super::scan::Found::default();
+        }
+        let starts = &self.folded_starts[bounds.start..bounds.end];
+        let start_offset = starts[0];
+        let end_offset = self
+            .folded_starts
+            .get(bounds.end)
+            .copied()
+            .unwrap_or(self.folded_names.len());
+        let haystack = &self.folded_names[start_offset..end_offset];
         let mut entries = Vec::new();
         let mut truncated = false;
-        for item in self.prefix_range(&prefix) {
+        let mut cursor = 0usize;
+        while let Some(found) = haystack[cursor..].find(query) {
+            let offset = cursor + found;
+            let relative_index =
+                starts.partition_point(|&start| start <= start_offset + offset) - 1;
+            let index = bounds.start + relative_index;
+            let item = &self.items[index];
+            let next_offset = self
+                .folded_starts
+                .get(index + 1)
+                .copied()
+                .unwrap_or(self.folded_names.len());
+            cursor = next_offset - start_offset;
             let Some(rest) = item.inner.strip_prefix(&prefix) else {
                 continue;
             };
-            if rest.is_empty() || !super::scan::contains_folded(&item.name, query) {
+            if rest.is_empty() {
                 continue;
             }
             // A match under a hidden folder is hidden itself, however plain its leaf name
             // reads — the listing filter only sees the leaf, so the search must skip it
             // here, as the disk walk never visits a hidden folder when they are off.
+            if !show_hidden
+                && rest
+                    .split('/')
+                    .any(|part| part.starts_with('.') && part != "." && part != "..")
+            {
+                continue;
+            }
+            if entries.len() >= limit {
+                truncated = true;
+                break;
+            }
+            let relative = match rest.rsplit_once('/') {
+                Some((folder, _)) if !folder.is_empty() => Some(folder.to_owned()),
+                _ => None,
+            };
+            entries.push(Entry::archived(
+                self.file.join(&item.inner),
+                item.name.clone(),
+                item.is_dir,
+                item.size,
+                item.modified,
+                relative,
+            ));
+        }
+        super::scan::Found { entries, truncated }
+    }
+
+    /// The original per-item search, used for queries the folded buffer cannot answer exactly.
+    fn search_scan(
+        &self,
+        prefix: &str,
+        query: &str,
+        limit: usize,
+        show_hidden: bool,
+    ) -> super::scan::Found {
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        for item in self.prefix_range(prefix) {
+            let Some(rest) = item.inner.strip_prefix(prefix) else {
+                continue;
+            };
+            if rest.is_empty() || !super::scan::contains_folded(&item.name, query) {
+                continue;
+            }
             if !show_hidden
                 && rest
                     .split('/')
@@ -1478,6 +1592,89 @@ mod tests {
             "an entry that is no longer there previews nothing"
         );
         std::fs::remove_file(&zip_path).ok();
+    }
+
+    #[test]
+    fn folded_search_agrees_with_per_item_scan_for_edge_cases() {
+        use std::io::Write as _;
+
+        let path = temp("folded-search-parity.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            for (inner, body) in [
+                ("notes.txt", &b"root"[..]),
+                ("NotesTXT.md", &b"root"[..]),
+                ("folder/notes.txt", &b"folder"[..]),
+                ("folder/README.TXT", &b"folder"[..]),
+                (".hidden/notes.txt", &b"hidden"[..]),
+                ("folder/.secret/notes.txt", &b"hidden"[..]),
+            ] {
+                writer.start_file(inner, options).unwrap();
+                writer.write_all(body).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let mut archive = Archive::open(path.clone(), String::new()).unwrap();
+        let snapshot = |found: super::super::scan::Found| {
+            (
+                found
+                    .entries
+                    .into_iter()
+                    .map(|entry| {
+                        (
+                            entry.path,
+                            entry.name,
+                            entry.relative,
+                            entry.is_dir,
+                            entry.size,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                found.truncated,
+            )
+        };
+        let queries = [
+            "notes",
+            "TXT",
+            "txt",
+            "zzzznomatch",
+            "übersicht",
+            "ÜBERSICHT",
+            "knotes",
+            "KNOTES",
+            "a/b",
+            "",
+            "notes\0",
+            ".notes",
+            "readme",
+        ];
+        for inner in ["", "folder", "folder/.secret"] {
+            archive.inner = inner.to_owned();
+            for show_hidden in [false, true] {
+                for limit in [0usize, 1, 2, 10] {
+                    for query in queries {
+                        let got = snapshot(archive.search(query, limit, show_hidden));
+                        let want = snapshot(archive.search_scan(
+                            &if inner.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{inner}/")
+                            },
+                            query,
+                            limit,
+                            show_hidden,
+                        ));
+                        assert_eq!(
+                            got, want,
+                            "search diverged for inner={inner:?} hidden={show_hidden} \
+                             limit={limit} query={query:?}"
+                        );
+                    }
+                }
+            }
+        }
+        std::fs::remove_file(&path).ok();
     }
 
     // Benchmarks for the archive index scans. Fixtures are built before any timing, and
