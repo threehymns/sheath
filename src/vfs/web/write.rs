@@ -9,31 +9,68 @@ use super::grant::{grant_for, push_to_grant};
 use super::read::{invalidate, read, require_listed_subtree};
 use super::state::op_done;
 use super::store;
-use super::tree::Item;
 use super::{missing, normalize, with};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Drops the cached listing of the folder holding `path`, so the reload a mutation ends with
-/// re-asks the browser for that folder instead of answering from the tree. A path outside a
-/// shared folder has nothing cached to drop.
+/// Drops the cached listing of the folder holding `path`, and every row below it, so the
+/// reload a mutation ends with re-asks the browser for that folder instead of answering from
+/// the tree. Any request in flight for that folder or below is cancelled too, so its stale
+/// answer cannot land after the change. A path outside a shared folder has nothing cached to
+/// drop.
 fn invalidate_parent(path: &Path) {
     if let Some(parent) = path.parent() {
+        with(|tree| tree.cancel_pending_tree(parent));
         invalidate(parent);
     }
 }
 
-/// Drops only the parent folder's own listed mark, keeping every tree row. Making a folder
-/// changes nothing in its siblings' listings, and a recursive copy is still inserting into the
-/// folder it just made — and reading source rows beside it — when this runs, so the full
-/// `invalidate_parent` (which drops every row below the parent, the new folder included) would
-/// strand the copy it belongs to. The next listing of the parent still re-asks the browser and
-/// prunes whatever the browser does not report.
+/// Drops only the parent folder's own listed mark and pending listing, keeping every tree row.
+/// Making a folder changes nothing in its siblings' listings, and a recursive copy is still
+/// inserting into the folder it just made — and reading source rows beside it — when this runs,
+/// so the full `invalidate_parent` (which drops every row below the parent, the new folder
+/// included) would strand the copy it belongs to. The next listing of the parent still re-asks
+/// the browser and prunes whatever the browser does not report.
 fn unlist_parent(path: &Path) {
     if let Some(parent) = path.parent() {
         with(|tree| {
             tree.listed.remove(parent);
+            tree.cancel_pending(parent);
         });
+    }
+}
+
+/// Every path at or below `path`, captured before a move so the old locations' OPFS copies
+/// can be forgotten after the move lands.
+fn subtree_paths(path: &Path) -> Vec<PathBuf> {
+    with(|tree| {
+        tree.items
+            .iter()
+            .filter(|item| item.path == path || item.path.starts_with(path))
+            .map(|item| item.path.clone())
+            .collect()
+    })
+}
+
+/// Saves every file at or below `path` whose new location OPFS keeps, so a copy or move into
+/// Sheath's own folders survives the next visit.
+fn persist_tree(path: &Path) {
+    let files: Vec<(PathBuf, Vec<u8>)> = with(|tree| {
+        tree.items
+            .iter()
+            .filter(|item| {
+                !item.is_dir
+                    && (item.path == path || item.path.starts_with(path))
+                    && item.path.parent().is_some_and(|parent| {
+                        parent == Path::new(super::CONFIG_DIR)
+                            || parent == Path::new(super::STATE_DIR)
+                    })
+            })
+            .map(|item| (item.path.clone(), item.content.clone()))
+            .collect()
+    });
+    for (path, content) in files {
+        store::persist(&path, &content);
     }
 }
 
@@ -89,7 +126,7 @@ fn fetch_unfetched(from: &Path) -> io::Result<()> {
 
 pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let path = normalize(path.as_ref());
-    let contents = contents.as_ref().to_vec();
+    let contents = contents.as_ref();
     if let Some((id, rel)) = grant_for(&path) {
         if rel.is_empty() {
             return Err(io::Error::new(
@@ -104,53 +141,51 @@ pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<(
                     format!("{}: is a folder", path.display()),
                 ));
             }
-            if tree.find_mut(&path).is_some() {
-                let modified = tree.stamp();
-                let len = contents.len() as u64;
-                if let Some(item) = tree.find_mut(&path) {
-                    item.content = contents.clone();
-                    item.len = len;
-                    item.modified = modified;
-                    item.fetched = true;
+            if tree.find(&path).is_none() {
+                let parent = path.parent().ok_or_else(|| missing(&path))?;
+                if !tree.find(parent).is_some_and(|item| item.is_dir) {
+                    return Err(missing(parent));
                 }
-                return Ok(());
             }
-            tree.insert(path.clone(), false, contents.clone())
+            Ok(())
         })?;
-        browser::write(id, &rel, &contents, op_done);
+        browser::write(id, &rel, contents, op_done);
         invalidate_parent(&path);
         return Ok(());
     }
-    with(|tree| {
+    let contents = contents.to_vec();
+    let len = contents.len() as u64;
+    let saved = contents.clone();
+    with(|tree| -> io::Result<()> {
         if tree.find(&path).is_some_and(|item| item.is_dir) {
             return Err(io::Error::new(
                 io::ErrorKind::IsADirectory,
                 format!("{}: is a folder", path.display()),
             ));
         }
-        if tree.find_mut(&path).is_some() {
-            let modified = tree.stamp();
-            let len = contents.len() as u64;
-            if let Some(item) = tree.find_mut(&path) {
-                item.content = contents;
-                item.len = len;
-                item.modified = modified;
-                item.fetched = true;
-            }
+        let modified = tree.stamp();
+        if let Some(item) = tree.find_mut(&path) {
+            item.content = contents;
+            item.len = len;
+            item.modified = modified;
+            item.fetched = true;
             return Ok(());
         }
         tree.insert(path.clone(), false, contents)
     })?;
-    let saved = with(|tree| tree.find(&path).map(|item| item.content.clone()));
-    if let Some(saved) = saved {
-        store::persist(&path, &saved);
-    }
+    store::persist(&path, &saved);
     Ok(())
 }
 
 pub fn create_dir(path: &Path) -> io::Result<()> {
     let path = normalize(path);
     if let Some((id, rel)) = grant_for(&path) {
+        if rel.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{}: already exists", path.display()),
+            ));
+        }
         with(|tree| tree.insert(path.clone(), true, Vec::new()))?;
         browser::create_dir(id, &rel, op_done);
         unlist_parent(&path);
@@ -166,7 +201,6 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
     // next time the folder is listed and pruned.
     let mut granted: Vec<(u32, String)> = Vec::new();
     let mut created: Vec<PathBuf> = Vec::new();
-    let mut created_in_grant = false;
     with(|tree| {
         let mut built = PathBuf::from("/");
         for part in path.components() {
@@ -185,9 +219,10 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
                 None => {
                     tree.insert(built.clone(), true, Vec::new())?;
                     if let Some((id, rel)) = grant_for(&built) {
-                        granted.push((id, rel));
+                        if !rel.is_empty() {
+                            granted.push((id, rel));
+                        }
                         created.push(built.clone());
-                        created_in_grant = true;
                     }
                 }
             }
@@ -197,10 +232,8 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
     for (id, rel) in granted {
         browser::create_dir(id, &rel, op_done);
     }
-    if created_in_grant {
-        for created_path in &created {
-            unlist_parent(created_path);
-        }
+    for created_path in &created {
+        unlist_parent(created_path);
     }
     Ok(())
 }
@@ -219,6 +252,23 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     let from = normalize(from.as_ref());
     let to = normalize(to.as_ref());
+    if from == to {
+        return with(|tree| {
+            if tree.find(&from).is_some() {
+                Ok(())
+            } else {
+                Err(missing(&from))
+            }
+        });
+    }
+    if let Some((_, from_rel)) = grant_for(&from)
+        && from_rel.is_empty()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: a shared folder cannot be moved", from.display()),
+        ));
+    }
     match (grant_for(&from), grant_for(&to)) {
         (Some((id, from_rel)), Some((to_id, to_rel))) => {
             if id != to_id {
@@ -272,15 +322,18 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
                 ));
             }
             let content = read(&from)?;
+            let len = content.len() as u64;
             with(|tree| -> io::Result<()> {
                 tree.relocate(&from, &to)?;
-                if let Some(item) = tree.find_mut(&to) {
-                    item.len = content.len() as u64;
-                    item.content = content.clone();
-                    item.fetched = true;
-                }
+                let item = tree
+                    .find_mut(&to)
+                    .expect("relocate leaves the item at its destination");
+                item.len = len;
+                item.content = content;
+                item.fetched = true;
                 Ok(())
             })?;
+            persist_tree(&to);
             browser::remove_entry(id, &from_rel, false, op_done);
             invalidate_parent(&from);
             Ok(())
@@ -293,6 +346,7 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
             // surface `WouldBlock` (the caller retries) rather than pushing an empty file.
             fetch_unfetched(&from)?;
             let ops = with(|tree| push_to_grant(tree, &from, &to))?;
+            let moved = subtree_paths(&from);
             with(|tree| tree.relocate(&from, &to))?;
             for (id, rel, is_dir, content) in ops {
                 if is_dir {
@@ -301,9 +355,11 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
                     browser::write(id, &rel, &content, op_done);
                 }
             }
-            // A persisted demo file that moved into a shared folder must not resurrect
+            // Persisted demo files that moved into a shared folder must not resurrect
             // in the demo tree from OPFS on the next visit.
-            store::forget(&from);
+            for path in &moved {
+                store::forget(path);
+            }
             invalidate_parent(&to);
             Ok(())
         }
@@ -313,19 +369,18 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
             // its row, as the move into a shared folder does above.
             require_listed_subtree(&from)?;
             fetch_unfetched(&from)?;
-            let saved = with(|tree| -> io::Result<Option<Vec<u8>>> {
-                tree.relocate(&from, &to)?;
-                Ok(tree.find(&to).map(|item| item.content.clone()))
-            })?;
+            let moved = subtree_paths(&from);
+            with(|tree| tree.relocate(&from, &to))?;
             // `config::write_atomic` writes a temporary file and renames it into place, so the
-            // saved copy is always the destination of a rename. The source's saved copy goes
+            // saved copy is always the destination of a rename. The source's saved copies go
             // first (a no-op for the atomic temp, whose name OPFS never keeps), so a rename
-            // between two persisted names — or onto the source's own name — ends with the
-            // destination's bytes saved and no copy left to resurrect the source.
-            store::forget(&from);
-            if let Some(content) = saved {
-                store::persist(&to, &content);
+            // between two persisted names ends with the destination's bytes saved and no copy
+            // left to resurrect the source; a moved folder's persisted children are forgotten
+            // the same way.
+            for path in &moved {
+                store::forget(path);
             }
+            persist_tree(&to);
             Ok(())
         }
     }
@@ -390,8 +445,13 @@ fn copy_dir(from: &Path, to: &Path) -> io::Result<u64> {
         match copied {
             Ok(len) => total += len,
             Err(err) => {
-                let _ = remove_dir_all(to);
-                return Err(err);
+                return Err(match remove_dir_all(to) {
+                    Ok(()) => err,
+                    Err(cleanup) => io::Error::new(
+                        err.kind(),
+                        format!("{err}; could not remove the partial copy: {cleanup}"),
+                    ),
+                });
             }
         }
     }
@@ -407,35 +467,24 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
         return copy_dir(&from, &to);
     }
     if let Some((id, from_rel)) = grant_for(&from) {
-        let (len, content, fetched) = with(|tree| {
+        let (len, content, fetched) = with(|tree| -> io::Result<_> {
             let item = tree.find(&from).ok_or_else(|| missing(&from))?;
-            if item.is_dir {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{}: is a folder", from.display()),
-                ));
-            }
             Ok((item.len, item.content.clone(), item.fetched))
         })?;
         match grant_for(&to) {
             Some((to_id, to_rel)) if to_id == id => {
+                with(|tree| -> io::Result<()> {
+                    tree.insert(to.clone(), false, content.clone())?;
+                    let item = tree.find_mut(&to).expect("just inserted");
+                    item.len = len;
+                    item.fetched = fetched;
+                    Ok(())
+                })?;
                 if fetched && !content.is_empty() {
                     browser::write(id, &to_rel, &content, op_done);
                 } else {
                     browser::copy_entry(id, &from_rel, &to_rel, op_done);
                 }
-                with(|tree| {
-                    let modified = tree.stamp();
-                    tree.items.push(Item {
-                        path: to.clone(),
-                        is_dir: false,
-                        len,
-                        content,
-                        modified,
-                        readonly: false,
-                        fetched,
-                    });
-                });
                 invalidate_parent(&to);
                 Ok(len)
             }
@@ -445,8 +494,8 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
                 // for an unfetched file and surfaces `WouldBlock` until they land.
                 let content = read(&from)?;
                 let len = content.len() as u64;
+                with(|tree| tree.insert(to.clone(), false, content.clone()))?;
                 browser::write(to_id, &to_rel, &content, op_done);
-                with(|tree| tree.insert(to.clone(), false, content))?;
                 invalidate_parent(&to);
                 Ok(len)
             }
@@ -455,43 +504,33 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
                 // fetched yet; `read` asks the browser for them.
                 let content = read(&from)?;
                 let len = content.len() as u64;
-                with(|tree| tree.insert(to, false, content))?;
+                with(|tree| tree.insert(to.clone(), false, content.clone()))?;
+                store::persist(&to, &content);
                 Ok(len)
             }
         }
     } else if let Some((id, to_rel)) = grant_for(&to) {
-        let (fetched, content) = with(|tree| {
+        let (fetched, content) = with(|tree| -> io::Result<_> {
             let item = tree.find(&from).ok_or_else(|| missing(&from))?;
-            if item.is_dir {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{}: is a folder", from.display()),
-                ));
-            }
             Ok((item.fetched, item.content.clone()))
         })?;
         // A mirrored file's row clones empty until fetched; `read` asks for its bytes
         // and surfaces `WouldBlock` until they land, rather than copying an empty file.
         let content = if fetched { content } else { read(&from)? };
-        browser::write(id, &to_rel, &content, op_done);
         let len = content.len() as u64;
-        with(|tree| tree.insert(to.clone(), false, content))?;
+        with(|tree| tree.insert(to.clone(), false, content.clone()))?;
+        browser::write(id, &to_rel, &content, op_done);
         invalidate_parent(&to);
         Ok(len)
     } else {
-        let (fetched, content) = with(|tree| {
+        let (fetched, content) = with(|tree| -> io::Result<_> {
             let item = tree.find(&from).ok_or_else(|| missing(&from))?;
-            if item.is_dir {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{}: is a folder", from.display()),
-                ));
-            }
             Ok((item.fetched, item.content.clone()))
         })?;
         let content = if fetched { content } else { read(&from)? };
         let len = content.len() as u64;
-        with(|tree| tree.insert(to, false, content))?;
+        with(|tree| tree.insert(to.clone(), false, content.clone()))?;
+        store::persist(&to, &content);
         Ok(len)
     }
 }
@@ -533,57 +572,15 @@ pub fn remove_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
-pub fn remove_dir(path: &Path) -> io::Result<()> {
-    let path = normalize(path);
-    if let Some((id, rel)) = grant_for(&path) {
-        with(|tree| {
-            let Some(item) = tree.find(&path) else {
-                return Err(missing(&path));
-            };
-            if !item.is_dir {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    format!("{}: not a folder", path.display()),
-                ));
-            }
-            if !tree.children(&path).is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::DirectoryNotEmpty,
-                    format!("{}: the folder is not empty", path.display()),
-                ));
-            }
-            tree.items.retain(|item| item.path != path);
-            Ok(())
-        })?;
-        browser::remove_entry(id, &rel, false, op_done);
-        invalidate_parent(&path);
-        return Ok(());
-    }
-    with(|tree| {
-        let Some(item) = tree.find(&path) else {
-            return Err(missing(&path));
-        };
-        if !item.is_dir {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                format!("{}: not a folder", path.display()),
-            ));
-        }
-        if !tree.children(&path).is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::DirectoryNotEmpty,
-                format!("{}: the folder is not empty", path.display()),
-            ));
-        }
-        tree.items.retain(|item| item.path != path);
-        Ok(())
-    })
-}
-
 pub fn remove_dir_all(path: &Path) -> io::Result<()> {
     let path = normalize(path);
     if let Some((id, rel)) = grant_for(&path) {
+        if rel.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{}: a shared folder cannot be removed", path.display()),
+            ));
+        }
         with(|tree| {
             if tree.find(&path).is_none() {
                 return Err(missing(&path));
