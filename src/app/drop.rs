@@ -1382,7 +1382,7 @@ impl App {
                 continue;
             }
             if crate::vfs::lexists(path) {
-                match super::files::remove_entry_checked(path) {
+                match super::files::remove_entry(path) {
                     Ok(()) => removed = true,
                     Err(err) => {
                         let name = path
