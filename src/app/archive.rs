@@ -328,11 +328,7 @@ impl Archive {
             // A match under a hidden folder is hidden itself, however plain its leaf name
             // reads — the listing filter only sees the leaf, so the search must skip it
             // here, as the disk walk never visits a hidden folder when they are off.
-            if !show_hidden
-                && rest
-                    .split('/')
-                    .any(|part| part.starts_with('.') && part != "." && part != "..")
-            {
+            if !show_hidden && rest.split('/').any(|part| part.starts_with('.')) {
                 continue;
             }
             if entries.len() >= limit {
@@ -525,8 +521,8 @@ impl Archive {
         // exclusively. Each archive is read once for all of them: restarting a tar
         // reader per member would re-decompress everything before it, and restarting
         // a ZIP reader would re-parse its central directory per member.
-        match kind(&self.file) {
-            Some(Format::Tar(gz)) => {
+        match kind(&self.file).expect("an open archive has a format") {
+            Format::Tar(gz) => {
                 let mut targets: BTreeMap<String, (PathBuf, Option<u32>, Option<SystemTime>)> =
                     BTreeMap::new();
                 for (sub, rel) in &regulars {
@@ -534,7 +530,7 @@ impl Archive {
                 }
                 stream_tar_matches(&self.file, gz, &targets)?;
             }
-            Some(Format::Zip) => {
+            Format::Zip => {
                 let mut targets: Vec<ZipTarget> = Vec::new();
                 for (sub, rel) in &regulars {
                     let target = to.join(rel);
@@ -543,21 +539,23 @@ impl Archive {
                             format!("Couldn’t create “{}”: {err}", parent.display())
                         })?;
                     }
-                    let Some(index) = sub.zip_index else {
-                        return Err(format!("“{}” is no longer in the archive.", sub.inner));
-                    };
+                    let index = sub
+                        .zip_index
+                        .expect("a ZIP regular entry carries its index");
                     targets.push((index, sub.source.clone(), target, sub.mode, sub.modified));
                 }
                 if !targets.is_empty() {
                     stream_zip_matches(&self.file, &targets)?;
                 }
             }
-            None => return Err("That file is not an archive.".into()),
         }
         let mut skipped = 0;
         for (sub, rel) in hardlinks {
             let dest = to.join(rel);
-            let target_inner = sub.hardlink_target.as_deref().unwrap_or_default();
+            let target_inner = sub
+                .hardlink_target
+                .as_deref()
+                .expect("a hardlink entry carries its target");
             let Some(target_rel) = target_inner.strip_prefix(&prefix) else {
                 skipped += 1;
                 continue;
@@ -593,7 +591,11 @@ impl Archive {
                 fs::create_dir_all(parent)
                     .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
             }
-            if create_symlink(sub.symlink_target.as_deref().unwrap_or_default(), &dest)? {
+            let target = sub
+                .symlink_target
+                .as_deref()
+                .expect("a symlink entry carries its target");
+            if create_symlink(target, &dest)? {
                 skipped += 1;
             }
         }
@@ -615,10 +617,9 @@ impl Archive {
         let source = self
             .source_of(inner)
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
-        match kind(&self.file) {
-            Some(Format::Zip) => stream_zip_entry(&self.file, &source, out, to),
-            Some(Format::Tar(gz)) => stream_tar_entry(&self.file, gz, &source, out, to),
-            None => Err("That file is not an archive.".into()),
+        match kind(&self.file).expect("an open archive has a format") {
+            Format::Zip => stream_zip_entry(&self.file, &source, out, to),
+            Format::Tar(gz) => stream_tar_entry(&self.file, gz, &source, out, to),
         }
     }
 }
@@ -639,10 +640,13 @@ impl App {
     pub(super) fn open_archived_entry(&mut self, path: &Path, is_dir: bool) -> bool {
         if let Some(inner) = self.archive_inner(path) {
             if is_dir {
-                let file = self.archive.as_ref().map(|archive| archive.file.clone());
-                if let Some(file) = file {
-                    self.navigate_archive(file, inner);
-                }
+                let file = self
+                    .archive
+                    .as_ref()
+                    .expect("archive_inner found the archive")
+                    .file
+                    .clone();
+                self.navigate_archive(file, inner);
             } else if let Err(error) = self.open_archived(&inner) {
                 self.error = Some(error);
             }
@@ -657,35 +661,34 @@ impl App {
 
     /// Shows an archive's root as a folder.
     pub(crate) fn open_archive(&mut self, file: PathBuf) {
-        self.show_archive_location(Location::Archive {
-            file,
-            inner: String::new(),
-        });
+        self.show_archive_location(file, String::new());
     }
 
     /// Shows a folder inside an archive.
     pub(super) fn navigate_archive(&mut self, file: PathBuf, inner: String) {
-        self.show_archive_location(Location::Archive { file, inner });
+        self.show_archive_location(file, inner);
     }
 
     /// Shows an archive location only once it opens: the archive is parsed before the
     /// location is pushed, so a corrupt archive reports its error without entering the
     /// history (or truncating the forward steps) as if the window had gone there.
-    fn show_archive_location(&mut self, location: Location) {
+    fn show_archive_location(&mut self, file: PathBuf, inner: String) {
+        let location = Location::Archive {
+            file: file.clone(),
+            inner: inner.clone(),
+        };
         if self.location() == location {
             self.reload();
             return;
         }
-        if let Location::Archive { file, inner } = &location {
-            match Archive::open(file.clone(), inner.clone()) {
-                // Parked in `self.archive` for `show` to take: the archive is parsed
-                // once for this navigation, not once to prove it opens and again to
-                // show it.
-                Ok(opened) => self.archive = Some(opened),
-                Err(error) => {
-                    self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
-                    return;
-                }
+        match Archive::open(file.clone(), inner) {
+            // Parked in `self.archive` for `show` to take: the archive is parsed
+            // once for this navigation, not once to prove it opens and again to
+            // show it.
+            Ok(opened) => self.archive = Some(opened),
+            Err(error) => {
+                self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                return;
             }
         }
         self.push(location.clone());
@@ -1133,7 +1136,10 @@ fn add(
         return Ok(());
     }
     let mut parts: Vec<&str> = inner.split('/').collect();
-    let leaf = parts.pop().unwrap_or_default().to_owned();
+    let leaf = parts
+        .pop()
+        .expect("a non-empty inner path has a leaf")
+        .to_owned();
     let mut path = String::new();
     for part in parts {
         if !path.is_empty() {
@@ -1271,17 +1277,12 @@ fn too_large(limit: u64) -> String {
     )
 }
 
-fn read_zip_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, String> {
-    let handle = File::open(file).map_err(|err| err.to_string())?;
-    let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
-    let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
-    if entry.size() > limit {
-        return Err(too_large(limit));
-    }
-    // The declared size is untrusted: cap the preallocation (a crafted header can
-    // claim exabytes) and let the read grow only as bytes actually arrive.
-    let mut bytes = Vec::with_capacity(entry.size().min(8 * 1024 * 1024) as usize);
-    (&mut entry)
+/// Reads an entry's bytes up to `limit`. The declared size is untrusted: cap the
+/// preallocation (a crafted header can claim exabytes) and let the read grow only as bytes
+/// actually arrive; one byte past the limit is enough to refuse it.
+fn read_bounded(reader: &mut impl Read, declared: u64, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(declared.min(8 * 1024 * 1024) as usize);
+    reader
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| err.to_string())?;
@@ -1289,6 +1290,17 @@ fn read_zip_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, Stri
         return Err(too_large(limit));
     }
     Ok(bytes)
+}
+
+fn read_zip_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let handle = File::open(file).map_err(|err| err.to_string())?;
+    let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
+    let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
+    let declared = entry.size();
+    if declared > limit {
+        return Err(too_large(limit));
+    }
+    read_bounded(&mut entry, declared, limit)
 }
 
 fn read_tar_bounded(file: &Path, gz: bool, name: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -1306,16 +1318,7 @@ fn read_tar_bounded(file: &Path, gz: bool, name: &str, limit: u64) -> Result<Vec
         if declared > limit {
             return Err(too_large(limit));
         }
-        // The declared size is untrusted: cap the preallocation (a crafted header can
-        // claim exabytes) and let the read grow only as bytes actually arrive.
-        let mut bytes = Vec::with_capacity(declared.min(8 * 1024 * 1024) as usize);
-        (&mut entry)
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|err| err.to_string())?;
-        if bytes.len() as u64 > limit {
-            return Err(too_large(limit));
-        }
+        let bytes = read_bounded(&mut entry, declared, limit)?;
         if entry.header().entry_type() != tar::EntryType::GNUSparse
             && bytes.len() as u64 != declared
         {
