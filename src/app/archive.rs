@@ -908,10 +908,25 @@ fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
 }
 
 fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
-    let reader = open_reader(file, gz)?;
-    let mut archive = tar::Archive::new(reader);
+    // Gzip cannot seek, so it keeps the streaming reader; an uncompressed tar can seek past
+    // each entry, never reading the bytes before the one wanted.
+    if gz {
+        let reader = open_reader(file, gz)?;
+        let mut archive = tar::Archive::new(reader);
+        let entries = archive.entries().map_err(|err| err.to_string())?;
+        tar_items_from(entries)
+    } else {
+        let handle = File::open(file).map_err(|err| err.to_string())?;
+        let mut archive = tar::Archive::new(handle);
+        let entries = archive.entries_with_seek().map_err(|err| err.to_string())?;
+        tar_items_from(entries)
+    }
+}
+
+fn tar_items_from<'a, R: Read + 'a>(
+    entries: impl Iterator<Item = std::io::Result<tar::Entry<'a, R>>>,
+) -> Result<Vec<Item>, String> {
     let mut items = BTreeMap::new();
-    let entries = archive.entries().map_err(|err| err.to_string())?;
     for entry in entries {
         let entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path().map_err(|err| err.to_string())?;
@@ -1149,9 +1164,24 @@ fn read_zip_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, Stri
 }
 
 fn read_tar_bounded(file: &Path, gz: bool, name: &str, limit: u64) -> Result<Vec<u8>, String> {
-    let reader = open_reader(file, gz)?;
-    let mut archive = tar::Archive::new(reader);
-    let entries = archive.entries().map_err(|err| err.to_string())?;
+    if gz {
+        let reader = open_reader(file, gz)?;
+        let mut archive = tar::Archive::new(reader);
+        let entries = archive.entries().map_err(|err| err.to_string())?;
+        read_tar_bounded_from(entries, name, limit)
+    } else {
+        let handle = File::open(file).map_err(|err| err.to_string())?;
+        let mut archive = tar::Archive::new(handle);
+        let entries = archive.entries_with_seek().map_err(|err| err.to_string())?;
+        read_tar_bounded_from(entries, name, limit)
+    }
+}
+
+fn read_tar_bounded_from<'a, R: Read + 'a>(
+    entries: impl Iterator<Item = std::io::Result<tar::Entry<'a, R>>>,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
     for entry in entries {
         let mut entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path().map_err(|err| err.to_string())?;
@@ -1251,10 +1281,29 @@ fn stream_tar_matches(
     gz: bool,
     targets: &BTreeMap<String, (PathBuf, Option<u32>, Option<SystemTime>)>,
 ) -> Result<(), String> {
-    let reader = open_reader(file, gz)?;
-    let mut archive = tar::Archive::new(reader);
-    let entries = archive.entries().map_err(|err| err.to_string())?;
     let mut done: BTreeSet<String> = BTreeSet::new();
+    if gz {
+        let reader = open_reader(file, gz)?;
+        let mut archive = tar::Archive::new(reader);
+        let entries = archive.entries().map_err(|err| err.to_string())?;
+        stream_tar_matches_from(entries, targets, &mut done)?;
+    } else {
+        let handle = File::open(file).map_err(|err| err.to_string())?;
+        let mut archive = tar::Archive::new(handle);
+        let entries = archive.entries_with_seek().map_err(|err| err.to_string())?;
+        stream_tar_matches_from(entries, targets, &mut done)?;
+    }
+    if let Some(missing) = targets.keys().find(|name| !done.contains(*name)) {
+        return Err(format!("“{missing}” is no longer in the archive."));
+    }
+    Ok(())
+}
+
+fn stream_tar_matches_from<'a, R: Read + 'a>(
+    entries: impl Iterator<Item = std::io::Result<tar::Entry<'a, R>>>,
+    targets: &BTreeMap<String, (PathBuf, Option<u32>, Option<SystemTime>)>,
+    done: &mut BTreeSet<String>,
+) -> Result<(), String> {
     for entry in entries {
         let mut entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path().map_err(|err| err.to_string())?;
@@ -1276,9 +1325,6 @@ fn stream_tar_matches(
         drop(out);
         apply_metadata(target, *mode, *modified)?;
         done.insert(name);
-    }
-    if let Some(missing) = targets.keys().find(|name| !done.contains(*name)) {
-        return Err(format!("“{missing}” is no longer in the archive."));
     }
     Ok(())
 }
@@ -1358,9 +1404,25 @@ fn stream_tar_entry(
     to: &Path,
     exclusive: bool,
 ) -> Result<(), String> {
-    let reader = open_reader(file, gz)?;
-    let mut archive = tar::Archive::new(reader);
-    let entries = archive.entries().map_err(|err| err.to_string())?;
+    if gz {
+        let reader = open_reader(file, gz)?;
+        let mut archive = tar::Archive::new(reader);
+        let entries = archive.entries().map_err(|err| err.to_string())?;
+        stream_tar_entry_from(entries, name, to, exclusive)
+    } else {
+        let handle = File::open(file).map_err(|err| err.to_string())?;
+        let mut archive = tar::Archive::new(handle);
+        let entries = archive.entries_with_seek().map_err(|err| err.to_string())?;
+        stream_tar_entry_from(entries, name, to, exclusive)
+    }
+}
+
+fn stream_tar_entry_from<'a, R: Read + 'a>(
+    entries: impl Iterator<Item = std::io::Result<tar::Entry<'a, R>>>,
+    name: &str,
+    to: &Path,
+    exclusive: bool,
+) -> Result<(), String> {
     for entry in entries {
         let mut entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path().map_err(|err| err.to_string())?;
@@ -1657,6 +1719,48 @@ mod tests {
             builder.finish().unwrap();
         }
         bench_folder_extract("tar", &tar_path);
+        std::fs::remove_file(&tar_path).ok();
+    }
+
+    /// Manual benchmark: a tar whose last entry sits after a large member. Streaming
+    /// `.entries()` reads and discards every preceding byte just to reach the end; seeking
+    /// skips them. Run with:
+    /// `cargo test --release perf_tar_late_entry_seek -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_tar_late_entry_seek() {
+        let tar_path = temp("perf-tar-late-entry.tar");
+        const BIG: u64 = 64 * 1024 * 1024;
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(BIG);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "big.bin", std::io::repeat(0).take(BIG))
+                .unwrap();
+            let mut late = tar::Header::new_gnu();
+            late.set_size(4);
+            late.set_mode(0o644);
+            late.set_cksum();
+            builder
+                .append_data(&mut late, "late.txt", &b"late"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let at = std::time::Instant::now();
+        let archive = Archive::open(tar_path.clone(), String::new()).unwrap();
+        let open_ms = at.elapsed().as_secs_f64() * 1e3;
+        assert!(archive.file_item("late.txt").is_some());
+        let at = std::time::Instant::now();
+        let bytes = read_entry_bounded(&tar_path, "late.txt", 64).unwrap();
+        let read_ms = at.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(bytes, b"late");
+        println!(
+            "perf_tar_late_entry_seek open {open_ms:.4} ms, read late entry {read_ms:.4} ms \
+             (archive bytes {BIG})"
+        );
         std::fs::remove_file(&tar_path).ok();
     }
 }
