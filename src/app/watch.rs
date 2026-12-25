@@ -83,6 +83,21 @@ pub(super) struct Watch {
     pending_install: bool,
 }
 
+/// Why a watcher for `path` could not be opened or kept, as the notice says it.
+#[cfg(not(target_arch = "wasm32"))]
+fn watch_error(path: &Path, error: Option<&dyn std::fmt::Display>) -> String {
+    match error {
+        Some(error) => format!(
+            "Couldn’t watch “{}” to notice changes there: {error}",
+            path.display()
+        ),
+        None => format!(
+            "Couldn’t watch “{}” to notice changes there.",
+            path.display()
+        ),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Watch {
     pub(super) fn start(&mut self, path: &Path, wake: Waker) {
@@ -163,10 +178,7 @@ impl Watch {
                 let mut watcher = match built {
                     Ok(watcher) => watcher,
                     Err(error) => {
-                        let _ = opened_tx.send(Err(format!(
-                            "Couldn’t watch “{}” to notice changes there: {error}",
-                            watched.display()
-                        )));
+                        let _ = opened_tx.send(Err(watch_error(&watched, Some(&error))));
                         return;
                     }
                 };
@@ -181,10 +193,7 @@ impl Watch {
                     notify::RecursiveMode::NonRecursive
                 };
                 if let Err(error) = watcher.watch(&watched, mode) {
-                    let _ = opened_tx.send(Err(format!(
-                        "Couldn’t watch “{}” to notice changes there: {error}",
-                        watched.display()
-                    )));
+                    let _ = opened_tx.send(Err(watch_error(&watched, Some(&error))));
                     return;
                 }
                 // Hand changes over, then hold the watcher here until told to stop.
@@ -199,10 +208,7 @@ impl Watch {
                 let _ = stopped.recv();
             });
         if let Err(error) = spawned {
-            self.pending_error = Some(format!(
-                "Couldn’t watch “{}” to notice changes there: {error}",
-                path.display()
-            ));
+            self.pending_error = Some(watch_error(path, Some(&error)));
             return;
         }
         self.opened = Some(opened);
@@ -259,12 +265,7 @@ impl Watch {
             // Worker ended without answering (open failures report above): still wanted,
             // that is a failure to report, not to give up on in silence.
             Err(TryRecvError::Disconnected) => {
-                let error = self.want.clone().map(|path| {
-                    format!(
-                        "Couldn’t watch “{}” to notice changes there.",
-                        path.display()
-                    )
-                });
+                let error = self.want.clone().map(|path| watch_error(&path, None));
                 self.stopped = None;
                 (false, error)
             }
