@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::listing::SelectMode;
 use super::paths::open_external;
-use super::preview::Finished;
+use super::preview::{Finished, preview_pixels};
 use super::scan::starts_with_folded;
 
 use super::*;
@@ -151,6 +151,7 @@ impl App {
             _ => fresh,
         };
         self.preview_error = None;
+        let scale = self.image_scale();
         self.preview_image = match (&self.preview, &found) {
             (Some(Preview::Image), Some((path, modified, _, size, _, _))) => {
                 let (path, modified, size) = (path.clone(), *modified, *size);
@@ -164,12 +165,12 @@ impl App {
                                 None
                             }
                         },
-                        None => self.previews.request(&path, modified, size),
+                        None => self.previews.request(&path, modified, size, scale),
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    self.previews.request(&path, modified, size)
+                    self.previews.request(&path, modified, size, scale)
                 }
             }
             _ => {
@@ -177,6 +178,35 @@ impl App {
                 None
             }
         };
+    }
+
+    /// Re-asks for the selected picture at the current device scale, keeping any picture
+    /// already on screen until the new-resolution decode lands.
+    pub(super) fn refresh_preview_for_scale(&mut self) {
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        if !(entry.is_image || entry.is_apk) {
+            return;
+        }
+        let (path, modified, size) = (entry.path.clone(), entry.modified, entry.size);
+        let scale = self.image_scale();
+        self.previews.cancel();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(inner) = self.archive_inner(&path) {
+            match self.archived_picture(&path, &inner, modified, size) {
+                Ok(Some(image)) => self.preview_image = Some(image),
+                Ok(None) => {}
+                Err(error) => {
+                    self.preview_image = None;
+                    self.preview_error = Some(error);
+                }
+            }
+            return;
+        }
+        if let Some(image) = self.previews.request(&path, modified, size, scale) {
+            self.preview_image = Some(image);
+        }
     }
 
     /// The preview a row starts with. Reading a folder or a file means touching the disk, and a
@@ -245,12 +275,17 @@ impl App {
             return false;
         };
         // The answer must be for the file now on screen, as it stands now: same path, edit
-        // time and size. A size of 0 is the web build's unknown-size sentinel — the browser's
-        // decoded answers carry no size — so only there is the size left unchecked.
+        // time, size, and device scale. A size of 0 is the web build's unknown-size sentinel —
+        // the browser's decoded answers carry no size — so only there is the size left
+        // unchecked.
+        let scale = self.image_scale();
+        let pixels = preview_pixels(scale);
         let still_current = self.selected_entry().is_some_and(|entry| {
             entry.path == finished.key.path
                 && entry.modified == finished.key.modified
                 && (finished.key.size == 0 || entry.size == finished.key.size)
+                && finished.key.pixels == pixels
+                && finished.key.scale == scale
         });
         if !still_current {
             return false;
@@ -280,8 +315,16 @@ impl App {
     /// Wait for the worker, then take its answer. Tests only: a window lands previews in `poll`.
     #[cfg(test)]
     pub(crate) fn settle_preview(&mut self) -> bool {
+        self.sync_image_scale();
         self.wait_out(|| self.previews.is_pending(), "the picture");
         self.land_preview()
+    }
+
+    /// Wait for the preview worker without landing its answer, for tests that inspect whether
+    /// `land_preview` accepts it.
+    #[cfg(test)]
+    pub(crate) fn wait_preview(&self) {
+        self.wait_out(|| self.previews.is_pending(), "the picture");
     }
 
     pub fn selected_entry(&self) -> Option<&Entry> {

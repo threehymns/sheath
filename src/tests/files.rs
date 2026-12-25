@@ -1254,8 +1254,76 @@ fn the_other_common_picture_formats_decode_in_the_preview() {
         .expect("the large picture decoded");
     let [width, height] = image.size().expect("the large picture has a size");
     assert!(
-        width <= 840 && height <= 840,
-        "a big picture is decoded at the preview size, not {width}×{height}"
+        width <= 420 && height <= 420,
+        "a big picture is decoded at the 1x preview size, not {width}×{height}"
+    );
+}
+
+#[test]
+fn a_large_picture_previews_at_the_device_scale() {
+    use image::codecs::bmp::BmpEncoder;
+    use image::{ExtendedColorType, Rgba, RgbaImage};
+
+    let dir = fixture();
+    let large = RgbaImage::from_pixel(1000, 500, Rgba([30, 160, 200, 255]));
+    let mut file = std::fs::File::create(dir.path().join("large.bmp")).unwrap();
+    BmpEncoder::new(&mut file)
+        .encode(large.as_raw(), 1000, 500, ExtendedColorType::Rgba8)
+        .unwrap();
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.scale.set(1.0);
+    app.select_id("f:large.bmp");
+    app.settle_preview();
+    assert_eq!(
+        app.preview_image
+            .as_ref()
+            .expect("the 1x preview decoded")
+            .size(),
+        Some([420, 210]),
+        "a 1x display decodes the preview at 420 px"
+    );
+
+    app.scale.set(2.0);
+    let mut tx = rune::Tx::default();
+    let redraw = crate::app::poll(&mut app, 0.0, &mut tx);
+    assert!(redraw, "a scale change asks for a redraw");
+    app.frame_built();
+    app.settle_preview();
+    assert_eq!(
+        app.preview_image
+            .as_ref()
+            .expect("the 2x preview decoded")
+            .size(),
+        Some([840, 420]),
+        "a scale change re-decodes the preview at 840 px"
+    );
+}
+
+#[test]
+fn a_stale_scale_answer_does_not_land() {
+    use image::codecs::bmp::BmpEncoder;
+    use image::{ExtendedColorType, Rgba, RgbaImage};
+
+    let dir = fixture();
+    let large = RgbaImage::from_pixel(1000, 500, Rgba([30, 160, 200, 255]));
+    let mut file = std::fs::File::create(dir.path().join("large.bmp")).unwrap();
+    BmpEncoder::new(&mut file)
+        .encode(large.as_raw(), 1000, 500, ExtendedColorType::Rgba8)
+        .unwrap();
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.scale.set(1.0);
+    app.select_id("f:large.bmp");
+    app.scale.set(2.0);
+    app.wait_preview();
+    assert!(
+        !app.land_preview(),
+        "an answer decoded at the old scale does not land"
+    );
+    assert!(
+        app.preview_image.is_none(),
+        "the stale-resolution picture is not shown"
     );
 }
 

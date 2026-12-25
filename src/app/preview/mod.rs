@@ -31,10 +31,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-/// The inspector's picture area: 420 pt at 2 device pixels per point.
-pub(super) const PREVIEW_POINTS: f32 = 420.0;
-pub(super) const PREVIEW_SCALE: f32 = 2.0;
-const MAX_PIXELS: u32 = (PREVIEW_POINTS * PREVIEW_SCALE) as u32;
+/// The inspector's picture area: 420 pt square, decoded at the device scale.
+pub(crate) const PREVIEW_POINTS: f32 = 420.0;
+
+/// The preview's longest side in device pixels at `scale`, never below 1x.
+pub(crate) fn preview_pixels(scale: f32) -> u32 {
+    (PREVIEW_POINTS * scale.max(1.0)).ceil() as u32
+}
 // Recent renders kept as decoded handles. At preview size each is a few megabytes.
 const RECENT: usize = 6;
 // A held arrow key selects faster than this; waiting it out decodes only the row it stops on.
@@ -58,6 +61,9 @@ pub(super) struct Key {
     pub(super) modified: Option<SystemTime>,
     pub(super) size: u64,
     pub(super) pixels: u32,
+    // The device scale the decode was asked for, so Rune rasterizes SVGs at the same scale and
+    // a scale change is a new key rather than a stale-resolution hit.
+    pub(super) scale: f32,
     // An entry inside an archive has no path a decoder could read; this names where its bytes
     // are fetched from on the worker.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -65,12 +71,19 @@ pub(super) struct Key {
 }
 
 impl Key {
-    pub(super) fn file(path: &Path, modified: Option<SystemTime>, size: u64, pixels: u32) -> Key {
+    pub(super) fn file(
+        path: &Path,
+        modified: Option<SystemTime>,
+        size: u64,
+        pixels: u32,
+        scale: f32,
+    ) -> Key {
         Key {
             path: path.to_path_buf(),
             modified,
             size,
             pixels,
+            scale: scale.max(1.0),
             archive: None,
         }
     }
@@ -81,6 +94,7 @@ impl Key {
         modified: Option<SystemTime>,
         size: u64,
         pixels: u32,
+        scale: f32,
         file: &Path,
         source: String,
     ) -> Key {
@@ -89,6 +103,7 @@ impl Key {
             modified,
             size,
             pixels,
+            scale: scale.max(1.0),
             archive: Some(ArchiveSource {
                 file: file.to_path_buf(),
                 source,
@@ -103,6 +118,7 @@ impl PartialEq for Key {
             && self.modified == other.modified
             && self.size == other.size
             && self.pixels == other.pixels
+            && self.scale.to_bits() == other.scale.to_bits()
             && self.archive == other.archive
     }
 }
@@ -115,6 +131,7 @@ impl Hash for Key {
         self.modified.hash(state);
         self.size.hash(state);
         self.pixels.hash(state);
+        self.scale.to_bits().hash(state);
         self.archive.hash(state);
     }
 }
@@ -143,7 +160,8 @@ pub(super) enum Decoded {
 
 impl Decoded {
     /// Hand a decode to Rune's cache, waiting for its mips on this worker, so the landed image
-    /// is ready to draw. `key.pixels` is the decode's longest side and sizes an SVG handed over.
+    /// is ready to draw. `key.pixels` is the decode's longest side; the point size and scale
+    /// handed to Rune are derived from it so SVGs rasterize at the same device resolution.
     /// Before `setup` there is nowhere to put the pixels, so the answer is empty: the caller
     /// asks again once the cache is attached.
     pub(super) fn into_image(
@@ -163,7 +181,7 @@ impl Decoded {
             },
             Decoded::ViaRune(path) => match cache {
                 Some(cache) => {
-                    let size_pt = key.pixels as f32 / PREVIEW_SCALE;
+                    let size_pt = key.pixels as f32 / key.scale;
                     // Rune keys `file` by path and pixel size alone, so handing it a rewritten
                     // file whose identity differs from a hand-off it still holds would recall
                     // the old picture. That hand-off takes the keyed-bytes route instead.
@@ -176,10 +194,7 @@ impl Decoded {
                     if stale && let Some(image) = stale_rune_image(cache, &path, key, size_pt) {
                         return (Some(settle(image)), None);
                     }
-                    (
-                        Some(settle(cache.file(&path, size_pt, PREVIEW_SCALE))),
-                        None,
-                    )
+                    (Some(settle(cache.file(&path, size_pt, key.scale))), None)
                 }
                 None => (None, None),
             },
@@ -187,8 +202,8 @@ impl Decoded {
                 Some(cache) => (
                     Some(settle(cache.svg(
                         svg,
-                        key.pixels as f32 / PREVIEW_SCALE,
-                        PREVIEW_SCALE,
+                        key.pixels as f32 / key.scale,
+                        key.scale,
                     ))),
                     None,
                 ),
@@ -210,7 +225,7 @@ fn stale_rune_image(cache: &ImageCache, path: &Path, key: &Key, size_pt: f32) ->
         path,
         keyed_id(path, key.size, key.modified),
         size_pt,
-        PREVIEW_SCALE,
+        key.scale,
     )
 }
 
@@ -357,8 +372,9 @@ impl Previewer {
         path: &Path,
         modified: Option<SystemTime>,
         size: u64,
+        scale: f32,
     ) -> Option<Image> {
-        let key = Key::file(path, modified, size, MAX_PIXELS);
+        let key = Key::file(path, modified, size, preview_pixels(scale), scale);
         if let Some(image) = self.recall(&key) {
             // The kept handle is newer than anything still decoding.
             self.jobs.cancel();
@@ -367,7 +383,7 @@ impl Previewer {
         // A shared folder's bytes only reach the page through the browser, which decodes the
         // picture itself; `take` lands its pixels once they arrive.
         #[cfg(target_arch = "wasm32")]
-        if crate::vfs::request_preview(path, modified, size, MAX_PIXELS) {
+        if crate::vfs::request_preview(path, modified, size, key.pixels, key.scale) {
             self.jobs.cancel();
             return None;
         }
@@ -389,10 +405,19 @@ impl Previewer {
         path: &Path,
         modified: Option<SystemTime>,
         size: u64,
+        scale: f32,
         file: &Path,
         source: String,
     ) -> Option<Image> {
-        let key = Key::archive(path, modified, size, MAX_PIXELS, file, source);
+        let key = Key::archive(
+            path,
+            modified,
+            size,
+            preview_pixels(scale),
+            scale,
+            file,
+            source,
+        );
         if let Some(image) = self.recall(&key) {
             self.jobs.cancel();
             return Some(image);
@@ -414,6 +439,8 @@ impl Previewer {
                 path,
                 modified,
                 size,
+                max,
+                scale,
                 width,
                 height,
                 pixels,
@@ -421,7 +448,7 @@ impl Previewer {
             } = decoded;
             // The browser's answer carries the size the row listed when it asked, so the
             // key is that row's, as on the native paths.
-            let key = Key::file(&path, modified, size, MAX_PIXELS);
+            let key = Key::file(&path, modified, size, max, scale);
             let image = match (&error, self.cache.as_ref()) {
                 (None, Some(cache)) => Some(settle(cache.rgba(width, height, pixels))),
                 _ => None,
@@ -462,7 +489,7 @@ impl Previewer {
 /// would be handed to Rune's cache.
 #[cfg(test)]
 pub(crate) fn bench_decode(path: &Path, max: u32) -> Result<(u32, u32, Vec<u8>), String> {
-    match decode(&Key::file(path, None, 0, max)) {
+    match decode(&Key::file(path, None, 0, max, 1.0)) {
         Decoded::Rgba {
             width,
             height,
@@ -508,9 +535,10 @@ mod tests {
     fn a_same_time_size_change_is_a_different_key() {
         let path = Path::new("photo.png");
         let at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42));
-        let before = Key::file(path, at, 100, MAX_PIXELS);
-        let same = Key::file(path, at, 100, MAX_PIXELS);
-        let resized = Key::file(path, at, 101, MAX_PIXELS);
+        let pixels = preview_pixels(2.0);
+        let before = Key::file(path, at, 100, pixels, 2.0);
+        let same = Key::file(path, at, 100, pixels, 2.0);
+        let resized = Key::file(path, at, 101, pixels, 2.0);
         assert_eq!(before, same);
         assert_ne!(
             before, resized,
@@ -519,6 +547,39 @@ mod tests {
         let set: HashSet<Key> = [before.clone(), resized.clone()].into_iter().collect();
         assert_eq!(set.len(), 2, "both keys are kept apart in a cache");
         assert!(set.contains(&same));
+    }
+
+    #[test]
+    fn preview_pixels_follow_the_device_scale() {
+        assert_eq!(preview_pixels(1.0), 420);
+        assert_eq!(preview_pixels(1.25), 525);
+        assert_eq!(preview_pixels(1.5), 630);
+        assert_eq!(preview_pixels(2.0), 840);
+        assert_eq!(preview_pixels(0.5), 420, "never below 1x");
+        let path = Path::new("photo.png");
+        let at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42));
+        let one = Key::file(path, at, 100, preview_pixels(1.0), 1.0);
+        let two = Key::file(path, at, 100, preview_pixels(2.0), 2.0);
+        assert_eq!(one.pixels, 420);
+        assert_eq!(two.pixels, 840);
+        assert_eq!(one.scale, 1.0);
+        assert_eq!(two.scale, 2.0);
+    }
+
+    #[test]
+    fn a_scale_change_is_a_different_key() {
+        let path = Path::new("photo.png");
+        let at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42));
+        let one = Key::file(path, at, 100, preview_pixels(1.0), 1.0);
+        let two = Key::file(path, at, 100, preview_pixels(2.0), 2.0);
+        assert_ne!(one, two, "a scale change is a new decode");
+        let same_pixels = Key::file(path, at, 100, 420, 2.0);
+        assert_ne!(one, same_pixels, "the scale itself is part of the identity");
+        let set: HashSet<Key> = [one.clone(), two.clone(), same_pixels]
+            .into_iter()
+            .collect();
+        assert_eq!(set.len(), 3, "all three keys stay apart in a cache");
+        assert!(set.contains(&one));
     }
 
     #[test]
@@ -642,7 +703,7 @@ mod tests {
 
         write_png(&path, 64, 48, [200, 40, 40, 255]);
         let first_size = std::fs::metadata(&path).unwrap().len();
-        let first_key = Key::file(&path, at, first_size, 96);
+        let first_key = Key::file(&path, at, first_size, 96, 1.0);
         let (first, error) =
             Decoded::ViaRune(path.clone()).into_image(Some(&cache), &first_key, &handed);
         assert_eq!(error, None);
@@ -652,7 +713,7 @@ mod tests {
         write_png(&path, 32, 64, [40, 90, 200, 255]);
         let second_size = std::fs::metadata(&path).unwrap().len();
         assert_ne!(second_size, first_size, "the rewrite really is a new size");
-        let second_key = Key::file(&path, at, second_size, 96);
+        let second_key = Key::file(&path, at, second_size, 96, 1.0);
         let (second, error) =
             Decoded::ViaRune(path.clone()).into_image(Some(&cache), &second_key, &handed);
         assert_eq!(error, None);
@@ -694,7 +755,7 @@ mod tests {
         let first_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100"><rect width="200" height="100" fill="#c82828"/></svg>"##;
         std::fs::write(&path, first_svg).unwrap();
         let first_size = std::fs::metadata(&path).unwrap().len();
-        let first_key = Key::file(&path, at, first_size, 96);
+        let first_key = Key::file(&path, at, first_size, 96, 1.0);
         let (first, error) =
             Decoded::ViaRune(path.clone()).into_image(Some(&cache), &first_key, &handed);
         assert_eq!(error, None);
@@ -705,7 +766,7 @@ mod tests {
         std::fs::write(&path, second_svg).unwrap();
         let second_size = std::fs::metadata(&path).unwrap().len();
         assert_ne!(second_size, first_size, "the rewrite really is a new size");
-        let second_key = Key::file(&path, at, second_size, 96);
+        let second_key = Key::file(&path, at, second_size, 96, 1.0);
         let (second, error) =
             Decoded::ViaRune(path.clone()).into_image(Some(&cache), &second_key, &handed);
         assert_eq!(error, None);
@@ -755,7 +816,7 @@ mod tests {
             }
         };
 
-        assert!(previewer.request(&path, modified, size).is_none());
+        assert!(previewer.request(&path, modified, size, 1.0).is_none());
         settled(&previewer);
         assert_eq!(
             wakes.load(Ordering::Relaxed),
@@ -765,7 +826,7 @@ mod tests {
         assert!(previewer.take().is_none(), "and lands nothing");
 
         previewer.attach(Arc::new(ImageCache::new(Arc::new(|| {}))));
-        assert!(previewer.request(&path, modified, size).is_none());
+        assert!(previewer.request(&path, modified, size, 1.0).is_none());
         settled(&previewer);
         let finished = previewer.take().expect("the attached decode lands");
         assert!(finished.image.is_some(), "with its picture");
@@ -777,7 +838,7 @@ mod tests {
         let meta = std::fs::metadata(&broken).unwrap();
         assert!(
             previewer
-                .request(&broken, meta.modified().ok(), meta.len())
+                .request(&broken, meta.modified().ok(), meta.len(), 1.0)
                 .is_none()
         );
         settled(&previewer);
@@ -798,11 +859,13 @@ mod tests {
     #[test]
     fn an_archived_key_is_known_by_its_source_too() {
         let path = Path::new("bundle.zip/photo.png");
+        let pixels = preview_pixels(2.0);
         let one = Key::archive(
             path,
             None,
             10,
-            MAX_PIXELS,
+            pixels,
+            2.0,
             Path::new("a.zip"),
             "photo.png".into(),
         );
@@ -810,11 +873,48 @@ mod tests {
             path,
             None,
             10,
-            MAX_PIXELS,
+            pixels,
+            2.0,
             Path::new("b.zip"),
             "photo.png".into(),
         );
         assert_ne!(one, other_archive);
+    }
+
+    /// `into_image` hands Rune the point size and scale behind the key's pixel size, so an SVG
+    /// rasterizes at the device resolution: 420 pt at 1x is 420 px, at 2x is 840 px.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn into_image_hands_rune_the_key_point_size_and_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawing.svg");
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100"><rect width="200" height="100" fill="#c82828"/></svg>"##;
+        std::fs::write(&path, svg).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let (modified, size) = (meta.modified().ok(), meta.len());
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let handed: HandedOffs = Arc::new(Mutex::new(HandedOff::default()));
+
+        for (scale, expected) in [(1.0, [420, 210]), (2.0, [840, 420])] {
+            let key = Key::file(&path, modified, size, preview_pixels(scale), scale);
+            let (image, error) =
+                Decoded::ViaRune(path.clone()).into_image(Some(&cache), &key, &handed);
+            assert_eq!(error, None);
+            assert_eq!(
+                image.expect("the drawing rasterized").size(),
+                Some(expected),
+                "Rune rasterizes at {scale}x"
+            );
+
+            let (image, error) =
+                Decoded::Svg(svg.as_bytes().to_vec()).into_image(Some(&cache), &key, &handed);
+            assert_eq!(error, None);
+            assert_eq!(
+                image.expect("the drawing rasterized").size(),
+                Some(expected),
+                "the SVG hand-off uses the same point size and scale at {scale}x"
+            );
+        }
     }
 }
 

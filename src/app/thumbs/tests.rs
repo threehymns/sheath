@@ -30,7 +30,13 @@ fn a_decode_with_no_cache_settles_quietly_and_attach_reasks() {
     )
     .unwrap();
     let meta = std::fs::metadata(&path).unwrap();
-    let key = Key::file(&path, meta.modified().ok(), meta.len(), THUMB_PIXELS);
+    let key = Key::file(
+        &path,
+        meta.modified().ok(),
+        meta.len(),
+        thumb_pixels(1.0),
+        1.0,
+    );
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let counting = wakes.clone();
@@ -61,7 +67,13 @@ fn a_decode_with_no_cache_settles_quietly_and_attach_reasks() {
     let broken = dir.path().join("broken.png");
     std::fs::write(&broken, b"\x89PNG\r\n\x1a\n").unwrap();
     let meta = std::fs::metadata(&broken).unwrap();
-    let broken_key = Key::file(&broken, meta.modified().ok(), meta.len(), THUMB_PIXELS);
+    let broken_key = Key::file(
+        &broken,
+        meta.modified().ok(),
+        meta.len(),
+        thumb_pixels(1.0),
+        1.0,
+    );
     thumbs.queue(std::slice::from_ref(&broken_key), (0, 1, 0));
     wait_settled(&thumbs);
     assert!(thumbs.take(), "a failure still lands");
@@ -83,7 +95,8 @@ fn the_whole_window_is_offered_at_once() {
                 &std::env::temp_dir().join(format!("sheath-missing-{i}.png")),
                 None,
                 i as u64,
-                THUMB_PIXELS,
+                thumb_pixels(1.0),
+                1.0,
             )
         })
         .collect();
@@ -94,4 +107,64 @@ fn the_whole_window_is_offered_at_once() {
         pictures.len(),
         "every picture in the window is in flight before the first frame"
     );
+}
+
+#[test]
+fn thumbnail_pixels_follow_the_device_scale() {
+    assert_eq!(thumb_pixels(1.0), 48);
+    assert_eq!(thumb_pixels(1.25), 60);
+    assert_eq!(thumb_pixels(1.5), 72);
+    assert_eq!(thumb_pixels(2.0), 96);
+    assert_eq!(thumb_pixels(0.5), 48, "never below 1x");
+    let path = std::env::temp_dir().join("sheath-scale.png");
+    let one = Key::file(&path, None, 0, thumb_pixels(1.0), 1.0);
+    let two = Key::file(&path, None, 0, thumb_pixels(2.0), 2.0);
+    assert_eq!(one.pixels, 48);
+    assert_eq!(two.pixels, 96);
+    assert_ne!(one, two, "a scale change is a new thumbnail key");
+}
+
+#[test]
+fn a_scale_change_drops_old_thumbnails_and_reasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drawing.svg");
+    std::fs::write(
+        &path,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24" viewBox="0 0 32 24"><rect width="32" height="24" fill="#c82828"/></svg>"##,
+    )
+    .unwrap();
+    let meta = std::fs::metadata(&path).unwrap();
+    let one = Key::file(
+        &path,
+        meta.modified().ok(),
+        meta.len(),
+        thumb_pixels(1.0),
+        1.0,
+    );
+    let two = Key::file(
+        &path,
+        meta.modified().ok(),
+        meta.len(),
+        thumb_pixels(2.0),
+        2.0,
+    );
+    let mut thumbs = Thumbs::default();
+    thumbs.attach(Arc::new(ImageCache::new(Arc::new(|| {}))));
+    thumbs.queue(std::slice::from_ref(&one), (0, 1, 0));
+    wait_settled(&thumbs);
+    assert!(thumbs.take(), "the 1x thumbnail lands");
+    assert!(thumbs.done.contains_key(&one));
+
+    assert!(thumbs.set_scale(2.0), "the scale change is noticed");
+    assert!(
+        thumbs.done.is_empty() && thumbs.window.is_none(),
+        "the old-scale thumbnail and window are dropped"
+    );
+    assert!(!thumbs.set_scale(2.0), "the same scale changes nothing");
+
+    thumbs.queue(std::slice::from_ref(&two), (0, 1, 0));
+    wait_settled(&thumbs);
+    assert!(thumbs.take(), "the 2x thumbnail lands");
+    assert!(thumbs.done.contains_key(&two));
+    assert!(!thumbs.done.contains_key(&one));
 }

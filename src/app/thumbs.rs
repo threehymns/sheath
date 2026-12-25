@@ -24,9 +24,15 @@ use std::time::SystemTime;
 use super::preview::{Finished, HandedOffs, Key, decode_at};
 use super::{App, GRID_ROW_HEIGHT, ROW_HEIGHT};
 
-/// The decode's longest side in device pixels: the grid's tile at twice its point size. The
-/// list draws the same pixels scaled down by Rune's mips, so one size serves both layouts.
-const THUMB_PIXELS: u32 = 96;
+/// The grid's 44 pt tile with a little headroom, decoded at the device scale: 48 px at 1x and
+/// 96 px at 2x, as before. The list draws the same pixels scaled down by Rune's mips, so one
+/// size serves both layouts.
+pub(super) const THUMB_POINTS: f32 = 48.0;
+
+/// The thumbnail's longest side in device pixels at `scale`, never below 1x.
+pub(super) fn thumb_pixels(scale: f32) -> u32 {
+    (THUMB_POINTS * scale.max(1.0)).ceil() as u32
+}
 /// Kept offscreen renders and failures, beyond the pictures currently on screen. An edited
 /// file's stale entry is evicted by a new one, and the earliest offscreen pictures go first.
 const CACHE_LIMIT: usize = 256;
@@ -35,7 +41,6 @@ const OVERSCAN: usize = 5;
 /// Rows asked for before the first layout has sized the viewport.
 const FIRST_PAGE: usize = 48;
 
-#[derive(Default)]
 pub(super) struct Thumbs {
     pending: HashMap<Key, Latest<Finished>>,
     // A shared folder's picture, waiting for the browser to decode it.
@@ -56,6 +61,27 @@ pub(super) struct Thumbs {
     // keyed-bytes route instead of recalling Rune's held handle. The preview's own record
     // is separate, at its size — Rune keys files by path and size together.
     handed: HandedOffs,
+    // The device scale the kept thumbnails were decoded at.
+    scale: f32,
+}
+
+impl Default for Thumbs {
+    fn default() -> Self {
+        Thumbs {
+            pending: HashMap::new(),
+            waiting: HashSet::new(),
+            done: HashMap::new(),
+            failed: HashSet::new(),
+            order: VecDeque::new(),
+            pinned: HashSet::new(),
+            window: None,
+            retry: false,
+            cache: None,
+            wake: None,
+            handed: HandedOffs::default(),
+            scale: 1.0,
+        }
+    }
 }
 
 impl Thumbs {
@@ -73,6 +99,26 @@ impl Thumbs {
         self.pending.clear();
         self.window = None;
         self.retry = false;
+    }
+
+    /// Updates the decode scale. A change drops every kept or in-flight picture at the old
+    /// scale and forgets the window, so the next request pass re-decodes the visible rows at
+    /// the new scale. Returns whether the scale changed.
+    pub(super) fn set_scale(&mut self, scale: f32) -> bool {
+        let scale = scale.max(1.0);
+        if self.scale == scale {
+            return false;
+        }
+        self.scale = scale;
+        self.pending.retain(|key, _| key.scale == scale);
+        self.waiting.retain(|key| key.scale == scale);
+        self.done.retain(|key, _| key.scale == scale);
+        self.failed.retain(|key| key.scale == scale);
+        self.order.retain(|key| key.scale == scale);
+        self.pinned.retain(|key| key.scale == scale);
+        self.window = None;
+        self.retry = false;
+        true
     }
 
     /// Starts a request pass for one window's pictures: pins them against eviction, drops
@@ -104,7 +150,7 @@ impl Thumbs {
         // picture itself; `take` lands its pixels once they arrive. Its answer waits on its
         // own queue, so it cannot steal the inspector's.
         #[cfg(target_arch = "wasm32")]
-        if crate::vfs::request_thumbnail(&key.path, key.modified, key.size, THUMB_PIXELS) {
+        if crate::vfs::request_thumbnail(&key.path, key.modified, key.size, key.pixels, key.scale) {
             self.waiting.insert(key.clone());
             return;
         }
@@ -160,7 +206,13 @@ impl Thumbs {
         while let Some(decoded) = crate::vfs::take_thumbnail() {
             // The browser's answer carries the size the row listed when it asked, so the
             // key is that row's, as on the native paths.
-            let key = Key::file(&decoded.path, decoded.modified, decoded.size, THUMB_PIXELS);
+            let key = Key::file(
+                &decoded.path,
+                decoded.modified,
+                decoded.size,
+                decoded.max,
+                decoded.scale,
+            );
             let image = match (&decoded.error, self.cache.as_ref()) {
                 (None, Some(cache)) => Some(super::preview::settle(cache.rgba(
                     decoded.width,
@@ -197,10 +249,13 @@ impl Thumbs {
         modified: Option<SystemTime>,
         size: u64,
     ) -> Option<Image> {
-        if let Some(image) = self
-            .done
-            .get(&Key::file(path, modified, size, THUMB_PIXELS))
-        {
+        if let Some(image) = self.done.get(&Key::file(
+            path,
+            modified,
+            size,
+            thumb_pixels(self.scale),
+            self.scale,
+        )) {
             return Some(image.clone());
         }
         // The web build's browser answers were stored under the unknown-size sentinel, so
@@ -216,9 +271,13 @@ impl Thumbs {
     }
 
     pub(super) fn has(&self, path: &Path, modified: Option<SystemTime>, size: u64) -> bool {
-        let exact = self
-            .done
-            .contains_key(&Key::file(path, modified, size, THUMB_PIXELS));
+        let exact = self.done.contains_key(&Key::file(
+            path,
+            modified,
+            size,
+            thumb_pixels(self.scale),
+            self.scale,
+        ));
         #[cfg(target_arch = "wasm32")]
         let exact = exact
             || self
@@ -289,6 +348,8 @@ impl App {
     /// Queues the thumbnails the window shows and the rows it is scrolling into, once per
     /// window. An unchanged window is skipped entirely, so an idle scroll does no work here.
     pub(super) fn request_thumbs(&mut self) {
+        let scale = self.image_scale();
+        self.thumbs.set_scale(scale);
         // An archive's pictures have no path a decoder could read; the inspector previews one
         // from its bytes, and rows inside a package keep their file icon.
         if !self.config.show_thumbnails || self.in_archive() {
@@ -305,7 +366,15 @@ impl App {
         let pictures: Vec<Key> = (first..last)
             .filter_map(|i| self.listing.row(i))
             .filter(|entry| entry.is_image || entry.is_apk)
-            .map(|entry| Key::file(&entry.path, entry.modified, entry.size, THUMB_PIXELS))
+            .map(|entry| {
+                Key::file(
+                    &entry.path,
+                    entry.modified,
+                    entry.size,
+                    thumb_pixels(scale),
+                    scale,
+                )
+            })
             .collect();
         self.thumbs.queue(&pictures, sig);
     }
