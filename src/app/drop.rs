@@ -7,6 +7,7 @@ use rune::{
     DropInfo, Icon, Tx,
 };
 use rune_kit::glyphs;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -167,6 +168,37 @@ fn same_volume_preflight(
 /// headed into itself or already home. Deep folder contents are the transfer's to meet.
 /// `canon_destination` is the destination canonicalized once by the caller (feedback runs this
 /// per pointer move), and each source is stat'ed once here for every check below.
+/// The external-drag Move preflight answers for one active drag, keyed by destination.
+/// Rune's file drag id is monotonic and stays fixed while the pointer moves over this
+/// window, so a new id clears the map while repeated hovers at the same destination reuse
+/// the first answer. Drop-time transfer checks never read this cache.
+#[derive(Default)]
+pub(super) struct MovePreflightCache {
+    drag_id: u64,
+    destinations: BTreeMap<PathBuf, bool>,
+}
+
+impl MovePreflightCache {
+    fn answer(
+        &mut self,
+        drag_id: u64,
+        sources: &[PathBuf],
+        destination: &Path,
+        canon_destination: Option<&Path>,
+    ) -> bool {
+        if self.drag_id != drag_id {
+            self.drag_id = drag_id;
+            self.destinations.clear();
+        }
+        if let Some(answer) = self.destinations.get(destination) {
+            return *answer;
+        }
+        let answer = move_preflight(sources, destination, canon_destination);
+        self.destinations.insert(destination.to_path_buf(), answer);
+        answer
+    }
+}
+
 fn move_preflight(
     sources: &[PathBuf],
     destination: &Path,
@@ -970,8 +1002,12 @@ impl App {
         // would take the unlanded originals with it. What cannot be promised as a move is
         // offered as a copy instead, which keeps every source standing.
         let operation = if operation == Some(DragOperation::Move)
-            && !move_preflight(info.paths(), destination, canon_destination.as_deref())
-        {
+            && !self.move_preflight_cache.borrow_mut().answer(
+                info.drag_id().raw(),
+                info.paths(),
+                destination,
+                canon_destination.as_deref(),
+            ) {
             info.allowed()
                 .contains(DragOperation::Copy)
                 .then_some(DragOperation::Copy)
