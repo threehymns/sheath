@@ -165,10 +165,8 @@ impl Cache {
             line_px,
             palette,
         };
-        let geometry_same = cache.drawn == Some(stamp)
-            && cache.width == width
-            && cache.height == height
-            && cache.rows.len() == usize::from(frame.rows);
+        let geometry_same =
+            cache.drawn == Some(stamp) && cache.rows.len() == usize::from(frame.rows);
         // A placement that did not move and whose pixels did not change is already in the image.
         // The engine keeps one `Arc` per image generation, so comparing pointers tells a new
         // frame from the one already composited; a changed one repaints only the bands its old

@@ -318,61 +318,57 @@ pub fn paint_text(
         }
         let x0 = i32::from(run.cols.0) * cell_px as i32;
         let x1 = i32::from(run.cols.1) * cell_px as i32;
-        if run.pen.underline != UnderlineKind::None {
-            let thickness = (line_px / 14).max(1) as i32;
-            let top = baseline + thickness;
-            let ink = run.pen.underline_color.map(rgb).unwrap_or(color);
-            let mut rule = |y: i32, left: i32, right: i32| {
-                surface.fill(
-                    Rect {
-                        x0: left,
-                        y0: y,
-                        x1: right,
-                        y1: y + thickness,
-                    },
-                    ink,
-                );
-            };
-            match run.pen.underline {
-                UnderlineKind::None => {}
-                UnderlineKind::Single => rule(top, x0, x1),
-                UnderlineKind::Double => {
-                    rule(top, x0, x1);
-                    rule(top + thickness + 1, x0, x1);
+        let thickness = (line_px / 14).max(1) as i32;
+        let top = baseline + thickness;
+        let ink = run.pen.underline_color.map(rgb).unwrap_or(color);
+        let mut rule = |y: i32, left: i32, right: i32| {
+            surface.fill(
+                Rect {
+                    x0: left,
+                    y0: y,
+                    x1: right,
+                    y1: y + thickness,
+                },
+                ink,
+            );
+        };
+        match run.pen.underline {
+            UnderlineKind::None => {}
+            UnderlineKind::Single => rule(top, x0, x1),
+            UnderlineKind::Double => {
+                rule(top, x0, x1);
+                rule(top + thickness + 1, x0, x1);
+            }
+            // Each cell gets a couple of dashes or dots, so the pattern reads as one
+            // under a word instead of restarting on every cell its run covers.
+            UnderlineKind::Dotted => {
+                let period = (cell_px as i32 / 2).max(2);
+                let mut x = x0;
+                while x < x1 {
+                    rule(top, x, (x + thickness).min(x1));
+                    x += period;
                 }
-                // Each cell gets a couple of dashes or dots, so the pattern reads as one
-                // under a word instead of restarting on every cell its run covers.
-                UnderlineKind::Dotted => {
-                    let period = (cell_px as i32 / 2).max(2);
-                    let ink = thickness.max(1);
-                    let mut x = x0;
-                    while x < x1 {
-                        rule(top, x, (x + ink).min(x1));
-                        x += period;
-                    }
+            }
+            UnderlineKind::Dashed => {
+                let period = cell_px as i32;
+                let dash = (period / 2).max(2);
+                let mut x = x0;
+                while x < x1 {
+                    rule(top, x, (x + dash).min(x1));
+                    x += period;
                 }
-                UnderlineKind::Dashed => {
-                    let period = cell_px as i32;
-                    let dash = (period / 2).max(2);
-                    let mut x = x0;
-                    while x < x1 {
-                        rule(top, x, (x + dash).min(x1));
-                        x += period;
-                    }
-                }
-                // A saw of one-thickness steps: at terminal sizes it reads as the squiggle a
-                // spell checker draws, and it stays sharp at any scale.
-                UnderlineKind::Curly => {
-                    let step = thickness.max(1);
-                    let rise = (thickness * 2).max(2);
-                    let mut x = x0;
-                    let mut up = true;
-                    while x < x1 {
-                        let y = if up { top } else { top + rise };
-                        rule(y, x, (x + step).min(x1));
-                        x += step;
-                        up = !up;
-                    }
+            }
+            // A saw of one-thickness steps: at terminal sizes it reads as the squiggle a
+            // spell checker draws, and it stays sharp at any scale.
+            UnderlineKind::Curly => {
+                let rise = thickness * 2;
+                let mut x = x0;
+                let mut up = true;
+                while x < x1 {
+                    let y = if up { top } else { top + rise };
+                    rule(y, x, (x + thickness).min(x1));
+                    x += thickness;
+                    up = !up;
                 }
             }
         }
