@@ -125,12 +125,15 @@ pub(super) fn request_file(path: PathBuf, id: u32, rel: String) {
         let failed = bytes.is_none();
         with(|tree| {
             tree.pending.remove(&path);
-            if let Some(item) = tree.find_mut(&path)
-                && let Some(bytes) = bytes
-            {
-                item.len = bytes.len() as u64;
-                item.content = bytes;
-                item.fetched = true;
+            if let Some(bytes) = bytes {
+                if let Some(item) = tree.find_mut(&path) {
+                    item.len = bytes.len() as u64;
+                    item.content = bytes;
+                    item.fetched = true;
+                }
+                tree.read_failed.remove(&path);
+            } else {
+                tree.read_failed.insert(path.clone());
             }
         });
         if failed {

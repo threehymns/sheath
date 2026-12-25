@@ -111,10 +111,15 @@ pub(super) fn request_file(path: PathBuf, repo: &'static str, branch: &'static s
         let failed = bytes.is_none();
         with(|tree| {
             tree.repo.fetching.remove(&path);
-            if let (Some(item), Some(bytes)) = (tree.find_mut(&path), bytes) {
-                item.len = bytes.len() as u64;
-                item.content = bytes;
-                item.fetched = true;
+            if let Some(bytes) = bytes {
+                if let Some(item) = tree.find_mut(&path) {
+                    item.len = bytes.len() as u64;
+                    item.content = bytes;
+                    item.fetched = true;
+                }
+                tree.read_failed.remove(&path);
+            } else {
+                tree.read_failed.insert(path.clone());
             }
         });
         if failed {

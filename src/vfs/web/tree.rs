@@ -35,6 +35,9 @@ pub(super) struct Tree {
     pub(super) listed: BTreeSet<PathBuf>,
     /// Shared folders and files whose browser read is still in flight.
     pub(super) pending: BTreeSet<PathBuf>,
+    /// Files whose last browser read failed. They are not retried on every preview frame;
+    /// Refresh, a new listing, or a changed path clears the mark and tries again.
+    pub(super) read_failed: BTreeSet<PathBuf>,
     pub(super) repo: Repo,
 }
 
@@ -155,6 +158,8 @@ impl Tree {
                 item.modified = modified;
             }
         }
+        self.read_failed
+            .retain(|path| path != from && !path.starts_with(from));
         Ok(())
     }
 
@@ -165,6 +170,7 @@ impl Tree {
             return;
         }
         let path = dir.join(&info.name);
+        self.read_failed.remove(&path);
         let modified = info
             .modified
             .map(|millis| SystemTime::UNIX_EPOCH + Duration::from_millis(millis as u64));
@@ -238,6 +244,7 @@ impl Tree {
                 .any(|root| path == root || path.starts_with(root))
         };
         self.listed.retain(|path| !gone(path));
+        self.read_failed.retain(|path| !gone(path));
     }
 }
 
@@ -247,6 +254,7 @@ pub(super) fn seed() -> Tree {
         clock: BASE,
         listed: BTreeSet::new(),
         pending: BTreeSet::new(),
+        read_failed: BTreeSet::new(),
         repo: Repo::default(),
     };
     for (path, is_dir) in [
@@ -387,6 +395,23 @@ mod tests {
         assert!(!item.fetched);
         assert!(item.content.is_empty());
         assert_eq!(item.modified, at(1_700_000_060));
+    }
+
+    #[test]
+    fn a_read_failure_mark_clears_on_a_new_listing_and_when_the_file_goes() {
+        let mut tree = tree_with_fetched_file();
+        tree.read_failed.insert(PathBuf::from("/granted/notes.txt"));
+        tree.land(Path::new("/granted"), entry(1_700_000_000, None));
+        assert!(
+            !tree.read_failed.contains(Path::new("/granted/notes.txt")),
+            "a fresh listing clears an old read failure"
+        );
+        tree.read_failed.insert(PathBuf::from("/granted/notes.txt"));
+        tree.prune_absent(Path::new("/granted"), &[]);
+        assert!(
+            !tree.read_failed.contains(Path::new("/granted/notes.txt")),
+            "a file that vanished drops its read failure mark"
+        );
     }
 
     #[test]
