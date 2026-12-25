@@ -225,12 +225,23 @@ fn roots() -> Vec<PathBuf> {
     if let Some(home) = home() {
         roots.push(home.join(".icons"));
     }
-    let dirs =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
-    for dir in dirs.split(':').filter(|dir| !dir.is_empty()) {
-        roots.push(PathBuf::from(dir).join("icons"));
-    }
+    let dirs = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
+    roots.extend(data_roots(&dirs));
     roots
+}
+
+/// The icon folders under a `XDG_DATA_DIRS` value: relative entries are ignored, as the XDG
+/// base directory spec requires.
+fn data_roots(dirs: &str) -> Vec<PathBuf> {
+    dirs.split(':')
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("icons"))
+        .collect()
 }
 
 fn home() -> Option<PathBuf> {
@@ -261,11 +272,11 @@ fn ini_value(text: &str, key: &str) -> Option<String> {
 /// Every picture a theme folder carries, by icon name, keeping the best one of each name.
 fn index(dir: &Path) -> HashMap<String, PathBuf> {
     let mut icons = HashMap::new();
-    walk(dir, 0, &mut icons);
+    walk(dir, dir, 0, &mut icons);
     icons
 }
 
-fn walk(dir: &Path, depth: usize, icons: &mut HashMap<String, PathBuf>) {
+fn walk(root: &Path, dir: &Path, depth: usize, icons: &mut HashMap<String, PathBuf>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -278,7 +289,7 @@ fn walk(dir: &Path, depth: usize, icons: &mut HashMap<String, PathBuf>) {
             continue;
         };
         if kind.is_dir() {
-            walk(&path, depth + 1, icons);
+            walk(root, &path, depth + 1, icons);
             continue;
         }
         let supported = path
@@ -292,7 +303,7 @@ fn walk(dir: &Path, depth: usize, icons: &mut HashMap<String, PathBuf>) {
         };
         let name = name.to_ascii_lowercase();
         match icons.get(&name) {
-            Some(kept) if rank(&path) <= rank(kept) => {}
+            Some(kept) if rank(root, &path) <= rank(root, kept) => {}
             _ => {
                 icons.insert(name, path);
             }
@@ -301,16 +312,20 @@ fn walk(dir: &Path, depth: usize, icons: &mut HashMap<String, PathBuf>) {
 }
 
 /// How good a file is for drawing at any size: a vector beats a raster, and among rasters the
-/// one nearest 128 pixels wins, with anything under that sized down less.
-fn rank(path: &Path) -> (u8, u16) {
+/// one nearest 128 pixels wins, with anything under that sized down less. The size comes from
+/// the theme-relative directory, never from an ancestor above the theme.
+fn rank(root: &Path, path: &Path) -> (u8, u16) {
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
     {
         return (2, u16::MAX);
     }
-    let size = path
-        .components()
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let size = relative
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
         .filter_map(|part| part.as_os_str().to_str())
         .find_map(|part| part.split('x').next()?.parse::<u16>().ok())
         .unwrap_or(0);
@@ -355,6 +370,36 @@ mod tests {
             theme.find("folder"),
             Some(vector),
             "a vector draws at any size, so it beats the raster"
+        );
+    }
+
+    #[test]
+    fn a_numeric_ancestor_does_not_set_the_icon_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let theme = dir.path().join("1000/Theme");
+        for sub in ["16x16/apps", "128x128/apps"] {
+            std::fs::create_dir_all(theme.join(sub)).unwrap();
+        }
+        let small = theme.join("16x16/apps/folder.png");
+        let near = theme.join("128x128/apps/folder.png");
+        for path in [&small, &near] {
+            std::fs::write(path, b"").unwrap();
+        }
+        assert!(
+            rank(&theme, &near) > rank(&theme, &small),
+            "the size comes from the theme-relative directory, not the ancestor"
+        );
+        assert_eq!(Theme::at(theme).find("folder"), Some(near));
+    }
+
+    #[test]
+    fn relative_data_dirs_are_ignored() {
+        assert_eq!(
+            data_roots("relative/share:/usr/share::/opt/share"),
+            vec![
+                PathBuf::from("/usr/share/icons"),
+                PathBuf::from("/opt/share/icons")
+            ]
         );
     }
 }
