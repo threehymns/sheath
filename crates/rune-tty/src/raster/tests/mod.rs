@@ -104,8 +104,8 @@ fn the_texture_carries_a_row_above_and_below_the_viewport() {
 }
 
 /// Kitty graphics placements are composited where the frame put them: the source rectangle
-/// scaled into the box, clipped at the image's edges, and on the side of the text its layer
-/// says — under the cell background for a negative z-index, over it otherwise.
+/// scaled into the box, clipped at the image's edges, and on the side of the background and
+/// text its layer says — under the cell background, over it and under the text, or over both.
 #[test]
 fn images_are_drawn_at_their_place_size_and_layer() {
     use crate::grid::{ImageLayer, ImagePixels, Placement};
@@ -169,8 +169,9 @@ fn images_are_drawn_at_their_place_size_and_layer() {
         "past its right edge"
     );
 
-    // The same image under the text: the row's own background paints over it, where an image
-    // over the text paints over the background.
+    // The same image under the text: it paints over the cell background but under the text,
+    // where an image over the text paints over both and one under the background paints under
+    // the background.
     let mut line = Line::default();
     line.runs.push(run(
         Pen {
@@ -186,30 +187,52 @@ fn images_are_drawn_at_their_place_size_and_layer() {
         0,
         0,
     ));
+    line.shapes.push(Shape {
+        col: 1,
+        rect: [0.0, 0.0, 1.0, 1.0],
+        fg: rune::Color::WHITE,
+    });
     frame.lines = vec![line];
     frame.images.clear();
     frame
         .images
-        .push(placement(ImageLayer::BelowText, 0.0, 10.0));
-    let (width, _, rgba) = Raster::new()
-        .compose(&frame, 10.0, 20.0, 1.0, palette())
-        .expect("an image");
-    assert_eq!(
-        pixel(&rgba, width, 5, 25),
-        [255, 0, 0, 255],
-        "the background wins"
-    );
-    frame.images.clear();
-    frame
-        .images
-        .push(placement(ImageLayer::AboveText, 0.0, 10.0));
+        .push(placement(ImageLayer::BelowText, 0.0, 20.0));
     let (width, _, rgba) = Raster::new()
         .compose(&frame, 10.0, 20.0, 1.0, palette())
         .expect("an image");
     assert_eq!(
         pixel(&rgba, width, 5, 25),
         [0, 255, 0, 255],
-        "the image wins"
+        "the image wins over the background"
+    );
+    assert_eq!(
+        pixel(&rgba, width, 15, 25),
+        [255, 255, 255, 255],
+        "the text wins over the image"
+    );
+    frame.images.clear();
+    frame
+        .images
+        .push(placement(ImageLayer::BelowBackground, 0.0, 20.0));
+    let (width, _, rgba) = Raster::new()
+        .compose(&frame, 10.0, 20.0, 1.0, palette())
+        .expect("an image");
+    assert_eq!(
+        pixel(&rgba, width, 5, 25),
+        [255, 0, 0, 255],
+        "the background wins over an image below it"
+    );
+    frame.images.clear();
+    frame
+        .images
+        .push(placement(ImageLayer::AboveText, 0.0, 20.0));
+    let (width, _, rgba) = Raster::new()
+        .compose(&frame, 10.0, 20.0, 1.0, palette())
+        .expect("an image");
+    assert_eq!(
+        pixel(&rgba, width, 15, 25),
+        [0, 255, 0, 255],
+        "the image wins over the text"
     );
 }
 
