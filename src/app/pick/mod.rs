@@ -150,6 +150,86 @@ pub struct Filter {
     /// Each glob compiled once, parallel to `globs`: matching a name must not re-tokenise the
     /// patterns for every row of every view build.
     pub(crate) compiled: Vec<glob::CompiledGlob>,
+    /// The `*.ext` fast path, when every glob is a star followed by literal ASCII; `None`
+    /// leaves matching to the compiled globs so every other pattern keeps its exact meaning.
+    suffixes: Option<SuffixSet>,
+}
+
+/// A filter whose every glob is `*` followed by literal ASCII: a name matches when its tail
+/// is one of the suffixes, ignoring case. The common image or document filter lists a dozen
+/// extensions, so testing them as one packed hash lookup instead of a dozen glob scans keeps
+/// the picker's completion filter linear in the name count rather than in names times globs.
+#[derive(Clone, Debug)]
+struct SuffixSet {
+    /// One glob is `*` alone, so every name matches.
+    any: bool,
+    /// Lowercased suffixes packed most-significant byte first, grouped by byte length and
+    /// sorted for a binary search: a couple of integer compares beat hashing each row's tail.
+    by_len: Vec<(usize, Vec<u64>)>,
+}
+
+impl SuffixSet {
+    fn new(globs: &[String]) -> Option<Self> {
+        let mut any = false;
+        let mut by_len: Vec<(usize, Vec<u64>)> = Vec::new();
+        for glob in globs {
+            let bytes = glob.as_bytes();
+            if bytes.first() != Some(&b'*') || !glob.is_ascii() {
+                return None;
+            }
+            let suffix = &bytes[1..];
+            if suffix
+                .iter()
+                .any(|byte| matches!(*byte, b'*' | b'?' | b'['))
+            {
+                return None;
+            }
+            let len = suffix.len();
+            if len == 0 {
+                any = true;
+                continue;
+            }
+            if len > 8 {
+                return None;
+            }
+            let key = pack_suffix(suffix);
+            if let Some((_, keys)) = by_len.iter_mut().find(|(size, _)| *size == len) {
+                keys.push(key);
+            } else {
+                by_len.push((len, vec![key]));
+            }
+        }
+        for (_, keys) in &mut by_len {
+            keys.sort_unstable();
+            keys.dedup();
+        }
+        Some(Self { any, by_len })
+    }
+
+    #[inline]
+    fn matches_ascii(&self, name: &str) -> bool {
+        if self.any {
+            return true;
+        }
+        let bytes = name.as_bytes();
+        for (len, suffixes) in &self.by_len {
+            if bytes.len() >= *len
+                && suffixes
+                    .binary_search(&pack_suffix(&bytes[bytes.len() - *len..]))
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[inline]
+fn pack_suffix(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0u64, |key, byte| {
+        (key << 8) | u64::from(byte.to_ascii_lowercase())
+    })
 }
 
 impl Filter {
@@ -159,10 +239,12 @@ impl Filter {
             .iter()
             .map(|pattern| glob::CompiledGlob::compile(pattern))
             .collect();
+        let suffixes = SuffixSet::new(&globs);
         Self {
             label: label.into(),
             globs,
             compiled,
+            suffixes,
         }
     }
 
@@ -177,6 +259,9 @@ impl Filter {
             return self.globs.iter().any(|glob| glob_matches(glob, name));
         }
         if name.is_ascii() {
+            if let Some(suffixes) = &self.suffixes {
+                return suffixes.matches_ascii(name);
+            }
             // An ASCII-compiled glob matches byte-wise with no allocation. A non-ASCII glob
             // against an ASCII name goes through the string matcher, which lowers by char.
             self.compiled
@@ -520,5 +605,75 @@ impl Pick {
                 .clone()
                 .unwrap_or_else(|| self.mode.title().to_owned()),
         )
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::{Filter, glob_matches};
+
+    fn matches_glob_list(globs: &[String], name: &str) -> bool {
+        globs.iter().any(|glob| glob_matches(glob, name))
+    }
+
+    #[test]
+    fn simple_suffix_filters_match_exactly_like_their_globs() {
+        let filters = vec![
+            vec![
+                "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.bmp", "*.tif", "*.tiff",
+                "*.avif", "*.heic", "*.ico", "*.xcf", "*.psd",
+            ],
+            vec!["*.tar.gz", "*.PDF"],
+            vec!["*"],
+            vec!["*.txt", "*"],
+            vec!["*]"],
+            vec!["*.verylongextension"],
+            vec!["*.café", "*.txt"],
+            vec!["*.t?t", "*.[tT][xX][tT]", "README"],
+        ];
+        let names = [
+            "report.PDF",
+            "backup.tar.gz",
+            "file.txt",
+            "FILE.TXT",
+            "photo.png",
+            "photo.PNG",
+            ".png",
+            "photo.png~",
+            "photo.jpeg.txt",
+            "photo.HEIC",
+            "café.txt",
+            "CAFÉ.TXT",
+            "数据.png",
+            "weird]",
+            "README",
+            "readme",
+            "anything at all",
+            "",
+            "foo.verylongextension",
+        ];
+        for globs in &filters {
+            let globs: Vec<String> = globs.iter().map(|glob| (*glob).to_owned()).collect();
+            let filter = Filter::new("Test", globs.clone());
+            for name in names {
+                assert_eq!(
+                    filter.matches_name(name),
+                    matches_glob_list(&globs, name),
+                    "globs {globs:?} name {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_filter_matches_everything_and_a_mutated_glob_list_falls_back() {
+        let mut filter = Filter::new("Empty", Vec::new());
+        assert!(filter.matches_name("anything"));
+        filter.globs.push("*.txt".to_owned());
+        assert_eq!(
+            filter.matches_name("notes.txt"),
+            glob_matches("*.txt", "notes.txt")
+        );
+        assert!(!filter.matches_name("notes.md"));
     }
 }
