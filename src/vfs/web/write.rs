@@ -33,6 +33,7 @@ fn unlist_parent(path: &Path) {
     if let Some(parent) = path.parent() {
         with(|tree| {
             tree.listed.remove(parent);
+            tree.bump();
         });
     }
 }
@@ -113,6 +114,7 @@ pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<(
                     item.modified = modified;
                     item.fetched = true;
                 }
+                tree.bump();
                 return Ok(());
             }
             tree.insert(path.clone(), false, contents.clone())
@@ -137,6 +139,7 @@ pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<(
                 item.modified = modified;
                 item.fetched = true;
             }
+            tree.bump();
             return Ok(());
         }
         tree.insert(path.clone(), false, contents)
@@ -435,6 +438,7 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
                         readonly: false,
                         fetched,
                     });
+                    tree.bump();
                 });
                 invalidate_parent(&to);
                 Ok(len)
@@ -510,6 +514,7 @@ pub fn remove_file(path: &Path) -> io::Result<()> {
                 ));
             }
             tree.items.retain(|item| item.path != path);
+            tree.bump();
             Ok(())
         })?;
         browser::remove_entry(id, &rel, false, op_done);
@@ -527,6 +532,7 @@ pub fn remove_file(path: &Path) -> io::Result<()> {
             ));
         }
         tree.items.retain(|item| item.path != path);
+        tree.bump();
         Ok(())
     })?;
     store::forget(&path);
@@ -554,6 +560,7 @@ pub fn remove_dir(path: &Path) -> io::Result<()> {
                 ));
             }
             tree.items.retain(|item| item.path != path);
+            tree.bump();
             Ok(())
         })?;
         browser::remove_entry(id, &rel, false, op_done);
@@ -577,6 +584,7 @@ pub fn remove_dir(path: &Path) -> io::Result<()> {
             ));
         }
         tree.items.retain(|item| item.path != path);
+        tree.bump();
         Ok(())
     })
 }
@@ -590,6 +598,7 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
             }
             tree.items
                 .retain(|item| item.path != path && !item.path.starts_with(&path));
+            tree.bump();
             Ok(())
         })?;
         browser::remove_entry(id, &rel, true, op_done);
@@ -616,6 +625,7 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
     with(|tree| {
         tree.items
             .retain(|item| item.path != path && !item.path.starts_with(&path));
+        tree.bump();
         Ok(())
     })
 }

@@ -72,6 +72,13 @@ fn with<R>(f: impl FnOnce(&mut Tree) -> R) -> R {
     TREE.with(|tree| f(&mut tree.borrow_mut()))
 }
 
+/// A counter that moves whenever the tree's rows or listed marks change. Callers can key
+/// cached folder listings on it where file modification times cannot tell a fresh listing
+/// from a stale one.
+pub fn revision() -> u64 {
+    with(|tree| tree.revision)
+}
+
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
     for component in path.components() {

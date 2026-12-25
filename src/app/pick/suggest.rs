@@ -147,21 +147,19 @@ fn suggestions(
     }
     // The folder is read only when it is not the one the cache holds, or changed since: every
     // other keystroke filters the names already read, matching and sorting them in memory.
-    // The browser build never caches: its folder timestamps stay constant (seeded at the epoch,
-    // and mutations never stamp the parent), and `read_dir` on a shared or repository folder
-    // that has not listed yet answers Ok(empty) pending the async listing, so keying on that
-    // timestamp would poison the cache with an empty listing for the picker's lifetime. There
-    // every keystroke reads the folder afresh into memory and nothing is stored. A folder
-    // whose timestamp cannot be read is likewise never a hit: `None` would equal a cached
-    // `None` forever and never invalidate.
+    // Native keys on the folder's modification time; a folder whose timestamp cannot be read
+    // is never a hit (`None` would equal a cached `None` forever). The web build's timestamps
+    // stay constant, so it keys on the tree revision, which moves when a listing lands or the
+    // tree changes. A shared folder still pending answers Ok(empty); that empty entry is safe
+    // because landing its listing bumps the revision, so the next keystroke reads it again.
     #[cfg(not(target_arch = "wasm32"))]
     let mtime = meta.modified().ok();
     #[cfg(target_arch = "wasm32")]
-    let cache_hit = false;
+    let revision = vfs::revision();
     #[cfg(not(target_arch = "wasm32"))]
     let cache_hit = mtime.is_some() && cache.dir == dir && cache.mtime == mtime;
-    #[allow(unused_mut)]
-    let mut fetched: Option<Vec<CachedName>> = None;
+    #[cfg(target_arch = "wasm32")]
+    let cache_hit = cache.dir == dir && cache.revision == revision;
     if !cache_hit {
         let Ok(entries) = vfs::read_dir(&dir) else {
             return Vec::new();
@@ -185,21 +183,18 @@ fn suggestions(
                 link,
             });
         }
+        cache.dir = dir.clone();
+        cache.names = names;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            cache.dir = dir.clone();
             cache.mtime = mtime;
-            cache.names = names;
         }
         #[cfg(target_arch = "wasm32")]
         {
-            fetched = Some(names);
+            cache.revision = revision;
         }
     }
-    let listed: &[CachedName] = match &fetched {
-        Some(fetched) => fetched,
-        None => &cache.names,
-    };
+    let listed: &[CachedName] = &cache.names;
     let base_folded = base.to_lowercase();
     let filter = filters.get(filter_at);
     // Each name keeps whether it matched with the typed case; the final sort reads that beside

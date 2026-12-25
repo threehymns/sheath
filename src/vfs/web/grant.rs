@@ -109,6 +109,7 @@ pub(super) fn request_listing(path: PathBuf, id: u32, rel: String) {
             if landed {
                 tree.listed.insert(path);
             }
+            tree.bump();
         });
         if let Some(error) = error {
             state::fail(error);
@@ -132,6 +133,7 @@ pub(super) fn request_file(path: PathBuf, id: u32, rel: String) {
                 item.content = bytes;
                 item.fetched = true;
             }
+            tree.bump();
         });
         if failed {
             state::fail(format!("couldn’t read {}", path.display()));

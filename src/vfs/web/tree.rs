@@ -36,6 +36,10 @@ pub(super) struct Tree {
     /// Shared folders and files whose browser read is still in flight.
     pub(super) pending: BTreeSet<PathBuf>,
     pub(super) repo: Repo,
+    /// Bumped whenever the tree's rows or listed marks change, so a cache that answers
+    /// folder names from the tree can tell a fresh listing from a stale one. Browser
+    /// timestamps never move, so they cannot key that cache.
+    pub(super) revision: u64,
 }
 
 /// The repositories behind the demo's Projects folder, each fetched once when first opened.
@@ -75,6 +79,10 @@ impl Tree {
         at(self.clock)
     }
 
+    pub(super) fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub(super) fn insert(
         &mut self,
         path: PathBuf,
@@ -102,6 +110,7 @@ impl Tree {
             readonly: false,
             fetched: true,
         });
+        self.bump();
         Ok(())
     }
 
@@ -125,6 +134,7 @@ impl Tree {
                 fetched: true,
             }),
         }
+        self.bump();
     }
 
     pub(super) fn relocate(&mut self, from: &Path, to: &Path) -> io::Result<()> {
@@ -132,6 +142,7 @@ impl Tree {
             return Err(super::missing(from));
         };
         let source_is_dir = source.is_dir;
+        self.bump();
         // `std::fs::rename` replaces an existing file, which is how `config::write_atomic`
         // puts a temp file in place; folders still can't land on something.
         if let Some(target) = self.find(to) {
@@ -164,6 +175,7 @@ impl Tree {
         if !self.find(dir).is_some_and(|item| item.is_dir) {
             return;
         }
+        self.bump();
         let path = dir.join(&info.name);
         let modified = info
             .modified
@@ -238,6 +250,7 @@ impl Tree {
                 .any(|root| path == root || path.starts_with(root))
         };
         self.listed.retain(|path| !gone(path));
+        self.bump();
     }
 }
 
@@ -248,6 +261,7 @@ pub(super) fn seed() -> Tree {
         listed: BTreeSet::new(),
         pending: BTreeSet::new(),
         repo: Repo::default(),
+        revision: 0,
     };
     for (path, is_dir) in [
         ("/", true),
@@ -345,6 +359,7 @@ pub(super) fn ensure_dir(tree: &mut Tree, dir: &Path) {
             readonly: false,
             fetched: true,
         });
+        tree.bump();
     }
 }
 
