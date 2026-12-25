@@ -41,10 +41,9 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
         let error = match result {
             Ok(entries) => {
                 with(|tree| {
-                    tree.items
-                        .retain(|item| item.path != root && !item.path.starts_with(&root));
+                    tree.remove_subtree(&root, true);
                     let modified = tree.stamp();
-                    tree.items.push(Item {
+                    tree.push_new(Item {
                         path: root.clone(),
                         is_dir: true,
                         len: 0,
@@ -63,7 +62,7 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
                             continue;
                         }
                         let modified = tree.stamp();
-                        tree.items.push(Item {
+                        tree.push_new(Item {
                             path,
                             is_dir: false,
                             len: entry.size,
