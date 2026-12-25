@@ -502,6 +502,7 @@ fn the_cell_after_a_wide_character_is_drawn_at_its_own_column() {
 }
 
 mod atlas;
+mod bands;
 mod bench;
 mod emoji;
 mod scroll;
