@@ -5,7 +5,7 @@
 mod suggest;
 
 use crate::app::App;
-use crate::app::pick::Mode;
+use crate::app::pick::{Mode, Pick};
 use rune::{AutoComplete, Cursor, DragAutoScroll, El, HasPopup, ScrollSpec, col, el, row, text};
 use rune_kit::headless::Popover;
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, Switch, TextInput, scrim};
@@ -13,9 +13,10 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, Switch, TextI
 use super::divider;
 
 pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
-    let Some(pick) = &s.pick else {
-        return col();
-    };
+    let pick = s
+        .pick
+        .as_ref()
+        .expect("the picker bar is drawn only for a picker");
     // The left group takes whatever the buttons leave, so the name field is as wide as the
     // footer allows instead of a fixed measure with a gap beside it.
     let mut left = row().gap(8.0).center_y().grow(1.0);
@@ -48,8 +49,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
             .control_size(ControlSize::Regular)
             .on_press(|s: &mut App, tx: &mut rune::Tx| s.new_folder(tx))
             .build(k)
-            .key("pick-new-folder")
-            .label("New Folder"),
+            .key("pick-new-folder"),
     );
     // The field completes the name being typed. The panel floats over the rows above the footer,
     // anchored to the field, and takes no scrim: the field keeps the keyboard while it shows.
@@ -175,17 +175,17 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
                 .key("pick-accept"),
         );
     if pick.menu {
-        menu_layer(s, k, layers);
+        menu_layer(pick, k, layers);
     }
-    if pick.choice_menu.is_some() {
-        choice_menu_layer(s, k, layers);
+    if let Some(index) = pick.choice_menu {
+        choice_menu_layer(pick, index, k, layers);
     }
     let mut bar = col().key("pick-bar").w_full();
     if let Some(path) = replacing {
         bar = bar.child(confirm_line(k, path));
     }
     if !pick.choices.is_empty() {
-        bar = bar.child(choices_line(s, k));
+        bar = bar.child(choices_line(pick, k));
     }
     bar.child(divider(k)).child(
         row()
@@ -201,10 +201,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
 
 /// The controls a request's choices ask for: a switch for the protocol's boolean case, and a
 /// button naming a combo's current value that opens the list of the others.
-fn choices_line(s: &App, k: &Kit) -> El {
-    let Some(pick) = &s.pick else {
-        return row();
-    };
+fn choices_line(pick: &Pick, k: &Kit) -> El {
     // A request may ask for more controls than the footer's width holds. The line stays one
     // side-by-side row, and scrolls sideways when they do not fit, so every control is still
     // reachable rather than squeezed to nothing or pushed off the edge.
@@ -234,14 +231,13 @@ fn choices_line(s: &App, k: &Kit) -> El {
                 .unwrap_or_default();
             let label = format!("{}: {current}", choice.choice.label);
             line = line.child(
-                Button::new(label.clone())
+                Button::new(label)
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Regular)
                     .on_press(move |s: &mut App| s.toggle_pick_choice_menu(index))
                     .build(k)
                     .key(format!("pick-choice-{index}"))
-                    .has_popup(HasPopup::Dialog)
-                    .label(label),
+                    .has_popup(HasPopup::Dialog),
             );
         }
     }
@@ -264,30 +260,21 @@ fn confirm_line(k: &Kit, path: &std::path::Path) -> El {
 
 /// The filter list, over a scrim: the footer's dropdown opens upward as a sheet rather than a
 /// floating menu, because it is the picker's only list besides the files.
-fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
-    let Some(pick) = &s.pick else {
-        return;
-    };
-    let mut list = col()
-        .key("pick-menu-list")
-        .w_full()
-        .gap(1.0)
-        .px(6.0)
-        .py(6.0);
+fn menu_layer(pick: &Pick, k: &Kit, layers: &mut Vec<El>) {
+    let mut rows = Vec::with_capacity(pick.filters.len() + 1);
     for (index, filter) in pick.filters.iter().enumerate() {
-        let line = filter_line(
+        rows.push(filter_line(
             k,
             index,
             &filter.label,
             &filter.globs.join(", "),
             index == pick.filter,
             index == pick.menu_at,
-        );
-        list = list.child(line);
+        ));
     }
     // The catch-all finishes the list, so whichever filter is on can be turned off again from
     // the row that names none: its index is past the filters, where `filter()` answers nothing.
-    list = list.child(filter_line(
+    rows.push(filter_line(
         k,
         pick.filters.len(),
         "All files",
@@ -295,109 +282,89 @@ fn menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         pick.filter().is_none(),
         pick.menu_at == pick.filters.len(),
     ));
-    // A request can carry a long list of types, and the sheet must not grow past the window:
-    // it scrolls, with a row of clearance around the highlight the keyboard walks.
-    let list = col()
-        .key("pick-menu-scroll")
-        .w_full()
-        .max_h(320.0)
-        .scroll_edge_fade(10.0)
-        .scroll_margin(36.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
-        .child(list);
-    let panel = col()
-        .key("pick-menu")
-        .role("dialog")
-        .label("File type filters")
-        .w(420.0)
-        .radius(10.0)
-        .fill(if k.dark { k.c.bg_base } else { k.c.layer_02 })
-        .border(1.0, k.c.border_muted)
-        .clip_rounded(10.0)
-        .modal(true, |s: &mut App| s.close_pick_menu())
-        .child(
-            row()
-                .px(12.0)
-                .py(8.0)
-                .child(text("Show").font(k.ty.ui_medium).color(k.c.text_muted)),
-        )
-        .child(
-            el().key("pick-menu-rule")
-                .h(1.0)
-                .w_full()
-                .fill(k.c.border_muted),
-        )
-        .child(list);
-    layers.push(
-        scrim("pick-menu-scrim", |s: &mut App| s.close_pick_menu()).fill(k.alpha(k.c.black, 0.28)),
-    );
-    layers.push(
-        col()
-            .key("pick-menu-slot")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .justify_center()
-            .child(panel),
+    modal_sheet(
+        k,
+        layers,
+        SheetKeys {
+            panel: "pick-menu",
+            scroll: "pick-menu-scroll",
+            scrim: "pick-menu-scrim",
+        },
+        "Show",
+        "File type filters",
+        |s: &mut App| s.close_pick_menu(),
+        rows,
     );
 }
 
 /// The values of the open combo, over a scrim: the same sheet the filter dropdown uses, since
 /// the picker has only the one list of choices to show.
-fn choice_menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
-    let Some(pick) = &s.pick else {
-        return;
-    };
-    let Some(index) = pick.choice_menu else {
-        return;
-    };
-    let Some(choice) = pick.choices.get(index) else {
-        return;
-    };
+fn choice_menu_layer(pick: &Pick, index: usize, k: &Kit, layers: &mut Vec<El>) {
+    let choice = &pick.choices[index];
+    let rows = choice
+        .choice
+        .values
+        .iter()
+        .enumerate()
+        .map(|(at, (_, label))| {
+            sheet_row(
+                k,
+                format!("pick-choice-{index}-{at}"),
+                label,
+                None,
+                at == choice.at,
+                at == pick.choice_at,
+                move |s: &mut App| s.choose_pick_choice_value(index, at),
+            )
+        })
+        .collect();
+    modal_sheet(
+        k,
+        layers,
+        SheetKeys {
+            panel: "pick-choice-menu",
+            scroll: "pick-choice-scroll",
+            scrim: "pick-choice-scrim",
+        },
+        &choice.choice.label,
+        &choice.choice.label,
+        |s: &mut App| s.close_pick_choice_menu(),
+        rows,
+    );
+}
+
+/// The element keys of one picker sheet: the panel and its parts, plus the scrolling wrapper
+/// and the scrim, which the choice sheet keys without its `-menu` half.
+struct SheetKeys<'a> {
+    panel: &'a str,
+    scroll: &'a str,
+    scrim: &'a str,
+}
+
+/// One sheet over the picker: a scrim, a centred panel with a heading row and a scrolling list
+/// of `rows`.
+fn modal_sheet(
+    k: &Kit,
+    layers: &mut Vec<El>,
+    keys: SheetKeys,
+    heading: &str,
+    label: &str,
+    close: fn(&mut App),
+    rows: Vec<El>,
+) {
     let mut list = col()
-        .key("pick-choice-menu-list")
+        .key(format!("{}-list", keys.panel))
         .w_full()
         .gap(1.0)
         .px(6.0)
         .py(6.0);
-    for (at, (_, label)) in choice.choice.values.iter().enumerate() {
-        let active = at == choice.at;
-        let focused = at == pick.choice_at;
-        let mut name = label.clone();
-        if active {
-            name.push_str(", selected");
-        }
-        let mut line = row()
-            .key(format!("pick-choice-{index}-{at}"))
-            .role("button")
-            .label(name)
-            .w_full()
-            .h(36.0)
-            .px(10.0)
-            .gap(10.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut App| s.choose_pick_choice_value(index, at))
-            .child(
-                text(label.clone())
-                    .font(k.ty.ui)
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .truncate(),
-            );
-        if focused {
-            line = line.fill(k.c.hover).border(1.0, k.c.text_muted);
-        } else if active {
-            line = line.fill(k.c.hover);
-        }
-        list = list.child(line);
+    for row in rows {
+        list = list.child(row);
     }
+    // A request can carry a long list of rows, and the sheet must not grow past the window:
+    // it scrolls, with a row of clearance around the highlight the keyboard walks.
     let list = col()
-        .key("pick-choice-scroll")
+        .key(keys.scroll)
         .w_full()
         .max_h(320.0)
         .scroll_edge_fade(10.0)
@@ -408,38 +375,32 @@ fn choice_menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
         .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
         .child(list);
     let panel = col()
-        .key("pick-choice-menu")
+        .key(keys.panel)
         .role("dialog")
-        .label(choice.choice.label.clone())
+        .label(label)
         .w(420.0)
         .radius(10.0)
         .fill(if k.dark { k.c.bg_base } else { k.c.layer_02 })
         .border(1.0, k.c.border_muted)
         .clip_rounded(10.0)
-        .modal(true, |s: &mut App| s.close_pick_choice_menu())
+        .modal(true, close)
         .child(
-            row().px(12.0).py(8.0).child(
-                text(choice.choice.label.clone())
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_muted),
-            ),
+            row()
+                .px(12.0)
+                .py(8.0)
+                .child(text(heading).font(k.ty.ui_medium).color(k.c.text_muted)),
         )
         .child(
-            el().key("pick-choice-menu-rule")
+            el().key(format!("{}-rule", keys.panel))
                 .h(1.0)
                 .w_full()
                 .fill(k.c.border_muted),
         )
         .child(list);
-    layers.push(
-        scrim("pick-choice-scrim", |s: &mut App| {
-            s.close_pick_choice_menu()
-        })
-        .fill(k.alpha(k.c.black, 0.28)),
-    );
+    layers.push(scrim(keys.scrim, close).fill(k.alpha(k.c.black, 0.28)));
     layers.push(
         col()
-            .key("pick-choice-menu-slot")
+            .key(format!("{}-slot", keys.panel))
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
@@ -448,19 +409,26 @@ fn choice_menu_layer(s: &App, k: &Kit, layers: &mut Vec<El>) {
     );
 }
 
-/// One line of the filter sheet: the filter's name, its globs faint beside it, and the fill that
-/// says which filter is on.
-fn filter_line(k: &Kit, index: usize, label: &str, globs: &str, active: bool, focused: bool) -> El {
-    let mut name = if globs.is_empty() {
-        label.to_owned()
-    } else {
-        format!("{label}: {globs}")
+/// One line of a picker sheet: the label, an optional faint detail beside it, and the fill that
+/// says which row is on or focused.
+fn sheet_row(
+    k: &Kit,
+    key: String,
+    label: &str,
+    detail: Option<&str>,
+    active: bool,
+    focused: bool,
+    on_press: impl Fn(&mut App) + 'static,
+) -> El {
+    let mut name = match detail {
+        Some(detail) => format!("{label}: {detail}"),
+        None => label.to_owned(),
     };
     if active {
         name.push_str(", selected");
     }
     let mut line = row()
-        .key(format!("pick-filter-{index}"))
+        .key(key)
         .role("button")
         .label(name)
         .w_full()
@@ -470,7 +438,7 @@ fn filter_line(k: &Kit, index: usize, label: &str, globs: &str, active: bool, fo
         .center_y()
         .radius(k.radius.sm)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut App| s.choose_pick_filter(index))
+        .on_press(on_press)
         .child(
             text(label.to_owned())
                 .font(k.ty.ui)
@@ -478,9 +446,9 @@ fn filter_line(k: &Kit, index: usize, label: &str, globs: &str, active: bool, fo
                 .grow(1.0)
                 .truncate(),
         );
-    if !globs.is_empty() {
+    if let Some(detail) = detail {
         line = line.child(
-            text(globs.to_owned())
+            text(detail.to_owned())
                 .font(k.ty.caption())
                 .color(k.c.text_muted)
                 .truncate(),
@@ -492,4 +460,18 @@ fn filter_line(k: &Kit, index: usize, label: &str, globs: &str, active: bool, fo
         line = line.fill(k.c.hover);
     }
     line
+}
+
+/// One line of the filter sheet: the filter's name, its globs faint beside it, and the fill that
+/// says which filter is on.
+fn filter_line(k: &Kit, index: usize, label: &str, globs: &str, active: bool, focused: bool) -> El {
+    sheet_row(
+        k,
+        format!("pick-filter-{index}"),
+        label,
+        (!globs.is_empty()).then_some(globs),
+        active,
+        focused,
+        move |s: &mut App| s.choose_pick_filter(index),
+    )
 }
