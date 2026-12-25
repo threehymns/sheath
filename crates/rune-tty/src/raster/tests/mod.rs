@@ -236,6 +236,82 @@ fn images_are_drawn_at_their_place_size_and_layer() {
     );
 }
 
+/// A frame whose `lines` carries more rows than `rows` paints only the viewport's rows: the
+/// extra lines are ignored, and a trail row does not make the diff paint a band past the image.
+#[test]
+fn a_frame_with_more_lines_than_rows_paints_only_its_rows() {
+    let mut line = Line::default();
+    line.runs.push(run(
+        Pen {
+            bg: Some(rune::Color::WHITE),
+            ..Pen::default()
+        },
+        (0, 1),
+        0,
+        0,
+    ));
+    let mut extra = Line::default();
+    extra.runs.push(run(
+        Pen {
+            bg: Some(rune::Color {
+                r: 0.0,
+                g: 1.0,
+                b: 0.0,
+                a: 1.0,
+            }),
+            ..Pen::default()
+        },
+        (0, 1),
+        0,
+        0,
+    ));
+    let mut trail = Line::default();
+    trail.runs.push(run(
+        Pen {
+            bg: Some(rune::Color {
+                r: 0.0,
+                g: 0.0,
+                b: 1.0,
+                a: 1.0,
+            }),
+            ..Pen::default()
+        },
+        (0, 1),
+        0,
+        0,
+    ));
+    let mut frame = Frame {
+        cols: 2,
+        rows: 1,
+        lines: vec![line.clone()],
+        ..Frame::default()
+    };
+    picture(&frame, 10.0, 20.0, 1.0, palette()).expect("an image");
+    frame.lines = vec![line, extra.clone(), extra];
+    frame.trail = Some(trail);
+    frame.generation = frame.generation.wrapping_add(1);
+    picture(&frame, 10.0, 20.0, 1.0, palette()).expect("an image");
+    let streamed = streamed_for_test();
+    let (width, height, whole) = Raster::new()
+        .compose(&frame, 10.0, 20.0, 1.0, palette())
+        .expect("an image");
+    assert_eq!((width, height), (20, 60));
+    assert_eq!(
+        pixel(&whole, width, 0, 20),
+        [255, 255, 255, 255],
+        "the viewport row"
+    );
+    assert_eq!(
+        pixel(&whole, width, 0, 40),
+        [0, 0, 255, 255],
+        "the trail row"
+    );
+    assert_eq!(
+        streamed, whole,
+        "the streamed image matches a whole compose"
+    );
+}
+
 /// Cell backgrounds and shapes are drawn to the cell's device-pixel edges, so neighbouring
 /// cells tile instead of leaving a seam.
 #[test]
