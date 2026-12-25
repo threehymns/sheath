@@ -1168,6 +1168,78 @@ fn a_drag_out_carries_the_selection_or_the_pressed_row_alone() {
 }
 
 #[test]
+fn a_moved_drag_out_with_cached_listing_identities_removes_unchanged_file_and_folder() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    app.listing.toggle("f:alpha");
+    app.sync_focus();
+
+    app.drag_out_item("f:file2.txt")
+        .expect("the selected rows offer a drag");
+    app.begin_external_drag("f:file2.txt");
+    app.finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+
+    assert!(
+        !dir.path().join("file2.txt").exists(),
+        "the unchanged file's cached identity lets cleanup remove it"
+    );
+    assert!(
+        !dir.path().join("alpha").exists(),
+        "the unchanged folder's cached identity lets cleanup remove it"
+    );
+    assert!(app.error.is_none(), "no error: {:?}", app.error);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replacement_after_the_listing_was_read_survives_a_moved_cleanup() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    app.select_id("f:file2.txt");
+    let source = dir.path().join("file2.txt");
+    let moved_aside = dir.path().join("original-aside.txt");
+    fs::rename(&source, &moved_aside).unwrap();
+    fs::write(&source, "replacement").unwrap();
+
+    app.drag_out_item("f:file2.txt")
+        .expect("the listed row still offers a drag");
+    app.begin_external_drag("f:file2.txt");
+    app.finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "replacement",
+        "a cached identity from the old listing must not delete a replacement"
+    );
+    assert!(moved_aside.exists(), "the original is untouched");
+    assert!(app.error.is_none(), "no error: {:?}", app.error);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_moved_drag_out_removes_an_unchanged_symlink_through_its_own_identity() {
+    let dir = fixture();
+    let target = dir.path().join("file2.txt");
+    let link = dir.path().join("link-to-file.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut app = app(&dir);
+    app.select_id("f:link-to-file.txt");
+
+    app.drag_out_item("f:link-to-file.txt")
+        .expect("the symlink row offers a drag");
+    app.begin_external_drag("f:link-to-file.txt");
+    app.finish_external_drag("f:link-to-file.txt", rune::DragOutcome::Moved);
+
+    assert!(
+        fs::symlink_metadata(&link).is_err(),
+        "the unchanged symlink is removed through its own fallback identity"
+    );
+    assert!(target.exists(), "the symlink's target is untouched");
+    assert!(app.error.is_none(), "no error: {:?}", app.error);
+}
+
+#[test]
 fn begin_external_drag_publishes_the_payload_snapshot_not_the_current_selection() {
     // The payload fixes the exported set when Rune asks for it (the drag threshold);
     // queued actions may change the selection before the drag-start action runs, so

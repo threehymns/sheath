@@ -1,5 +1,5 @@
 use super::{
-    App, DragExport, FileDrag, PLACE_EDGE_BAND, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer,
+    App, DragExport, Entry, FileDrag, PLACE_EDGE_BAND, PLACE_ROW_GAP, PLACE_ROW_HEIGHT, Transfer,
 };
 use crate::places::Section;
 use rune::{
@@ -1060,15 +1060,14 @@ impl App {
         }
     }
 
-    /// The paths a drag starting on row `pressed` carries out of the window: the whole
+    /// The rows a drag starting on row `pressed` carries out of the window: the whole
     /// selection when the pressed row is part of it, the row alone otherwise. A picker and an
     /// archive carry nothing — neither has a path another app could open.
-    pub fn drag_out_paths(&self, pressed: &str) -> Option<Vec<PathBuf>> {
+    fn drag_out_rows(&self, pressed: &str) -> Option<Vec<&Entry>> {
         if self.pick.is_some() || self.in_archive() {
             return None;
         }
-        // One walk in view order, cloning paths only when the pressed row is among the
-        // selected; otherwise the pressed row alone is found once.
+        // One walk in view order; otherwise the pressed row alone is found once.
         let mut rows = Vec::new();
         let mut pressed_selected = false;
         for entry in self.listing.selected_rows() {
@@ -1076,13 +1075,31 @@ impl App {
             rows.push(entry);
         }
         if pressed_selected {
-            let paths: Vec<PathBuf> = rows.iter().map(|entry| entry.path.clone()).collect();
-            if paths.is_empty() { None } else { Some(paths) }
+            if rows.is_empty() { None } else { Some(rows) }
         } else {
-            self.listing
-                .find(pressed)
-                .map(|entry| vec![entry.path.clone()])
+            self.listing.find(pressed).map(|entry| vec![entry])
         }
+    }
+
+    /// The paths a drag starting on row `pressed` carries out of the window.
+    pub fn drag_out_paths(&self, pressed: &str) -> Option<Vec<PathBuf>> {
+        self.drag_out_rows(pressed)
+            .map(|rows| rows.into_iter().map(|entry| entry.path.clone()).collect())
+    }
+
+    /// The drag-out payload set with each path's identity. Listing rows already carry the
+    /// entry's own identity from the metadata read for the row, so a drag threshold does
+    /// not stat every selected path again; links and rows without one fall back to a stat.
+    fn drag_out_export(&self, pressed: &str) -> Option<DragExport> {
+        let rows = self.drag_out_rows(pressed)?;
+        Some(
+            rows.into_iter()
+                .map(|entry| {
+                    let identity = entry.identity.or_else(|| file_identity(&entry.path));
+                    (entry.path.clone(), identity)
+                })
+                .collect(),
+        )
     }
 
     /// What a drag-out element offers the system once its press travels far enough: the
@@ -1090,19 +1107,13 @@ impl App {
     /// in this app's own windows too (its drop targets then do the landing, as for any
     /// outside drag).
     pub fn drag_out_item(&self, pressed: &str) -> Option<DragItem> {
-        let paths = self.drag_out_paths(pressed)?;
+        let export = self.drag_out_export(pressed)?;
         // The payload is built now, at the threshold: record exactly these paths (with
         // their identities) for the cleanup, whatever the selection does before the
         // drag-start action runs.
-        record_export_snapshot(
-            pressed,
-            paths
-                .iter()
-                .map(|path| (path.clone(), file_identity(path)))
-                .collect(),
-        );
+        record_export_snapshot(pressed, export.clone());
         let mut item = DragItem::new();
-        for path in paths {
+        for (path, _) in export {
             item = item.file(path);
         }
         Some(item.allow_move().within_app())
@@ -1188,17 +1199,7 @@ impl App {
         // The payload-time snapshot when there is one (it names what the receiver was
         // actually offered); otherwise the pressed row's paths as they stand now, resolved
         // once. Publish that same set for the sibling windows instead of resolving again.
-        let exported = take_export_snapshot(pressed).or_else(|| {
-            self.drag_out_paths(pressed).map(|paths| {
-                paths
-                    .into_iter()
-                    .map(|path| {
-                        let identity = file_identity(&path);
-                        (path, identity)
-                    })
-                    .collect()
-            })
-        });
+        let exported = take_export_snapshot(pressed).or_else(|| self.drag_out_export(pressed));
         let owner = self as *const Self as usize;
         match &exported {
             Some(items) => {

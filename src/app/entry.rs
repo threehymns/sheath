@@ -72,6 +72,10 @@ pub struct Entry {
     kind: String,
     pub is_dir: bool,
     pub is_symlink: bool,
+    // The entry's own device and inode when the listing metadata already had them, so
+    // drag-out cleanup need not stat unchanged rows again. Links keep None (their own
+    // identity is read by `file_identity`), as do non-Unix builds.
+    pub(crate) identity: Option<(u64, u64)>,
     // Whether the name says the file is a picture, so the rows can ask for a thumbnail while
     // the kind and size already came from the target's metadata.
     pub is_image: bool,
@@ -196,6 +200,11 @@ impl Entry {
             kind,
             is_dir,
             is_symlink,
+            identity: if is_symlink {
+                None
+            } else {
+                metadata_identity(&meta)
+            },
             is_image,
             is_apk,
             relative: None,
@@ -232,6 +241,7 @@ impl Entry {
             kind,
             is_dir,
             is_symlink: false,
+            identity: None,
             is_image,
             is_apk,
             relative,
@@ -296,6 +306,7 @@ impl Entry {
             },
             is_dir,
             is_symlink: false,
+            identity: None,
             is_image: false,
             is_apk: false,
             relative: None,
@@ -306,6 +317,18 @@ impl Entry {
             permissions: String::new(),
         }
     }
+}
+
+/// The entry's own device and inode from metadata already read for its listing row.
+#[cfg(unix)]
+fn metadata_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn metadata_identity(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(not(target_arch = "wasm32"))]
