@@ -716,11 +716,34 @@ impl App {
                 |(inner, _, _)| Path::new(inner.as_str()),
                 |(_, _, is_dir)| *is_dir,
             );
+            let total = plan.len();
+            let batch = {
+                let archive = self
+                    .archive
+                    .as_ref()
+                    .ok_or_else(|| "That archive is no longer open.".to_owned())?;
+                if archive.can_extract_regular_batch(&plan) {
+                    Some(archive.write_regular_entries(&plan, &destination))
+                } else {
+                    None
+                }
+            };
+            if let Some(result) = batch {
+                self.reload();
+                return match result {
+                    Ok(()) => {
+                        self.clear_error();
+                        Ok(())
+                    }
+                    Err((done, failure)) => {
+                        Err(batch_failure(done, total, "Extracted", "", failure))
+                    }
+                };
+            }
             let archive = self
                 .archive
                 .as_ref()
                 .ok_or_else(|| "That archive is no longer open.".to_owned())?;
-            let total = plan.len();
             for (done, (inner, name, is_dir)) in plan.iter().enumerate() {
                 let new_name = super::files::paste_name(&destination, name, *is_dir);
                 if let Err(failure) = archive.write_entry(inner, &destination.join(&new_name)) {

@@ -18,7 +18,7 @@ use super::entry::preview_bytes;
 use super::{App, Entry, Location, PREVIEW_LIMIT, Preview};
 use crate::vfs as fs;
 use rune::Image;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -63,6 +63,19 @@ fn kind(path: &Path) -> Option<Format> {
 /// One ZIP member queued for streaming extraction: its central-directory index, the name it
 /// was listed under, where it lands, and the mode and modification time to stamp on it.
 type ZipTarget = (usize, String, PathBuf, Option<u32>, Option<SystemTime>);
+
+/// One regular file queued for a batch extraction: the normalized inner name, the archive's
+/// stored source name, where it lands, and the mode and time to stamp on it. ZIP targets carry
+/// their central-directory index; tar targets leave it empty and are found by normalized name in
+/// one pass.
+struct BatchTarget {
+    inner: String,
+    source: String,
+    zip_index: Option<usize>,
+    target: PathBuf,
+    mode: Option<u32>,
+    modified: Option<SystemTime>,
+}
 
 pub(super) struct Archive {
     pub(super) file: PathBuf,
@@ -382,6 +395,84 @@ impl Archive {
     /// extraction made. A write that fails halfway removes the tree it made for this
     /// entry; links that could not be made are reported as one skipped count in the
     /// error, with the rest left in place.
+    /// Whether every item in the extraction plan is a regular file that can take the batch
+    /// extraction path: no folder, link, special entry, unsafe path, missing item, or two
+    /// differently cased leaf names whose folded collision order depends on the volume. The
+    /// caller falls back to the per-entry loop when this returns false, so mixed plans keep
+    /// their existing folder/link and partial-failure behavior exactly.
+    pub(super) fn can_extract_regular_batch(&self, plan: &[(String, String, bool)]) -> bool {
+        if plan.is_empty() {
+            return false;
+        }
+        let mut folded_names: HashMap<String, String> = HashMap::new();
+        for (inner, name, is_dir) in plan {
+            if *is_dir || archive_path_unsafe(inner) {
+                return false;
+            }
+            let Some(item) = self.item(inner) else {
+                return false;
+            };
+            if item.is_dir
+                || item.unsupported
+                || item.symlink_target.is_some()
+                || item.hardlink_target.is_some()
+            {
+                return false;
+            }
+            let folded = super::files::folded_name(name);
+            if let Some(previous) = folded_names.insert(folded, name.clone())
+                && previous != *name
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Extracts an all-regular-file plan with one archive open/pass, while keeping the old
+    /// per-entry result and failure rules: names are numbered in plan order against the same
+    /// destination snapshot, each file is claimed exclusively and stamped after writing, and a
+    /// failure removes only the file that failed and stops before later entries. Returns the
+    /// number of files already finished and the failure message.
+    pub(super) fn write_regular_entries(
+        &self,
+        plan: &[(String, String, bool)],
+        destination: &Path,
+    ) -> Result<(), (usize, String)> {
+        let existing = super::files::exact_listing(destination);
+        let mut claimed: HashSet<String> = HashSet::new();
+        let mut targets: Vec<BatchTarget> = Vec::with_capacity(plan.len());
+        for (plan_index, (inner, name, is_dir)) in plan.iter().enumerate() {
+            let Some(item) = self.item(inner) else {
+                return Err((
+                    plan_index,
+                    format!("“{inner}” is no longer in the archive."),
+                ));
+            };
+            let new_name = super::files::paste_name_claimed_snapshot(
+                destination,
+                name,
+                *is_dir,
+                &claimed,
+                &existing,
+            );
+            claimed.insert(super::files::folded_name(&new_name));
+            targets.push(BatchTarget {
+                inner: item.inner.clone(),
+                source: item.source.clone(),
+                zip_index: item.zip_index,
+                target: destination.join(new_name),
+                mode: item.mode,
+                modified: item.modified,
+            });
+        }
+        match kind(&self.file) {
+            Some(Format::Zip) => stream_zip_requests(&self.file, &targets),
+            Some(Format::Tar(gz)) => stream_tar_requests(&self.file, gz, &targets),
+            None => Err((0, "That file is not an archive.".into())),
+        }
+    }
+
     pub(super) fn write_entry(&self, inner: &str, to: &Path) -> Result<(), String> {
         let existed = fs::lexists(to);
         match self.write_entry_inner(inner, to) {
@@ -1325,6 +1416,133 @@ fn copy_entry_chunks<R: Read>(
 /// extraction reports it. Each member is claimed exclusively,
 /// streamed in bounded chunks, and stamped with the mode and time the archive
 /// carried it, as a single-entry extraction stamps it.
+/// Writes one regular file for the batch extraction, claiming the destination exclusively and
+/// removing only a file this call created when copying or stamping fails.
+fn write_regular_target<R: Read>(
+    reader: &mut R,
+    declared: Option<u64>,
+    target: &Path,
+    mode: Option<u32>,
+    modified: Option<SystemTime>,
+) -> Result<(), String> {
+    if fs::lexists(target) {
+        return Err(already_exists(target));
+    }
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
+    }
+    let mut out = create_out(target, true)?;
+    if let Err(error) = copy_entry_chunks(reader, &mut out, declared, target) {
+        drop(out);
+        remove_created(target);
+        return Err(error);
+    }
+    drop(out);
+    if let Err(error) = apply_metadata(target, mode, modified) {
+        remove_created(target);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Streams a batch of ZIP regular-file targets out of one opened archive, in plan order. The
+/// central directory is parsed once; each target is still sought by its listed position and
+/// must carry the name it was listed under. Returns how many targets finished before a failure.
+fn stream_zip_requests(file: &Path, targets: &[BatchTarget]) -> Result<(), (usize, String)> {
+    let handle = File::open(file).map_err(|err| (0, err.to_string()))?;
+    let mut archive = zip::ZipArchive::new(handle).map_err(|err| (0, err.to_string()))?;
+    for (done, target) in targets.iter().enumerate() {
+        let Some(index) = target.zip_index else {
+            return Err((
+                done,
+                format!("“{}” is no longer in the archive.", target.inner),
+            ));
+        };
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|err| (done, err.to_string()))?;
+        if entry.name().map_err(|err| (done, err.to_string()))? != target.source.as_str() {
+            return Err((
+                done,
+                format!("“{}” is no longer in the archive.", target.source),
+            ));
+        }
+        let declared = entry.size();
+        write_regular_target(
+            &mut entry,
+            Some(declared),
+            &target.target,
+            target.mode,
+            target.modified,
+        )
+        .map_err(|err| (done, err))?;
+    }
+    Ok(())
+}
+
+/// Streams a batch of tar/tar.gz regular-file targets in one pass, keyed by normalized member
+/// name. Duplicate member names are already rejected when the archive opens; the first matching
+/// occurrence still wins if a future reader allows one. Returns how many targets finished before
+/// a failure and names the first missing target in plan order.
+fn stream_tar_requests(
+    file: &Path,
+    gz: bool,
+    targets: &[BatchTarget],
+) -> Result<(), (usize, String)> {
+    let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, target) in targets.iter().enumerate() {
+        if by_name.insert(target.inner.as_str(), index).is_some() {
+            return Err((
+                index,
+                format!("“{}” is no longer in the archive.", target.inner),
+            ));
+        }
+    }
+    let reader = open_reader(file, gz).map_err(|err| (0, err.to_string()))?;
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive.entries().map_err(|err| (0, err.to_string()))?;
+    let mut done = vec![false; targets.len()];
+    let mut finished = 0usize;
+    for entry in entries {
+        let mut entry = entry.map_err(|err| (finished, err.to_string()))?;
+        let path = entry.path().map_err(|err| (finished, err.to_string()))?;
+        let name = normalize(&path.to_string_lossy());
+        let Some(&index) = by_name.get(name.as_str()) else {
+            continue;
+        };
+        if done[index] {
+            continue;
+        }
+        let target = &targets[index];
+        let declared = entry.header().size().unwrap_or(0);
+        let declared = if entry.header().entry_type() == tar::EntryType::GNUSparse {
+            None
+        } else {
+            Some(declared)
+        };
+        write_regular_target(
+            &mut entry,
+            declared,
+            &target.target,
+            target.mode,
+            target.modified,
+        )
+        .map_err(|err| (finished, err))?;
+        done[index] = true;
+        finished += 1;
+    }
+    if let Some(index) = (0..targets.len()).find(|&index| !done[index]) {
+        return Err((
+            finished,
+            format!("“{}” is no longer in the archive.", targets[index].inner),
+        ));
+    }
+    Ok(())
+}
+
 fn stream_zip_matches(file: &Path, targets: &[ZipTarget]) -> Result<(), String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
