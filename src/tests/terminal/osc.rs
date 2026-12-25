@@ -25,6 +25,11 @@ fn engine() -> (tempfile::TempDir, rune_tty::engine::Engine) {
     (dir, engine)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn byte(value: f32) -> u8 {
+    (rune::color::srgb_encode(value) * 255.0).round() as u8
+}
+
 /// OSC 8 links are stored with the cells they cover, so a click resolves the same link from any
 /// cell of it and nothing from the cell past its end.
 #[cfg(not(target_arch = "wasm32"))]
@@ -107,7 +112,6 @@ fn the_program_s_cursor_colour_and_shape_reach_the_frame() {
     let frame = engine.frame();
     assert_eq!(frame.cursor, Some((0, 0)));
     let color = frame.cursor_color.expect("the program set a cursor colour");
-    let byte = |value: f32| (rune::color::srgb_encode(value) * 255.0).round() as u8;
     assert_eq!((byte(color.r), byte(color.g), byte(color.b)), (255, 0, 0));
     assert_eq!(
         frame.cursor_shape,
@@ -147,7 +151,6 @@ fn a_program_s_default_colours_reach_the_rows_already_drawn() {
         after, before,
         "a row read before the program moved the default draws the new one"
     );
-    let byte = |value: f32| (rune::color::srgb_encode(value) * 255.0).round() as u8;
     assert_eq!(
         (byte(after.r), byte(after.g), byte(after.b)),
         (255, 0, 0),
@@ -178,7 +181,6 @@ fn a_program_s_erased_background_reaches_the_cells() {
         40,
         "as spaces, so the strip stays the row's"
     );
-    let byte = |value: f32| (rune::color::srgb_encode(value) * 255.0).round() as u8;
     let bg = run.pen.bg.expect("the pen's background");
     assert_eq!(
         (byte(bg.r), byte(bg.g), byte(bg.b)),
@@ -215,7 +217,6 @@ fn a_program_s_default_colours_reach_the_overscan_rows() {
         after.runs[0].pen.fg, above.runs[0].pen.fg,
         "the row read before the move draws the new default"
     );
-    let byte = |value: f32| (rune::color::srgb_encode(value) * 255.0).round() as u8;
     assert_eq!(
         (byte(after.runs[0].pen.fg.r), byte(after.runs[0].pen.fg.g)),
         (255, 0),
