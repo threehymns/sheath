@@ -40,8 +40,8 @@ export async function loadFiles(names) {
         try {
             const file = await (await root.getFileHandle(name)).getFile();
             out.push(await file.text());
-        } catch {
-            out.push(null);
+        } catch (error) {
+            out.push(error?.name === "NotFoundError" ? null : { error: String(error) });
         }
     }
     return out;

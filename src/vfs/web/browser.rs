@@ -127,13 +127,37 @@ fn decode(text: &str) -> Vec<u8> {
     out
 }
 
-/// The versioned copy wins when present; a legacy file at the plain name is read as literal
-/// text so its contents are never mistaken for the encoded format.
-fn decode_stored(stored: Option<String>, legacy: Option<String>) -> Option<Vec<u8>> {
-    if let Some(text) = stored {
-        return Some(decode(&text));
+/// One value `loadFiles` returned for a stored name: its text, a missing file, or a read
+/// error.
+enum Loaded {
+    Missing,
+    Text(String),
+    Failed(String),
+}
+
+fn loaded(value: &JsValue) -> Loaded {
+    if let Some(text) = value.as_string() {
+        return Loaded::Text(text);
     }
-    legacy.map(String::into_bytes)
+    if let Some(error) = field(value, "error").and_then(|error| error.as_string()) {
+        return Loaded::Failed(error);
+    }
+    Loaded::Missing
+}
+
+/// The versioned copy wins when present; a legacy file at the plain name is read as literal
+/// text so its contents are never mistaken for the encoded format. A failed read is reported
+/// instead of falling back to an older legacy copy.
+fn decode_stored(stored: Loaded, legacy: Loaded) -> Result<Option<Vec<u8>>, String> {
+    match stored {
+        Loaded::Text(text) => Ok(Some(decode(&text))),
+        Loaded::Failed(error) => Err(error),
+        Loaded::Missing => match legacy {
+            Loaded::Text(text) => Ok(Some(text.into_bytes())),
+            Loaded::Failed(error) => Err(error),
+            Loaded::Missing => Ok(None),
+        },
+    }
 }
 
 /// Reads the saved KDL files, in the order asked for; `None` where OPFS has no such file.
@@ -151,10 +175,15 @@ pub async fn load(names: &[&str]) -> Vec<Option<Vec<u8>>> {
     };
     (0..names.len())
         .map(|at| {
-            decode_stored(
-                values.get((at * 2) as u32).as_string(),
-                values.get((at * 2 + 1) as u32).as_string(),
-            )
+            let stored = loaded(&values.get((at * 2) as u32));
+            let legacy = loaded(&values.get((at * 2 + 1) as u32));
+            match decode_stored(stored, legacy) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    state::fail(error);
+                    None
+                }
+            }
         })
         .collect()
 }
@@ -470,15 +499,34 @@ mod tests {
     fn legacy_files_stay_literal_text() {
         let literal = format!("{BYTES_MARKER}41");
         assert_eq!(
-            decode_stored(None, Some(literal.clone())),
-            Some(literal.into_bytes()),
+            decode_stored(Loaded::Missing, Loaded::Text(literal.clone())),
+            Ok(Some(literal.into_bytes())),
             "a legacy file is never decoded as the encoded format"
         );
         assert_eq!(
-            decode_stored(Some(format!("{BYTES_MARKER}41")), Some("legacy".into())),
-            Some(b"A".to_vec()),
+            decode_stored(
+                Loaded::Text(format!("{BYTES_MARKER}41")),
+                Loaded::Text("legacy".into())
+            ),
+            Ok(Some(b"A".to_vec())),
             "the versioned copy wins over a legacy file"
         );
-        assert_eq!(decode_stored(None, None), None);
+        assert_eq!(decode_stored(Loaded::Missing, Loaded::Missing), Ok(None));
+    }
+
+    #[test]
+    fn failed_versioned_read_does_not_fall_back_to_legacy() {
+        assert_eq!(
+            decode_stored(
+                Loaded::Failed("denied".into()),
+                Loaded::Text("legacy".into())
+            ),
+            Err("denied".to_owned()),
+            "a failed versioned read is reported instead of restoring older legacy bytes"
+        );
+        assert_eq!(
+            decode_stored(Loaded::Missing, Loaded::Failed("denied".into())),
+            Err("denied".to_owned())
+        );
     }
 }
