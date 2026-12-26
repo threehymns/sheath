@@ -169,7 +169,6 @@ fn a_save_answer_needs_a_name_and_takes_the_filter_extension() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&Request {
-        mode: Mode::Save,
         filters: vec![documents()],
         ..request(Mode::Save, false)
     }));
@@ -503,11 +502,7 @@ fn the_accept_button_counts_what_a_multi_choice_returns() {
     let dir = fixture();
     std::fs::create_dir(dir.path().join("beta")).unwrap();
     let mut app = app(&dir);
-    app.pick = Some(Pick::new(&Request {
-        mode: Mode::Folder,
-        multiple: true,
-        ..request(Mode::Folder, true)
-    }));
+    app.pick = Some(Pick::new(&request(Mode::Folder, true)));
     app.listing.set_selection(
         ["f:alpha".to_owned(), "f:beta".to_owned()]
             .into_iter()
@@ -547,7 +542,6 @@ fn a_save_keeps_the_bytes_of_a_name_that_is_not_utf8() {
     let mut app = app(&dir);
     let name = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
     app.pick = Some(Pick::new(&Request {
-        mode: Mode::Save,
         name: name.to_string_lossy().into_owned(),
         name_bytes: Some(name.clone()),
         ..request(Mode::Save, false)
@@ -575,7 +569,6 @@ fn an_edit_takes_the_name_back_from_the_requests_bytes() {
     let mut app = app(&dir);
     let name = std::path::PathBuf::from(OsStr::from_bytes(b"caf\xe9.txt"));
     app.pick = Some(Pick::new(&Request {
-        mode: Mode::Save,
         name: name.to_string_lossy().into_owned(),
         name_bytes: Some(name),
         ..request(Mode::Save, false)

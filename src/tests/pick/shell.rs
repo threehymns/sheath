@@ -11,7 +11,6 @@ fn a_sheet_keeps_the_chords_from_the_rows_behind_it() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&Request {
-        multiple: true,
         filters: vec![documents()],
         ..request(Mode::Open, true)
     }));

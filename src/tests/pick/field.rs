@@ -331,7 +331,6 @@ fn ctrl_a_in_the_name_field_selects_its_text() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&Request {
-        mode: Mode::Save,
         name: "report.txt".to_owned(),
         ..request(Mode::Save, false)
     }));
@@ -442,7 +441,6 @@ fn return_in_the_search_field_does_not_answer_the_dialog() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&Request {
-        mode: Mode::Save,
         name: "notes.md".to_owned(),
         ..request(Mode::Save, false)
     }));
