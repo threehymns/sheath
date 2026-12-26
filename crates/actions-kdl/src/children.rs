@@ -96,6 +96,9 @@ fn strip_slashdash(text: &str) -> String {
             rest = &rest[end..];
         } else if c == '"' || c == '#' {
             rest = &rest[string_end(rest)..];
+        } else if c == '\\' {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
         } else {
             if c.is_whitespace() {
                 out.push(c);
@@ -142,7 +145,8 @@ fn string_end(text: &str) -> usize {
     if !text[hashes..].starts_with('"') {
         return hashes;
     }
-    let multiline = text[hashes..].starts_with("\"\"\"");
+    let multiline = text[hashes..].starts_with("\"\"\"")
+        && text[hashes + 3..].chars().next().is_some_and(is_newline);
     let mut index = hashes + if multiline { 3 } else { 1 };
     if hashes == 0 {
         while index < text.len() {
@@ -151,14 +155,7 @@ fn string_end(text: &str) -> usize {
                 .next()
                 .expect("index is on a char boundary");
             if c == '\\' {
-                index += c.len_utf8();
-                if index < text.len() {
-                    let escaped = text[index..]
-                        .chars()
-                        .next()
-                        .expect("index is on a char boundary");
-                    index += escaped.len_utf8();
-                }
+                index = escaped_end(text, index);
             } else if multiline && text[index..].starts_with("\"\"\"") {
                 return index + 3;
             } else if !multiline && c == '"' {
@@ -186,6 +183,27 @@ fn string_end(text: &str) -> usize {
         index += c.len_utf8();
     }
     text.len()
+}
+
+fn escaped_end(text: &str, backslash: usize) -> usize {
+    let mut index = backslash + 1;
+    let Some(c) = text[index..].chars().next() else {
+        return index;
+    };
+    if c.is_whitespace() || is_newline(c) {
+        while index < text.len() {
+            let c = text[index..]
+                .chars()
+                .next()
+                .expect("index is on a char boundary");
+            if !c.is_whitespace() && !is_newline(c) {
+                break;
+            }
+            index += c.len_utf8();
+        }
+        return index;
+    }
+    index + c.len_utf8()
 }
 
 fn has_hashes(text: &str, index: usize, count: usize) -> bool {
@@ -307,6 +325,36 @@ mod tests {
         write_child(&mut doc, "settings", "rename", "rename \"f3\"");
         let text = doc.to_string();
         assert!(!text.contains("// b"), "{text}");
+        let parsed: KdlDocument = text.parse().expect("the result parses");
+        assert_eq!(parsed.nodes().len(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_slashdashed_escaped_crlf_string_is_dropped_whole() {
+        let mut doc = doc("settings /- \"a\\\r\n /* b\"\nx\n");
+        write_child(&mut doc, "settings", "rename", "rename \"f3\"");
+        let text = doc.to_string();
+        assert!(!text.contains("/* b"), "{text}");
+        let parsed: KdlDocument = text.parse().expect("the result parses");
+        assert_eq!(parsed.nodes().len(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_slashdashed_single_line_raw_string_keeps_the_following_comment() {
+        let mut doc = doc("settings /- #\"\"\"a\"# /* keep */\nx\n");
+        write_child(&mut doc, "settings", "rename", "rename \"f3\"");
+        let text = doc.to_string();
+        assert!(text.contains("/* keep */"), "{text}");
+        let parsed: KdlDocument = text.parse().expect("the result parses");
+        assert_eq!(parsed.nodes().len(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_line_continuation_before_the_terminator_survives_children() {
+        let mut doc = doc("settings \\\n;\nx\n");
+        write_child(&mut doc, "settings", "rename", "rename \"f3\"");
+        let text = doc.to_string();
+        assert!(text.contains("\\\n"), "{text}");
         let parsed: KdlDocument = text.parse().expect("the result parses");
         assert_eq!(parsed.nodes().len(), 2, "{text}");
     }
