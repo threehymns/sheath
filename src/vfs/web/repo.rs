@@ -150,11 +150,6 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
                         .filter(|(path, _)| tree.find(path).is_none())
                         .map(|(path, _)| path.clone())
                         .collect();
-                    let deleted_dirs: Vec<PathBuf> = before
-                        .iter()
-                        .filter(|(path, is_dir)| *is_dir && tree.find(path).is_none())
-                        .map(|(path, _)| path.clone())
-                        .collect();
                     tree.items.retain(|item| {
                         (item.path != listed && !item.path.starts_with(&listed))
                             || local.contains(&item.path)
@@ -172,8 +167,7 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
                     for entry in entries {
                         let path = listed.join(&entry.path);
                         if local.contains(&path)
-                            || deleted.contains(&path)
-                            || deleted_dirs.iter().any(|dir| path.starts_with(dir))
+                            || deleted.iter().any(|gone| path.starts_with(gone))
                             || local_files
                                 .iter()
                                 .any(|file| path.starts_with(file) && path != *file)
