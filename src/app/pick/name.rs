@@ -144,9 +144,6 @@ impl App {
         let Some(filter) = pick.filter() else {
             return true;
         };
-        if filter.globs.is_empty() {
-            return true;
-        }
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())

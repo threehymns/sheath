@@ -256,8 +256,10 @@ impl App {
         let last = pick
             .choices
             .get(index)
-            .map(|choice| choice.choice.values.len())
-            .unwrap_or(0)
+            .expect("an open choice menu names a choice")
+            .choice
+            .values
+            .len()
             .saturating_sub(1);
         match event.key {
             Key::Escape => pick.choice_menu = None,
