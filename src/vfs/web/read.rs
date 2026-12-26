@@ -5,16 +5,22 @@
 
 use super::grant::{grant_for, request_file as request_grant_file, request_listing};
 use super::meta::{DirEntry, Metadata, ReadDir};
-use super::repo::{repo_for, request_file as request_repo_file, request_repo};
+use super::repo::{
+    cancel_pending as cancel_repo_pending, repo_for, request_file as request_repo_file,
+    request_repo,
+};
+use super::tree::Tree;
 use super::{missing, normalize, with};
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// Drops the cached listing of a shared folder and everything below it, so the next read asks
 /// the browser again. The folder's own row stays; its children go until the fresh listing
-/// lands. For a mirrored repository it clears the folder's listed/pending marks instead, so
-/// an explicit Refresh retries a tree fetch that failed earlier (the rows stay until the
-/// retry lands). Paths in neither have no cached listing to drop.
+/// lands, and any request in flight for the folder or below is cancelled so its stale answer
+/// cannot land. For a mirrored repository it clears the folder's listed/pending/failed marks
+/// and cancels in-flight fetches instead, so an explicit Refresh retries a tree fetch that
+/// failed earlier (the rows stay until the retry lands). Paths in neither have no cached
+/// listing to drop.
 pub fn invalidate(path: &Path) {
     let path = normalize(path);
     let granted = grant_for(&path).is_some();
@@ -26,21 +32,53 @@ pub fn invalidate(path: &Path) {
         if granted {
             tree.listed
                 .retain(|listed| listed != &path && !listed.starts_with(&path));
+            let stale: Vec<PathBuf> = tree
+                .items
+                .iter()
+                .filter(|item| item.path == path || item.path.starts_with(&path))
+                .map(|item| item.path.clone())
+                .collect();
             tree.items
                 .retain(|item| item.path == path || !item.path.starts_with(&path));
+            for stale_path in stale {
+                let _ = tree.pending.remove(&stale_path);
+            }
         }
-        if let Some(dir) = repo_dir {
-            tree.repo.listed.remove(&dir);
-            tree.repo.pending.remove(&dir);
-            tree.repo.failed.remove(&dir);
+        if let Some(dir) = &repo_dir {
+            tree.repo.listed.remove(dir);
+            tree.repo.pending.remove(dir);
+            tree.repo.failed.remove(dir);
+            tree.repo
+                .fetching
+                .retain(|fetching| fetching != dir && !fetching.starts_with(dir));
         }
     });
+    if let Some(dir) = &repo_dir {
+        cancel_repo_pending(dir);
+    }
+}
+
+fn require_dir(tree: &Tree, path: &Path) -> io::Result<()> {
+    if tree.find(path).is_some_and(|item| item.is_dir) {
+        return Ok(());
+    }
+    Err(if tree.find(path).is_some() {
+        io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("{}: not a folder", path.display()),
+        )
+    } else {
+        missing(path)
+    })
 }
 
 pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
     let path = normalize(path);
     if let Some((id, rel)) = grant_for(&path) {
-        let listed = with(|tree| tree.listed.contains(&path));
+        let listed = with(|tree| -> io::Result<bool> {
+            require_dir(tree, &path)?;
+            Ok(tree.listed.contains(&path))
+        })?;
         if !listed {
             request_listing(path.clone(), id, rel);
             return Ok(ReadDir {
@@ -57,30 +95,27 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
         return Ok(ReadDir { items, at: 0 });
     }
     // Each mirrored Projects folder lists itself from its repository the first time it is opened.
-    if let Some((dir, repo, branch, _)) = repo_for(&path)
-        && !with(|tree| {
-            tree.repo.listed.contains(Path::new(dir)) || tree.repo.failed.contains(Path::new(dir))
-        })
-    {
-        if !with(|tree| tree.repo.pending.contains(Path::new(dir))) {
-            request_repo(dir, repo, branch);
-        }
-        return Ok(ReadDir {
-            items: Vec::new(),
-            at: 0,
-        });
-    }
-    with(|tree| {
-        if !tree.find(&path).is_some_and(|item| item.is_dir) {
-            return Err(if tree.find(&path).is_some() {
-                io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    format!("{}: not a folder", path.display()),
-                )
-            } else {
-                missing(&path)
+    if let Some((dir, repo, branch, _)) = repo_for(&path) {
+        let (listed, failed, pending) = with(|tree| -> io::Result<(bool, bool, bool)> {
+            require_dir(tree, &path)?;
+            Ok((
+                tree.repo.listed.contains(Path::new(dir)),
+                tree.repo.failed.contains(Path::new(dir)),
+                tree.repo.pending.contains(Path::new(dir)),
+            ))
+        })?;
+        if !listed && !failed {
+            if !pending {
+                request_repo(dir, repo, branch);
+            }
+            return Ok(ReadDir {
+                items: Vec::new(),
+                at: 0,
             });
         }
+    }
+    with(|tree| {
+        require_dir(tree, &path)?;
         let items = tree
             .children(&path)
             .into_iter()
@@ -109,36 +144,34 @@ fn unlisted_dirs(gated: &[(PathBuf, bool)]) -> Vec<PathBuf> {
 /// empty one.
 pub fn require_listed_subtree(path: &Path) -> io::Result<()> {
     let gated = with(|tree| {
-        let mut dirs: Vec<PathBuf> = tree
-            .items
-            .iter()
-            .filter(|item| item.is_dir && (item.path == path || item.path.starts_with(path)))
-            .map(|item| item.path.clone())
-            .collect();
         // Only granted folders and mirrored repositories have a listing to wait for: the
         // demo tree is complete in memory, so gating it here would WouldBlock a demo copy
         // forever. A repository's subfolders list with its root's tree, so they count as
         // listed once the root lands in `tree.repo.listed`; until then the seeded shell
         // folder would copy as an empty one.
-        dirs.retain(|dir| grant_for(dir).is_some() || repo_for(dir).is_some());
-        dirs.sort_by(|a, b| {
-            a.components()
-                .count()
-                .cmp(&b.components().count())
-                .then_with(|| a.cmp(b))
-        });
-        dirs.into_iter()
-            .map(|dir| {
-                let listed = if grant_for(&dir).is_some() {
-                    tree.listed.contains(&dir)
-                } else if let Some((root, ..)) = repo_for(&dir) {
-                    tree.repo.listed.contains(Path::new(root))
+        let mut gated: Vec<(PathBuf, bool)> = tree
+            .items
+            .iter()
+            .filter(|item| item.is_dir && (item.path == path || item.path.starts_with(path)))
+            .filter_map(|item| {
+                if grant_for(&item.path).is_some() {
+                    Some((item.path.clone(), tree.listed.contains(&item.path)))
                 } else {
-                    true
-                };
-                (dir, listed)
+                    let (root, ..) = repo_for(&item.path)?;
+                    Some((
+                        item.path.clone(),
+                        tree.repo.listed.contains(Path::new(root)),
+                    ))
+                }
             })
-            .collect::<Vec<(PathBuf, bool)>>()
+            .collect();
+        gated.sort_by(|a, b| {
+            a.0.components()
+                .count()
+                .cmp(&b.0.components().count())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        gated
     });
     let unlisted = unlisted_dirs(&gated);
     if let Some(first) = unlisted.first() {

@@ -27,12 +27,11 @@ fn persisted_dir(name: &str) -> &'static str {
 
 /// Reads the KDL files OPFS kept from the last visit into the tree, before the window opens.
 pub async fn hydrate() {
-    let names: Vec<&str> = PERSISTED.to_vec();
-    let texts = browser::load(&names).await;
-    for (name, text) in PERSISTED.iter().zip(texts) {
-        if let Some(text) = text {
+    let contents = browser::load(&PERSISTED).await;
+    for (name, content) in PERSISTED.iter().zip(contents) {
+        if let Some(content) = content {
             let path = Path::new(persisted_dir(name)).join(name);
-            with(|tree| tree.put(path, text.into_bytes()));
+            with(|tree| tree.put(path, content));
         }
     }
 }
@@ -52,9 +51,7 @@ pub(super) fn persist(path: &Path, content: &[u8]) {
     let Some(name) = opfs_name(path) else {
         return;
     };
-    if let Ok(text) = std::str::from_utf8(content) {
-        browser::save(&name, text, state::opfs_done);
-    }
+    browser::save(&name, content, state::opfs_done);
 }
 
 /// Drops the saved copy of a file the tree no longer holds.
