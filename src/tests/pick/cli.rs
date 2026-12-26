@@ -331,17 +331,15 @@ fn the_picker_arguments_are_kept_apart_from_runes_own() {
         !rune.contains(&"--help".to_owned()),
         "Rune is never handed the picker's value"
     );
-    if !rune::tooling::Args::flags().is_empty() {
-        assert_eq!(
-            rune,
-            ["--snap", "out.png"],
-            "Rune keeps the word its flag reads"
-        );
-        assert_eq!(
-            picker,
-            ["--pick", "--title", "--help", "--in", start.as_str()]
-        );
-    }
+    assert_eq!(
+        rune,
+        ["--snap", "out.png"],
+        "Rune keeps the word its flag reads"
+    );
+    assert_eq!(
+        picker,
+        ["--pick", "--title", "--help", "--in", start.as_str()]
+    );
 }
 
 #[test]
