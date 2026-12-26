@@ -1,26 +1,16 @@
 //! The picker window's chrome: the field's size, the filter sheet, and the pane a picker hides.
 
 use super::support::{documents, encoding, markdown, reencode, request};
-use crate::app::App;
 use crate::app::pick::{Mode, Pick, Request};
 use crate::keybinds::Action;
 use crate::tests::helpers::*;
-use rune::{Key, KeyEvent, Mods, Runtime};
-
-fn type_text(rt: &mut Runtime<App>, text: &str) {
-    rt.key(KeyEvent {
-        key: Key::Text(text.into()),
-        mods: Mods::default(),
-    });
-    rt.frame(0.1);
-}
+use rune::{Key, KeyEvent, Mods};
 
 #[test]
 fn a_sheet_keeps_the_chords_from_the_rows_behind_it() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&Request {
-        multiple: true,
         filters: vec![documents()],
         ..request(Mode::Open, true)
     }));

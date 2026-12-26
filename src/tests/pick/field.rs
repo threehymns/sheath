@@ -331,7 +331,6 @@ fn ctrl_a_in_the_name_field_selects_its_text() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&Request {
-        mode: Mode::Save,
         name: "report.txt".to_owned(),
         ..request(Mode::Save, false)
     }));
@@ -442,7 +441,6 @@ fn return_in_the_search_field_does_not_answer_the_dialog() {
     let dir = fixture();
     let mut app = app(&dir);
     app.pick = Some(Pick::new(&Request {
-        mode: Mode::Save,
         name: "notes.md".to_owned(),
         ..request(Mode::Save, false)
     }));
@@ -601,40 +599,40 @@ fn the_filter_sheet_walks_by_page_and_backwards_tab() {
         ..request(Mode::Open, false)
     }));
     let mut tx = rune::Tx::default();
-    let key = |key: Key, mods: Mods| KeyEvent { key, mods };
-    let plain = Mods::default();
-    let shifted = Mods {
-        shift: true,
-        ..Mods::default()
-    };
 
     app.pick.as_mut().expect("a picker").menu = true;
     app.pick.as_mut().expect("a picker").menu_at = 6;
-    assert!(app.pick_menu_key(&key(Key::PageDown, plain), &mut tx));
+    assert!(app.pick_menu_key(&plain(Key::PageDown), &mut tx));
     assert_eq!(
         app.pick.as_ref().map(|pick| pick.menu_at),
         Some(7),
         "PageDown walks five, clamped to the catch-all past the filters"
     );
-    assert!(app.pick_menu_key(&key(Key::PageUp, plain), &mut tx));
+    assert!(app.pick_menu_key(&plain(Key::PageUp), &mut tx));
     assert_eq!(
         app.pick.as_ref().map(|pick| pick.menu_at),
         Some(2),
         "PageUp walks five back"
     );
-    assert!(app.pick_menu_key(&key(Key::Tab, shifted), &mut tx));
+    assert!(app.pick_menu_key(
+        &KeyEvent {
+            key: Key::Tab,
+            mods: shift(),
+        },
+        &mut tx
+    ));
     assert_eq!(
         app.pick.as_ref().map(|pick| pick.menu_at),
         Some(1),
         "Shift+Tab walks back one, as in the completion panel"
     );
-    assert!(app.pick_menu_key(&key(Key::End, plain), &mut tx));
+    assert!(app.pick_menu_key(&plain(Key::End), &mut tx));
     assert_eq!(
         app.pick.as_ref().map(|pick| pick.menu_at),
         Some(7),
         "End is the last"
     );
-    assert!(app.pick_menu_key(&key(Key::Home, plain), &mut tx));
+    assert!(app.pick_menu_key(&plain(Key::Home), &mut tx));
     assert_eq!(
         app.pick.as_ref().map(|pick| pick.menu_at),
         Some(0),
@@ -656,41 +654,41 @@ fn the_choice_sheet_walks_by_page_and_backwards_tab() {
         ..request(Mode::Open, false)
     }));
     let mut tx = rune::Tx::default();
-    let key = |key: Key, mods: Mods| KeyEvent { key, mods };
-    let plain = Mods::default();
-    let shifted = Mods {
-        shift: true,
-        ..Mods::default()
-    };
 
     let pick = app.pick.as_mut().expect("a picker");
     pick.choice_menu = Some(0);
     pick.choice_at = 1;
-    assert!(app.pick_choice_key(&key(Key::Tab, shifted), &mut tx));
+    assert!(app.pick_choice_key(
+        &KeyEvent {
+            key: Key::Tab,
+            mods: shift(),
+        },
+        &mut tx
+    ));
     assert_eq!(
         app.pick.as_ref().map(|pick| pick.choice_at),
         Some(0),
         "Shift+Tab walks back one"
     );
-    assert!(app.pick_choice_key(&key(Key::PageDown, plain), &mut tx));
+    assert!(app.pick_choice_key(&plain(Key::PageDown), &mut tx));
     assert_eq!(
         app.pick.as_ref().map(|pick| pick.choice_at),
         Some(5),
         "PageDown walks five"
     );
-    assert!(app.pick_choice_key(&key(Key::PageUp, plain), &mut tx));
+    assert!(app.pick_choice_key(&plain(Key::PageUp), &mut tx));
     assert_eq!(
         app.pick.as_ref().map(|pick| pick.choice_at),
         Some(0),
         "PageUp walks five back, clamped at the first"
     );
-    assert!(app.pick_choice_key(&key(Key::End, plain), &mut tx));
+    assert!(app.pick_choice_key(&plain(Key::End), &mut tx));
     assert_eq!(
         app.pick.as_ref().map(|pick| pick.choice_at),
         Some(7),
         "End is the last value"
     );
-    assert!(app.pick_choice_key(&key(Key::Home, plain), &mut tx));
+    assert!(app.pick_choice_key(&plain(Key::Home), &mut tx));
     assert_eq!(
         app.pick.as_ref().map(|pick| pick.choice_at),
         Some(0),

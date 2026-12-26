@@ -8,14 +8,6 @@ use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods, Runtime};
 use std::fs;
 
-fn type_text(rt: &mut Runtime<App>, text: &str) {
-    rt.key(KeyEvent {
-        key: Key::Text(text.into()),
-        mods: Mods::default(),
-    });
-    rt.frame(0.1);
-}
-
 fn suggestions(rt: &Runtime<App>) -> Vec<String> {
     rt.state
         .pick
@@ -68,6 +60,8 @@ fn typing_a_prefix_offers_the_names_that_start_with_it() {
     );
 }
 
+// Windows cannot open a folder with `File::open` to set its time, so the mtime move is Unix-only.
+#[cfg(unix)]
 #[test]
 fn a_changed_folder_mtime_rereads_the_completion_listing() {
     use std::time::Duration;

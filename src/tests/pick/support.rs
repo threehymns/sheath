@@ -2,7 +2,7 @@
 
 use crate::app::pick::{Choice, Filter, Mode, Request};
 
-/// A request with only the parts the footer's state reads.
+/// A request with every field at its default, for the given mode and multiple flag.
 pub(super) fn request(mode: Mode, multiple: bool) -> Request {
     Request {
         mode,
@@ -20,6 +20,11 @@ pub(super) fn request(mode: Mode, multiple: bool) -> Request {
         parent_window: None,
         choices: Vec::new(),
     }
+}
+
+/// The words of a command line, owned as the picker's parser reads them.
+pub(super) fn words(words: &[&str]) -> Vec<String> {
+    words.iter().map(|word| (*word).to_owned()).collect()
 }
 
 pub(super) fn documents() -> Filter {
