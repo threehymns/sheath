@@ -174,31 +174,19 @@ fn value(
 
 /// `LABEL:GLOB,GLOB`; without a colon the whole value is globs and the label is `Files`.
 fn parse_filter(spec: &str) -> Filter {
-    let (label, globs) = match spec.split_once(':') {
-        Some((label, globs)) => (label.trim().to_owned(), globs),
-        None => (String::new(), spec),
-    };
-    Filter::new(
-        if label.is_empty() {
-            "Files".to_owned()
-        } else {
-            label
-        },
-        globs
-            .split(',')
-            .map(str::trim)
-            .filter(|glob| !glob.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    )
+    parse_filter_with(spec, |field| field.trim().to_owned())
 }
 
 /// An encoded filter. Each field decodes on its own, so a literal colon or comma inside a label
 /// or a glob does not divide the fields as the separators do. A space the encoder sent is part
 /// of its field: it is the plain `--filter` syntax that trims.
 fn parse_filter_encoded(spec: &str) -> Filter {
+    parse_filter_with(spec, decode_text)
+}
+
+fn parse_filter_with(spec: &str, field: impl Fn(&str) -> String) -> Filter {
     let (label, globs) = match spec.split_once(':') {
-        Some((label, globs)) => (decode_text(label), globs),
+        Some((label, globs)) => (field(label), globs),
         None => (String::new(), spec),
     };
     Filter::new(
@@ -209,7 +197,7 @@ fn parse_filter_encoded(spec: &str) -> Filter {
         },
         globs
             .split(',')
-            .map(decode_text)
+            .map(field)
             .filter(|glob| !glob.is_empty())
             .collect(),
     )
@@ -220,13 +208,13 @@ fn parse_filter_encoded(spec: &str) -> Filter {
 /// no pairs at all is the protocol's boolean check button.
 fn parse_choice_encoded(spec: &str) -> Result<Choice, String> {
     let mut fields = spec.split(',');
-    let head = fields.next().unwrap_or_default();
+    let head = fields.next().expect("a split yields one part");
     let mut parts = head.split(':');
-    let id = decode_text(parts.next().unwrap_or_default());
+    let id = decode_text(parts.next().expect("a split yields one part"));
     let label = parts
         .next()
         .map(decode_text)
-        .ok_or_else(|| format!("--choice-encoded needs an id, a label and a start: {spec}"))?;
+        .ok_or_else(|| format!("--choice-encoded needs a label: {spec}"))?;
     let selected = parts.next().map(decode_text).unwrap_or_default();
     if id.is_empty() {
         return Err(format!("--choice-encoded names no choice id: {spec}"));
@@ -322,7 +310,14 @@ pub(super) fn expand(raw: &str) -> PathBuf {
     if raw == "~" {
         return crate::app::home_dir().unwrap_or_else(|| PathBuf::from(raw));
     }
-    if let Some(rest) = raw.strip_prefix("~/") {
+    let rest = raw.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            raw.strip_prefix("~\\")
+        } else {
+            None
+        }
+    });
+    if let Some(rest) = rest {
         return crate::app::home_dir()
             .map(|home| home.join(rest))
             .unwrap_or_else(|| PathBuf::from(raw));
@@ -339,7 +334,10 @@ pub fn save_name(typed: &str, filter: Option<&Filter>) -> String {
     if typed.trim().is_empty() {
         return String::new();
     }
-    let bare = typed.rsplit(separators()).next().unwrap_or(typed);
+    let bare = typed
+        .rsplit(separators())
+        .next()
+        .expect("a split yields one part");
     if bare.contains('.') {
         return typed.to_owned();
     }
@@ -362,7 +360,33 @@ fn separators() -> &'static [char] {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{expand, parse};
+
+    #[test]
+    fn a_home_shortcut_uses_the_platform_separator() {
+        let home = crate::app::home_dir().expect("the test has a home folder");
+        assert_eq!(expand("~"), home);
+        assert_eq!(expand("~/report"), home.join("report"));
+        #[cfg(windows)]
+        assert_eq!(expand("~\\report"), home.join("report"));
+        #[cfg(not(windows))]
+        assert_eq!(
+            expand("~\\report"),
+            std::path::PathBuf::from("~\\report"),
+            "a backslash is part of a Unix filename, not a separator"
+        );
+    }
+
+    #[test]
+    fn a_choice_without_a_label_names_the_missing_label() {
+        let error = parse(&[
+            "--pick".to_owned(),
+            "--choice-encoded".to_owned(),
+            "no-label".to_owned(),
+        ])
+        .unwrap_err();
+        assert_eq!(error, "--choice-encoded needs a label: no-label");
+    }
 
     #[test]
     fn a_plain_name_takes_over_from_encoded_bytes() {
