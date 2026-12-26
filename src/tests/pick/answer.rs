@@ -600,7 +600,7 @@ fn a_report_that_cannot_be_written_fails_the_picker() {
     // the picker must not leave the success status behind for an answer whose choices are gone.
     app.pick.as_mut().unwrap().filter_out = Some(dir.path().join("gone").join("report"));
     app.ask_accept();
-    let _status = super::status_lock();
+    let _status = super::failure_status_lock();
     let mut tx = Tx::default();
     app.land_pick(&mut tx);
     assert_eq!(
