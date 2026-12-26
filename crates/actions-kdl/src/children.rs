@@ -97,10 +97,13 @@ fn strip_slashdash(text: &str) -> String {
         } else if c == '"' || c == '#' {
             rest = &rest[string_end(rest)..];
         } else if c == '\\' {
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
+            let end = continuation_end(rest, 0);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
         } else {
-            if c.is_whitespace() {
+            if is_newline(c) {
+                out.push(' ');
+            } else if c.is_whitespace() {
                 out.push(c);
             }
             rest = &rest[c.len_utf8()..];
@@ -114,6 +117,52 @@ fn is_newline(c: char) -> bool {
         c,
         '\r' | '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
     )
+}
+
+fn newline_end(text: &str, index: usize) -> usize {
+    if text[index..].starts_with("\r\n") {
+        return index + 2;
+    }
+    let c = text[index..]
+        .chars()
+        .next()
+        .expect("index is on a char boundary");
+    index + c.len_utf8()
+}
+
+fn continuation_end(text: &str, backslash: usize) -> usize {
+    let mut index = backslash + 1;
+    loop {
+        if index >= text.len() {
+            return index;
+        }
+        if text[index..].starts_with("/*") {
+            index += block_comment_end(&text[index..]);
+            continue;
+        }
+        let c = text[index..]
+            .chars()
+            .next()
+            .expect("index is on a char boundary");
+        if c.is_whitespace() && !is_newline(c) {
+            index += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if text[index..].starts_with("//") {
+        return text[index..]
+            .char_indices()
+            .find(|&(_, ch)| is_newline(ch))
+            .map(|(offset, ch)| index + offset + ch.len_utf8())
+            .unwrap_or(text.len());
+    }
+    if let Some(c) = text[index..].chars().next()
+        && is_newline(c)
+    {
+        return newline_end(text, index);
+    }
+    index
 }
 
 fn block_comment_end(text: &str) -> usize {
@@ -357,5 +406,22 @@ mod tests {
         assert!(text.contains("\\\n"), "{text}");
         let parsed: KdlDocument = text.parse().expect("the result parses");
         assert_eq!(parsed.nodes().len(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_slashdashed_block_before_a_semicolon_does_not_break_the_parent_when_it_gains_children() {
+        let mut doc = doc("settings /- {\n old\n};\nx\n");
+        write_child(&mut doc, "settings", "rename", "rename \"f3\"");
+        let text = doc.to_string();
+        let parsed: KdlDocument = text.parse().expect("the result parses");
+        assert_eq!(parsed.nodes().len(), 2, "{text}");
+        assert_eq!(
+            parsed.nodes()[0].children().unwrap().nodes()[0]
+                .name()
+                .value(),
+            "rename",
+            "{text}"
+        );
+        assert_eq!(parsed.nodes()[1].name().value(), "x", "{text}");
     }
 }
