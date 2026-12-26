@@ -19,16 +19,35 @@ struct Grant {
 }
 
 #[derive(Default)]
+struct Decodes {
+    queue: VecDeque<Decoded>,
+    in_flight: BTreeSet<(PathBuf, u32, u32)>,
+}
+
+#[derive(Clone, Copy)]
+enum DecodeKind {
+    Preview,
+    Thumbnail,
+}
+
+#[derive(Default)]
 struct WebState {
     grants: Vec<Grant>,
     picked: Vec<PathBuf>,
     error: Option<String>,
     dirty: bool,
     wake: Option<Waker>,
-    previews: VecDeque<Decoded>,
-    previewing: BTreeSet<(PathBuf, u32, u32)>,
-    thumbnails: VecDeque<Decoded>,
-    thumbing: BTreeSet<(PathBuf, u32, u32)>,
+    previews: Decodes,
+    thumbnails: Decodes,
+}
+
+impl WebState {
+    fn decodes(&mut self, kind: DecodeKind) -> &mut Decodes {
+        match kind {
+            DecodeKind::Preview => &mut self.previews,
+            DecodeKind::Thumbnail => &mut self.thumbnails,
+        }
+    }
 }
 
 /// A picture from a shared folder, decoded by the browser at the requested pixel size and
@@ -129,61 +148,12 @@ pub fn request_preview(
     max: u32,
     scale: f32,
 ) -> bool {
-    let Some((id, rel)) = grant_for(path) else {
-        return false;
-    };
-    if rel.is_empty() {
-        return false;
-    }
-    let slot = (path.to_path_buf(), max, scale.to_bits());
-    if !STATE.with(|state| state.borrow_mut().previewing.insert(slot.clone())) {
-        return true;
-    }
-    let path = path.to_path_buf();
-    browser::preview(id, &rel, max, move |result| {
-        let decoded = match result {
-            browser::Previewed::Rgba {
-                width,
-                height,
-                pixels,
-            } => Decoded {
-                path,
-                modified,
-                size,
-                max,
-                scale,
-                width,
-                height,
-                pixels,
-                error: None,
-            },
-            browser::Previewed::Failed(error) => Decoded {
-                path,
-                modified,
-                size,
-                max,
-                scale,
-                width: 0,
-                height: 0,
-                pixels: Vec::new(),
-                error: Some(error),
-            },
-        };
-        STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            state
-                .previewing
-                .remove(&(decoded.path.clone(), decoded.max, decoded.scale.to_bits()));
-            state.previews.push_back(decoded);
-        });
-        wake();
-    });
-    true
+    request_decode(DecodeKind::Preview, path, modified, size, max, scale)
 }
 
 /// A picture the browser finished decoding, waiting for the next frame to draw it.
 pub fn take_preview() -> Option<Decoded> {
-    STATE.with(|state| state.borrow_mut().previews.pop_front())
+    STATE.with(|state| state.borrow_mut().previews.queue.pop_front())
 }
 
 /// Asks the browser to decode one shared picture at thumbnail size. The pixels land in
@@ -197,6 +167,22 @@ pub fn request_thumbnail(
     max: u32,
     scale: f32,
 ) -> bool {
+    request_decode(DecodeKind::Thumbnail, path, modified, size, max, scale)
+}
+
+/// A thumbnail the browser finished decoding, waiting for the next frame to draw it.
+pub fn take_thumbnail() -> Option<Decoded> {
+    STATE.with(|state| state.borrow_mut().thumbnails.queue.pop_front())
+}
+
+fn request_decode(
+    kind: DecodeKind,
+    path: &Path,
+    modified: Option<SystemTime>,
+    size: u64,
+    max: u32,
+    scale: f32,
+) -> bool {
     let Some((id, rel)) = grant_for(path) else {
         return false;
     };
@@ -204,30 +190,30 @@ pub fn request_thumbnail(
         return false;
     }
     let slot = (path.to_path_buf(), max, scale.to_bits());
-    if !STATE.with(|state| state.borrow_mut().thumbing.insert(slot.clone())) {
+    if !STATE.with(|state| {
+        state
+            .borrow_mut()
+            .decodes(kind)
+            .in_flight
+            .insert(slot.clone())
+    }) {
         return true;
     }
     let path = path.to_path_buf();
     browser::preview(id, &rel, max, move |result| {
-        let decoded = thumbnail_of(result, path, modified, size, max, scale);
+        let decoded = decode_result(result, path, modified, size, max, scale);
         STATE.with(|state| {
             let mut state = state.borrow_mut();
-            state
-                .thumbing
-                .remove(&(decoded.path.clone(), decoded.max, decoded.scale.to_bits()));
-            state.thumbnails.push_back(decoded);
+            let queue = state.decodes(kind);
+            queue.in_flight.remove(&slot);
+            queue.queue.push_back(decoded);
         });
         wake();
     });
     true
 }
 
-/// A thumbnail the browser finished decoding, waiting for the next frame to draw it.
-pub fn take_thumbnail() -> Option<Decoded> {
-    STATE.with(|state| state.borrow_mut().thumbnails.pop_front())
-}
-
-fn thumbnail_of(
+fn decode_result(
     result: browser::Previewed,
     path: PathBuf,
     modified: Option<SystemTime>,
