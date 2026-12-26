@@ -177,18 +177,7 @@ impl Filter {
             return self.globs.iter().any(|glob| glob_matches(glob, name));
         }
         if name.is_ascii() {
-            // An ASCII-compiled glob matches byte-wise with no allocation. A non-ASCII glob
-            // against an ASCII name goes through the string matcher, which lowers by char.
-            self.compiled
-                .iter()
-                .zip(&self.globs)
-                .any(|(glob, pattern)| {
-                    if glob.is_ascii() {
-                        glob.matches(name)
-                    } else {
-                        glob_matches(pattern, name)
-                    }
-                })
+            self.compiled.iter().any(|glob| glob.matches(name))
         } else {
             // Lower the name once for every glob, not once per glob: lowering can expand a
             // char, and a non-ASCII char can lower to ASCII, so no glob is skipped here.

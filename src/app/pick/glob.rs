@@ -110,10 +110,6 @@ impl CompiledGlob {
                 .eq(self.suffix.chars())
     }
 
-    pub(crate) fn is_ascii(&self) -> bool {
-        self.ascii
-    }
-
     /// Whether `name` matches, ignoring case.
     #[inline]
     pub(crate) fn matches(&self, name: &str) -> bool {

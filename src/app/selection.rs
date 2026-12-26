@@ -372,6 +372,12 @@ impl App {
         self.typeahead_at = None;
     }
 
+    fn scroll_to_row(&self, index: usize, tx: &mut Tx) {
+        if let Some(key) = self.scroll_key(index) {
+            tx.scroll_into_view_in(FILES, key);
+        }
+    }
+
     pub fn typeahead_select(&mut self, typed: &str, tx: &mut Tx) -> bool {
         let now = Instant::now();
         let fresh = self
@@ -407,13 +413,13 @@ impl App {
         let Some(&index) = matches.get(skip % matches.len().max(1)) else {
             return false;
         };
-        let Some(id) = self.listing.row_id(index).map(str::to_owned) else {
-            return false;
-        };
+        let id = self
+            .listing
+            .row_id(index)
+            .expect("a matched row has an id")
+            .to_owned();
         self.select_id(&id);
-        if let Some(key) = self.scroll_key(index) {
-            tx.scroll_into_view_in("files-table", key);
-        }
+        self.scroll_to_row(index, tx);
         true
     }
 
@@ -442,9 +448,7 @@ impl App {
     pub fn click_row(&mut self, index: usize, mods: Mods, tx: &mut Tx) {
         self.select_at(index, mods);
         self.pick_adopt_selection();
-        if let Some(key) = self.scroll_key(index) {
-            tx.scroll_into_view_in("files-table", key);
-        }
+        self.scroll_to_row(index, tx);
     }
 
     fn select_at(&mut self, index: usize, mods: Mods) {
@@ -524,9 +528,7 @@ impl App {
 
     fn select_visible(&mut self, index: usize, mods: Mods, tx: &mut Tx) {
         self.select_at(index, mods);
-        if let Some(key) = self.scroll_key(index) {
-            tx.scroll_into_view_in("files-table", key);
-        }
+        self.scroll_to_row(index, tx);
     }
 
     pub fn open_selected(&mut self) {

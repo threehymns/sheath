@@ -67,7 +67,6 @@ impl App {
                 pick.confirm = None;
                 pick.show_name(name.to_owned());
                 pick.typed = true;
-                pick.name.focused = true;
             }
             self.pending_select = Some((vec![crate::app::entry::row_id(None, name)], true));
             self.reload();
@@ -90,6 +89,7 @@ impl App {
     }
 
     /// The file a Save's last Accept asked about, while the answer still names it.
+    #[cfg(test)]
     pub fn pick_replacing(&self) -> Option<&Path> {
         self.pick_replacing_in(&self.pick_answer())
     }
@@ -140,7 +140,7 @@ impl App {
         };
         (pick.mode == Mode::Save
             && crate::vfs::is_file(path)
-            && self.pick_replacing() != Some(path.as_path()))
+            && self.pick_replacing_in(paths) != Some(path.as_path()))
         .then(|| path.clone())
     }
 
