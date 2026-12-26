@@ -82,6 +82,22 @@ pub(super) fn forget(path: &Path) {
     }
 }
 
+/// Clears failed-restore entries below `dir` and drops their saved copies, for a folder
+/// removed from the tree.
+pub(super) fn forget_failed(dir: &Path) {
+    let failed: Vec<PathBuf> = FAILED.with(|failed| {
+        failed
+            .borrow()
+            .keys()
+            .filter(|path| path.starts_with(dir))
+            .cloned()
+            .collect()
+    });
+    for path in failed {
+        forget(&path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

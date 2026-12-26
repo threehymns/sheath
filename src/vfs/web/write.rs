@@ -610,6 +610,7 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
     for removed_path in &removed {
         store::forget(removed_path);
     }
+    store::forget_failed(&path);
     with(|tree| {
         tree.items
             .retain(|item| item.path != path && !item.path.starts_with(&path));
