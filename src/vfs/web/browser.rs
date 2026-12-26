@@ -8,6 +8,8 @@
 
 use super::state;
 use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
+use std::cell::RefCell;
+use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -79,12 +81,20 @@ fn error_of(value: &JsValue) -> Option<String> {
 }
 
 /// OPFS keeps Sheath's files as text, so bytes that are not UTF-8 are stored as a marker
-/// followed by their hex digits; valid UTF-8 is stored as itself.
+/// followed by their hex digits; valid UTF-8 is stored as itself. New saves use a versioned
+/// key so legacy files at the plain name stay literal text.
 const BYTES_MARKER: &str = "\0sheath-bytes:";
+const STORED_SUFFIX: &str = ".v2";
+
+fn stored_name(name: &str) -> String {
+    format!("{name}{STORED_SUFFIX}")
+}
 
 fn encode(contents: &[u8]) -> String {
     match std::str::from_utf8(contents) {
-        Ok(text) if !text.starts_with(BYTES_MARKER) => text.to_owned(),
+        Ok(text) if !text.starts_with(BYTES_MARKER) && !text.starts_with('\u{feff}') => {
+            text.to_owned()
+        }
         _ => {
             use std::fmt::Write;
             let mut out = String::with_capacity(BYTES_MARKER.len() + contents.len() * 2);
@@ -117,10 +127,20 @@ fn decode(text: &str) -> Vec<u8> {
     out
 }
 
+/// The versioned copy wins when present; a legacy file at the plain name is read as literal
+/// text so its contents are never mistaken for the encoded format.
+fn decode_stored(stored: Option<String>, legacy: Option<String>) -> Option<Vec<u8>> {
+    if let Some(text) = stored {
+        return Some(decode(&text));
+    }
+    legacy.map(String::into_bytes)
+}
+
 /// Reads the saved KDL files, in the order asked for; `None` where OPFS has no such file.
 pub async fn load(names: &[&str]) -> Vec<Option<Vec<u8>>> {
     let list = Array::new();
     for name in names {
+        list.push(&JsValue::from_str(&stored_name(name)));
         list.push(&JsValue::from_str(name));
     }
     let Ok(value) = JsFuture::from(load_files(&list)).await else {
@@ -129,8 +149,13 @@ pub async fn load(names: &[&str]) -> Vec<Option<Vec<u8>>> {
     let Ok(values) = value.dyn_into::<Array>() else {
         return names.iter().map(|_| None).collect();
     };
-    (0..values.length())
-        .map(|at| values.get(at).as_string().map(|text| decode(&text)))
+    (0..names.len())
+        .map(|at| {
+            decode_stored(
+                values.get((at * 2) as u32).as_string(),
+                values.get((at * 2 + 1) as u32).as_string(),
+            )
+        })
         .collect()
 }
 
@@ -144,12 +169,44 @@ fn completion(cb: impl FnOnce(Option<String>) + 'static) -> Function {
 
 /// Saves one OPFS file's bytes; the callback gets the error, or nothing when it landed.
 pub fn save(name: &str, contents: &[u8], cb: impl FnOnce(Option<String>) + 'static) {
-    save_file(name, &encode(contents), &completion(cb));
+    save_file(&stored_name(name), &encode(contents), &completion(cb));
 }
 
-/// Removes one OPFS file; the callback gets the error, or nothing when it landed.
+struct RemoveState<F> {
+    cb: Option<F>,
+    remaining: usize,
+    error: Option<String>,
+}
+
+/// Removes one OPFS file, both its versioned copy and any legacy file; the callback gets the
+/// error, or nothing when it landed.
 pub fn remove(name: &str, cb: impl FnOnce(Option<String>) + 'static) {
-    remove_file(name, &completion(cb));
+    let stored = stored_name(name);
+    let state = Rc::new(RefCell::new(RemoveState {
+        cb: Some(cb),
+        remaining: 2,
+        error: None,
+    }));
+    let finish = {
+        let state = Rc::clone(&state);
+        move |error: Option<String>| {
+            let mut state = state.borrow_mut();
+            if state.error.is_none() {
+                state.error = error;
+            }
+            state.remaining -= 1;
+            if state.remaining == 0 {
+                let cb = state.cb.take();
+                let error = state.error.take();
+                drop(state);
+                if let Some(cb) = cb {
+                    cb(error);
+                }
+            }
+        }
+    };
+    remove_file(&stored, &completion(finish.clone()));
+    remove_file(name, &completion(finish));
 }
 
 pub fn write(id: u32, path: &str, contents: &[u8], cb: impl FnOnce(Option<String>) + 'static) {
@@ -371,4 +428,57 @@ pub fn tree(repo: &str, branch: &str, cb: impl FnOnce(Result<Vec<RepoEntry>, Str
 /// Fetches one file from `repo` at `branch`. The callback gets nothing when the fetch failed.
 pub fn file(repo: &str, branch: &str, path: &str, cb: impl FnOnce(Option<Vec<u8>>) + 'static) {
     repo_file(repo, branch, path, &bytes_callback(cb));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_names_are_versioned() {
+        assert_eq!(stored_name("config.kdl"), "config.kdl.v2");
+    }
+
+    #[test]
+    fn encoded_bytes_round_trip() {
+        let marker = format!("{BYTES_MARKER}41").into_bytes();
+        let bom_marker = format!("\u{feff}{BYTES_MARKER}41").into_bytes();
+        let cases = vec![
+            b"".to_vec(),
+            b"plain text".to_vec(),
+            "héllo".as_bytes().to_vec(),
+            vec![0, 159, 146, 150, 255],
+            marker,
+            bom_marker,
+        ];
+        for case in cases {
+            let encoded = encode(&case);
+            assert_eq!(decode(&encoded), case, "round trip failed for {case:?}");
+        }
+    }
+
+    #[test]
+    fn leading_bom_and_marker_text_are_hex_encoded() {
+        let bom = "\u{feff}hello".as_bytes();
+        assert!(encode(bom).starts_with(BYTES_MARKER));
+        let marker = format!("{BYTES_MARKER}41").into_bytes();
+        assert!(encode(&marker).starts_with(BYTES_MARKER));
+        assert_eq!(encode(b"hello"), "hello");
+    }
+
+    #[test]
+    fn legacy_files_stay_literal_text() {
+        let literal = format!("{BYTES_MARKER}41");
+        assert_eq!(
+            decode_stored(None, Some(literal.clone())),
+            Some(literal.into_bytes()),
+            "a legacy file is never decoded as the encoded format"
+        );
+        assert_eq!(
+            decode_stored(Some(format!("{BYTES_MARKER}41")), Some("legacy".into())),
+            Some(b"A".to_vec()),
+            "the versioned copy wins over a legacy file"
+        );
+        assert_eq!(decode_stored(None, None), None);
+    }
 }
