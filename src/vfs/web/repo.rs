@@ -93,7 +93,7 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
         if !finish_request(&listed, token) {
             return;
         }
-        let error = match result {
+        let outcome = match result {
             Ok(entries) => {
                 let landed = with(|tree| {
                     tree.repo.pending.remove(&listed);
@@ -138,10 +138,7 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
                     tree.repo.listed.insert(listed.clone());
                     true
                 });
-                if !landed {
-                    return;
-                }
-                None
+                landed.then_some(None)
             }
             Err(error) => {
                 let still_there = with(|tree| {
@@ -149,26 +146,25 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
                     tree.find(&listed)
                         .is_some_and(|item| item.is_dir && item.modified == root_modified)
                 });
-                if !still_there {
-                    return;
-                }
-                Some(error)
+                still_there.then_some(Some(error))
             }
         };
-        // A tree that failed is NOT marked listed: the listing gate must keep blocking
-        // destructive copies of its seeded shell. It is marked failed instead, so listing
-        // reads do not retry it in a loop (fetch → fail → touched → reload) — only an
-        // explicit Refresh (invalidate) clears the mark and retries, granted parity.
-        let already_listed = with(|tree| {
-            if error.is_some() && !tree.repo.listed.contains(&listed) {
-                tree.repo.failed.insert(listed.clone());
+        if let Some(error) = outcome {
+            // A tree that failed is NOT marked listed: the listing gate must keep blocking
+            // destructive copies of its seeded shell. It is marked failed instead, so listing
+            // reads do not retry it in a loop (fetch → fail → touched → reload) — only an
+            // explicit Refresh (invalidate) clears the mark and retries, granted parity.
+            let already_listed = with(|tree| {
+                if error.is_some() && !tree.repo.listed.contains(&listed) {
+                    tree.repo.failed.insert(listed.clone());
+                }
+                tree.repo.listed.contains(&listed)
+            });
+            if let Some(error) = error
+                && !already_listed
+            {
+                state::fail(error);
             }
-            tree.repo.listed.contains(&listed)
-        });
-        if let Some(error) = error
-            && !already_listed
-        {
-            state::fail(error);
         }
         state::touched();
     });
@@ -209,4 +205,34 @@ pub(super) fn request_file(path: PathBuf, repo: &'static str, branch: &'static s
         }
         state::touched();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_tokens_ignore_superseded_callbacks() {
+        let root = Path::new("/home/you/Projects/sheath");
+        let first = begin_request(root);
+        let second = begin_request(root);
+        assert!(!finish_request(root, first), "a superseded token is stale");
+        assert!(finish_request(root, second), "the live token is current");
+        assert!(!finish_request(root, second), "a token finishes once");
+    }
+
+    #[test]
+    fn cancel_pending_drops_the_subtree_only() {
+        let root = Path::new("/home/you/Projects/sheath");
+        let tree = begin_request(root);
+        let file = begin_request(&root.join("src/main.rs"));
+        let other = begin_request(Path::new("/home/you/Projects/np"));
+        cancel_pending(root);
+        assert!(!finish_request(root, tree));
+        assert!(!finish_request(&root.join("src/main.rs"), file));
+        assert!(
+            finish_request(Path::new("/home/you/Projects/np"), other),
+            "another repository stays live"
+        );
+    }
 }
