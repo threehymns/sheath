@@ -37,10 +37,11 @@ pub fn write_child(doc: &mut KdlDocument, parent: &str, name: &str, body: &str) 
     }
     if doc.nodes()[index].children().is_none() {
         let parent_node = &mut doc.nodes_mut()[index];
-        if let Some(format) = parent_node.format_mut()
-            && format.before_children.is_empty()
-        {
-            format.before_children = " ".to_owned();
+        if let Some(format) = parent_node.format_mut() {
+            if format.before_children.is_empty() {
+                format.before_children = " ".to_owned();
+            }
+            format.before_terminator = strip_slashdash(&format.before_terminator);
         }
         parent_node.set_children(parsed);
         return;
@@ -75,6 +76,123 @@ pub fn remove_child(doc: &mut KdlDocument, parent: &str, name: &str) {
             .nodes_mut()
             .retain(|node| node.name().value() != name);
     }
+}
+
+fn strip_slashdash(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if rest.starts_with("//") {
+            let end = rest
+                .char_indices()
+                .find(|&(_, ch)| is_newline(ch))
+                .map(|(index, ch)| index + ch.len_utf8())
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if rest.starts_with("/*") {
+            let end = block_comment_end(rest);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if c == '"' || c == '#' {
+            rest = &rest[string_end(rest)..];
+        } else {
+            if c.is_whitespace() {
+                out.push(c);
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn is_newline(c: char) -> bool {
+    matches!(
+        c,
+        '\r' | '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+fn block_comment_end(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut index = 0;
+    while index < text.len() {
+        if text[index..].starts_with("/*") {
+            depth += 1;
+            index += 2;
+        } else if text[index..].starts_with("*/") {
+            depth -= 1;
+            index += 2;
+            if depth == 0 {
+                return index;
+            }
+        } else {
+            let c = text[index..]
+                .chars()
+                .next()
+                .expect("index is on a char boundary");
+            index += c.len_utf8();
+        }
+    }
+    text.len()
+}
+
+fn string_end(text: &str) -> usize {
+    let hashes = text.bytes().take_while(|&b| b == b'#').count();
+    if !text[hashes..].starts_with('"') {
+        return hashes;
+    }
+    let multiline = text[hashes..].starts_with("\"\"\"");
+    let mut index = hashes + if multiline { 3 } else { 1 };
+    if hashes == 0 {
+        while index < text.len() {
+            let c = text[index..]
+                .chars()
+                .next()
+                .expect("index is on a char boundary");
+            if c == '\\' {
+                index += c.len_utf8();
+                if index < text.len() {
+                    let escaped = text[index..]
+                        .chars()
+                        .next()
+                        .expect("index is on a char boundary");
+                    index += escaped.len_utf8();
+                }
+            } else if multiline && text[index..].starts_with("\"\"\"") {
+                return index + 3;
+            } else if !multiline && c == '"' {
+                return index + 1;
+            } else if !multiline && is_newline(c) {
+                return index;
+            } else {
+                index += c.len_utf8();
+            }
+        }
+        return text.len();
+    }
+    let closing = if multiline { "\"\"\"" } else { "\"" };
+    while index < text.len() {
+        if text[index..].starts_with(closing) {
+            let after = index + closing.len();
+            if has_hashes(text, after, hashes) {
+                return after + hashes;
+            }
+        }
+        let c = text[index..]
+            .chars()
+            .next()
+            .expect("index is on a char boundary");
+        index += c.len_utf8();
+    }
+    text.len()
+}
+
+fn has_hashes(text: &str, index: usize, count: usize) -> bool {
+    text.len() >= index + count
+        && text.as_bytes()[index..index + count]
+            .iter()
+            .all(|&b| b == b'#')
 }
 
 #[cfg(test)]
@@ -124,5 +242,72 @@ mod tests {
         assert!(text.contains("copy \"ctrl+x\""), "{text}");
         let parsed: KdlDocument = text.parse().expect("the result parses");
         assert_eq!(parsed.nodes()[0].children().unwrap().nodes().len(), 2);
+    }
+
+    #[test]
+    fn a_slashdashed_entry_does_not_break_the_parent_when_it_gains_children() {
+        let mut doc = doc("settings /- old\nx\n");
+        write_child(&mut doc, "settings", "rename", "rename \"f3\"");
+        let text = doc.to_string();
+        assert!(!text.contains("/-"), "{text}");
+        let parsed: KdlDocument = text.parse().expect("the result parses");
+        assert_eq!(parsed.nodes().len(), 2, "{text}");
+        assert_eq!(
+            parsed.nodes()[0].children().unwrap().nodes()[0]
+                .name()
+                .value(),
+            "rename",
+            "{text}"
+        );
+        assert_eq!(parsed.nodes()[1].name().value(), "x", "{text}");
+    }
+
+    #[test]
+    fn a_slashdashed_entry_keeps_the_terminator_comment() {
+        let mut doc = doc("settings /- old // keep\nx\n");
+        write_child(&mut doc, "settings", "rename", "rename \"f3\"");
+        let text = doc.to_string();
+        assert!(text.contains("// keep"), "{text}");
+        let parsed: KdlDocument = text.parse().expect("the result parses");
+        assert_eq!(parsed.nodes().len(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_line_comment_inside_a_slashdash_is_kept() {
+        let mut doc = doc("settings /- // keep\n old\nx\n");
+        write_child(&mut doc, "settings", "rename", "rename \"f3\"");
+        let text = doc.to_string();
+        assert!(text.contains("// keep"), "{text}");
+        let parsed: KdlDocument = text.parse().expect("the result parses");
+        assert_eq!(parsed.nodes().len(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_slashdashed_child_block_does_not_break_the_parent_when_it_gains_children() {
+        let mut doc = doc("settings /- { old }\nx\n");
+        write_child(&mut doc, "settings", "rename", "rename \"f3\"");
+        let text = doc.to_string();
+        let parsed: KdlDocument = text.parse().expect("the result parses");
+        assert_eq!(parsed.nodes().len(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_slashdashed_quoted_value_is_dropped_whole() {
+        let mut doc = doc("settings /- \"a /* b\"\nx\n");
+        write_child(&mut doc, "settings", "rename", "rename \"f3\"");
+        let text = doc.to_string();
+        assert!(!text.contains("/*"), "{text}");
+        let parsed: KdlDocument = text.parse().expect("the result parses");
+        assert_eq!(parsed.nodes().len(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_slashdashed_raw_string_is_dropped_whole() {
+        let mut doc = doc("settings /- #\"a // b\"#\nx\n");
+        write_child(&mut doc, "settings", "rename", "rename \"f3\"");
+        let text = doc.to_string();
+        assert!(!text.contains("// b"), "{text}");
+        let parsed: KdlDocument = text.parse().expect("the result parses");
+        assert_eq!(parsed.nodes().len(), 2, "{text}");
     }
 }
