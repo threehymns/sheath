@@ -178,6 +178,13 @@ impl App {
         true
     }
 
+    fn report_session_flush(&mut self, flushed: bool) {
+        if flushed {
+            let error = self.session.error().map(str::to_owned);
+            self.report_state(crate::session::FILE, error);
+        }
+    }
+
     /// Writes a debounced session value once its changes have settled, and asks to be
     /// woken again when one is still waiting: a held keyboard grip repeats for as long
     /// as it is held, then nothing wakes an idle window, so the settling write is
@@ -188,10 +195,8 @@ impl App {
         if self.pick.is_some() {
             return;
         }
-        if self.session.flush_settled() {
-            let error = self.session.error().map(str::to_owned);
-            self.report_state(crate::session::FILE, error);
-        }
+        let flushed = self.session.flush_settled();
+        self.report_session_flush(flushed);
         // Keyed, as for the other repeating timers: a poll can run several times while a
         // session change settles, and each re-ask replaces the one pending entry.
         if let Some(wait) = self.session.settle_wait() {
@@ -208,10 +213,8 @@ impl App {
         if self.pick.is_some() {
             return;
         }
-        if self.session.flush() {
-            let error = self.session.error().map(str::to_owned);
-            self.report_state(crate::session::FILE, error);
-        }
+        let flushed = self.session.flush();
+        self.report_session_flush(flushed);
     }
 
     pub fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
