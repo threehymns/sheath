@@ -223,10 +223,8 @@ impl Finder {
                 self.supplement_generation = pending.generation;
                 self.supplement = Some(pending.supplement);
             } else {
-                self.pending_supplement = None;
-            }
-            if !promoted {
                 // Clean land: the replaced generation's supplement drops.
+                self.pending_supplement = None;
                 self.supplement = None;
                 self.supplement_generation = 0;
             }
@@ -299,22 +297,21 @@ impl Finder {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = show_hidden;
+            // The listing filters hidden/rule-hidden rows after this returns, so hand it a
+            // pool four times the limit, not the first `limit`.
+            let fetch = limit.saturating_mul(4);
             // `apply_filter` decides whether a row is shown; cached per folder.
             let cached = matches!(&self.supplement, Some(supplement) if supplement.root == root);
             if !cached {
                 self.supplement = Some(Supplement::read(root));
             }
-            match &self.supplement {
-                Some(supplement) if supplement.root == root => {
-                    let (hits, truncated) = supplement.matching(query, limit);
-                    let entries = hits
-                        .into_iter()
-                        .filter_map(|hit| Entry::at(hit.path, hit.relative))
-                        .collect();
-                    Found { entries, truncated }
-                }
-                _ => Found::default(),
-            }
+            let supplement = self.supplement.as_ref().expect("a cached supplement");
+            let (hits, truncated) = supplement.matching(query, fetch);
+            let entries = hits
+                .into_iter()
+                .filter_map(|hit| Entry::at(hit.path, hit.relative))
+                .collect();
+            Found { entries, truncated }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -342,9 +339,7 @@ impl Finder {
             if self.stale && self.building.is_none() {
                 self.build(root);
             }
-            let Some(index) = &self.index else {
-                return Found::default();
-            };
+            let index = self.index.as_ref().expect("a served index");
             let (primary, primary_truncated) = index.search(query, fetch);
             // fff's walker skips hidden and ignored names, so the supplement
             // adds the ones it never visited. Both sides yield paths first:
@@ -493,7 +488,7 @@ impl Index {
             let name = relative
                 .rsplit(['/', '\\'])
                 .next()
-                .unwrap_or(&relative)
+                .expect("a split yields one part")
                 .to_owned();
             let folder = Path::new(&relative)
                 .parent()
