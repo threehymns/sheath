@@ -10,6 +10,7 @@ use super::repo::{
     request_repo,
 };
 use super::state;
+use super::store;
 use super::tree::Tree;
 use super::{missing, normalize, with};
 use std::io;
@@ -231,6 +232,9 @@ pub fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
 
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     let path = normalize(path);
+    if let Some(error) = store::failed(&path) {
+        return Err(io::Error::other(error));
+    }
     if let Some((id, rel)) = grant_for(&path) {
         let state = with(|tree| {
             tree.find(&path)

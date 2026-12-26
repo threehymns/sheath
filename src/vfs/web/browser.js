@@ -32,8 +32,8 @@ export async function loadFiles(names) {
     let root;
     try {
         root = await opfs();
-    } catch {
-        return names.map(() => null);
+    } catch (error) {
+        return names.map(() => ({ error: String(error) }));
     }
     const out = [];
     for (const name of names) {

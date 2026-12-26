@@ -7,7 +7,9 @@
 use super::browser;
 use super::state;
 use super::{CONFIG_DIR, STATE_DIR, with};
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// Sheath's own files, which OPFS keeps between visits.
 const PERSISTED: [&str; 5] = [
@@ -18,6 +20,12 @@ const PERSISTED: [&str; 5] = [
     "places.kdl",
 ];
 
+thread_local! {
+    /// Why OPFS could not restore a persisted file this visit, so reads report the failure
+    /// instead of treating the file as missing.
+    static FAILED: RefCell<BTreeMap<PathBuf, String>> = const { RefCell::new(BTreeMap::new()) };
+}
+
 fn persisted_dir(name: &str) -> &'static str {
     match name {
         "config.kdl" | "keybinds.kdl" => CONFIG_DIR,
@@ -27,13 +35,24 @@ fn persisted_dir(name: &str) -> &'static str {
 
 /// Reads the KDL files OPFS kept from the last visit into the tree, before the window opens.
 pub async fn hydrate() {
-    let contents = browser::load(&PERSISTED).await;
-    for (name, content) in PERSISTED.iter().zip(contents) {
-        if let Some(content) = content {
-            let path = Path::new(persisted_dir(name)).join(name);
-            with(|tree| tree.put(path, content));
+    let loaded = browser::load(&PERSISTED).await;
+    for (name, result) in PERSISTED.iter().zip(loaded) {
+        let path = Path::new(persisted_dir(name)).join(name);
+        FAILED.with(|failed| failed.borrow_mut().remove(&path));
+        match result {
+            Ok(Some(content)) => with(|tree| tree.put(path, content)),
+            Ok(None) => {}
+            Err(error) => {
+                state::fail(error.clone());
+                FAILED.with(|failed| failed.borrow_mut().insert(path, error));
+            }
         }
     }
+}
+
+/// Why OPFS could not restore a persisted file, if its read failed this visit.
+pub(super) fn failed(path: &Path) -> Option<String> {
+    FAILED.with(|failed| failed.borrow().get(path).cloned())
 }
 
 /// The OPFS name a path saves under, when it is one of Sheath's own files.
@@ -51,12 +70,14 @@ pub(super) fn persist(path: &Path, content: &[u8]) {
     let Some(name) = opfs_name(path) else {
         return;
     };
+    FAILED.with(|failed| failed.borrow_mut().remove(path));
     browser::save(&name, content, state::opfs_done);
 }
 
 /// Drops the saved copy of a file the tree no longer holds.
 pub(super) fn forget(path: &Path) {
     if let Some(name) = opfs_name(path) {
+        FAILED.with(|failed| failed.borrow_mut().remove(path));
         browser::remove(&name, state::opfs_done);
     }
 }

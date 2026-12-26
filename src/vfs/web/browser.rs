@@ -160,30 +160,31 @@ fn decode_stored(stored: Loaded, legacy: Loaded) -> Result<Option<Vec<u8>>, Stri
     }
 }
 
-/// Reads the saved KDL files, in the order asked for; `None` where OPFS has no such file.
-pub async fn load(names: &[&str]) -> Vec<Option<Vec<u8>>> {
+/// Reads the saved KDL files, in the order asked for; `Ok(None)` where OPFS has no such
+/// file, and `Err` when a read failed.
+pub async fn load(names: &[&str]) -> Vec<Result<Option<Vec<u8>>, String>> {
     let list = Array::new();
     for name in names {
         list.push(&JsValue::from_str(&stored_name(name)));
         list.push(&JsValue::from_str(name));
     }
     let Ok(value) = JsFuture::from(load_files(&list)).await else {
-        return names.iter().map(|_| None).collect();
+        return names
+            .iter()
+            .map(|_| Err("OPFS could not be read".to_owned()))
+            .collect();
     };
     let Ok(values) = value.dyn_into::<Array>() else {
-        return names.iter().map(|_| None).collect();
+        return names
+            .iter()
+            .map(|_| Err("OPFS returned no files".to_owned()))
+            .collect();
     };
     (0..names.len())
         .map(|at| {
             let stored = loaded(&values.get((at * 2) as u32));
             let legacy = loaded(&values.get((at * 2 + 1) as u32));
-            match decode_stored(stored, legacy) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    state::fail(error);
-                    None
-                }
-            }
+            decode_stored(stored, legacy)
         })
         .collect()
 }
