@@ -294,16 +294,21 @@ pub fn preview(id: u32, path: &str, max: u32, cb: impl FnOnce(Previewed) + 'stat
     preview_file(id, path, max, callback.unchecked_ref());
 }
 
-/// Reads one file from a granted folder. The callback gets nothing when the read failed.
-pub fn read(id: u32, path: &str, cb: impl FnOnce(Option<Vec<u8>>) + 'static) {
-    let callback = Closure::once_into_js(move |value: JsValue| {
+/// A callback the page calls with an ArrayBuffer of bytes, or nothing when the read failed.
+fn bytes_callback(cb: impl FnOnce(Option<Vec<u8>>) + 'static) -> Function {
+    Closure::once_into_js(move |value: JsValue| {
         let bytes = value
             .dyn_into::<js_sys::ArrayBuffer>()
             .ok()
             .map(|buffer| Uint8Array::new(&buffer).to_vec());
         cb(bytes);
-    });
-    read_folder_file(id, path, callback.unchecked_ref());
+    })
+    .unchecked_into()
+}
+
+/// Reads one file from a granted folder. The callback gets nothing when the read failed.
+pub fn read(id: u32, path: &str, cb: impl FnOnce(Option<Vec<u8>>) + 'static) {
+    read_folder_file(id, path, &bytes_callback(cb));
 }
 
 /// One entry of the repository's tree, as GitHub reported it.
@@ -349,12 +354,5 @@ pub fn tree(repo: &str, branch: &str, cb: impl FnOnce(Result<Vec<RepoEntry>, Str
 
 /// Fetches one file from `repo` at `branch`. The callback gets nothing when the fetch failed.
 pub fn file(repo: &str, branch: &str, path: &str, cb: impl FnOnce(Option<Vec<u8>>) + 'static) {
-    let callback = Closure::once_into_js(move |value: JsValue| {
-        let bytes = value
-            .dyn_into::<js_sys::ArrayBuffer>()
-            .ok()
-            .map(|buffer| Uint8Array::new(&buffer).to_vec());
-        cb(bytes);
-    });
-    repo_file(repo, branch, path, callback.unchecked_ref());
+    repo_file(repo, branch, path, &bytes_callback(cb));
 }
