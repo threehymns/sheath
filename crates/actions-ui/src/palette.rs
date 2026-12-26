@@ -285,17 +285,11 @@ fn palette_row<A: Action, H: PaletteHost<A> + 'static>(
         );
     let caps = s.keybinds().keycaps_slice(action);
     if !caps.is_empty() {
-        let hover = k.c.hover;
-        let surface = if is_selected {
-            hover.mix(panel, 1.0 - hover.a)
-        } else {
-            panel
-        };
         line = line.child(tray(
             k,
             format!("keys-{}", action.id()),
             caps,
-            surface,
+            tray_surface(panel, k.c.hover, is_selected),
             KeySize::Small,
         ));
     }
@@ -311,4 +305,30 @@ fn palette_row<A: Action, H: PaletteHost<A> + 'static>(
             });
     }
     line
+}
+
+fn tray_surface(panel: Color, hover: Color, selected: bool) -> Color {
+    if selected {
+        panel.mix(hover, hover.a).alpha(panel.a)
+    } else {
+        panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_selected_tray_surface_is_opaque() {
+        let panel = Color::srgb_u8(20, 20, 24);
+        let hover = Color::srgba_u8(255, 255, 255, 20);
+        let surface = tray_surface(panel, hover, true);
+        assert_eq!(surface.a, 1.0);
+        let blended = panel.mix(hover, hover.a);
+        assert!((surface.r - blended.r).abs() < 1e-6);
+        assert!((surface.g - blended.g).abs() < 1e-6);
+        assert!((surface.b - blended.b).abs() < 1e-6);
+        assert_eq!(tray_surface(panel, hover, false), panel);
+    }
 }

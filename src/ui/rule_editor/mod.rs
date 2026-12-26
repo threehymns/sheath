@@ -301,12 +301,9 @@ fn kind_label(kind: Option<EntryKind>) -> &'static str {
 }
 
 fn properties(k: &Kit, edit: &RuleEdit) -> El {
-    let unset: Vec<&str> = RuleProp::all(edit.draft.kind)
+    let has_unset = RuleProp::all(edit.draft.kind)
         .iter()
-        .copied()
-        .filter(|prop| !prop.is_set(&edit.draft.props))
-        .map(RuleProp::name)
-        .collect();
+        .any(|prop| !prop.is_set(&edit.draft.props));
     let mut section = col().key("rule-editor-properties").w_full().gap(6.0).child(
         row()
             .w_full()
@@ -322,7 +319,7 @@ fn properties(k: &Kit, edit: &RuleEdit) -> El {
                 Button::new("Add Property")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .disabled(unset.is_empty())
+                    .disabled(!has_unset)
                     .on_press(|s: &mut App| s.toggle_rule_menu(RuleMenu::AddProperty))
                     .build(k)
                     .key("add-property-trigger"),
