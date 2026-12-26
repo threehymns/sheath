@@ -41,7 +41,11 @@ pub fn write_child(doc: &mut KdlDocument, parent: &str, name: &str, body: &str) 
             if format.before_children.is_empty() {
                 format.before_children = " ".to_owned();
             }
-            format.before_terminator = strip_slashdash(&format.before_terminator);
+            let (before_terminator, comments) = strip_slashdash(&format.before_terminator);
+            format.before_terminator = before_terminator;
+            if !comments.is_empty() {
+                format.leading = format!("{comments}{}", format.leading);
+            }
         }
         parent_node.set_children(parsed);
         return;
@@ -78,8 +82,9 @@ pub fn remove_child(doc: &mut KdlDocument, parent: &str, name: &str) {
     }
 }
 
-fn strip_slashdash(text: &str) -> String {
+fn strip_slashdash(text: &str) -> (String, String) {
     let mut out = String::new();
+    let mut comments = String::new();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         if rest.starts_with("//") {
@@ -88,7 +93,7 @@ fn strip_slashdash(text: &str) -> String {
                 .find(|&(_, ch)| is_newline(ch))
                 .map(|(index, ch)| index + ch.len_utf8())
                 .unwrap_or(rest.len());
-            out.push_str(&rest[..end]);
+            comments.push_str(&rest[..end]);
             rest = &rest[end..];
         } else if rest.starts_with("/*") {
             let end = block_comment_end(rest);
@@ -109,7 +114,10 @@ fn strip_slashdash(text: &str) -> String {
             rest = &rest[c.len_utf8()..];
         }
     }
-    out
+    if !comments.is_empty() && !comments.chars().last().is_some_and(is_newline) {
+        comments.push('\n');
+    }
+    (out, comments)
 }
 
 fn is_newline(c: char) -> bool {
@@ -347,6 +355,18 @@ mod tests {
         assert!(text.contains("// keep"), "{text}");
         let parsed: KdlDocument = text.parse().expect("the result parses");
         assert_eq!(parsed.nodes().len(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_line_comment_inside_a_slashdashed_block_moves_to_the_parent_leading() {
+        let mut doc = doc("settings /- { // keep\n old\n};\nx\n");
+        write_child(&mut doc, "settings", "rename", "rename \"f3\"");
+        let text = doc.to_string();
+        assert!(text.contains("// keep"), "{text}");
+        let parsed: KdlDocument = text.parse().expect("the result parses");
+        assert_eq!(parsed.nodes().len(), 2, "{text}");
+        assert_eq!(parsed.nodes()[0].name().value(), "settings", "{text}");
+        assert_eq!(parsed.nodes()[1].name().value(), "x", "{text}");
     }
 
     #[test]
