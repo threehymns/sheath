@@ -81,12 +81,18 @@ pub(super) fn repo_for(path: &Path) -> Option<(&'static str, &'static str, &'sta
 /// listing reads do not retry it in a loop — explicit Refresh clears the mark and retries.
 pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'static str) {
     let root = PathBuf::from(dir);
-    let Some((root_modified, request_stamp)) = with(|tree| {
+    let Some((root_modified, request_stamp, before)) = with(|tree| {
         let modified = tree.find(&root)?.modified;
         if !tree.repo.pending.insert(root.clone()) {
             return None;
         }
-        Some((modified, tree.stamp()))
+        let before: Vec<(PathBuf, bool)> = tree
+            .items
+            .iter()
+            .filter(|item| item.path != root && item.path.starts_with(&root))
+            .map(|item| (item.path.clone(), item.is_dir))
+            .collect();
+        Some((modified, tree.stamp(), before))
     }) else {
         return;
     };
@@ -106,9 +112,10 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
                     {
                         return false;
                     }
-                    // Keep rows edited locally while the fetch was in flight; remote
-                    // entries for the same paths do not overwrite them.
-                    let local: Vec<PathBuf> = tree
+                    // Keep rows edited locally while the fetch was in flight, plus the
+                    // directories that hold them; remote entries for those paths do not
+                    // overwrite them.
+                    let local_rows: Vec<(PathBuf, bool)> = tree
                         .items
                         .iter()
                         .filter(|item| {
@@ -116,7 +123,37 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
                                 && item.path.starts_with(&listed)
                                 && item.modified > request_stamp
                         })
-                        .map(|item| item.path.clone())
+                        .map(|item| (item.path.clone(), item.is_dir))
+                        .collect();
+                    let local_files: Vec<PathBuf> = local_rows
+                        .iter()
+                        .filter(|(_, is_dir)| !*is_dir)
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    let mut local: Vec<PathBuf> =
+                        local_rows.iter().map(|(path, _)| path.clone()).collect();
+                    for (path, _) in &local_rows {
+                        let mut current = path.parent();
+                        while let Some(parent) = current {
+                            if parent == listed || !parent.starts_with(&listed) {
+                                break;
+                            }
+                            local.push(parent.to_path_buf());
+                            current = parent.parent();
+                        }
+                    }
+                    local.sort();
+                    local.dedup();
+                    // Paths removed while the fetch was in flight stay removed.
+                    let deleted: Vec<PathBuf> = before
+                        .iter()
+                        .filter(|(path, _)| tree.find(path).is_none())
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    let deleted_dirs: Vec<PathBuf> = before
+                        .iter()
+                        .filter(|(path, is_dir)| *is_dir && tree.find(path).is_none())
+                        .map(|(path, _)| path.clone())
                         .collect();
                     tree.items.retain(|item| {
                         (item.path != listed && !item.path.starts_with(&listed))
@@ -134,7 +171,13 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
                     });
                     for entry in entries {
                         let path = listed.join(&entry.path);
-                        if local.contains(&path) {
+                        if local.contains(&path)
+                            || deleted.contains(&path)
+                            || deleted_dirs.iter().any(|dir| path.starts_with(dir))
+                            || local_files
+                                .iter()
+                                .any(|file| path.starts_with(file) && path != *file)
+                        {
                             continue;
                         }
                         if let Some(parent) = path.parent() {
