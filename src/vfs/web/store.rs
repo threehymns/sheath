@@ -38,12 +38,12 @@ pub async fn hydrate() {
 
 /// The OPFS name a path saves under, when it is one of Sheath's own files.
 fn opfs_name(path: &Path) -> Option<String> {
-    let parent = path.parent()?;
-    if parent != Path::new(CONFIG_DIR) && parent != Path::new(STATE_DIR) {
+    let name = path.file_name()?.to_str()?;
+    if !PERSISTED.contains(&name) {
         return None;
     }
-    let name = path.file_name()?.to_str()?;
-    (!name.starts_with('.')).then(|| name.to_owned())
+    let parent = path.parent()?;
+    (parent == Path::new(persisted_dir(name))).then(|| name.to_owned())
 }
 
 /// Saves a copy of one of Sheath's own files, so the next visit starts where this one left off.
@@ -58,5 +58,40 @@ pub(super) fn persist(path: &Path, content: &[u8]) {
 pub(super) fn forget(path: &Path) {
     if let Some(name) = opfs_name(path) {
         browser::remove(&name, state::opfs_done);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_persisted_names_in_their_own_folders_are_stored() {
+        assert_eq!(
+            opfs_name(Path::new("/home/you/.config/sheath/config.kdl")).as_deref(),
+            Some("config.kdl")
+        );
+        assert_eq!(
+            opfs_name(Path::new("/home/you/.local/state/sheath/views.kdl")).as_deref(),
+            Some("views.kdl")
+        );
+        assert_eq!(
+            opfs_name(Path::new("/home/you/.config/sheath/config.kdl.v2")),
+            None,
+            "a versioned key is not itself a persisted file"
+        );
+        assert_eq!(
+            opfs_name(Path::new("/home/you/.config/sheath/views.kdl")),
+            None,
+            "a persisted name in the wrong folder is not stored"
+        );
+        assert_eq!(
+            opfs_name(Path::new("/home/you/.config/sheath/other.kdl")),
+            None
+        );
+        assert_eq!(
+            opfs_name(Path::new("/home/you/.config/sheath/.config.kdl")),
+            None
+        );
     }
 }
