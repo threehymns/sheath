@@ -1,11 +1,4 @@
-//! Whether the shell sits at an empty prompt, read back out of libghostty: the OSC 133 mark,
-//! the input cells on the prompt line the cursor sits in, and the input cells on the cursor's
-//! own row. A range look walks the rows twice — once row-only to find the last prompt row,
-//! then checking cells only from there to the cursor — so a screen full of finished prompts
-//! is not cell-checked. A cursor-only look (what `at_prompt` and `sync_prompt` need) skips
-//! the range walk and checks only the cursor row.
-
-use ghostty_vt::render::{CellIterator, Dirty, RowIterator, Snapshot};
+use ghostty_vt::render::{CellIteration, CellIterator, Dirty, RowIterator, Snapshot};
 use ghostty_vt::screen::{CellSemanticContent, RowSemanticPrompt};
 
 use super::Engine;
@@ -57,7 +50,7 @@ impl Engine {
             self.line_has_input = false;
             return self.declined_probe();
         }
-        let (prompt_input, cursor_input) = self.scan_prompt(true);
+        let (prompt_input, cursor_input) = self.scan_prompt();
         self.line_has_input = cursor_input;
         PromptProbe {
             marked: true,
@@ -68,8 +61,6 @@ impl Engine {
         }
     }
 
-    /// A probe a gate declined before any scan: nothing was read, so both input readings
-    /// report typed and `ready` is false, whatever the last synced fields held.
     fn declined_probe(&self) -> PromptProbe {
         PromptProbe {
             marked: false,
@@ -96,19 +87,11 @@ impl Engine {
     /// newly seen starts a prompt cycle, so input typed at the last one no longer counts;
     /// a mark missed because a whole command cycle arrived in one chunk keeps its input
     /// marked, which declines a follow-up rather than typing into the wrong line.
-    ///
-    /// Honest cost: while marked, this pays one render update and one row walk to the cursor
-    /// on every drain that changed (and every [`feed`](Engine::feed)) — the cursor row's
-    /// echo is the record of typed input, so `line_has_input` cannot simply go stale. It
-    /// cell-checks only that row, though, and skips the scan entirely when unmarked, so the
-    /// range walk [`prompt_has_input`](Engine::prompt_has_input) needs stays out of it.
     pub fn sync_prompt(&mut self) {
         let marked = self.refresh_marked();
-        self.line_has_input = marked && self.scan_prompt(false).1;
+        self.line_has_input = marked && self.scan_cursor_row();
     }
 
-    /// Reads the prompt mark, starting a prompt cycle (clearing `input_since_prompt`) when a
-    /// mark is newly seen, and returns it. Writes no other prompt field.
     fn refresh_marked(&mut self) -> bool {
         let marked = self.vt.is_cursor_at_prompt().unwrap_or(false);
         if marked && !self.prompt_marked {
@@ -147,84 +130,66 @@ impl Engine {
     /// cursor. `true` also when that cannot be read — unknown counts as typed, so a caller
     /// that acts on the answer errs toward leaving the line alone.
     pub fn prompt_has_input(&mut self) -> bool {
-        self.scan_prompt(true).0
+        self.scan_prompt().0
     }
 
-    /// One render update and a walk to the cursor, reading input cells. With `want_range`,
-    /// cells are checked from the last prompt row onward and the snapshot is marked dirty in
-    /// full afterwards — reading the rows consumed its dirty state, so the next fill reads
-    /// the screen in full rather than trusting rows this look skipped. Without it, only the
-    /// cursor row's cells are checked and nothing is marked dirty, as
-    /// [`sync_prompt`](Engine::sync_prompt) needs. The pair is (typed on the prompt line,
-    /// typed on the cursor row); a prompt line that cannot be read reports typed, and so
-    /// does a cursor row that cannot be read (or was never reached), while an error on any
-    /// other row does not stop the search for the cursor row.
-    fn scan_prompt(&mut self, want_range: bool) -> (bool, bool) {
+    fn scan_prompt(&mut self) -> (bool, bool) {
         let Ok(snapshot) = self.render.update(&self.vt) else {
             return (true, true);
         };
-        let found = prompt_scan_in(&snapshot, want_range);
-        if want_range {
-            let _ = snapshot.set_dirty(Dirty::Full);
-        }
+        let found = prompt_scan_in(&snapshot);
+        let _ = snapshot.set_dirty(Dirty::Full);
         found
+    }
+
+    fn scan_cursor_row(&mut self) -> bool {
+        let Ok(snapshot) = self.render.update(&self.vt) else {
+            return true;
+        };
+        cursor_row_has_input(&snapshot)
     }
 }
 
-/// Whether the prompt the cursor sits in has typed input on it, and whether the cursor row
-/// does, in one snapshot look, in two phases. Phase one (range looks only) walks rows without
-/// checking any cells and records the last prompt row at or above the cursor, which bounds
-/// the current prompt — earlier prompts are finished commands whose cells are never read.
-/// Phase two checks cells only from that row to the cursor (or only on the cursor row, when
-/// `want_range` is false).
-///
-/// Errors never abort the walk: an unreadable row is skipped and the search for the cursor
-/// row continues. What an error costs depends on where it landed — it makes the prompt-line
-/// reading report typed, and it makes the cursor reading report typed only when the cursor
-/// row itself could not be read or reached, so `at_prompt`'s conjunction declines on an
-/// unknown cursor row but not on an unknown finished row.
-fn prompt_scan_in(snapshot: &Snapshot<'_>, want_range: bool) -> (bool, bool) {
+fn prompt_scan_in(snapshot: &Snapshot<'_>) -> (bool, bool) {
     let Some(cursor) = snapshot.cursor_viewport().ok().flatten() else {
         return (true, true);
     };
     let target = i32::from(cursor.y);
     let mut start = None;
     let mut unknown = false;
-    if want_range {
-        let Ok(mut rows_iter) = RowIterator::new() else {
-            return (true, true);
-        };
-        let Ok(mut iter) = rows_iter.update(snapshot) else {
-            return (true, true);
-        };
-        while let Some(row) = iter.next() {
-            let y = match row.viewport_y() {
-                Ok(y) => y,
-                Err(_) => {
-                    unknown = true;
-                    continue;
-                }
-            };
-            if y > target {
-                break;
+    let Ok(mut rows_iter) = RowIterator::new() else {
+        return (true, true);
+    };
+    let Ok(mut iter) = rows_iter.update(snapshot) else {
+        return (true, true);
+    };
+    while let Some(row) = iter.next() {
+        let y = match row.viewport_y() {
+            Ok(y) => y,
+            Err(_) => {
+                unknown = true;
+                continue;
             }
-            let is_prompt = match row.raw_row() {
-                Ok(raw) => match raw.semantic_prompt() {
-                    Ok(RowSemanticPrompt::Prompt) => true,
-                    Ok(_) => false,
-                    Err(_) => {
-                        unknown = true;
-                        false
-                    }
-                },
+        };
+        if y > target {
+            break;
+        }
+        let is_prompt = match row.raw_row() {
+            Ok(raw) => match raw.semantic_prompt() {
+                Ok(RowSemanticPrompt::Prompt) => true,
+                Ok(_) => false,
                 Err(_) => {
                     unknown = true;
                     false
                 }
-            };
-            if is_prompt {
-                start = Some(y);
+            },
+            Err(_) => {
+                unknown = true;
+                false
             }
+        };
+        if is_prompt {
+            start = Some(y);
         }
     }
     let Ok(mut rows_iter) = RowIterator::new() else {
@@ -266,36 +231,77 @@ fn prompt_scan_in(snapshot: &Snapshot<'_>, want_range: bool) -> (bool, bool) {
             }
             continue;
         };
-        let mut row_input = false;
-        while let Some(cell) = cells.next() {
-            match cell.raw_cell() {
-                Ok(raw) => {
-                    if raw
-                        .semantic_content()
-                        .unwrap_or(CellSemanticContent::Output)
-                        == CellSemanticContent::Input
-                        && raw.codepoint().unwrap_or(0) != 0
-                    {
-                        row_input = true;
-                        break;
-                    }
-                }
-                Err(_) => {
-                    unknown = true;
-                    if is_cursor {
-                        cursor_unknown = true;
-                    }
-                }
+        let (input, cell_unknown) = row_input(&mut cells);
+        if cell_unknown {
+            unknown = true;
+            if is_cursor {
+                cursor_unknown = true;
             }
         }
-        if in_range && row_input {
+        if in_range && input {
             range_input = true;
         }
         if is_cursor {
-            cursor_input = row_input;
+            cursor_input = input;
         }
     }
     let cursor_input = cursor_unknown || !cursor_found || cursor_input;
-    let prompt_input = unknown || (want_range && start.is_none()) || range_input;
+    let prompt_input = unknown || start.is_none() || range_input;
     (prompt_input, cursor_input)
+}
+
+fn cursor_row_has_input(snapshot: &Snapshot<'_>) -> bool {
+    let Some(cursor) = snapshot.cursor_viewport().ok().flatten() else {
+        return true;
+    };
+    let target = i32::from(cursor.y);
+    let Ok(mut rows_iter) = RowIterator::new() else {
+        return true;
+    };
+    let Ok(mut iter) = rows_iter.update(snapshot) else {
+        return true;
+    };
+    let Ok(mut cells_iter) = CellIterator::new() else {
+        return true;
+    };
+    while let Some(row) = iter.next() {
+        let y = match row.viewport_y() {
+            Ok(y) => y,
+            Err(_) => continue,
+        };
+        if y > target {
+            break;
+        }
+        if y != target {
+            continue;
+        }
+        let Ok(mut cells) = cells_iter.update(row) else {
+            return true;
+        };
+        let (input, unknown) = row_input(&mut cells);
+        return input || unknown;
+    }
+    true
+}
+
+fn row_input(cells: &mut CellIteration<'_>) -> (bool, bool) {
+    let mut input = false;
+    let mut unknown = false;
+    while let Some(cell) = cells.next() {
+        match cell.raw_cell() {
+            Ok(raw) => {
+                if raw
+                    .semantic_content()
+                    .unwrap_or(CellSemanticContent::Output)
+                    == CellSemanticContent::Input
+                    && raw.codepoint().unwrap_or(0) != 0
+                {
+                    input = true;
+                    break;
+                }
+            }
+            Err(_) => unknown = true,
+        }
+    }
+    (input, unknown)
 }

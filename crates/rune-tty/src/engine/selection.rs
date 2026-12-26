@@ -1,7 +1,3 @@
-//! The selection: where the gesture started, how many clicks deep it is, and the text Ghostty's
-//! own formatter hands the clipboard. The anchor and the click count live with the selection so
-//! a drag reads the same gesture the press started.
-
 use ghostty_vt::selection::{
     FormatOptions, SelectLineOptions, SelectWordBetweenOptions, SelectWordOptions, Selection,
 };
@@ -14,9 +10,6 @@ impl Engine {
         let Some(anchor) = self.anchor else {
             return false;
         };
-        // A single click's own cell is not something its gesture selects: the wash starts at the
-        // first other cell the pointer reaches, so a click that never leaves the cell it started
-        // on selects nothing, and a drag back onto it washes nothing again.
         if self.clicks <= 1 && at == anchor {
             return self.vt.set_selection(None).is_ok();
         }
@@ -26,9 +19,6 @@ impl Engine {
             return false;
         };
         let selection = match self.clicks {
-            // After a double click the drag walks word to word: the pointer's word comes from
-            // Ghostty's nearest-word helper, so a pointer in the gap between two words still
-            // has one, and the anchor's word bounds the other end.
             2 => {
                 let anchor_word = self
                     .vt
@@ -61,8 +51,6 @@ impl Engine {
                     _ => Selection::new(start, end, false),
                 }
             }
-            // And after a triple click it covers whole rows, from the anchor's row through the
-            // pointer's, however far the drag went.
             3.. => {
                 let (first, last) = if anchor.1 <= at.1 {
                     (anchor.1, at.1)
@@ -94,8 +82,6 @@ impl Engine {
         self.clicks = clicks;
         self.block = block && clicks == 1;
         if clicks <= 1 {
-            // A new gesture starts clean: whatever the last one selected is gone, and this click
-            // has not selected anything yet.
             let dismissed = self.has_selection();
             let _ = self.vt.set_selection(None);
             return dismissed;

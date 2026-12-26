@@ -1,7 +1,3 @@
-//! The streamed image's composition: overscan rows, cell fills, shapes, washes, glyphs and
-//! the size the pane streams. These compose directly and read the buffer, since the public
-//! image is a `Pixels` the runtime uploads rather than bytes a test can inspect.
-
 use super::*;
 use crate::grid::{Pen, Run, Shape, UnderlineKind};
 
@@ -27,10 +23,6 @@ fn run(pen: Pen, cols: (u16, u16), start: usize, end: usize) -> Run {
     }
 }
 
-/// Whether the system has a colour emoji font, once the walk that finds it has landed. Tests
-/// may wait for the walk where production never does — the atlas picks the face up on a
-/// generation rebuild — so a glyph comparison reads the same faces in every atlas it builds,
-/// and an emoji test still knows whether there is a font to draw with.
 fn emoji_font_present() -> bool {
     crate::fonts::start();
     for _ in 0..3000 {
@@ -42,8 +34,6 @@ fn emoji_font_present() -> bool {
     crate::fonts::emoji_face().is_some()
 }
 
-/// The image carries the overscan rows in order: lead, the viewport, trail. A fractional
-/// scroll hangs it one row up, so those are the rows that enter at the edges.
 #[test]
 fn the_texture_carries_a_row_above_and_below_the_viewport() {
     let mut red = Line::default();
@@ -103,9 +93,6 @@ fn the_texture_carries_a_row_above_and_below_the_viewport() {
     assert_eq!(pixel(&rgba, width, 0, 40)[2], 255, "trail");
 }
 
-/// Kitty graphics placements are composited where the frame put them: the source rectangle
-/// scaled into the box, clipped at the image's edges, and on the side of the text its layer
-/// says — under the cell background for a negative z-index, over it otherwise.
 #[test]
 fn images_are_drawn_at_their_place_size_and_layer() {
     use crate::grid::{ImageLayer, ImagePixels, Placement};
@@ -139,7 +126,6 @@ fn images_are_drawn_at_their_place_size_and_layer() {
     let (width, _, rgba) = Raster::new()
         .compose(&frame, 10.0, 20.0, 1.0, palette())
         .expect("an image");
-    // One overscan row sits above the viewport, so the placement starts on row 20.
     assert_eq!(
         pixel(&rgba, width, 5, 20),
         [0, 255, 0, 255],
@@ -150,7 +136,6 @@ fn images_are_drawn_at_their_place_size_and_layer() {
     assert_eq!(pixel(&rgba, width, 5, 19), [0, 0, 0, 0], "above it");
     assert_eq!(pixel(&rgba, width, 12, 25), [0, 0, 0, 0], "past its width");
 
-    // Half a cell off the left edge: the raster clips the part outside it instead of wrapping.
     frame.images.clear();
     frame
         .images
@@ -169,8 +154,6 @@ fn images_are_drawn_at_their_place_size_and_layer() {
         "past its right edge"
     );
 
-    // The same image under the text: the row's own background paints over it, where an image
-    // over the text paints over the background.
     let mut line = Line::default();
     line.runs.push(run(
         Pen {
@@ -213,8 +196,6 @@ fn images_are_drawn_at_their_place_size_and_layer() {
     );
 }
 
-/// Cell backgrounds and shapes are drawn to the cell's device-pixel edges, so neighbouring
-/// cells tile instead of leaving a seam.
 #[test]
 fn a_shape_and_a_background_cover_their_cells() {
     let mut line = Line {
@@ -262,8 +243,6 @@ fn a_shape_and_a_background_cover_their_cells() {
     );
 }
 
-/// The selection is a wash over the cell beneath it. The cursor is an element of the view drawn
-/// over the grid, so the image leaves its cell untouched.
 #[test]
 fn the_selection_is_a_wash_over_the_cell() {
     let mut line = Line {
@@ -293,7 +272,6 @@ fn the_selection_is_a_wash_over_the_cell() {
     );
 }
 
-/// A glyph is drawn in its run's colour, inside the row it belongs to.
 #[test]
 fn a_glyph_is_drawn_in_its_run_colour() {
     let mut line = Line {
@@ -335,8 +313,6 @@ fn a_glyph_is_drawn_in_its_run_colour() {
     assert_eq!(height, 60);
 }
 
-/// SGR 4's underline styles draw what they ask for, in the colour SGR 58 gave them: a doubled
-/// rule, dashes with gaps, or the saw a spell checker's squiggle is made of.
 #[test]
 fn underline_styles_are_drawn_as_the_style_and_colour_they_ask_for() {
     let red = rune::Color {
@@ -370,8 +346,6 @@ fn underline_styles_are_drawn_as_the_style_and_colour_they_ask_for() {
             .compose(&frame, 10.0, 20.0, 1.0, palette())
             .expect("an image")
     };
-    // The viewport row's band starts one overscan row down: the baseline is at 16 in the row,
-    // and the rule one thickness below that.
     let under = 20 + 17;
     let (width, _, single) = compose(UnderlineKind::Single);
     assert_eq!(
@@ -407,8 +381,6 @@ fn underline_styles_are_drawn_as_the_style_and_colour_they_ask_for() {
     );
 }
 
-/// The streamed image is sized to the grid and its two overscan rows, and a same-pane
-/// frame replaces it in place.
 #[test]
 fn picture_sets_the_streamed_image_to_the_grid_size() {
     let frame = Frame {
@@ -429,9 +401,6 @@ fn picture_sets_the_streamed_image_to_the_grid_size() {
     assert_eq!(image.size(), (5 * 16, (3 + 2) * 32));
 }
 
-/// Two panes on screen stream two images. A cache they shared would hand them one `Pixels` and
-/// diff each pane against the frame the other painted, which is a split whose cards both show the
-/// last frame written and freeze there.
 #[test]
 fn two_terminals_stream_their_own_images() {
     let screen = |cols: u16| Frame {
@@ -450,7 +419,6 @@ fn two_terminals_stream_their_own_images() {
     right.frame = screen(6);
     let a = left.picture(1.0, palette()).expect("an image");
     let b = right.picture(1.0, palette()).expect("an image");
-    // One image between them would have been resized by whichever pane painted last.
     assert_eq!(
         a.size(),
         (4 * 8, (2 + 2) * 16),
@@ -463,9 +431,6 @@ fn two_terminals_stream_their_own_images() {
     );
 }
 
-/// A wide character covers two columns, so the glyph drawn after it starts two cells along. The
-/// frame's own record of the wide columns is what the painter advances by; this row marks a
-/// narrow glyph wide on purpose, so the test does not depend on a face that installs a CJK one.
 #[test]
 fn the_cell_after_a_wide_character_is_drawn_at_its_own_column() {
     let mut line = Line {
@@ -483,7 +448,6 @@ fn the_cell_after_a_wide_character_is_drawn_at_its_own_column() {
     let (width, _, rgba) = Raster::new()
         .compose(&frame, 10.0, 20.0, 1.0, palette())
         .expect("an image");
-    // The viewport is the band below the overscan row: row one of three.
     let ink = |x0: u32, x1: u32| {
         (20..40)
             .flat_map(|y| (x0..x1).map(move |x| (x, y)))

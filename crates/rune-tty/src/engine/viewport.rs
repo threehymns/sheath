@@ -1,7 +1,3 @@
-//! Where the viewport sits: the rows of history it is drawn at, the overscan rows a fractional
-//! scroll shows at the edges, and the grid's size. The pane owns the fractional part; this owns
-//! the whole rows libghostty is told about.
-
 use ghostty_vt::terminal::ScrollViewport;
 use portable_pty::PtySize;
 
@@ -34,14 +30,11 @@ impl Engine {
         self.vt.scroll_viewport(ScrollViewport::Delta(-1));
         self.lead = self.read_edge(false);
         self.vt.scroll_viewport(ScrollViewport::Delta(1));
-        // The row below the last line, which is only there when the viewport is scrolled back.
         if self.applied > 0 {
             self.vt.scroll_viewport(ScrollViewport::Delta(1));
             self.trail = self.read_edge(true);
             self.vt.scroll_viewport(ScrollViewport::Delta(-1));
         }
-        // The render state was updated a row away from the viewport, so the next fill reads it
-        // all rather than trusting the dirty rows it kept from the wrong offset.
         self.force_full = true;
     }
 
@@ -64,8 +57,6 @@ impl Engine {
         let cell_px = (metrics.cell * metrics.scale).round().max(1.0) as u32;
         let line_px = (metrics.line * metrics.scale).round().max(1.0) as u32;
         self.cell = (cell_px, line_px);
-        // A cell that moved by less than a point, or a display at another scale, changes the
-        // shapes even though the grid's size is the same, so every row is read again.
         self.metrics = metrics;
         let _ = self.vt.resize(cols, rows, self.cell.0, self.cell.1);
         if let Some(master) = self.master.as_mut() {

@@ -1,38 +1,32 @@
-//! The link the pointer is over (OSC 8), which the pane underlines the way Ghostty shows one.
-//! What a link covers on its row is the engine's answer, not the pane's: this only remembers
-//! which span the pointer was last over, so a pointer moving within one link draws nothing.
-
 use super::Terminal;
 
-#[cfg_attr(not(has_engine), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LinkSpan {
+    row: u16,
+    first: u16,
+    last: u16,
+}
+
+impl LinkSpan {
+    fn covers(self, at: (u16, u16)) -> bool {
+        at.1 == self.row && (self.first..=self.last).contains(&at.0)
+    }
+}
+
 impl Terminal {
     /// Tracks the link under the pointer, or clears it when `at` is `None` (the pointer left the
     /// grid). Says whether the answer changed, which is the only thing the view has to know: a
     /// pointer moving across one link is a hit test and no frame.
     pub fn hover(&mut self, at: Option<(u16, u16)>, shift: bool) -> bool {
-        // Moving inside one cell is the common case, dozens of times a second: answering it from
-        // the last cell is what keeps a pointer crossing the grid from hitting the terminal at
-        // all. Only a move to another cell scans the row.
         if at == self.hover_cell {
             return false;
         }
         self.hover_cell = at;
-        // The same cell a frame was drawn for is also the unit a program sees motion in: a
-        // program tracking every motion (mode 1003) gets one move per cell crossed, which is
-        // what its hover highlight and its own pointer cursor are drawn from. Shift keeps the
-        // mouse for the pane, as it does for a drag.
         if !shift && let Some(at) = at {
             self.mouse(super::MouseAction::Hover, at, false);
         }
-        // Inside the span already underlined, the answer is known: re-walking the row to
-        // relearn it cost a span walk per cell crossed, quadratic in the link's length,
-        // and the underline only changes once the pointer leaves the span. A program that
-        // redraws the link under a pointer moving within the old span is seen late, the
-        // same staleness as the same-cell answer above.
         if let Some(at) = at
-            && let Some((row, start, end)) = self.hover
-            && at.1 == row
-            && (start..=end).contains(&at.0)
+            && self.hover_span.is_some_and(|span| span.covers(at))
         {
             return false;
         }
@@ -41,24 +35,29 @@ impl Terminal {
             self.engine
                 .as_ref()
                 .and_then(|engine| engine.hyperlink_span(at))
-                .map(|(start, end)| (at.1, start, end))
+                .map(|(first, last)| LinkSpan {
+                    row: at.1,
+                    first,
+                    last,
+                })
         });
         #[cfg(not(has_engine))]
         let span = {
             let _ = at;
             None
         };
-        if span == self.hover {
+        if span == self.hover_span {
             return false;
         }
-        self.hover = span;
+        self.hover_span = span;
         true
     }
 
     /// The link under the pointer as `(row, first column, last column)`, for the underline the
     /// view draws over those cells.
     pub fn hovered(&self) -> Option<(u16, u16, u16)> {
-        self.hover
+        self.hover_span
+            .map(|span| (span.row, span.first, span.last))
     }
 }
 
@@ -71,9 +70,6 @@ mod tests {
     use super::Terminal;
     use crate::engine::Engine;
 
-    /// A pane holding a spawned engine fed straight in the parser, so the screen is exactly
-    /// what the test feeds and not whatever the shell's prompt prints, as in the layout
-    /// tests' seeded pane.
     fn seeded() -> Terminal {
         let dir = std::env::temp_dir();
         let wake: Waker = Arc::new(|| {});
@@ -85,9 +81,6 @@ mod tests {
         term
     }
 
-    /// Moving inside the underlined span answers from the cache: even after the program
-    /// redraws a shorter link under the pointer, the stale answer stands until the pointer
-    /// leaves the span, and only then does the row rescan.
     #[test]
     fn a_hover_stays_put_inside_its_span_and_rescans_once_outside() {
         let mut term = seeded();
@@ -98,7 +91,6 @@ mod tests {
             &mut term,
             b"\x1b[2J\x1b[H\x1b]8;;https://example.com\x1b\\example\x1b]8;;\x1b\\",
         );
-        // Shift keeps the mouse for the pane, so nothing here reaches the program.
         assert!(
             term.hover(Some((0, 0)), true),
             "entering the link underlines it"
@@ -110,8 +102,6 @@ mod tests {
         );
         assert_eq!(term.hovered(), Some((0, 0, 6)));
 
-        // The program redraws a shorter link over the same text: a rescan at (3, 0) would
-        // now find no link, so keeping the old span proves the cache answered.
         feed(
             &mut term,
             b"\x1b[2J\x1b[H\x1b]8;;https://short.example\x1b\\exa\x1b]8;;\x1b\\mple",

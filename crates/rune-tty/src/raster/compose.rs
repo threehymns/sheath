@@ -1,20 +1,14 @@
-//! One paint pass over the grid's image: the kitty placements under and over the text, and the
-//! rows of the bands that changed, on this thread or split across the cores. The cache in the
-//! parent module decides which bands a frame needs; this module only turns a pass into pixels.
-
 use crate::grid::{Frame, ImageLayer, Line, Placement};
 
 use super::atlas::Atlas;
 use super::image::{Canvas, paint_image};
 use super::paint::{Surface, glyph_size, paint_line};
-use super::{Cache, Palette, band_line};
+use super::{Cache, Palette, TEXT_WORKER_PIXELS, band_line, worker_count};
 
 pub(super) struct Raster {
     atlas: Atlas,
 }
 
-/// Composites every placement on one side of the text into the bands being painted again, and
-/// only those rows: an unchanged video frame under a changed overlay band costs that band.
 fn paint_image_bands(
     rgba: &mut [u8],
     canvas: Canvas,
@@ -36,8 +30,6 @@ fn paint_image_bands(
     }
 }
 
-/// The bands these placements cover, mirroring `paint_image`'s clipping: the overscan row
-/// shifts them down one band, and a placement wholly outside the image covers no band.
 pub(super) fn placement_bands(
     placements: &[Placement],
     scale: f32,
@@ -68,7 +60,6 @@ pub(super) fn placement_bands(
     }
 }
 
-/// Paints one band: one row of the image and the line that belongs on it.
 fn paint_band(
     atlas: &Atlas,
     pixels: &mut [u8],
@@ -82,7 +73,6 @@ fn paint_band(
     paint_line(atlas, &mut surface, line, cell_px, line_px, palette);
 }
 
-/// The pixel geometry one image is painted at.
 #[derive(Clone, Copy)]
 pub(super) struct Geometry {
     pub(super) width: u32,
@@ -92,7 +82,6 @@ pub(super) struct Geometry {
     pub(super) scale: f32,
 }
 
-/// What one paint pass covers: every band, or only the bands that changed.
 pub(super) struct Pass<'a> {
     pub(super) palette: Palette,
     pub(super) bands: &'a [usize],
@@ -106,23 +95,16 @@ impl Raster {
         }
     }
 
-    /// Bounds the atlas's caches at a frame boundary, before [`Raster::paint`] preloads the
-    /// bands being painted (see `Atlas::clear_if_over_cap`).
     pub(super) fn trim_atlas(&mut self) {
         self.atlas.clear_if_over_cap();
     }
 
-    /// Atlas cache sizes, for the ignored cold-clusters bench: glyph slots held,
-    /// shaped clusters remembered, placed clusters and rasterized images. The slots,
-    /// placed and images come from [`Atlas::cache_sizes`], whose longer tuple the
-    /// many-sizes bench reads; shapes are reported separately there.
     #[cfg(test)]
     pub(super) fn atlas_cache_sizes(&self) -> (usize, usize, usize, usize) {
         let (_, slots, images, placed, _, _, _) = self.atlas.cache_sizes();
         (slots, self.atlas.shaped_clusters(), placed, images)
     }
 
-    /// Composes the whole frame into a fresh image, for a test that reads the pixels back.
     #[cfg(test)]
     pub(super) fn compose(
         &mut self,
@@ -160,8 +142,6 @@ impl Raster {
         Some((width, height, rgba))
     }
 
-    /// Paints `pass.bands` of the frame into `rgba`, which holds the whole image: untouched
-    /// bands keep the pixels they were painted with.
     pub(super) fn paint(&mut self, frame: &Frame, geometry: Geometry, pass: Pass, rgba: &mut [u8]) {
         let Geometry {
             width,
@@ -170,10 +150,6 @@ impl Raster {
             line_px,
             scale,
         } = geometry;
-        // The images a program placed go under the text when their z-index says so: under the
-        // cell backgrounds for the smallest values, under the glyphs for the other negatives.
-        // Painting them before the rows is what keeps text over an image readable, and it is
-        // the order Ghostty's own renderer uses.
         let canvas = Canvas {
             width,
             height,
@@ -189,28 +165,14 @@ impl Raster {
                 paint_image(rgba, canvas, placement, pass.palette.bg, (0, height as i32));
             }
         } else {
-            // The placements are the ones already in the image; only the bands painted again
-            // need them composited under their text.
             paint_image_bands(rgba, canvas, frame, pass.bands, pass.palette.bg, false);
         }
         let size = glyph_size(line_px);
         self.atlas.preload(frame, size, pass.bands);
         let atlas = &self.atlas;
         let row_bytes = width as usize * 4 * line_px as usize;
-        // Spawning a thread costs more than painting a band of a pane-sized grid. On an eight-core
-        // machine a 140x14 pane at 2x paints a whole screen in 0.51 ms on one thread and 0.79 ms
-        // on eight, because the spawns and the joins outweigh the pixels; a fullscreened 274x72
-        // grid still comes out ahead with workers (26.8 ms against 33.7 ms). The two cross at
-        // about two megapixels, which is what this counts, so a pane's rows stay on this thread.
         let pixels = pass.bands.len() as u64 * u64::from(width) * u64::from(line_px);
-        let workers = if pixels < 2_000_000 {
-            1
-        } else {
-            std::thread::available_parallelism()
-                .map(|count| count.get())
-                .unwrap_or(1)
-                .min(pass.bands.len())
-        };
+        let workers = worker_count(pixels, TEXT_WORKER_PIXELS, pass.bands.len());
         if workers <= 1 {
             for &band in pass.bands {
                 let Some(line) = band_line(frame, band) else {
@@ -249,8 +211,6 @@ impl Raster {
                 }
             });
         }
-        // A placement above the text is drawn last, over the glyphs, which is where a plain
-        // `a=T` image lands.
         if pass.full {
             for placement in frame
                 .images
@@ -266,10 +226,6 @@ impl Raster {
 }
 
 impl Cache {
-    /// Copies the image `pixels` holds back into the retained buffer, for a stepped scroll:
-    /// shifting the pixels is only right when the buffer holds the whole image, which a whole
-    /// compose's recycled spare does not. `false` when there is nothing to copy back, so the
-    /// caller diffs band by band instead.
     pub(super) fn restore_rgba(&mut self) -> bool {
         let len = (self.width * self.height * 4) as usize;
         if self.rgba_current && self.rgba.len() == len {
@@ -297,9 +253,6 @@ impl Cache {
     }
 }
 
-/// The rects a partial paint copies out of the retained buffer into the streamed image:
-/// one per contiguous run of the sorted, non-empty `bands`, or the whole image after a
-/// stepped scroll shifted every band of the buffer.
 pub(super) fn band_rects(
     bands: &[usize],
     shifted: bool,

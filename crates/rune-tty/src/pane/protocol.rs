@@ -1,10 +1,5 @@
-//! The shell's own reports, as the app sees them: the clipboard it filled (OSC 52), the
-//! progress it published (OSC 9;4), the notifications it sent (OSC 9, OSC 777) and the
-//! directory it named (OSC 7). The pane hands them on; the engine is where they are parsed.
-
 use super::Terminal;
 
-#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     /// Progress the shell reported for its own work (OSC 9;4), for the header to draw.
     pub fn progress(&self) -> Option<crate::Progress> {

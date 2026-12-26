@@ -1,7 +1,3 @@
-//! What the user does, encoded for the program: keys under the modes it set, the mouse when it
-//! asked for it, and pastes wrapped the way it asked for. Every path writes to the PTY and lets
-//! libghostty own the meaning.
-
 use ghostty_vt::focus;
 use ghostty_vt::key;
 use ghostty_vt::mouse;
@@ -35,8 +31,6 @@ impl Engine {
             }
         }
         if self.keys_stale {
-            // Modes the program set (DECCKM, the kitty keyboard protocol) only change with
-            // output, so the encoder reads them once per change rather than once per key.
             self.keys.set_options_from_terminal(&self.vt);
             self.keys_stale = false;
         }
@@ -49,10 +43,6 @@ impl Engine {
             self.keybuf.clear();
         }
         if !self.keybuf.is_empty() {
-            // A key typed at the prompt is input since it began, as much as bytes written
-            // through `write` are: Enter, arrows and control keys encode non-empty too, and
-            // counting them declines a follow-up `cd` until the next prompt cycle — the safe
-            // direction, since the screen's input cells only catch what echoes back marked.
             self.input_since_prompt = true;
             if let Some(writer) = self.writer.as_mut() {
                 let _ = writer.write_all(&self.keybuf);
@@ -132,8 +122,6 @@ impl Engine {
         }
     }
 
-    /// Patches the reused event with this gesture, and tells the encoder the modes and the grid
-    /// it answers in: the setup the writing and encoding paths share.
     fn prepare_mouse(
         &mut self,
         action: mouse::Action,
@@ -146,8 +134,6 @@ impl Engine {
         // it as it is, the way Ghostty does.
         let cell_px = (self.metrics.cell * self.metrics.scale).round().max(1.0) as u32;
         let line_px = (self.metrics.line * self.metrics.scale).round().max(1.0) as u32;
-        // The event and its buffer are reused, as the key path reuses its own: a drag over a
-        // program that tracks the mouse is one of these per cell the pointer crosses.
         self.buffers
             .pointer
             .set_action(action)

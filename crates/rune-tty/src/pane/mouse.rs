@@ -1,22 +1,13 @@
-//! The mouse as a program sees it: whether it asked for the gesture at all, the buttons and the
-//! wheel encoded into the protocol it selected, and the release that names the button which
-//! ended. The pane decides when a gesture belongs to the program; this encodes it.
-
 use super::Terminal;
 
-/// Which mouse gesture the pane is reporting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseAction {
     Press,
     Drag,
     Release,
-    /// The pointer crossed into another cell without a button held. Programs tracking every
-    /// motion (mode 1003) draw hovers from this; the encoder drops it for the modes that only
-    /// carry motion while a button is down.
     Hover,
 }
 
-#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     pub fn mouse_tracking(&self) -> bool {
         #[cfg(has_engine)]

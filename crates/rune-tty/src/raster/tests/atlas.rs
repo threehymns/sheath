@@ -1,15 +1,8 @@
-//! A size change clears the atlas wholesale: returning to a cleared size re-rasterizes it, and
-//! every cluster and ASCII byte resolves to the same pixels a fresh atlas draws at that size.
-//! Dropping every atlas cache at once (the cap in `Atlas::clear_if_over_cap`) must likewise
-//! rebuild exactly what a fresh atlas preloads: a stale slot index would resolve to the wrong
-//! glyph.
-
 use crate::grid::{Frame, Line, Pen};
 use crate::raster::atlas::{Atlas, Glyph};
 
 use super::{emoji_font_present, run};
 
-/// One glyph resolved through its slot, as pixels a test can compare across atlases.
 type Pixels = Option<(i32, i32, u32, u32, bool, Vec<u8>)>;
 
 fn glyph_pixels(glyph: Option<&Glyph>) -> Pixels {
@@ -43,7 +36,6 @@ fn ascii_pixels(atlas: &Atlas, byte: u8, size: u32, bold: bool) -> Pixels {
 
 type DrawnGlyph = (i32, i32, i32, u32, u32, Vec<u8>, bool);
 
-/// Each cluster's placed glyphs as pixels, at one size and weight.
 fn snapshot(atlas: &Atlas, clusters: &[&str]) -> Vec<Vec<DrawnGlyph>> {
     clusters
         .iter()
@@ -70,10 +62,7 @@ fn snapshot(atlas: &Atlas, clusters: &[&str]) -> Vec<Vec<DrawnGlyph>> {
 
 #[test]
 fn a_cleared_atlas_repreloads_like_a_fresh_one() {
-    // Settle the emoji walk before either atlas is built, so both see the same faces.
     let _ = emoji_font_present();
-    // An ASCII run, a combining sequence and a skin-tone emoji sequence: the shapes, the
-    // rasterized images and the ASCII slots all have entries to drop.
     let text = "xé e\u{301}👍🏽y";
     let mut line = Line {
         text: text.to_owned(),
@@ -117,13 +106,8 @@ fn a_cleared_atlas_repreloads_like_a_fresh_one() {
     );
 }
 
-/// Preloading at size A, then B, then A again resolves exactly as a fresh atlas at A does:
-/// bold and regular ASCII, a non-ASCII cluster, a colour emoji sequence, and bytes and
-/// clusters no face draws. A stale slot index left by the size change would resolve to the
-/// wrong glyph, or to none, and fail the comparison.
 #[test]
 fn returning_to_a_cleared_size_resolves_as_a_fresh_atlas() {
-    // Settle the emoji walk before either atlas is built, so both see the same faces.
     let _ = emoji_font_present();
     let (a, b) = (16, 24);
     let bold = "M!";
@@ -185,7 +169,6 @@ fn returning_to_a_cleared_size_resolves_as_a_fresh_atlas() {
                 "cluster {cluster:?} bold={bold} resolves as fresh"
             );
         }
-        // `\u{10fffe}` is unassigned: whatever a face makes of it, both atlases must agree.
         assert_eq!(
             cluster_pixels(&cycled, "\u{10fffe}", a, bold),
             cluster_pixels(&fresh, "\u{10fffe}", a, bold),

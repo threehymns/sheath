@@ -1,7 +1,3 @@
-//! The parse loop: the bytes the reader took off the pty, the events libghostty raises while it
-//! reads them, and the replies the program is owed. Everything here runs on the app thread,
-//! between the pane's frames.
-
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -25,9 +21,6 @@ impl Engine {
             self.parsed += bytes.len() as u64;
             changed = true;
             changed |= self.absorb_all(replies);
-            // Past the budget the rest waits for the next frame: a backlog is drawn over many
-            // frames at the display's rate, instead of one frame that takes as long as the
-            // backlog is deep while the reader keeps adding to it.
             if Instant::now() >= until {
                 break;
             }
@@ -57,16 +50,12 @@ impl Engine {
     /// this, so a test sees the same clipboard, title and progress a shell's bytes produce.
     pub fn absorb(&mut self, event: Event, replies: &mut Vec<u8>) -> bool {
         match event {
-            // Device attributes, cursor reports and mode answers, on their way back.
             Event::PtyWrite(data) => replies.extend(data),
             Event::Bell => self.bell.set(true),
             Event::TitleChanged(title) => {
                 self.title = title;
-                // The pane's header is named by the title, so a program that renames its window
-                // renames it too.
                 return true;
             }
-            // OSC 52 and the other clipboard protocols, on their way to the app's clipboard.
             Event::ClipboardWrite(write) => {
                 for content in write.contents {
                     if content.mime.starts_with("text/")
@@ -76,23 +65,18 @@ impl Engine {
                     }
                 }
             }
-            // OSC 9;4, the progress a program reports for its own work.
             Event::ProgressReport { state, progress } => {
                 self.progress = progress_of(state, progress);
             }
-            // OSC 9 and OSC 777, a notification the program addressed to the desktop.
             Event::DesktopNotification { title, body } => {
                 self.notes.push((title, body));
             }
-            // OSC 7 (and the OSC 9 / OSC 1337 forms): the shell's own directory.
             Event::PwdChanged(report) => {
                 if let Some(dir) = directory(&report) {
                     self.pwd = Some(dir);
                     self.reported = true;
                 }
             }
-            // Mode 2026: the program is assembling a frame and has asked the screen not to
-            // show the parts of it written so far.
             Event::RenderHold(held) => {
                 self.hold = held.then(Instant::now);
                 return true;
@@ -147,7 +131,6 @@ pub fn trim_trailing(mut text: String) -> String {
     text
 }
 
-/// The percent-decoded form of a URI path, which is how a directory with a space in it arrives.
 fn decode(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

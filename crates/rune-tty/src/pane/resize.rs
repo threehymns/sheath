@@ -1,28 +1,7 @@
-//! How often a resize drag may reflow the grid. A grip or divider move at display rate
-//! used to reach the engine on every move: a vty reflow, a PTY resize signal, a full
-//! readback and a full repaint per cell crossed, most of them superseded before they
-//! were ever seen. While a resize drag is in
-//! flight the poll therefore applies the size it lays out at to the engine at
-//! most once per [`RESIZE_COALESCE`] — the first move of a drag at once, then the latest
-//! size once the interval passes, and always the final size on the poll after the drag
-//! ends. Between applications the last frame stands: the screen sizes its image from the
-//! frame, so the pane shows the old grid inside its new rect until the next application.
-//! A resize that is not a drag (a window resize, a font or scale change) is untouched and
-//! applies on the poll that sees it.
-
 use std::time::{Duration, Instant};
 
-/// How long a resize drag waits between applying sizes to the engine. Long enough that a
-/// handful of moves a second reflow instead of a hundred, short enough that the grid keeps
-/// up with a hand still moving: the drag paints the previous frame stretched in between.
 pub(crate) const RESIZE_COALESCE: Duration = Duration::from_millis(100);
 
-/// Whether a new grid size may be applied now: always outside a resize drag, and inside
-/// one only once the interval since the last application has passed (or none has happened
-/// yet in this drag, so its first move applies at once). The poll asks this while the
-/// engine is borrowed from the pane, so it takes the throttle's state by value rather
-/// than the pane by mutable reference.
-#[cfg_attr(not(any(has_engine, test)), allow(dead_code))]
 pub(super) fn resize_due(resizing: bool, last: Option<Instant>, now: Instant) -> bool {
     !resizing || last.is_none_or(|at| now.saturating_duration_since(at) >= RESIZE_COALESCE)
 }
@@ -41,18 +20,13 @@ mod tests {
     #[test]
     fn a_drag_applies_first_then_once_per_interval() {
         let now = std::time::Instant::now();
-        // No application in this drag yet: the first size goes through at once.
         assert!(resize_due(true, None, now));
-        // Inside the interval the next sizes wait...
         let soon = now + RESIZE_COALESCE / 2;
         assert!(!resize_due(true, Some(now), soon));
-        // ...and once it passes the latest size applies.
         let later = now + RESIZE_COALESCE;
         assert!(resize_due(true, Some(now), later));
     }
 
-    /// The poll path end to end: a drag's first size applies, the next is deferred inside
-    /// the interval, and ending the drag applies the final size on the next poll.
     #[cfg(has_engine)]
     #[test]
     fn a_drag_coalesces_resizes_until_it_ends() {

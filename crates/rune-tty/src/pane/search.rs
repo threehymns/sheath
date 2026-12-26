@@ -1,12 +1,7 @@
-//! The pane's search field: the query, the match count and the two gestures that walk the
-//! matches. The matcher itself is the engine's; this is only what the field shows and what it
-//! asks the engine for.
-
 use rune::TextEdit;
 
 use super::Terminal;
 
-#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     /// Opens the search field, or puts the keyboard back in it when it is already open.
     pub fn open_search(&mut self) {
@@ -64,8 +59,6 @@ impl Terminal {
         #[cfg(has_engine)]
         if let Some(engine) = self.engine.as_mut() {
             let ran = engine.search(&needle);
-            // The search moves the terminal's viewport; the pane's own scroll follows it so the
-            // wheel starts from the match that is on screen.
             self.scroll = engine.scroll_position() as f32;
             self.fresh = true;
             return ran;

@@ -1,43 +1,36 @@
-//! Which rectangles each code point is drawn as: the stroke table for the box-drawing range, the
-//! arcs for the rounded corners, and the blocks, halves, quadrants, sextants and octants. Pure
-//! data — the geometry that turns it into rectangles is in the parent module.
-
 use super::Shapes;
 
-/// Which way a rule leaves the cell, and how it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stroke {
     Blank,
     Light,
     Heavy,
-    /// Two light rules either side of the centreline.
     Double,
-    /// A dashed rule: `count` dashes across the cell, in the given weight.
     Dash(u8, bool),
 }
 
-/// The centre of the quarter arc a rounded corner turns on, and the quarter it starts in.
-///
-/// The arc is half a cell's radius about the cell's far corner, so it is tangent to the rules it
-/// joins and the border curves through the cell instead of turning a square corner in its
-/// middle. `start` counts quarter turns clockwise from the top edge.
-pub fn rounded(c: char) -> Option<((f32, f32), u8)> {
+#[derive(Clone, Copy)]
+pub(super) enum Quarter {
+    UpLeft,
+    UpRight,
+    DownRight,
+    DownLeft,
+}
+
+pub(super) fn rounded(c: char) -> Option<((f32, f32), Quarter)> {
+    use Quarter::*;
     Some(match c {
-        '\u{256D}' => ((1.0, 1.0), 2), // arc down and right
-        '\u{256E}' => ((0.0, 1.0), 3), // arc down and left
-        '\u{256F}' => ((0.0, 0.0), 0), // arc up and left
-        '\u{2570}' => ((1.0, 0.0), 1), // arc up and right
+        '\u{256D}' => ((1.0, 1.0), DownRight),
+        '\u{256E}' => ((0.0, 1.0), DownLeft),
+        '\u{256F}' => ((0.0, 0.0), UpLeft),
+        '\u{2570}' => ((1.0, 0.0), UpRight),
         _ => return None,
     })
 }
 
-/// The strokes leaving each cell edge, in the order up, down, left, right. `None` means the
-/// character is not drawn from the cell — shades, diagonals and everything outside these ranges
-/// keep the font's glyph.
 pub fn strokes(c: char) -> Option<[Stroke; 4]> {
     use Stroke::{Blank, Dash, Double, Heavy, Light};
     Some(match c {
-        // Dashes.
         '\u{2500}' => [Blank, Blank, Light, Light],
         '\u{2501}' => [Blank, Blank, Heavy, Heavy],
         '\u{2502}' => [Light, Light, Blank, Blank],
@@ -50,7 +43,6 @@ pub fn strokes(c: char) -> Option<[Stroke; 4]> {
         '\u{2509}' => [Blank, Blank, Dash(4, true), Dash(4, true)],
         '\u{250A}' => [Dash(4, false), Dash(4, false), Blank, Blank],
         '\u{250B}' => [Dash(4, true), Dash(4, true), Blank, Blank],
-        // Corners.
         '\u{250C}' => [Blank, Light, Blank, Light],
         '\u{250D}' => [Blank, Light, Blank, Heavy],
         '\u{250E}' => [Blank, Heavy, Blank, Light],
@@ -67,7 +59,6 @@ pub fn strokes(c: char) -> Option<[Stroke; 4]> {
         '\u{2519}' => [Light, Blank, Heavy, Blank],
         '\u{251A}' => [Heavy, Blank, Light, Blank],
         '\u{251B}' => [Heavy, Blank, Heavy, Blank],
-        // Left Ts.
         '\u{251C}' => [Light, Light, Blank, Light],
         '\u{251D}' => [Light, Light, Blank, Heavy],
         '\u{251E}' => [Heavy, Light, Blank, Light],
@@ -76,7 +67,6 @@ pub fn strokes(c: char) -> Option<[Stroke; 4]> {
         '\u{2521}' => [Heavy, Light, Blank, Heavy],
         '\u{2522}' => [Light, Heavy, Blank, Heavy],
         '\u{2523}' => [Heavy, Heavy, Blank, Heavy],
-        // Right Ts.
         '\u{2524}' => [Light, Light, Light, Blank],
         '\u{2525}' => [Light, Light, Heavy, Blank],
         '\u{2526}' => [Heavy, Light, Light, Blank],
@@ -85,7 +75,6 @@ pub fn strokes(c: char) -> Option<[Stroke; 4]> {
         '\u{2529}' => [Heavy, Light, Heavy, Blank],
         '\u{252A}' => [Light, Heavy, Heavy, Blank],
         '\u{252B}' => [Heavy, Heavy, Heavy, Blank],
-        // Down Ts.
         '\u{252C}' => [Blank, Light, Light, Light],
         '\u{252D}' => [Blank, Light, Heavy, Light],
         '\u{252E}' => [Blank, Light, Light, Heavy],
@@ -94,7 +83,6 @@ pub fn strokes(c: char) -> Option<[Stroke; 4]> {
         '\u{2531}' => [Heavy, Heavy, Heavy, Light],
         '\u{2532}' => [Heavy, Heavy, Light, Heavy],
         '\u{2533}' => [Heavy, Heavy, Heavy, Heavy],
-        // Up Ts.
         '\u{2534}' => [Light, Blank, Light, Light],
         '\u{2535}' => [Light, Blank, Heavy, Light],
         '\u{2536}' => [Light, Blank, Light, Heavy],
@@ -103,7 +91,6 @@ pub fn strokes(c: char) -> Option<[Stroke; 4]> {
         '\u{2539}' => [Heavy, Blank, Heavy, Light],
         '\u{253A}' => [Heavy, Blank, Light, Heavy],
         '\u{253B}' => [Heavy, Blank, Heavy, Heavy],
-        // Crosses.
         '\u{253C}' => [Light, Light, Light, Light],
         '\u{253D}' => [Light, Light, Heavy, Light],
         '\u{253E}' => [Light, Light, Light, Heavy],
@@ -120,12 +107,10 @@ pub fn strokes(c: char) -> Option<[Stroke; 4]> {
         '\u{2549}' => [Heavy, Heavy, Heavy, Light],
         '\u{254A}' => [Heavy, Heavy, Light, Heavy],
         '\u{254B}' => [Heavy, Heavy, Heavy, Heavy],
-        // Double dashes.
         '\u{254C}' => [Blank, Blank, Dash(2, false), Dash(2, false)],
         '\u{254D}' => [Blank, Blank, Dash(2, true), Dash(2, true)],
         '\u{254E}' => [Dash(2, false), Dash(2, false), Blank, Blank],
         '\u{254F}' => [Dash(2, true), Dash(2, true), Blank, Blank],
-        // Double lines.
         '\u{2550}' => [Blank, Blank, Double, Double],
         '\u{2551}' => [Double, Double, Blank, Blank],
         '\u{2552}' => [Blank, Light, Blank, Double],
@@ -155,8 +140,6 @@ pub fn strokes(c: char) -> Option<[Stroke; 4]> {
         '\u{256A}' => [Light, Light, Double, Double],
         '\u{256B}' => [Double, Double, Light, Light],
         '\u{256C}' => [Double, Double, Double, Double],
-        // The rounded corners (U+256D..=U+2570) are drawn as arcs, see `rounded`.
-        // Stubs.
         '\u{2574}' => [Blank, Blank, Light, Blank],
         '\u{2575}' => [Light, Blank, Blank, Blank],
         '\u{2576}' => [Blank, Blank, Blank, Light],
@@ -173,16 +156,11 @@ pub fn strokes(c: char) -> Option<[Stroke; 4]> {
     })
 }
 
-/// The blocks, halves and quadrants of U+2580..=U+259F, and the sextants and octants that divide
-/// the cell more finely: rectangles in cell fractions. The shades (U+2591..=U+2593) are left to
-/// the font for now.
 pub fn block(c: char) -> Option<Shapes> {
     if let Some((mask, rows)) = mosaic(c) {
         return Some(pieces(mask, rows));
     }
     let mut out = Shapes::new();
-    // A legend quadrant is a union of quadrants, so it is one to three rectangles rather than a
-    // table of its own.
     let (top, bottom) = ((0.0, 0.5), (0.5, 1.0));
     let (left, right) = ((0.0, 0.5), (0.5, 1.0));
     match c {
@@ -238,12 +216,6 @@ pub fn block(c: char) -> Option<Shapes> {
     Some(out)
 }
 
-/// The sextants of U+1FB00..=U+1FB3B and the octants of U+1CD00..=U+1CDE5, as bit masks: bit
-/// `2n` is the left half of row `n` counted from the top, bit `2n+1` its right half. That is the
-/// numbering Unicode names them by — `BLOCK SEXTANT-13` is bits 0 and 2, `BLOCK OCTANT-2345678`
-/// every bit but 0 — and each table is indexed by the offset from the first code point, so
-/// `SEXTANTS[0]` is U+1FB00, the upper-left sixth. A combination an older character already
-/// draws (the full block, halves, quarters) has no code point of its own and so no entry here.
 const SEXTANTS: [u8; 60] = [
     0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
     0x11, 0x12, 0x13, 0x14, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21,
@@ -269,8 +241,6 @@ const OCTANTS: [u8; 230] = [
     0xf7, 0xf8, 0xf9, 0xfb, 0xfd, 0xfe,
 ];
 
-/// The mask and the number of rows a sextant or octant stands for; `None` for every other
-/// character, which keeps its glyph.
 fn mosaic(c: char) -> Option<(u8, u8)> {
     let cp = c as u32;
     if (0x1FB00..=0x1FB3B).contains(&cp) {
@@ -281,9 +251,6 @@ fn mosaic(c: char) -> Option<(u8, u8)> {
         .then(|| (OCTANTS[(cp - 0x1CD00) as usize], 4))
 }
 
-/// The rectangles a mask fills: two columns across and `rows` down, one rectangle per set bit, so
-/// a nearly full cell is a handful of them rather than a bitmap. Every edge is an exact fraction
-/// of the cell, so neighbouring pieces meet without a seam at any size.
 fn pieces(mask: u8, rows: u8) -> Shapes {
     let mut out = Shapes::new();
     for bit in 0..rows * 2 {

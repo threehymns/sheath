@@ -1,12 +1,7 @@
-//! The selection the grid is showing: the press that started it, the double and triple clicks
-//! that widen it, and the text a copy takes. The engine holds the selection itself; this is the
-//! pane's side of the same gesture.
-
 use std::time::Instant;
 
 use super::{CLICK_INTERVAL, Terminal};
 
-#[cfg_attr(not(has_engine), allow(dead_code))]
 impl Terminal {
     pub fn copy_selection(&mut self) -> Option<String> {
         #[cfg(has_engine)]
@@ -57,8 +52,6 @@ impl Terminal {
         if let Some(engine) = self.engine.as_mut() {
             engine.clear_selection();
         }
-        // A wash going away is a change to the rows, and it comes from the user: nothing the
-        // shell writes will ask for that frame, so clearing asks for it here.
         self.fresh = true;
     }
 
