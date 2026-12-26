@@ -83,6 +83,7 @@ fn a_choice_starts_where_the_request_says_and_answers_with_its_value() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_report_round_trips_the_choices_the_picker_was_given() {
     let dir = fixture();

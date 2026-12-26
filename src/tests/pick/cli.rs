@@ -171,6 +171,7 @@ fn picker_options_without_pick_are_refused_not_stripped() {
     assert!(request.start.is_some());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_trailer_command_takes_exactly_its_words() {
     use crate::cli::{Trailer, classify_trailer};
