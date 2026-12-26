@@ -1,3 +1,4 @@
+use super::a11y::node;
 use super::helpers::*;
 use crate::app::{App, SheetKind};
 use rune::accesskit::{Role, Toggled};
@@ -6,12 +7,26 @@ use rune::{Key, KeyEvent, Mods, Runtime};
 /// The open menu's role and name, read from the accessible tree the way a screen reader does.
 fn open_menu(rt: &Runtime<App>, key: &str) -> (Role, Option<String>) {
     let tree = rt.accessibility_tree();
-    let menu = tree
-        .nodes
-        .iter()
-        .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node))
-        .unwrap_or_else(|| panic!("no menu keyed {key:?}"));
+    let menu = node(&tree, key);
     (menu.role(), menu.label().map(str::to_owned))
+}
+
+/// Right-clicks the empty space below the last row of the list.
+fn right_click_empty_space(rt: &mut Runtime<App>) {
+    let ([x, y, w, h], _) = rt.presented("files-table").expect("the list is on screen");
+    let (at_x, at_y) = (x + w * 0.5, y + h - 24.0);
+    rt.secondary_down(at_x, at_y);
+    rt.secondary_up(at_x, at_y);
+    rt.frame(0.1);
+}
+
+/// Puts the app in picker mode, as `--pick` does on the command line.
+pub(super) fn picker(app: &mut App) {
+    app.pick = Some(crate::app::pick::Pick::new(
+        &crate::app::pick::parse(&["--pick".to_owned()])
+            .unwrap()
+            .unwrap(),
+    ));
 }
 
 #[test]
@@ -155,7 +170,6 @@ fn the_row_menu_keeps_a_selection_it_lands_in() {
         3,
         "a right-click inside the selection acts on all of it"
     );
-    assert_eq!(rt.state.selection_len(), 3);
 
     rt.state.close_menu();
     rt.invalidate();
@@ -174,11 +188,7 @@ fn right_clicking_past_the_last_row_opens_the_folders_own_menu() {
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
 
-    let ([x, y, w, h], _) = rt.presented("files-table").expect("the list is on screen");
-    let (at_x, at_y) = (x + w * 0.5, y + h - 24.0);
-    rt.secondary_down(at_x, at_y);
-    rt.secondary_up(at_x, at_y);
-    rt.frame(0.1);
+    right_click_empty_space(&mut rt);
 
     assert!(rt.state.empty_menu.is_some(), "the folder's menu opens");
     assert!(
@@ -284,10 +294,7 @@ fn the_folders_own_menu_opens_a_terminal_here() {
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
 
-    let ([x, y, w, h], _) = rt.presented("files-table").expect("the list is on screen");
-    rt.secondary_down(x + w * 0.5, y + h - 24.0);
-    rt.secondary_up(x + w * 0.5, y + h - 24.0);
-    rt.frame(0.1);
+    right_click_empty_space(&mut rt);
     assert!(rt.state.empty_menu.is_some());
 
     click_menu_label(&mut rt, "Open Terminal Here");
@@ -325,10 +332,7 @@ fn the_folders_menus_paste_lands_in_the_folder_on_screen_not_the_selection() {
     let mut rt = runtime(app);
     rt.frame(0.0);
 
-    let ([x, y, w, h], _) = rt.presented("files-table").expect("the list is on screen");
-    rt.secondary_down(x + w * 0.5, y + h - 24.0);
-    rt.secondary_up(x + w * 0.5, y + h - 24.0);
-    rt.frame(0.1);
+    right_click_empty_space(&mut rt);
     assert!(rt.state.empty_menu.is_some());
 
     click_menu_label(&mut rt, "Paste");
@@ -351,11 +355,7 @@ fn the_folders_menus_paste_lands_in_the_folder_on_screen_not_the_selection() {
 fn a_pickers_row_menu_leaves_out_the_actions_that_change_things() {
     let dir = fixture();
     let mut app = app(&dir);
-    app.pick = Some(crate::app::pick::Pick::new(
-        &crate::app::pick::parse(&["--pick".to_owned()])
-            .unwrap()
-            .unwrap(),
-    ));
+    picker(&mut app);
     let mut rt = runtime(app);
     rt.frame(0.0);
 
@@ -367,7 +367,8 @@ fn a_pickers_row_menu_leaves_out_the_actions_that_change_things() {
     );
     assert!(
         rt.find("row-menu-item2").is_none(),
-        "nothing after it is offered: no shell, rename, move, trash, delete, cut, paste,\n         duplicate, alias or rule writes something"
+        "nothing after it is offered: no shell, rename, move, trash, delete, cut, paste, \
+         duplicate, alias or rule writes something"
     );
 }
 
@@ -375,19 +376,11 @@ fn a_pickers_row_menu_leaves_out_the_actions_that_change_things() {
 fn a_pickers_folder_menu_offers_no_new_folder() {
     let dir = fixture();
     let mut app = app(&dir);
-    app.pick = Some(crate::app::pick::Pick::new(
-        &crate::app::pick::parse(&["--pick".to_owned()])
-            .unwrap()
-            .unwrap(),
-    ));
+    picker(&mut app);
     let mut rt = runtime(app);
     rt.frame(0.0);
 
-    let ([x, y, w, h], _) = rt.presented("files-table").expect("the list is on screen");
-    let (at_x, at_y) = (x + w * 0.5, y + h - 24.0);
-    rt.secondary_down(at_x, at_y);
-    rt.secondary_up(at_x, at_y);
-    rt.frame(0.1);
+    right_click_empty_space(&mut rt);
     assert!(rt.state.empty_menu.is_some(), "the folder's menu opens");
 
     // The first row is Select All in a dialog: making a folder is left out, not merely moved.
@@ -484,38 +477,31 @@ fn the_header_menu_items_read_their_checked_state() {
     assert!(rt.state.header_menu.is_some(), "the header menu opens");
 
     let tree = rt.accessibility_tree();
-    let toggled = |key: &str| {
-        tree.nodes
-            .iter()
-            .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node.toggled()))
-            .unwrap_or_else(|| panic!("no menu item keyed {key:?}"))
-    };
-    let label = |key: &str| {
-        tree.nodes
-            .iter()
-            .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node.label()))
-            .unwrap_or_else(|| panic!("no menu item keyed {key:?}"))
-            .map(str::to_owned)
-    };
-    assert_eq!(label("header-menu-item0").as_deref(), Some("Kind Column"));
     assert_eq!(
-        toggled("header-menu-item0"),
+        node(&tree, "header-menu-item0").label(),
+        Some("Kind Column")
+    );
+    assert_eq!(
+        node(&tree, "header-menu-item0").toggled(),
         Some(Toggled::True),
         "Kind starts shown, so its item is checked"
     );
     assert_eq!(
-        toggled("header-menu-item1"),
+        node(&tree, "header-menu-item1").toggled(),
         Some(Toggled::False),
         "Size starts hidden, so its item is unchecked"
     );
     assert_eq!(
-        toggled("header-menu-item2"),
+        node(&tree, "header-menu-item2").toggled(),
         Some(Toggled::True),
         "Date Modified starts shown, so its item is checked"
     );
-    assert_eq!(label("header-menu-item4").as_deref(), Some("Folders First"));
     assert_eq!(
-        toggled("header-menu-item4"),
+        node(&tree, "header-menu-item4").label(),
+        Some("Folders First")
+    );
+    assert_eq!(
+        node(&tree, "header-menu-item4").toggled(),
         Some(Toggled::False),
         "Folders First starts off, so its item is unchecked"
     );

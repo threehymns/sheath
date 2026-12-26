@@ -1,12 +1,10 @@
-//! Dialog, palette and sheet semantics, kept apart from `a11y.rs`: that file is already
-//! over the pre-commit size limit (24,030 bytes against the 20,000-byte cap), so staging
-//! any edit to it is refused until it is split. These tests are the dialogs slice its
-//! shelf was meant to grow; move them there when the split happens. The tree helpers are
-//! the same two `a11y.rs` keeps at its head.
+//! Dialog, palette and sheet semantics, kept apart from `a11y.rs`: that file is over the
+//! pre-commit size limit, so these tests live here until it is split.
 
+use super::a11y::node;
 use super::helpers::*;
 use crate::keybinds::Action;
-use rune::accesskit::{Node, Role, TreeUpdate};
+use rune::accesskit::{Role, TreeUpdate};
 use rune::{Key, KeyEvent, Mods, Tx};
 
 /// The author key the text input inside `field_key`'s subtree names as its
@@ -31,13 +29,6 @@ fn active_descendant_author<'a>(tree: &'a TreeUpdate, field_key: &str) -> Option
         );
     }
     None
-}
-
-fn node<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
-    tree.nodes
-        .iter()
-        .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node))
-        .unwrap_or_else(|| panic!("no accessibility node keyed {key:?}"))
 }
 
 #[test]
@@ -145,16 +136,14 @@ fn the_rename_sheet_field_is_labelled() {
     rt.frame(0.1);
 
     let tree = rt.accessibility_tree();
-    let field = tree
-        .nodes
+    tree.nodes
         .iter()
         .map(|(_, node)| node)
         .filter(|node| matches!(node.role(), Role::TextInput | Role::SearchInput))
         .find(|node| node.label() == Some("New name"))
         .expect("the rename field names its purpose, not only its placeholder");
     // Contents, caret and selection ride along from the kit's text input;
-    // Rune's own a11y tests cover those, so the label is this diff's proof.
-    let _ = field;
+    // Rune's own a11y tests cover those.
 }
 
 /// Drives one landing (scan or size) with a fresh transaction per attempt

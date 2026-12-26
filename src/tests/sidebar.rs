@@ -1,3 +1,4 @@
+use super::a11y::node;
 use super::helpers::*;
 use crate::drives::{Drive, Drives};
 use crate::places::{Places, Section};
@@ -21,7 +22,7 @@ fn dragging_a_place_down_moves_it_and_writes_the_file() {
         ],
         "",
     );
-    assert!(!file.exists() || fs::read_to_string(&file).unwrap().contains(&alpha_id));
+    assert!(fs::read_to_string(&file).unwrap().contains(&alpha_id));
 
     let mut app = app(&dir);
     app.places = Places::at(file.clone());
@@ -348,7 +349,7 @@ fn a_place_from_a_later_release_keeps_its_id_and_label() {
     assert_eq!(first.id, "volume:1A2B-3C4D");
     assert_eq!(first.name, "Backup");
     assert!(
-        !first.is_available(),
+        !first.is_available_on(&Drives::default()),
         "an unplugged drive is remembered but not drawn"
     );
 }
@@ -381,30 +382,27 @@ fn a_builtin_missing_at_open_appears_when_its_folder_is_created() {
     let home = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let file = state.path().join("places.kdl");
-    // The builtin anchors under the real home folder, so point HOME at an empty one for the
-    // load alone and put it back at once.
-    // SAFETY: the test process owns its environment; the window where HOME differs covers
-    // only this `Places::at` call.
-    let previous = std::env::var_os("HOME");
-    unsafe { std::env::set_var("HOME", home.path()) };
-    let places = Places::at(file);
-    unsafe {
-        match &previous {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
-    }
+    let downloads = home.path().join("Downloads");
+    write_places(
+        &file,
+        &[("downloads".to_owned(), downloads.display().to_string())],
+        "",
+    );
 
-    let downloads = places
+    let places = Places::at(file);
+    let place = places
         .get("downloads")
         .expect("the builtin is kept even though its folder was missing at open");
     assert!(
-        !downloads.is_available(),
+        !place.is_available_on(&Drives::default()),
         "and reads as unavailable while the folder is missing"
     );
-    fs::create_dir(home.path().join("Downloads")).unwrap();
+    fs::create_dir(&downloads).unwrap();
     assert!(
-        places.get("downloads").unwrap().is_available(),
+        places
+            .get("downloads")
+            .unwrap()
+            .is_available_on(&Drives::default()),
         "creating the folder makes the same place available without reopening the list"
     );
 }
@@ -435,19 +433,13 @@ fn a_place_highlights_for_a_folder_inside_it_but_a_closer_place_wins() {
     let mut rt = runtime(app);
     rt.frame(0.0);
     let tree = rt.accessibility_tree();
-    let selected = |id: &str| {
-        tree.nodes
-            .iter()
-            .find_map(|(_, node)| (node.author_id() == Some(id)).then_some(node.is_selected()))
-            .unwrap_or_else(|| panic!("no sidebar row keyed {id:?}"))
-    };
     assert_eq!(
-        selected(&format!("place-{alpha_id}")),
+        node(&tree, &format!("place-{alpha_id}")).is_selected(),
         Some(true),
         "the innermost place holding the folder on screen is current"
     );
     assert_ne!(
-        selected(&format!("place-{dir_id}")),
+        node(&tree, &format!("place-{dir_id}")).is_selected(),
         Some(true),
         "its ancestor place is not also current"
     );
@@ -612,14 +604,9 @@ fn a_focused_drive_row_opens_its_menu_from_the_keyboard() {
         mods: Mods::default(),
     });
     rt.frame(0.05);
-    let tree = rt.accessibility_tree();
-    let focused = tree
-        .nodes
-        .iter()
-        .find_map(|(id, node)| (*id == tree.focus).then_some(node.author_id().map(str::to_owned)));
     assert_eq!(
-        focused,
-        Some(Some("drive-volume:stick".to_owned())),
+        focused_key(&rt).as_deref(),
+        Some("drive-volume:stick"),
         "Tab lands on the drive row"
     );
 
@@ -649,16 +636,6 @@ fn tab_reaches_a_mounted_drives_eject_button() {
     let mut rt = runtime(app);
     rt.frame(0.0);
 
-    fn focused_author_id(rt: &rune::Runtime<crate::app::App>) -> Option<String> {
-        let tree = rt.accessibility_tree();
-        tree.nodes
-            .iter()
-            .find_map(|(id, node)| {
-                (*id == tree.focus).then_some(node.author_id().map(str::to_owned))
-            })
-            .flatten()
-    }
-
     // Tab walks the window's stops in order: the sidebar group lands on this drive's row,
     // and the row's trailing eject button is a stop of its own after it, not passed by.
     let mut visited: Vec<Option<String>> = Vec::new();
@@ -668,7 +645,7 @@ fn tab_reaches_a_mounted_drives_eject_button() {
             mods: Mods::default(),
         });
         rt.frame(0.05);
-        let focused = focused_author_id(&rt);
+        let focused = focused_key(&rt);
         let done = focused.as_deref() == Some("drive-unmount-volume:stick");
         visited.push(focused);
         if done {
