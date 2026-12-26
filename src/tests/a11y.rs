@@ -4,8 +4,9 @@ use crate::keybinds::Action;
 use crate::places::Places;
 use rune::accesskit::{Node, Role, SortDirection, Toggled, TreeUpdate};
 use rune::{Key, KeyEvent, Mods, Tx};
+use std::sync::{Arc, Condvar, Mutex};
 
-fn node<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
+pub(super) fn node<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
     tree.nodes
         .iter()
         .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node))
@@ -199,9 +200,16 @@ fn the_shell_reads_its_places_controls_and_current_folder() {
     let grid = node(&tree, "files-table");
     assert_eq!(grid.role(), Role::Grid);
     assert_eq!(grid.label(), Some("Files"));
-    assert!(grid.row_count().is_some(), "the grid counts its rows");
-    let columns = grid.column_count().expect("the grid counts its columns");
-    assert!(columns >= 1);
+    assert_eq!(
+        grid.row_count(),
+        Some(rt.state.grid_rows()),
+        "the grid counts its rows"
+    );
+    assert_eq!(
+        grid.column_count(),
+        Some(rt.state.grid_columns()),
+        "the grid counts its columns"
+    );
     let first = children(&tree, grid)
         .into_iter()
         .find(|node| node.author_id() == Some("grid-row:f:alpha"))
@@ -539,15 +547,6 @@ fn the_terminal_grip_takes_focus_and_resizes_from_the_keyboard() {
     );
 }
 
-/// The author id of the tree's focused node, as Tab tests read it.
-fn focused_author(rt: &rune::Runtime<crate::app::App>) -> Option<String> {
-    let tree = rt.accessibility_tree();
-    tree.nodes
-        .iter()
-        .find_map(|(id, node)| (*id == tree.focus).then_some(node.author_id().map(str::to_owned)))
-        .flatten()
-}
-
 #[test]
 fn settings_tabs_are_tab_stops_naming_the_open_tab() {
     let dir = fixture();
@@ -579,7 +578,7 @@ fn settings_tabs_are_tab_stops_naming_the_open_tab() {
     click(&mut rt, "settings-tab-keybinds");
     assert_eq!(rt.state.settings, Some(SettingsTab::Keybinds));
     assert_eq!(
-        focused_author(&rt).as_deref(),
+        focused_key(&rt).as_deref(),
         Some("settings-tab-keybinds"),
         "a press focuses the tab"
     );
@@ -628,7 +627,7 @@ fn column_resize_grips_are_separators_that_resize_from_the_keyboard() {
             mods: Mods::default(),
         });
         rt.frame(0.05);
-        let author = focused_author(&rt);
+        let author = focused_key(&rt);
         focused = author.as_deref() == Some("resize");
         visited.push(author);
         if focused {
@@ -739,18 +738,69 @@ fn folders_first_reveals_the_focused_row() {
     );
 }
 
+/// Holds every worker of Rune's shared background pool, so a job submitted while it is held
+/// stays queued and pending until the guard drops.
+struct PoolHold {
+    release: Arc<(Mutex<bool>, Condvar)>,
+    _jobs: Vec<rune::Latest<()>>,
+}
+
+impl PoolHold {
+    fn new() -> PoolHold {
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut hold = PoolHold {
+            release: release.clone(),
+            _jobs: Vec::new(),
+        };
+        let started = Arc::new((Mutex::new(0usize), Condvar::new()));
+        for _ in 0..4 {
+            let latest = rune::Latest::default();
+            let release = release.clone();
+            let started = started.clone();
+            latest.request((), move |()| {
+                {
+                    let (lock, ready) = &*started;
+                    let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    *count += 1;
+                    ready.notify_all();
+                }
+                let (lock, ready) = &*release;
+                let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+                while !*released {
+                    released = ready.wait(released).unwrap_or_else(|p| p.into_inner());
+                }
+            });
+            hold._jobs.push(latest);
+        }
+        let (lock, ready) = &*started;
+        let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while *count < 4 {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !left.is_zero(),
+                "the worker pool never took all four blockers"
+            );
+            let (next, _) = ready
+                .wait_timeout(count, left)
+                .unwrap_or_else(|p| p.into_inner());
+            count = next;
+        }
+        hold
+    }
+}
+
+impl Drop for PoolHold {
+    fn drop(&mut self) {
+        let (lock, ready) = &*self.release;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        ready.notify_all();
+    }
+}
+
 #[test]
 fn calculate_size_is_disabled_while_the_walk_is_pending() {
     let dir = fixture();
-    // A tree deep enough that its walk cannot land before the frame that draws
-    // the pending button.
-    for d in 0..60 {
-        let inner = dir.path().join(format!("alpha/inner{d}"));
-        std::fs::create_dir_all(&inner).unwrap();
-        for i in 0..300 {
-            std::fs::write(inner.join(format!("file{i}.txt")), "x").unwrap();
-        }
-    }
     let mut rt = runtime(app(&dir));
     rt.frame(0.0);
     click(&mut rt, "f:alpha");
@@ -760,13 +810,16 @@ fn calculate_size_is_disabled_while_the_walk_is_pending() {
     assert_eq!(button.label(), Some("Calculate Size"));
     assert!(!button.is_disabled(), "the walk can be asked for");
 
+    // Hold the background pool so the walk stays queued, and therefore pending, until the
+    // frame that draws the button has been read.
+    let hold = PoolHold::new();
     click(&mut rt, "calculate-size");
     let tree = rt.accessibility_tree();
     assert!(
         node(&tree, "calculate-size").is_disabled(),
         "the button is disabled while its walk is pending"
     );
-    rt.state.settle_size();
+    drop(hold);
 }
 
 #[test]
