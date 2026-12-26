@@ -8,14 +8,6 @@ use crate::tests::helpers::*;
 use rune::{Key, KeyEvent, Mods, Runtime};
 use std::fs;
 
-fn type_text(rt: &mut Runtime<App>, text: &str) {
-    rt.key(KeyEvent {
-        key: Key::Text(text.into()),
-        mods: Mods::default(),
-    });
-    rt.frame(0.1);
-}
-
 fn suggestions(rt: &Runtime<App>) -> Vec<String> {
     rt.state
         .pick

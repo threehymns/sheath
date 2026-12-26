@@ -1,6 +1,6 @@
 //! The command line, its globs, and the name a Save answers with.
 
-use super::support::{documents, markdown, request};
+use super::support::{documents, markdown, request, words};
 use crate::app::pick::{self, Filter, Mode};
 use std::path::PathBuf;
 
@@ -174,12 +174,6 @@ fn picker_options_without_pick_are_refused_not_stripped() {
 #[test]
 fn a_trailer_command_takes_exactly_its_words() {
     use crate::cli::{Trailer, classify_trailer};
-    let words = |words: &[&str]| {
-        words
-            .iter()
-            .map(|word| (*word).to_owned())
-            .collect::<Vec<_>>()
-    };
     assert_eq!(
         classify_trailer(&words(&["portal", "install"])),
         Some(Ok(Trailer::Install))
@@ -351,12 +345,6 @@ fn the_picker_arguments_are_kept_apart_from_runes_own() {
 
 #[test]
 fn a_flag_no_one_reads_is_named() {
-    let words = |words: &[&str]| {
-        words
-            .iter()
-            .map(|word| (*word).to_owned())
-            .collect::<Vec<String>>()
-    };
     assert_eq!(
         pick::unknown(&words(&["--bogus"])).as_deref(),
         Some("--bogus"),
