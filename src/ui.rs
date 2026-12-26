@@ -49,6 +49,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let chosen = s.config.material.shell();
     let k = material::kit(dark, Material::active(chosen, cx.window_backdrop()));
     let material_supported = Material::supported(cx);
+    s.settings_search.material_supported.set(material_supported);
     s.dark.set(dark);
     let scale = cx.env().scale.max(1.0);
     if s.scale.get() != scale {

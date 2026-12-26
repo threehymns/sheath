@@ -262,13 +262,13 @@ fn keybinds_are_found_by_label_id_and_current_or_default_chord() {
 fn system_icons_is_left_out_of_web_search_only() {
     let keybinds = Keybinds::defaults();
     let rules = crate::rules::Rules::default();
-    let web = settings_search::search_on("system icons", &keybinds, &rules, true);
+    let web = settings_search::search_on("system icons", &keybinds, &rules, true, false);
     assert!(
         !web.iter()
             .any(|hit| hit.target == SettingsTarget::Setting(Setting::SystemIcons)),
         "the web build has no System icons switch to open"
     );
-    let desktop = settings_search::search_on("system icons", &keybinds, &rules, false);
+    let desktop = settings_search::search_on("system icons", &keybinds, &rules, false, false);
     assert_eq!(
         desktop[0].target,
         SettingsTarget::Setting(Setting::SystemIcons)

@@ -310,13 +310,22 @@ fn window_material_row(s: &App, k: &Kit) -> El {
         );
     }
     choice = choice.child(control);
-    settings_row(
+    let target = SettingsTarget::WindowMaterial;
+    let mut row = settings_row(
         k,
         &icons::INSPECTOR,
         "Window material",
         Some(Material::HELP),
         choice,
     )
+    .key(target.dom_key(&s.rules));
+    if let Some(strength) = s.settings_search.pulse(target) {
+        row = row
+            .radius(k.radius.md)
+            .fill(k.c.bg_base.mix(k.c.border_focus, 0.10 * strength))
+            .border(1.0, k.alpha(k.c.border_focus, 0.65 * strength));
+    }
+    row
 }
 
 fn setting_row_for(s: &App, k: &Kit, setting: Setting) -> El {

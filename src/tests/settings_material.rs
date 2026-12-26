@@ -1,5 +1,9 @@
 use super::helpers::*;
+use crate::app::SettingsTab;
+use crate::keybinds::Keybinds;
 use crate::material::Material;
+use crate::rules::Rules;
+use crate::settings_search::{SettingsTarget, search_on};
 use std::fs;
 
 #[test]
@@ -371,4 +375,79 @@ fn a_failed_material_save_keeps_the_saved_choice_and_its_reset() {
     );
     let config = fs::read_to_string(&path).unwrap();
     assert!(!config.contains("window-material"), "{config}");
+}
+
+#[test]
+fn settings_search_finds_the_window_material_only_when_it_is_offered() {
+    let keybinds = Keybinds::defaults();
+    let rules = Rules::default();
+    let offered = search_on("window material", &keybinds, &rules, false, true);
+    assert_eq!(offered[0].target, SettingsTarget::WindowMaterial);
+    assert_eq!(offered[0].title, "Window material");
+    assert_eq!(offered[0].section, "General › Window");
+    assert!(
+        search_on("blur", &keybinds, &rules, false, true)
+            .iter()
+            .any(|hit| hit.target == SettingsTarget::WindowMaterial),
+        "keywords find the material choice"
+    );
+    assert!(
+        search_on("window material", &keybinds, &rules, false, false).is_empty(),
+        "no result where the desktop draws no material"
+    );
+    assert!(
+        search_on("window material", &keybinds, &rules, true, true).is_empty(),
+        "the web build offers no material choice"
+    );
+
+    let target = SettingsTarget::WindowMaterial;
+    assert_eq!(target.tab(), SettingsTab::General);
+    assert_eq!(target.row_key(), "settings-result-window-material");
+    assert_eq!(target.dom_key(&rules), "settings-target-window-material");
+    assert_eq!(target.focus_key(&rules), "window-material");
+}
+
+#[cfg(not(feature = "hot"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[test]
+fn settings_search_jumps_to_the_window_material_choice() {
+    let dir = fixture();
+    let (app, _path) = app_in_config_dir(&dir);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    if cfg!(any(target_os = "windows", target_os = "linux")) {
+        use rune::WindowBackdrop;
+        let probe = if cfg!(target_os = "windows") {
+            WindowBackdrop::Mica
+        } else {
+            WindowBackdrop::Blur
+        };
+        rt.set_window_backdrop_supported(probe, true);
+        rt.frame(0.0);
+    }
+    open_settings(&mut rt);
+
+    find_shortcut(&mut rt);
+    type_text(&mut rt, "window material");
+    key(&mut rt, plain(rune::Key::Enter));
+    settle(&mut rt, 25);
+
+    assert_eq!(rt.state.settings, Some(SettingsTab::General));
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("segment0"),
+        "the material control takes focus on its active segment"
+    );
+    assert!(rt.find("settings-target-window-material").is_some());
+    assert!(
+        inside(&rt, "segment0", "settings-target-window-material"),
+        "focus lands inside the material row"
+    );
+    assert!(
+        rt.state
+            .settings_search
+            .pulse(SettingsTarget::WindowMaterial)
+            .is_some(),
+        "the material row is the target that pulses"
+    );
 }
