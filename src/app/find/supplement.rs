@@ -90,7 +90,7 @@ fn hit_hidden(name: &str, relative: Option<&str>) -> bool {
     name.starts_with('.')
         || relative.is_some_and(|relative| {
             relative
-                .split(['/', '\\'])
+                .split(|ch| ch == '/' || (cfg!(windows) && ch == '\\'))
                 .any(|part| part.starts_with('.') && part != "." && part != "..")
         })
 }
@@ -131,8 +131,19 @@ pub(super) fn merge_hits(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::super::{Finder, Index};
-    use super::{Supplement, TaggedSupplement};
+    use super::{Supplement, TaggedSupplement, hit_hidden};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_backslash_in_a_folder_name_is_a_separator_only_on_windows() {
+        assert_eq!(
+            hit_hidden("notes.md", Some("a\\.b")),
+            cfg!(windows),
+            "on Unix a backslash is part of the folder's name, not a separator"
+        );
+        assert!(hit_hidden("notes.md", Some(".secret")));
+        assert!(hit_hidden(".notes.md", None));
+    }
 
     #[test]
     fn a_landed_supplement_holds_for_its_index_and_never_crosses_generation() {
