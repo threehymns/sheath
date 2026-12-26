@@ -3,13 +3,11 @@
 //! the field the keyboard back.
 
 use crate::app::App;
+use crate::app::pick::Pick;
 use rune::{Cursor, DragAutoScroll, El, ScrollSpec, col, el, row, text};
 use rune_kit::Kit;
 
-pub(super) fn panel(s: &App, k: &Kit) -> El {
-    let Some(pick) = &s.pick else {
-        return col();
-    };
+pub(super) fn panel(pick: &Pick, k: &Kit) -> El {
     let mut list = col()
         .key("pick-suggest-list")
         .w_full()

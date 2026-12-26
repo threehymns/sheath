@@ -135,7 +135,7 @@ pub(super) fn bar(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
         // Open first: `content_with` builds only while open, so the other order mounts an empty
         // surface that looks right in the state and never draws a row.
         .open(pick.suggestions_open())
-        .content_with(|| suggest::panel(s, k))
+        .content_with(|| suggest::panel(pick, k))
         .placement(Placement::TopStart)
         .gap(6.0)
         .has_popup(Some(HasPopup::Listbox))
