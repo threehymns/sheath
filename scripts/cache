@@ -2,9 +2,11 @@
 """Stamps a web build with a content hash and the caching headers Cloudflare Pages should send.
 
 A year-long `immutable` cache is only safe when the URL changes with the contents, so the hash of
-`app.js`, `app_bg.wasm` and the snippet modules goes into the page as `?v=<hash>` on every
-reference to them, and `_headers` marks those files immutable. `index.html` keeps revalidating,
-so the next deploy is picked up on the next load and pulls the new hash with it.
+every script and module in the build goes into the page as `?v=<hash>` on the `app.js` and
+`app_bg.wasm` references, and `_headers` marks those two files immutable. Snippet modules keep
+the URLs wasm-bindgen gives them, which do not change with their contents, so they are left to
+revalidate. `index.html` keeps revalidating, so the next deploy is picked up on the next load
+and pulls the new hash with it.
 
 usage: scripts/cache DIR
 """
@@ -23,9 +25,6 @@ HEADERS = """\
   cache-control: public,max-age=31536000,immutable
 
 /app_bg.wasm
-  cache-control: public,max-age=31536000,immutable
-
-/snippets/*
   cache-control: public,max-age=31536000,immutable
 """
 

@@ -208,7 +208,7 @@ svg:not([width]){width:16px;height:16px}
 <script>
 // Start the wasm download while the HTML is still parsing. The module below hands this same
 // response to wasm-bindgen, which compiles it as it streams in instead of after the page loads.
-window.__wasm = navigator.gpu ? fetch('./app_bg.wasm').catch(() => './app_bg.wasm') : null;
+window.__wasm = navigator.gpu ? fetch('./app_bg.wasm').catch(() => fetch('./app_bg.wasm')) : null;
 
 // The app draws its own context menus, and Rune builds its web window with winit's
 // prevent-default off, so a right-click would also open the browser's menu on top of them.
