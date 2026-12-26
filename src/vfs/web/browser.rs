@@ -77,8 +77,47 @@ fn error_of(value: &JsValue) -> Option<String> {
     field(value, "error").and_then(|error| error.as_string())
 }
 
+/// OPFS keeps Sheath's files as text, so bytes that are not UTF-8 are stored as a marker
+/// followed by their hex digits; valid UTF-8 is stored as itself.
+const BYTES_MARKER: &str = "\0sheath-bytes:";
+
+fn encode(contents: &[u8]) -> String {
+    match std::str::from_utf8(contents) {
+        Ok(text) if !text.starts_with(BYTES_MARKER) => text.to_owned(),
+        _ => {
+            use std::fmt::Write;
+            let mut out = String::with_capacity(BYTES_MARKER.len() + contents.len() * 2);
+            out.push_str(BYTES_MARKER);
+            for byte in contents {
+                let _ = write!(out, "{byte:02x}");
+            }
+            out
+        }
+    }
+}
+
+fn decode(text: &str) -> Vec<u8> {
+    let Some(hex) = text.strip_prefix(BYTES_MARKER) else {
+        return text.as_bytes().to_vec();
+    };
+    if hex.len() % 2 != 0 {
+        return text.as_bytes().to_vec();
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let Ok(pair) = std::str::from_utf8(pair) else {
+            return text.as_bytes().to_vec();
+        };
+        let Ok(byte) = u8::from_str_radix(pair, 16) else {
+            return text.as_bytes().to_vec();
+        };
+        out.push(byte);
+    }
+    out
+}
+
 /// Reads the saved KDL files, in the order asked for; `None` where OPFS has no such file.
-pub async fn load(names: &[&str]) -> Vec<Option<String>> {
+pub async fn load(names: &[&str]) -> Vec<Option<Vec<u8>>> {
     let list = Array::new();
     for name in names {
         list.push(&JsValue::from_str(name));
@@ -90,7 +129,7 @@ pub async fn load(names: &[&str]) -> Vec<Option<String>> {
         return names.iter().map(|_| None).collect();
     };
     (0..values.length())
-        .map(|at| values.get(at).as_string())
+        .map(|at| values.get(at).as_string().map(|text| decode(&text)))
         .collect()
 }
 
@@ -102,9 +141,9 @@ fn completion(cb: impl FnOnce(Option<String>) + 'static) -> Function {
     callback.unchecked_into()
 }
 
-/// Saves one OPFS file; the callback gets the error, or nothing when it landed.
-pub fn save(name: &str, text: &str, cb: impl FnOnce(Option<String>) + 'static) {
-    save_file(name, text, &completion(cb));
+/// Saves one OPFS file's bytes; the callback gets the error, or nothing when it landed.
+pub fn save(name: &str, contents: &[u8], cb: impl FnOnce(Option<String>) + 'static) {
+    save_file(name, &encode(contents), &completion(cb));
 }
 
 /// Removes one OPFS file; the callback gets the error, or nothing when it landed.
