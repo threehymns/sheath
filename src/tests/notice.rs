@@ -65,27 +65,29 @@ fn a_notice_for_an_empty_section_waits_instead_of_fading() {
 fn a_hidden_window_pauses_a_toast() {
     let dir = fixture();
     let mut app = app(&dir);
-    app.show_notice(Notice::new(
-        "probe",
-        "A toast".to_owned(),
-        "detail".to_owned(),
-        "report".to_owned(),
-    ));
+    let now = app.toast_now();
+    // Ten of its twenty seconds have passed when the window goes away.
+    let notice = toast("probe");
+    let (key, secs) = (notice.key(), notice.secs());
+    app.notices.step(ToastEvent::Shown {
+        key,
+        options: notice,
+        secs,
+        now: now - 10.0,
+    });
     assert!(matches!(
         app.notices.entries()[0].timer,
         ToastTimer::Running { .. }
     ));
 
-    // Ten of its twenty seconds passed, then the window went away. None of the time it is away
-    // counts: the toast keeps the ten seconds it had left on return.
     app.window_visibility(false);
     assert_eq!(app.notices.page(), ToastPage::Hidden);
     let ToastTimer::Paused { left } = app.notices.entries()[0].timer else {
         panic!("a hidden window pauses a toast");
     };
     assert!(
-        (left - SECONDS as f64).abs() < 1.0,
-        "the toast keeps the time it had: {left}"
+        (left - (SECONDS as f64 - 10.0)).abs() < 1.0,
+        "the toast keeps the ten seconds it had left: {left}"
     );
 
     let now = app.toast_now();
@@ -98,9 +100,13 @@ fn a_hidden_window_pauses_a_toast() {
 
     app.window_visibility(true);
     assert_eq!(app.notices.page(), ToastPage::Shown);
+    let ToastTimer::Running { due } = app.notices.entries()[0].timer else {
+        panic!("showing the window starts the toast again");
+    };
+    let left = due - app.toast_now();
     assert!(
-        matches!(app.notices.entries()[0].timer, ToastTimer::Running { .. }),
-        "showing the window starts the toast again"
+        (left - (SECONDS as f64 - 10.0)).abs() < 1.0,
+        "showing the window resumes the ten seconds it had left: {left}"
     );
 }
 
@@ -108,12 +114,7 @@ fn a_hidden_window_pauses_a_toast() {
 fn hovering_or_pressing_the_stack_pauses_its_timers() {
     let dir = fixture();
     let mut app = app(&dir);
-    app.show_notice(Notice::new(
-        "probe",
-        "A toast".to_owned(),
-        "detail".to_owned(),
-        "report".to_owned(),
-    ));
+    app.show_notice(toast("probe"));
     let mut rt = runtime(app);
     rt.frame(0.1);
     let (x, y) = rt.find("notice-probe").expect("the toast is on screen");
@@ -502,12 +503,7 @@ fn closing_a_hovered_toast_keeps_the_survivor_paused_until_the_pointer_leaves() 
 fn a_stack_that_emptied_and_left_the_screen_forgets_the_hover() {
     let dir = fixture();
     let mut app = app(&dir);
-    app.show_notice(Notice::new(
-        "first",
-        "A toast".to_owned(),
-        "detail".to_owned(),
-        "report".to_owned(),
-    ));
+    app.show_notice(toast("first"));
     let closed = app.notices.front().expect("the toast is on the stack").id;
     let mut rt = runtime(app);
     rt.frame(0.1);
@@ -523,12 +519,7 @@ fn a_stack_that_emptied_and_left_the_screen_forgets_the_hover() {
     rt.pointer_move(5.0, 5.0);
     rt.frame(0.01);
     for file in ["second", "third"] {
-        rt.state.show_notice(Notice::new(
-            file,
-            "A toast".to_owned(),
-            "detail".to_owned(),
-            "report".to_owned(),
-        ));
+        rt.state.show_notice(toast(file));
     }
     rt.frame(0.01);
     let closed = rt.state.notices.front().expect("two toasts are stacked").id;
@@ -546,12 +537,7 @@ fn a_stack_that_emptied_and_left_the_screen_forgets_the_hover() {
 fn a_toast_replacing_a_hovered_one_starts_paused() {
     let dir = fixture();
     let mut app = app(&dir);
-    app.show_notice(Notice::new(
-        "first",
-        "A toast".to_owned(),
-        "detail".to_owned(),
-        "report".to_owned(),
-    ));
+    app.show_notice(toast("first"));
     let closed = app.notices.front().expect("the toast is on the stack").id;
     let mut rt = runtime(app);
     rt.frame(0.1);
@@ -563,12 +549,7 @@ fn a_toast_replacing_a_hovered_one_starts_paused() {
     // frame builds in between, so the region never leaves the pointer and no new hover change
     // arrives. The replacement still starts with its time waiting.
     rt.state.dismiss_notice(closed);
-    rt.state.show_notice(Notice::new(
-        "second",
-        "A toast".to_owned(),
-        "detail".to_owned(),
-        "report".to_owned(),
-    ));
+    rt.state.show_notice(toast("second"));
     assert_eq!(rt.state.notices.entries().len(), 1);
     assert_eq!(rt.state.notices.entries()[0].options.file, "second");
     assert_eq!(
@@ -770,22 +751,12 @@ fn a_replacement_under_the_same_count_is_a_new_stack() {
     let dir = fixture();
     let mut app = app(&dir);
     for file in ["one", "two"] {
-        app.show_notice(Notice::new(
-            file,
-            "A toast".to_owned(),
-            "detail".to_owned(),
-            "report".to_owned(),
-        ));
+        app.show_notice(toast(file));
     }
     let before: Vec<u64> = app.notices.entries().iter().map(|entry| entry.id).collect();
     let closed = app.notices.front().expect("two toasts are stacked").id;
     app.dismiss_notice(closed);
-    app.show_notice(Notice::new(
-        "three",
-        "A toast".to_owned(),
-        "detail".to_owned(),
-        "report".to_owned(),
-    ));
+    app.show_notice(toast("three"));
     assert_eq!(
         app.notices.entries().len(),
         before.len(),
