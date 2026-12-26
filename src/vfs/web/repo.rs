@@ -81,9 +81,12 @@ pub(super) fn repo_for(path: &Path) -> Option<(&'static str, &'static str, &'sta
 /// listing reads do not retry it in a loop — explicit Refresh clears the mark and retries.
 pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'static str) {
     let root = PathBuf::from(dir);
-    let Some(root_modified) = with(|tree| {
+    let Some((root_modified, request_stamp)) = with(|tree| {
         let modified = tree.find(&root)?.modified;
-        tree.repo.pending.insert(root.clone()).then_some(modified)
+        if !tree.repo.pending.insert(root.clone()) {
+            return None;
+        }
+        Some((modified, tree.stamp()))
     }) else {
         return;
     };
@@ -103,8 +106,22 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
                     {
                         return false;
                     }
-                    tree.items
-                        .retain(|item| item.path != listed && !item.path.starts_with(&listed));
+                    // Keep rows edited locally while the fetch was in flight; remote
+                    // entries for the same paths do not overwrite them.
+                    let local: Vec<PathBuf> = tree
+                        .items
+                        .iter()
+                        .filter(|item| {
+                            item.path != listed
+                                && item.path.starts_with(&listed)
+                                && item.modified > request_stamp
+                        })
+                        .map(|item| item.path.clone())
+                        .collect();
+                    tree.items.retain(|item| {
+                        (item.path != listed && !item.path.starts_with(&listed))
+                            || local.contains(&item.path)
+                    });
                     let modified = tree.stamp();
                     tree.items.push(Item {
                         path: listed.clone(),
@@ -117,11 +134,20 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
                     });
                     for entry in entries {
                         let path = listed.join(&entry.path);
+                        if local.contains(&path) {
+                            continue;
+                        }
                         if let Some(parent) = path.parent() {
                             ensure_dir(tree, parent);
+                            if !tree.find(parent).is_some_and(|item| item.is_dir) {
+                                continue;
+                            }
                         }
                         if entry.dir {
                             ensure_dir(tree, &path);
+                            continue;
+                        }
+                        if tree.find(&path).is_some() {
                             continue;
                         }
                         let modified = tree.stamp();
