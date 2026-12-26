@@ -6,6 +6,7 @@
 //! the tree in `vfs::web` answers from its cache, and a request that hasn't landed yet only
 //! marks the folder pending.
 
+use super::state;
 use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -207,7 +208,12 @@ pub fn pick(cb: impl FnOnce(Result<Picked, String>) + 'static) {
 }
 
 pub fn list(id: u32, path: &str, cb: impl FnOnce(Listing) + 'static) {
+    let token = state::begin_grant_request(id, path);
+    let request_path = path.to_owned();
     let callback = Closure::once_into_js(move |value: JsValue| {
+        if !state::finish_grant_request(id, &request_path, token) {
+            return;
+        }
         let Some(text) = value.as_string() else {
             cb(Listing::Failed("That folder could not be read.".into()));
             return;
@@ -308,7 +314,17 @@ fn bytes_callback(cb: impl FnOnce(Option<Vec<u8>>) + 'static) -> Function {
 
 /// Reads one file from a granted folder. The callback gets nothing when the read failed.
 pub fn read(id: u32, path: &str, cb: impl FnOnce(Option<Vec<u8>>) + 'static) {
-    read_folder_file(id, path, &bytes_callback(cb));
+    let token = state::begin_grant_request(id, path);
+    let request_path = path.to_owned();
+    read_folder_file(
+        id,
+        path,
+        &bytes_callback(move |bytes| {
+            if state::finish_grant_request(id, &request_path, token) {
+                cb(bytes);
+            }
+        }),
+    );
 }
 
 /// One entry of the repository's tree, as GitHub reported it.

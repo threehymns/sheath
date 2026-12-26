@@ -9,6 +9,7 @@ use super::repo::{
     cancel_pending as cancel_repo_pending, repo_for, request_file as request_repo_file,
     request_repo,
 };
+use super::state;
 use super::tree::Tree;
 use super::{missing, normalize, with};
 use std::io;
@@ -23,13 +24,13 @@ use std::path::{Path, PathBuf};
 /// listing to drop.
 pub fn invalidate(path: &Path) {
     let path = normalize(path);
-    let granted = grant_for(&path).is_some();
+    let grant = grant_for(&path);
     let repo_dir = repo_for(&path).map(|(dir, ..)| PathBuf::from(dir));
-    if !granted && repo_dir.is_none() {
+    if grant.is_none() && repo_dir.is_none() {
         return;
     }
     with(|tree| {
-        if granted {
+        if grant.is_some() {
             tree.listed
                 .retain(|listed| listed != &path && !listed.starts_with(&path));
             let stale: Vec<PathBuf> = tree
@@ -53,6 +54,9 @@ pub fn invalidate(path: &Path) {
                 .retain(|fetching| fetching != dir && !fetching.starts_with(dir));
         }
     });
+    if let Some((id, rel)) = &grant {
+        state::cancel_grant_requests(*id, rel);
+    }
     if let Some(dir) = &repo_dir {
         cancel_repo_pending(dir);
     }
@@ -93,7 +97,10 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
             Ok(tree.listed.contains(&path))
         })?;
         if !listed {
-            request_listing(path.clone(), id, rel);
+            if !state::has_grant_request(id, &rel) {
+                let _ = with(|tree| tree.pending.remove(&path));
+                request_listing(path.clone(), id, rel);
+            }
             return Ok(ReadDir {
                 items: Vec::new(),
                 at: 0,
@@ -236,7 +243,8 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
             )),
             Some((false, content, true)) => Ok(content),
             Some((false, _, false)) => {
-                if !rel.is_empty() {
+                if !rel.is_empty() && !state::has_grant_request(id, &rel) {
+                    let _ = with(|tree| tree.pending.remove(&path));
                     request_grant_file(path.clone(), id, rel);
                 }
                 Err(io::Error::new(
@@ -315,5 +323,27 @@ mod tests {
             gated.into_iter().map(|(dir, _)| (dir, true)).collect();
         assert!(unlisted_dirs(&all_landed).is_empty());
         assert!(unlisted_dirs(&[]).is_empty());
+    }
+
+    #[test]
+    fn invalidate_cancels_grant_request_generations() {
+        let id = 91;
+        state::add_grant(PathBuf::from("/granted/test"), id);
+        let folder = state::begin_grant_request(id, "folder");
+        let child = state::begin_grant_request(id, "folder/child");
+        let sibling = state::begin_grant_request(id, "sibling");
+        invalidate(Path::new("/granted/test/folder"));
+        assert!(
+            !state::finish_grant_request(id, "folder", folder),
+            "the invalidated folder's request is stale"
+        );
+        assert!(
+            !state::finish_grant_request(id, "folder/child", child),
+            "requests below the invalidated folder are stale"
+        );
+        assert!(
+            state::finish_grant_request(id, "sibling", sibling),
+            "a sibling request stays live"
+        );
     }
 }

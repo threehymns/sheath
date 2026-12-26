@@ -9,7 +9,7 @@ use super::grant::mount;
 use super::with;
 use rune::Waker;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -65,8 +65,15 @@ pub struct Decoded {
     pub error: Option<String>,
 }
 
+#[derive(Default)]
+struct GrantRequests {
+    next: u64,
+    live: BTreeMap<(u32, String), u64>,
+}
+
 thread_local! {
     static STATE: RefCell<WebState> = RefCell::new(WebState::default());
+    static GRANT_REQUESTS: RefCell<GrantRequests> = RefCell::new(GrantRequests::default());
 }
 
 /// The shared folder a path is in, and the path inside it, as the browser names it.
@@ -88,6 +95,56 @@ pub(super) fn grant_for(path: &Path) -> Option<(u32, String)> {
 /// Remembers a folder the browser handed out, so paths inside it route to the browser.
 pub(super) fn add_grant(root: PathBuf, id: u32) {
     STATE.with(|state| state.borrow_mut().grants.push(Grant { root, id }));
+}
+
+/// Starts a browser request for a granted folder or file, returning the token that identifies
+/// it. A callback whose token is no longer live is stale.
+pub(super) fn begin_grant_request(id: u32, path: &str) -> u64 {
+    GRANT_REQUESTS.with(|requests| {
+        let mut requests = requests.borrow_mut();
+        requests.next += 1;
+        let token = requests.next;
+        requests.live.insert((id, path.to_owned()), token);
+        token
+    })
+}
+
+/// Whether a browser request for a granted path is still live.
+pub(super) fn has_grant_request(id: u32, path: &str) -> bool {
+    GRANT_REQUESTS.with(|requests| requests.borrow().live.contains_key(&(id, path.to_owned())))
+}
+
+/// Finishes the request for a granted path if `token` is still the live one, returning whether
+/// the callback is current.
+pub(super) fn finish_grant_request(id: u32, path: &str, token: u64) -> bool {
+    GRANT_REQUESTS.with(|requests| {
+        let mut requests = requests.borrow_mut();
+        let key = (id, path.to_owned());
+        if requests.live.get(&key) == Some(&token) {
+            requests.live.remove(&key);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Drops the in-flight request generations for a granted folder and everything below it, so
+/// callbacks from before an invalidation land nowhere.
+pub(super) fn cancel_grant_requests(id: u32, path: &str) {
+    GRANT_REQUESTS.with(|requests| {
+        requests
+            .borrow_mut()
+            .live
+            .retain(|(request_id, request_path), _| {
+                *request_id != id
+                    || !(path.is_empty()
+                        || request_path == path
+                        || request_path
+                            .strip_prefix(path)
+                            .is_some_and(|rest| rest.starts_with('/')))
+            });
+    });
 }
 
 pub(super) fn wake() {
@@ -298,5 +355,45 @@ mod tests {
             "an OPFS failure must not mark the state dirty"
         );
         assert_eq!(take_error().as_deref(), Some("no space"));
+    }
+
+    #[test]
+    fn grant_request_generations_ignore_superseded_callbacks() {
+        let first = begin_grant_request(7, "folder");
+        let second = begin_grant_request(7, "folder");
+        assert!(
+            !finish_grant_request(7, "folder", first),
+            "a superseded callback is stale"
+        );
+        assert!(
+            finish_grant_request(7, "folder", second),
+            "the live callback is current"
+        );
+        assert!(
+            !finish_grant_request(7, "folder", second),
+            "a finished token cannot finish twice"
+        );
+    }
+
+    #[test]
+    fn cancel_grant_requests_drops_the_subtree_only() {
+        let folder = begin_grant_request(1, "folder");
+        let child = begin_grant_request(1, "folder/child");
+        let sibling = begin_grant_request(1, "folder2");
+        let other_grant = begin_grant_request(2, "folder");
+        cancel_grant_requests(1, "folder");
+        assert!(!finish_grant_request(1, "folder", folder));
+        assert!(!finish_grant_request(1, "folder/child", child));
+        assert!(
+            finish_grant_request(1, "folder2", sibling),
+            "a sibling folder is not cancelled"
+        );
+        assert!(
+            finish_grant_request(2, "folder", other_grant),
+            "another grant is not cancelled"
+        );
+        let root = begin_grant_request(3, "a");
+        cancel_grant_requests(3, "");
+        assert!(!finish_grant_request(3, "a", root));
     }
 }
