@@ -376,22 +376,32 @@ fn the_sidebar_takes_the_folder_on_screen_as_a_place() {
     assert_eq!(count, 1, "adding it twice leaves one row");
 }
 
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn a_builtin_missing_at_open_appears_when_its_folder_is_created() {
     let home = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let file = state.path().join("places.kdl");
-    // The builtin anchors under the real home folder, so point HOME at an empty one for the
-    // load alone and put it back at once.
-    // SAFETY: the test process owns its environment; the window where HOME differs covers
+    // The builtin anchors under the real home folder, so point HOME at an empty one and
+    // XDG_CONFIG_HOME at an empty folder for the load alone, then put both back at once.
+    // SAFETY: the test process owns its environment; the window where they differ covers
     // only this `Places::at` call.
-    let previous = std::env::var_os("HOME");
-    unsafe { std::env::set_var("HOME", home.path()) };
+    let previous_home = std::env::var_os("HOME");
+    let previous_config = std::env::var_os("XDG_CONFIG_HOME");
+    unsafe {
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_CONFIG_HOME", config.path());
+    }
     let places = Places::at(file);
     unsafe {
-        match &previous {
+        match &previous_home {
             Some(value) => std::env::set_var("HOME", value),
             None => std::env::remove_var("HOME"),
+        }
+        match &previous_config {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
         }
     }
 
