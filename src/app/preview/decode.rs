@@ -63,12 +63,12 @@ fn decode_file(key: &Key, extension: &str) -> Decoded {
     if meta.len() > MAX_ALLOC {
         return Decoded::Failed("That picture is too large to preview.".into());
     }
-    // APK (ZIP launcher icon) and AVIF/HEIC (codecs the image crate lacks) keep their
-    // byte-based decoders, fed by the bounded read.
+    // APK (ZIP launcher icon) is opened in place; AVIF/HEIC (codecs the image crate lacks)
+    // keep their byte-based decoders, fed by the bounded read.
     match extension {
-        "apk" => match read_bounded(&key.path) {
-            Ok(bytes) => apk::icon(&bytes, key.pixels),
-            Err(err) => Decoded::Failed(err),
+        "apk" => match std::fs::File::open(&key.path) {
+            Ok(file) => apk::icon_file(file, key.pixels),
+            Err(err) => Decoded::Failed(err.to_string()),
         },
         "avif" => match read_bounded(&key.path) {
             Ok(bytes) => avif(&bytes, key),
@@ -87,10 +87,8 @@ fn decode_file(key: &Key, extension: &str) -> Decoded {
                 Ok(reader) => reader,
                 Err(err) => return Decoded::Failed(err.to_string()),
             };
-            // Rune decodes PNG itself, so a small one is still handed over; the formats
-            // below it cannot read, so those are decoded here whatever their size. SVG
-            // (sniffed by Rune) and anything else Rune's cache either decodes or reports
-            // in the inspector as before.
+            // Rune decodes PNG itself, so a small one is handed over; formats it cannot
+            // read are decoded here whatever their size. SVG and anything else go to Rune.
             match reader.format() {
                 Some(ImageFormat::Jpeg) => jpeg(reader.into_inner(), key),
                 Some(ImageFormat::Png) => raster_reader(reader, key, true),
@@ -101,15 +99,11 @@ fn decode_file(key: &Key, extension: &str) -> Decoded {
     }
 }
 
-/// Hand a rewritten file's bytes to Rune under `id`, the key for the identity that rewrote it,
-/// instead of by path: Rune's path-keyed file cache would recall the picture it still holds
-/// for that path. A raster goes as encoded bytes, which Rune decodes exactly as it decodes a
-/// file's bytes; a drawing goes as bytes sized for the preview, as `file` sizes it, because
-/// encoded bytes alone would rasterize at the drawing's own size. `None` is a file that could
-/// not be read within the decoders' allocation limit, and the caller asks by path as before.
-///
-/// This is the worker's second read of the file — the decode that chose `ViaRune` already
-/// sniffed it — paid only for a rewrite Rune's cache is stale for.
+/// Hand a rewritten file's bytes to Rune under `id` instead of by path: Rune's path-keyed
+/// cache would recall the picture it still holds for that path. A raster goes as encoded
+/// bytes; a drawing as bytes sized for the preview, as `file` sizes it. `None` is a file
+/// unreadable within the allocation limit; the caller then asks by path as before. This
+/// second read is paid only for a rewrite Rune's cache is stale for.
 pub(super) fn keyed_image(
     cache: &ImageCache,
     path: &Path,
@@ -182,8 +176,8 @@ fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(svg)
 }
 
-/// A file whose bytes were fetched for the key, as an archive entry's are: there is no path on
-/// disk to hand to Rune, so every raster is decoded here and an SVG goes to Rune as bytes.
+/// Bytes fetched for the key, as an archive entry's are: no path for Rune, so rasters are
+/// decoded here and an SVG goes to Rune as bytes.
 fn embedded(bytes: &[u8], extension: &str, key: &Key) -> Decoded {
     if matches!(extension, "svg" | "svgz") {
         // An svgz is the SVG gzipped. The gzip magic is the tell, with or without the .svgz
@@ -398,10 +392,9 @@ where
     finish(width, height, pixels, orientation, max).map(Some)
 }
 
-/// PNG, and the other rasters, have no scaled decode: inflate, then shrink before Rune builds
-/// its mips. A PNG too small to gain from the resize goes to Rune untouched. An animated GIF or
-/// WebP previews as its first frame, a TIFF as its first page, and an ICO as the size its
-/// encoder picked.
+/// PNG and the other rasters have no scaled decode: inflate, then shrink before Rune builds
+/// its mips. A PNG too small to gain goes to Rune untouched. Animated GIF/WebP preview as
+/// their first frame, TIFF as its first page, ICO as its encoder picked.
 fn raster(bytes: &[u8], key: &Key, hand_off_small: bool) -> Decoded {
     let reader = match ImageReader::new(Cursor::new(bytes)).with_guessed_format() {
         Ok(reader) => reader,
@@ -451,8 +444,7 @@ where
     decoder.set_limits(limits).map_err(|err| err.to_string())?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(|err| err.to_string())?;
     image.apply_orientation(orientation);
-    let (width, height) = (image.width(), image.height());
-    shrink(width, height, image.into_rgba8().into_raw(), max).map(Some)
+    Ok(Some(shrink_image(image, max)))
 }
 
 /// Shrink a decoded picture to the preview box, box-filtered, and hand back its RGBA.
@@ -464,14 +456,19 @@ pub(super) fn shrink(
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let image = RgbaImage::from_raw(width, height, pixels)
         .ok_or("decoded pixels do not match the image size")?;
-    let image = DynamicImage::ImageRgba8(image);
+    Ok(shrink_image(DynamicImage::ImageRgba8(image), max))
+}
+
+/// Shrink in the decoder's native layout, then convert only the small result to RGBA: a
+/// 12 MP RGB frame becomes its 96 px thumb without a full-res RGBA copy nobody keeps.
+pub(super) fn shrink_image(image: DynamicImage, max: u32) -> (u32, u32, Vec<u8>) {
     let image = if image.width() > max || image.height() > max {
         image.thumbnail(max, max)
     } else {
         image
     };
     let image = image.into_rgba8();
-    Ok((image.width(), image.height(), image.into_raw()))
+    (image.width(), image.height(), image.into_raw())
 }
 
 fn finish(
