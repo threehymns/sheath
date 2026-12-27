@@ -192,8 +192,18 @@ impl App {
         self.reconcile_owed = false;
         self.watch_reload_due = None;
         self.watch_reload_first = None;
-        // A paste error owed by the folder being left must not land in this one.
-        self.deferred_error = None;
+        // Deferred errors that already showed in the folder being left die with the
+        // leaving: they only ever protected that banner from an outstanding scan, and
+        // keeping them would replay a seen refusal on the next visit. Errors never
+        // yet shown in their folder stay keyed by it, for the scan `apply_scan`
+        // spends when the window comes back to that folder.
+        if self
+            .deferred_errors
+            .get(&self.cwd)
+            .is_some_and(|(_, shown)| *shown)
+        {
+            self.deferred_errors.remove(&self.cwd);
+        }
         // A drag-out session from the folder being left can have no end left to arrive.
         self.own_drag_out = false;
         self.own_drag_pressed = None;

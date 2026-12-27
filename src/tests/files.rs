@@ -376,6 +376,7 @@ fn duplicate_copies_a_folder_and_everything_in_it() {
 
     app.select_id("f:alpha");
     app.run_action(Action::Duplicate, &mut tx);
+    app.settle_paste();
 
     assert!(dir.path().join("alpha copy").is_dir());
     assert_eq!(
@@ -742,7 +743,7 @@ fn a_duplicate_preserves_mode_and_modified_time() {
     app.listing.toggle("f:olddir");
     app.sync_focus();
     app.run_action(Action::Duplicate, &mut Tx::default());
-    app.settle_scan();
+    app.settle_paste();
 
     let copied_file = fs::metadata(dir.path().join("old copy.txt")).unwrap();
     assert_eq!(
@@ -799,7 +800,7 @@ fn duplicating_a_search_hit_copies_it_beside_the_hit_not_in_the_search_root() {
         .expect("the deep match is listed");
     app.select_id(&hit);
     app.run_action(Action::Duplicate, &mut tx);
-    app.settle_scan();
+    app.settle_paste();
 
     assert_eq!(
         fs::read_to_string(dir.path().join("alpha").join("dup copy.txt")).unwrap(),
@@ -841,6 +842,7 @@ fn duplicating_a_dotted_folder_keeps_the_dots_in_its_name() {
 
     app.select_id("f:photos.2024");
     app.run_action(Action::Duplicate, &mut tx);
+    app.settle_paste();
 
     assert!(
         dir.path().join("photos.2024 copy").is_dir(),
@@ -868,7 +870,7 @@ fn copying_a_link_copies_the_link_not_its_target() {
     app.listing.toggle("f:deadlink");
     app.sync_focus();
     app.run_action(Action::Duplicate, &mut tx);
-    app.settle_scan();
+    app.settle_paste();
 
     for name in ["dirlink copy", "filelink copy", "deadlink copy"] {
         let copy = dir.path().join(name);
