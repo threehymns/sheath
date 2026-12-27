@@ -348,7 +348,7 @@ fn a_place_from_a_later_release_keeps_its_id_and_label() {
     assert_eq!(first.id, "volume:1A2B-3C4D");
     assert_eq!(first.name, "Backup");
     assert!(
-        !first.is_available(),
+        !first.is_available_on(&Drives::default()),
         "an unplugged drive is remembered but not drawn"
     );
 }
@@ -399,12 +399,12 @@ fn a_builtin_missing_at_open_appears_when_its_folder_is_created() {
         .get("downloads")
         .expect("the builtin is kept even though its folder was missing at open");
     assert!(
-        !downloads.is_available(),
+        !downloads.is_available_on(&Drives::default()),
         "and reads as unavailable while the folder is missing"
     );
     fs::create_dir(home.path().join("Downloads")).unwrap();
     assert!(
-        places.get("downloads").unwrap().is_available(),
+        places.get("downloads").unwrap().is_available_on(&Drives::default()),
         "creating the folder makes the same place available without reopening the list"
     );
 }
