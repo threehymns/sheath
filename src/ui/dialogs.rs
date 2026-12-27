@@ -199,7 +199,7 @@ fn trash_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
         .key("trash-cancel")
         .default_button();
     // A browser tab has no system Trash: trashing there removes the item for good (see
-    // `trash_targets` in the app), so the sheet says so instead of promising a Trash.
+    // the removal worker in the app), so the sheet says so instead of promising a Trash.
     let on_web = cfg!(target_arch = "wasm32");
     let confirm = Button::new(if on_web {
         "Delete Permanently"
