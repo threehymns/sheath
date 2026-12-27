@@ -1,3 +1,4 @@
+use super::App;
 use crate::vfs;
 use std::path::{Path, PathBuf};
 #[cfg(all(not(target_arch = "wasm32"), unix))]
@@ -181,13 +182,66 @@ pub fn root_dir() -> PathBuf {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(super) fn open_external(_path: &Path) -> Result<(), String> {
-    Err("A browser tab can’t open files from the demo folder.".into())
+/// Failures from shell opens that ran off the UI thread, delivered on the next poll.
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+pub(super) struct ExternalOpen {
+    errors: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    wake: Option<rune::Waker>,
 }
 
-/// Starts the launcher with a bounded wait (still running then: reaped detached; exited
-/// badly: an error). Stdio is nulled, as the detached spawner's is.
+#[cfg(target_os = "windows")]
+impl ExternalOpen {
+    pub(super) fn set_waker(&mut self, wake: rune::Waker) {
+        self.wake = Some(wake);
+    }
+
+    pub(super) fn take_error(&mut self) -> Option<String> {
+        let mut errors = self.errors.lock().ok()?;
+        errors.drain(..).next_back()
+    }
+}
+
+impl App {
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn open_external(&mut self, _path: &Path) -> Result<(), String> {
+        Err("A browser tab can’t open files from the demo folder.".into())
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), unix))]
+    pub(super) fn open_external(&mut self, path: &Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        let mut command = Command::new("open");
+        #[cfg(not(target_os = "macos"))]
+        let mut command = Command::new("xdg-open");
+        command.arg(path);
+        let label = path.display().to_string();
+        spawn_bounded(command, &label, std::time::Duration::from_millis(750))
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn open_external(&mut self, path: &Path) -> Result<(), String> {
+        let label = path.display().to_string();
+        let path = path.to_path_buf();
+        let errors = self.external_open.errors.clone();
+        let wake = self.external_open.wake.clone();
+        std::thread::Builder::new()
+            .name("sheath-open".to_owned())
+            .spawn(move || {
+                if let Err(error) = shell_open(&path) {
+                    if let Ok(mut errors) = errors.lock() {
+                        errors.push(error);
+                    }
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                }
+            })
+            .map(|_| ())
+            .map_err(|err| format!("Couldn’t open {label}: {err}"))
+    }
+}
+
 #[cfg(all(not(target_arch = "wasm32"), unix))]
 fn spawn_bounded(
     mut command: Command,
@@ -222,19 +276,8 @@ fn spawn_bounded(
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), unix))]
-pub(super) fn open_external(path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let mut command = Command::new("open");
-    #[cfg(not(target_os = "macos"))]
-    let mut command = Command::new("xdg-open");
-    command.arg(path);
-    let label = path.display().to_string();
-    spawn_bounded(command, &label, std::time::Duration::from_millis(750))
-}
-
 #[cfg(target_os = "windows")]
-pub(super) fn open_external(path: &Path) -> Result<(), String> {
+fn shell_open(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;

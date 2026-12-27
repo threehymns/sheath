@@ -216,6 +216,8 @@ pub struct App {
     scale_seen: f32,
     /// The window's waker, which the terminal's reader thread holds to ask for a frame.
     wake: Option<Waker>,
+    #[cfg(target_os = "windows")]
+    external_open: paths::ExternalOpen,
     pub session: Session,
     pub recorders: BTreeMap<Action, Recorder>,
     /// The `--pick` window's own state: `None` in the ordinary browser.
@@ -524,6 +526,8 @@ impl App {
             scale: std::cell::Cell::new(1.0),
             scale_seen: 1.0,
             wake: None,
+            #[cfg(target_os = "windows")]
+            external_open: paths::ExternalOpen::default(),
             session: Session::default(),
             pick: None,
             recorders,
@@ -1193,6 +1197,8 @@ impl App {
 
 pub fn setup(s: &mut App, wake: Waker) {
     s.wake = Some(wake.clone());
+    #[cfg(target_os = "windows")]
+    s.external_open.set_waker(wake.clone());
     crate::vfs::set_waker(wake.clone());
     s.sizer.set_waker(wake.clone());
     s.reads.set_waker(wake.clone());
@@ -1216,6 +1222,14 @@ mod tests {
     use crate::config;
     use crate::settings::Settings;
     use std::fs;
+
+    fn session_with_folder(folder: &std::path::Path) -> String {
+        let mut doc = kdl::KdlDocument::new();
+        let mut node = kdl::KdlNode::new("folder");
+        node.push(kdl::KdlEntry::new(folder.to_string_lossy().into_owned()));
+        doc.nodes_mut().push(node);
+        doc.to_string()
+    }
 
     fn app_with_config(text: &str) -> (App, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1270,7 +1284,7 @@ mod tests {
         let opened = dir.path().join("opened");
         fs::create_dir(&opened).unwrap();
         let session_file = dir.path().join("session.kdl");
-        fs::write(&session_file, format!("folder \"{}\"\n", saved.display())).unwrap();
+        fs::write(&session_file, session_with_folder(&saved)).unwrap();
         let session = Session::at(session_file);
         let problem = App::session_problem(&session, &opened, None, false)
             .expect("a dropped saved folder is reported");
@@ -1286,7 +1300,7 @@ mod tests {
         let opened = dir.path().join("opened");
         fs::create_dir(&opened).unwrap();
         let session_file = dir.path().join("session.kdl");
-        fs::write(&session_file, format!("folder \"{}\"\n", saved.display())).unwrap();
+        fs::write(&session_file, session_with_folder(&saved)).unwrap();
         let session = Session::at(session_file);
         assert_eq!(App::session_problem(&session, &opened, None, true), None);
 

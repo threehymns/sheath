@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::listing::SelectMode;
-use super::paths::open_external;
 use super::preview::{Finished, preview_pixels};
 use super::scan::starts_with_folded;
 
@@ -574,7 +573,7 @@ impl App {
         }
         if is_dir {
             self.navigate(path);
-        } else if let Err(err) = open_external(&path) {
+        } else if let Err(err) = self.open_external(&path) {
             self.error = Some(err);
         }
     }

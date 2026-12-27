@@ -244,6 +244,11 @@ impl App {
         redraw |= self.sync_image_scale();
         redraw |= self.land_preview();
         redraw |= self.land_read();
+        #[cfg(target_os = "windows")]
+        if let Some(error) = self.external_open.take_error() {
+            self.error = Some(error);
+            redraw = true;
+        }
         redraw |= self.land_thumbs();
         self.request_thumbs();
         redraw |= self.land_folder_size(tx);
