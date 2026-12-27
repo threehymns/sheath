@@ -212,16 +212,16 @@ fn parse_xdg_user_dir(text: &str, key: &str, home: &Path) -> Option<PathBuf> {
             .strip_prefix('"')
             .and_then(|rest| rest.strip_suffix('"'))
             .unwrap_or(value);
-        let home_text = home.to_string_lossy();
-        let expanded = value
-            .replace("${HOME}", &home_text)
-            .replace("$HOME", &home_text);
-        let path = if let Some(rest) = expanded.strip_prefix("~/") {
-            home.join(rest)
-        } else if expanded == "~" {
+        let path = if let Some(rest) = value.strip_prefix("~/") {
+            if rest.is_empty() {
+                home.to_path_buf()
+            } else {
+                home.join(expand_xdg_value(rest, home))
+            }
+        } else if value == "~" {
             home.to_path_buf()
         } else {
-            PathBuf::from(expanded)
+            expand_xdg_value(value, home)
         };
         if !path.is_absolute() || path == home {
             return None;
@@ -229,6 +229,71 @@ fn parse_xdg_user_dir(text: &str, key: &str, home: &Path) -> Option<PathBuf> {
         return Some(path);
     }
     None
+}
+
+/// Expands `$HOME` / `${HOME}` and decodes the POSIX double-quote escapes (`\\`, `\"`, `\$`,
+/// `` \` ``) in one left-to-right pass, preserving the native bytes of `home` and the value.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn expand_xdg_value(value: &str, home: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let home_bytes = home.as_os_str().as_bytes();
+    let mut out = Vec::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(escaped @ ('\\' | '"' | '$' | '`')) => {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(escaped.encode_utf8(&mut buf).as_bytes());
+                }
+                Some(other) => {
+                    out.push(b'\\');
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                }
+                None => out.push(b'\\'),
+            },
+            '$' => {
+                let mut lookahead = chars.clone();
+                let home_ref = if lookahead.next() == Some('H')
+                    && lookahead.next() == Some('O')
+                    && lookahead.next() == Some('M')
+                    && lookahead.next() == Some('E')
+                {
+                    Some(4)
+                } else {
+                    let mut lookahead = chars.clone();
+                    if lookahead.next() == Some('{') {
+                        let mut matches = true;
+                        for expected in ['H', 'O', 'M', 'E', '}'] {
+                            if lookahead.next() != Some(expected) {
+                                matches = false;
+                                break;
+                            }
+                        }
+                        matches.then_some(6)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(count) = home_ref {
+                    for _ in 0..count {
+                        chars.next();
+                    }
+                    out.extend_from_slice(home_bytes);
+                } else {
+                    out.push(b'$');
+                }
+            }
+            _ => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    PathBuf::from(OsString::from_vec(out))
 }
 
 pub(super) fn builtin(id: &str) -> Option<&'static Builtin> {
@@ -261,5 +326,40 @@ mod tests {
             parse_xdg_user_dir("XDG_DESKTOP_DIR=\"$HOME\"\n", "XDG_DESKTOP_DIR", home),
             None
         );
+    }
+
+    #[test]
+    fn xdg_user_dirs_decode_quoted_escapes_and_keep_escaped_home_literal() {
+        let home = Path::new("/home/me");
+        let text = concat!(
+            "XDG_DOWNLOAD_DIR=\"$HOME/Reports\\\"2026\"\n",
+            "XDG_DESKTOP_DIR=\"$HOME/\\$HOME\"\n",
+            "XDG_PICTURES_DIR=\"$HOME/a\\\\b\\`c\"\n",
+        );
+        assert_eq!(
+            parse_xdg_user_dir(text, "XDG_DOWNLOAD_DIR", home),
+            Some(PathBuf::from("/home/me/Reports\"2026"))
+        );
+        assert_eq!(
+            parse_xdg_user_dir(text, "XDG_DESKTOP_DIR", home),
+            Some(PathBuf::from("/home/me/$HOME"))
+        );
+        assert_eq!(
+            parse_xdg_user_dir(text, "XDG_PICTURES_DIR", home),
+            Some(PathBuf::from("/home/me/a\\b`c"))
+        );
+    }
+
+    #[test]
+    fn xdg_user_dirs_preserve_non_utf8_home_bytes() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let home = PathBuf::from(OsString::from_vec(vec![b'/', b'h', b'o', 0xff, b'm', b'e']));
+        let text = "XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\nXDG_DESKTOP_DIR=\"~/Desktop\"\n";
+        let downloads = parse_xdg_user_dir(text, "XDG_DOWNLOAD_DIR", &home).unwrap();
+        assert_eq!(downloads.as_os_str().as_bytes(), b"/ho\xffme/Downloads");
+        let desktop = parse_xdg_user_dir(text, "XDG_DESKTOP_DIR", &home).unwrap();
+        assert_eq!(desktop.as_os_str().as_bytes(), b"/ho\xffme/Desktop");
     }
 }
