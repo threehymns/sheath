@@ -36,6 +36,7 @@ pub(super) fn decode(key: &Key) -> Decoded {
             match crate::app::archive::read_entry_bounded(
                 &source.file,
                 &source.source,
+                source.seek,
                 crate::app::archive::MAX_ARCHIVE_PREVIEW_BYTES,
             ) {
                 Ok(bytes) => embedded(&bytes, &extension, key),
