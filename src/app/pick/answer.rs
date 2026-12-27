@@ -157,11 +157,25 @@ impl App {
     /// Whether Accept has a folder to step into rather than an answer: an Open or a Save whose
     /// field names a folder, or whose focused row is one. The button enables on the rule Return
     /// follows, so the primary action is not dead while a folder is the obvious next place.
+    /// A named folder comes from the memo's one stat, not a fresh one per frame.
     pub fn pick_would_enter(&self) -> bool {
-        self.pick
-            .as_ref()
-            .is_some_and(|pick| matches!(pick.mode, Mode::Open | Mode::Save))
-            && self.pick_folder_to_enter().is_some()
+        let Some(pick) = &self.pick else {
+            return false;
+        };
+        if !matches!(pick.mode, Mode::Open | Mode::Save) {
+            return false;
+        }
+        if !pick.name.text.trim().is_empty() {
+            return self.pick_typed_is_dir();
+        }
+        self.selected_entry().is_some_and(|entry| entry.is_dir)
+    }
+
+    /// Whether Accept would step into a folder instead of answering with `answer`: only
+    /// an empty answer steps anywhere, so a non-empty one costs no stat at all. The
+    /// footer has already measured the answer and passes the one it counted.
+    pub fn pick_would_enter_in(&self, answer: &[PathBuf]) -> bool {
+        answer.is_empty() && self.pick_would_enter()
     }
 
     /// The folder an empty answer steps into: the one the field names, when the answer is empty
@@ -169,7 +183,8 @@ impl App {
     fn pick_folder_to_enter(&self) -> Option<PathBuf> {
         let pick = self.pick.as_ref()?;
         if !pick.name.text.trim().is_empty() {
-            return self.pick_typed().filter(|path| crate::vfs::is_dir(path));
+            let stat = super::memo::typed_stat(&self.cwd, &pick.name.text);
+            return stat.is_dir.then_some(stat.path);
         }
         // A folder picker already answers the folder it is in, so a file row is no way in. Open
         // and Save both enter a folder the keyboard moved to.
