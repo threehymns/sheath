@@ -104,6 +104,7 @@ fn extract_to(app: &mut crate::app::App, out: &std::path::Path) {
         .edit
         .replace_text(out.display().to_string());
     app.submit_sheet(&mut rune::Tx::default());
+    app.settle_extract();
 }
 
 #[test]
@@ -175,6 +176,7 @@ fn extracting_a_file_and_a_folder_writes_them_beside_the_archive() {
         .edit
         .replace_text(out.display().to_string());
     app.submit_sheet(&mut rune::Tx::default());
+    app.settle_extract();
 
     assert!(app.sheet.is_none(), "the sheet closes");
     assert_eq!(
@@ -205,6 +207,7 @@ fn extracting_onto_a_taken_name_numbers_the_arrival() {
     app.begin_extract();
     // The sheet opens on the folder beside the archive, where the name is taken.
     app.submit_sheet(&mut rune::Tx::default());
+    app.settle_extract();
 
     assert!(app.sheet.is_none(), "the sheet closes");
     assert_eq!(
@@ -695,6 +698,7 @@ fn extracting_a_zip_entry_keeps_its_mode_and_time() {
         .edit
         .replace_text(out.display().to_string());
     app.submit_sheet(&mut rune::Tx::default());
+    app.settle_extract();
 
     assert!(app.sheet.is_none(), "the sheet closes");
     let extracted = out.join("run.sh");
