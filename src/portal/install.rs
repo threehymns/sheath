@@ -37,11 +37,17 @@ pub fn install() -> Result<(), String> {
 /// Removes both files. A file that is already gone is not an error: the install may have been
 /// removed by hand, and the request still did what it asked.
 pub fn uninstall() -> Result<(), String> {
-    uninstall_in(&layout(&data_dir()?)?)
+    uninstall_with(&data_dir()?, portal_dir_env().as_deref())
 }
 
-/// Where an install puts its files, and where its `portals.conf` snippet belongs.
-struct Layout {
+/// Removes both files for a data folder and scan folder without resolving `portals.conf`:
+/// removal never reads the configuration, so it does not need a config folder to exist.
+fn uninstall_with(data: &Path, scan: Option<&Path>) -> Result<(), String> {
+    uninstall_in(&paths_with(data, scan))
+}
+
+/// The files an install writes and an uninstall removes.
+struct Paths {
     /// The `.portal` file, in the folder `xdg-desktop-portal` scans for backends.
     portal: PathBuf,
     /// The D-Bus service file, named after the bus name it activates.
@@ -50,10 +56,39 @@ struct Layout {
     /// somewhere else now: uninstalling takes it too, or a session that stops setting
     /// `XDG_DESKTOP_PORTAL_DIR` would resurrect a backend the user removed.
     legacy_portal: Option<PathBuf>,
-    /// The `portals.conf` to add the snippet to.
-    conf: PathBuf,
     /// Whether the scan folder came from `XDG_DESKTOP_PORTAL_DIR`.
     from_env: bool,
+}
+
+/// Where an install puts its files, and where its `portals.conf` snippet belongs.
+struct Layout {
+    paths: Paths,
+    /// The `portals.conf` to add the snippet to.
+    conf: PathBuf,
+}
+
+/// The paths for a data folder and a scan folder: `Some` is the folder
+/// `XDG_DESKTOP_PORTAL_DIR` names, `None` the data folder's own portals folder.
+fn paths_with(data: &Path, scan: Option<&Path>) -> Paths {
+    let service = service_file(data);
+    let legacy = portal_file(data);
+    match scan {
+        Some(dir) => {
+            let portal = dir.join(PORTAL_FILE);
+            Paths {
+                legacy_portal: (portal != legacy).then_some(legacy),
+                portal,
+                service,
+                from_env: true,
+            }
+        }
+        None => Paths {
+            portal: legacy,
+            service,
+            legacy_portal: None,
+            from_env: false,
+        },
+    }
 }
 
 /// The layout for a data folder, under the session as it stands.
@@ -64,27 +99,12 @@ fn layout(data: &Path) -> Result<Layout, String> {
 /// The layout for a data folder and a scan folder: `Some` is the folder
 /// `XDG_DESKTOP_PORTAL_DIR` names, `None` the data folder's own portals folder.
 fn layout_with(data: &Path, scan: Option<&Path>) -> Result<Layout, String> {
-    let service = service_file(data);
-    let legacy = portal_file(data);
-    match scan {
-        Some(dir) => {
-            let portal = dir.join(PORTAL_FILE);
-            Ok(Layout {
-                legacy_portal: (portal != legacy).then_some(legacy),
-                portal,
-                service,
-                conf: conf_in(dir),
-                from_env: true,
-            })
-        }
-        None => Ok(Layout {
-            portal: legacy,
-            service,
-            conf: portals_conf()?,
-            legacy_portal: None,
-            from_env: false,
-        }),
-    }
+    let paths = paths_with(data, scan);
+    let conf = match scan {
+        Some(dir) => conf_in(dir),
+        None => portals_conf()?,
+    };
+    Ok(Layout { paths, conf })
 }
 
 /// `$XDG_DESKTOP_PORTAL_DIR`, when the session sets it to an absolute folder: the one folder
@@ -147,10 +167,10 @@ fn conf_for(dir: &Path, desktops: &str) -> PathBuf {
 
 /// The install, against a chosen layout, so a test can run it without touching the real folders.
 fn install_in(layout: &Layout) -> Result<(), String> {
-    write(&layout.portal, &portal_body())?;
-    write(&layout.service, &service_body()?)?;
-    println!("installed {}", layout.portal.display());
-    println!("installed {}", layout.service.display());
+    write(&layout.paths.portal, &portal_body())?;
+    write(&layout.paths.service, &service_body()?)?;
+    println!("installed {}", layout.paths.portal.display());
+    println!("installed {}", layout.paths.service.display());
     println!();
     println!("To make Sheath the file picker, add this to");
     println!("{}", layout.conf.display());
@@ -160,7 +180,7 @@ fn install_in(layout: &Layout) -> Result<(), String> {
     // choosing `FileChooser=sheath` is read as an unknown key and the picker is never asked.
     println!("org.freedesktop.impl.portal.FileChooser={ID}");
     println!();
-    if layout.from_env {
+    if layout.paths.from_env {
         println!(
             "XDG_DESKTOP_PORTAL_DIR points the portal at that folder, so the portal file went"
         );
@@ -170,7 +190,7 @@ fn install_in(layout: &Layout) -> Result<(), String> {
     // A backend in the data folder is only read by newer portals: installing successfully is
     // not the same as being selectable, so say what the install needs. A backend in the
     // session's own scan folder is the older arrangement and needs no such floor.
-    if !layout.from_env {
+    if !layout.paths.from_env {
         println!("User-local backend definitions are read by xdg-desktop-portal 1.20.1 and later.");
         if let Some((major, minor, patch)) = portal_version()
             && (major, minor, patch) < (1, 20, 1)
@@ -191,13 +211,13 @@ fn install_in(layout: &Layout) -> Result<(), String> {
     Ok(())
 }
 
-fn uninstall_in(layout: &Layout) -> Result<(), String> {
-    let mut paths = vec![layout.portal.clone()];
-    if let Some(legacy) = &layout.legacy_portal {
-        paths.push(legacy.clone());
+fn uninstall_in(paths: &Paths) -> Result<(), String> {
+    let mut removals = vec![paths.portal.clone()];
+    if let Some(legacy) = &paths.legacy_portal {
+        removals.push(legacy.clone());
     }
-    paths.push(layout.service.clone());
-    for path in paths {
+    removals.push(paths.service.clone());
+    for path in removals {
         match std::fs::remove_file(&path) {
             Ok(()) => println!("removed {}", path.display()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

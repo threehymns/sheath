@@ -71,10 +71,10 @@ fn install_writes_both_files_and_uninstall_removes_them() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
     let layout = layout_with(data, None).unwrap();
-    let portal = layout.portal.clone();
-    let service = layout.service.clone();
-    assert!(layout.legacy_portal.is_none());
-    assert!(!layout.from_env);
+    let portal = layout.paths.portal.clone();
+    let service = layout.paths.service.clone();
+    assert!(layout.paths.legacy_portal.is_none());
+    assert!(!layout.paths.from_env);
 
     install_in(&layout).unwrap();
     assert!(portal.is_file(), "the .portal file was written");
@@ -87,9 +87,26 @@ fn install_writes_both_files_and_uninstall_removes_them() {
     // Running install again replaces the files rather than failing.
     install_in(&layout).unwrap();
 
-    uninstall_in(&layout).unwrap();
+    uninstall_in(&layout.paths).unwrap();
     assert!(!portal.exists() && !service.exists(), "both files are gone");
-    uninstall_in(&layout).unwrap();
+    uninstall_in(&layout.paths).unwrap();
+}
+
+#[test]
+fn uninstall_removes_files_without_a_config_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let paths = paths_with(data, None);
+    let portal = paths.portal.clone();
+    let service = paths.service.clone();
+    for path in [&portal, &service] {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, "installed").unwrap();
+    }
+    uninstall_with(data, None).unwrap();
+    assert!(!portal.exists() && !service.exists(), "both files are gone");
 }
 
 #[test]
@@ -110,9 +127,12 @@ fn install_never_touches_portals_conf() {
         sentinel,
         "install only prints the snippet for portals.conf; it never writes the file"
     );
-    assert!(layout.portal.is_file(), "the .portal file was written");
     assert!(
-        layout.service.is_file(),
+        layout.paths.portal.is_file(),
+        "the .portal file was written"
+    );
+    assert!(
+        layout.paths.service.is_file(),
         "the D-Bus service file was written"
     );
 }
@@ -124,20 +144,20 @@ fn a_session_scan_folder_gets_the_portal_file_and_the_snippet_beside_it() {
     let data = data_dir.path();
     let scan = scan_dir.path();
     let layout = layout_with(data, Some(scan)).unwrap();
-    assert!(layout.from_env);
-    assert_eq!(layout.portal, scan.join(PORTAL_FILE));
+    assert!(layout.paths.from_env);
+    assert_eq!(layout.paths.portal, scan.join(PORTAL_FILE));
     assert_eq!(
         layout.conf,
         scan.join("portals.conf"),
         "the generic portals.conf in the scan folder"
     );
     assert_eq!(
-        layout.legacy_portal.as_deref(),
+        layout.paths.legacy_portal.as_deref(),
         Some(portal_file(data).as_path()),
         "a portal file an earlier install left in the data folder"
     );
     assert_eq!(
-        layout.service,
+        layout.paths.service,
         service_file(data),
         "the service file still follows the data folder"
     );
@@ -157,18 +177,21 @@ fn a_session_scan_folder_gets_the_portal_file_and_the_snippet_beside_it() {
     std::fs::write(&legacy, "left behind").unwrap();
     install_in(&layout).unwrap();
     assert!(
-        layout.portal.is_file(),
+        layout.paths.portal.is_file(),
         "the .portal file is in the scan folder"
     );
-    assert!(layout.service.is_file(), "the service file was written");
-
-    uninstall_in(&layout).unwrap();
     assert!(
-        !layout.portal.exists(),
+        layout.paths.service.is_file(),
+        "the service file was written"
+    );
+
+    uninstall_in(&layout.paths).unwrap();
+    assert!(
+        !layout.paths.portal.exists(),
         "the scan folder's portal file is gone"
     );
     assert!(!legacy.exists(), "the data folder's leftover is gone too");
-    assert!(!layout.service.exists(), "the service file is gone");
+    assert!(!layout.paths.service.exists(), "the service file is gone");
 }
 
 #[test]
