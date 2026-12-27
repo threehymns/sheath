@@ -65,14 +65,15 @@ pub struct Terminal {
     /// Whether the drag in flight has shown the pane. A gesture that did is a resize, so its
     /// release is not the click that opens a collapsed pane.
     opened: bool,
-    /// A resize drag is in flight (see `resize.rs`): while it is, the poll applies a new
-    /// grid size to the engine at most once per `RESIZE_COALESCE` instead of per move.
-    resizing: bool,
     /// When the engine last took a new grid size, and the size and cell metrics it took:
-    /// the throttle's state, and the record of what a poll can skip re-asking for.
+    /// the resize throttle's state (see `resize.rs`), and the record of what a poll can
+    /// skip re-asking for.
     last_resize: Option<Instant>,
     #[cfg_attr(not(has_engine), allow(dead_code))]
     applied: Option<(u16, u16, f32, f32, f32)>,
+    /// The last poll's captured deferred-resize wait (see `resize.rs`), cleared each
+    /// poll: only a poll that deferred a size leaves one for the drain.
+    deferred_resize: Option<Duration>,
     /// The screen's rect from its layout, which the grid size comes from.
     pub rect: [f32; 4],
     /// One cell, in points: the mono font's advance and line box, measured from the font.
@@ -135,9 +136,9 @@ impl Default for Terminal {
             blink_on: true,
             blink_at: Instant::now(),
             opened: false,
-            resizing: false,
             last_resize: None,
             applied: None,
+            deferred_resize: None,
             rect: [0.0; 4],
             cell: 7.6,
             line: LINE_HEIGHT,
@@ -223,6 +224,7 @@ impl Terminal {
         }
         #[cfg(has_engine)]
         {
+            self.deferred_resize = None;
             if !self.open {
                 // A collapsed pane still notices its shell ending, so opening it again starts a
                 // fresh shell instead of showing one that already exited.
@@ -260,13 +262,13 @@ impl Terminal {
                 redraw = true;
             }
             redraw |= blinked;
-            // A resize drag applies its size at most once per interval (see `resize.rs`);
-            // the want is recomputed from the rect each poll, so a deferred size needs
-            // no storing — the latest one applies when the interval passes or it ends.
+            // Any resize stream applies at most once per interval (see `resize.rs`):
+            // the want is recomputed each poll, and the wait captured at this check's
+            // instant (`now`) is carried out for the drain, so a deferral just inside
+            // the interval keeps its wake even if the interval runs out before then.
             let want = (cols, rows, self.cell, self.line, self.scale);
-            if self.applied != Some(want)
-                && resize::resize_due(self.resizing, self.last_resize, Instant::now())
-            {
+            let now = Instant::now();
+            if self.applied != Some(want) && resize::resize_due(self.last_resize, now) {
                 let changed = engine.resize(cols, rows, (self.cell, self.line), self.scale);
                 // Unchanged means the engine already is this size (clamped), so
                 // recording the want spares the repeat call either way.
@@ -275,6 +277,8 @@ impl Terminal {
                     self.last_resize = Some(Instant::now());
                 }
                 redraw |= changed;
+            } else if self.applied != Some(want) {
+                self.deferred_resize = resize::resize_wait(self.last_resize, now);
             }
             if engine.take_bell() {
                 redraw = true;
@@ -301,9 +305,9 @@ impl Terminal {
     }
 
     /// Reads the PTY and hands back everything one frame's poll produced: the redraw, the
-    /// clipboard and notifications the shell sent, whether its shell ended, and the next blink.
-    /// The app and the standalone window aggregate this instead of repeating the sequence of
-    /// `poll`, `take_copies`, `take_notifications`, `shell_exited` and `blink_wait`.
+    /// clipboard and notifications the shell sent, whether its shell ended, the next blink
+    /// and any deferred resize's wait — the aggregate callers would otherwise repeat
+    /// piece by piece (`poll`, `take_copies`, `shell_exited`, `blink_wait`).
     pub fn drain(&mut self, wake: Option<&Waker>, theme: Theme) -> Drain {
         let redraw = self.poll(wake, theme);
         Drain {
@@ -312,6 +316,7 @@ impl Terminal {
             notifications: self.take_notifications(),
             exited: self.shell_exited(),
             blink: self.blink_wait(),
+            resize: self.resize_wait(),
         }
     }
 
@@ -448,6 +453,9 @@ impl Terminal {
         ) {
             Ok(engine) => {
                 self.engine = Some(engine);
+                // A fresh engine has applied nothing yet: its first poll applies the
+                // laid-out size at once, whatever the last engine's throttle said.
+                self.last_resize = None;
                 self.session = self.session.wrapping_add(1);
                 self.error = None;
                 self.notice = None;

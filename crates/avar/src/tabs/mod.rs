@@ -420,7 +420,9 @@ impl Tabs {
             self.close_block(tab, block);
         }
         self.sync_focus();
-        (drain.redraw, drain.blink)
+        // The caller wakes for the soonest deadline any pane reported: a blink half, or a
+        // deferred resize becoming due after its stream went quiet.
+        (drain.redraw, drain.wait())
     }
 
     /// The keyboard goes to the active tab's focused block and nowhere else: a shell in another
