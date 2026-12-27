@@ -882,6 +882,14 @@ fn a_copy_drop_on_an_unmounted_volume_place_lands_nothing() {
     let (x1, y1) = rt
         .find("place-volume:stick")
         .expect("the unmounted volume place is on screen");
+    let before = {
+        let mut names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
     click(&mut rt, "f:file2.txt");
     let (x0, y0) = name_point(&rt, "f:file2.txt");
     rt.pointer_down(x0, y0);
@@ -909,10 +917,15 @@ fn a_copy_drop_on_an_unmounted_volume_place_lands_nothing() {
         dir.path().join("file2.txt").exists(),
         "the original stayed put"
     );
-    assert!(
-        !dir.path().join("alpha").join("file2.txt").exists(),
-        "nothing was copied into the current folder"
-    );
+    let after = {
+        let mut names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(after, before, "nothing was copied into the current folder");
 }
 
 #[test]
