@@ -105,8 +105,49 @@ fn uninstall_removes_files_without_a_config_folder() {
         }
         std::fs::write(path, "installed").unwrap();
     }
-    uninstall_with(data, None).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "portal::install::tests::uninstall_removes_files_without_a_config_folder_child",
+            "--nocapture",
+        ])
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DESKTOP_PORTAL_DIR")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("XDG_CURRENT_DESKTOP")
+        .env("PATH", "")
+        .env("XDG_DATA_HOME", data)
+        .env("SHEA_UNINSTALL_TEST_DATA", data)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "the isolated uninstall failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(!portal.exists() && !service.exists(), "both files are gone");
+}
+
+#[test]
+fn uninstall_removes_files_without_a_config_folder_child() {
+    let Some(data) = std::env::var_os("SHEA_UNINSTALL_TEST_DATA") else {
+        return;
+    };
+    let data = std::path::PathBuf::from(data);
+    let paths = paths_with(&data, None);
+    assert!(
+        paths.portal.is_file() && paths.service.is_file(),
+        "the parent wrote both files"
+    );
+    uninstall().unwrap();
+    assert!(
+        !paths.portal.exists() && !paths.service.exists(),
+        "both files are gone"
+    );
 }
 
 #[test]
