@@ -560,8 +560,9 @@ impl Drives {
             .name("sheath-drive".to_owned())
             .spawn(move || {
                 let _wake = WakeOnDrop(wake);
+                let sender = tx;
                 let answer = work(drive);
-                let _ = tx.send(answer);
+                let _ = sender.send(answer);
             });
         if let Err(error) = spawned {
             return Err(format!(
