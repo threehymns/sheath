@@ -3,8 +3,9 @@
 //! macOS has no icon theme: `NSWorkspace` returns the picture the Finder shows, from the
 //! file's type and any custom icon its path carries. That image comes back as TIFF, which the
 //! app's existing image decoders shrink to the size the rows and the inspector draw. A type
-//! the workspace declines keeps the built-in glyph. The cache is keyed by path, so a custom
-//! icon is kept and one file's icon never stands in for another's.
+//! the workspace declines keeps the built-in glyph. The cache is keyed by path and
+//! modification time, so a custom icon is kept, a replaced file misses the cache, and one
+//! file's icon never stands in for another's.
 
 use crate::app::Entry;
 use image::ImageFormat;
@@ -15,6 +16,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 /// The size an icon is shrunk to: the inspector's 52 points at a little over one device pixel
 /// each, which the list and the grid scale down from.
@@ -27,6 +29,7 @@ const MAX_IMAGES: usize = 256;
 struct IconKey {
     path: PathBuf,
     is_dir: bool,
+    modified: Option<SystemTime>,
 }
 
 #[derive(Default)]
@@ -47,6 +50,7 @@ impl SystemIcons {
         let key = IconKey {
             path: entry.path.clone(),
             is_dir: entry.is_dir,
+            modified: entry.modified,
         };
         if let Some(kept) = self.images.borrow().get(&key) {
             return kept.clone();
