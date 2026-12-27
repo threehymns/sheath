@@ -177,32 +177,34 @@ def _scoped_file(file):
 
 
 _THREAD_START = threading.Thread.start
+_THREAD_START_LOCK = threading.Lock()
 
 
 def _start_thread_in_scope(thread):
     """Lets threads and timers started during an action read that action's attributes."""
-    scope = getattr(_ACTION_SCOPES, "files", None)
-    if scope is not None:
-        run = thread.run
+    with _THREAD_START_LOCK:
+        scope = getattr(_ACTION_SCOPES, "files", None)
+        if scope is not None:
+            run = thread.run
 
-        def run_in_scope():
-            _ACTION_SCOPES.files = scope
+            def run_in_scope():
+                _ACTION_SCOPES.files = scope
+                try:
+                    run()
+                finally:
+                    _ACTION_SCOPES.files = None
+                    _callback_end()
+
+            thread.run = run_in_scope
+            with _CALLBACK_LOCK:
+                _ACTIVE_CALLBACKS[0] += 1
             try:
-                run()
-            finally:
-                _ACTION_SCOPES.files = None
+                return _THREAD_START(thread)
+            except Exception:
+                thread.run = run
                 _callback_end()
-
-        thread.run = run_in_scope
-        with _CALLBACK_LOCK:
-            _ACTIVE_CALLBACKS[0] += 1
-        try:
-            return _THREAD_START(thread)
-        except Exception:
-            thread.run = run
-            _callback_end()
-            raise
-    return _THREAD_START(thread)
+                raise
+        return _THREAD_START(thread)
 
 
 threading.Thread.start = _start_thread_in_scope

@@ -293,8 +293,10 @@ impl Menu {
     fn drop_stale_extensions(&mut self) -> bool {
         if self.loaded.is_some() && self.loaded_generation != self.host.generation() {
             let removed = !self.base.is_empty();
-            self.base.clear();
-            self.rebuild_items();
+            if removed {
+                self.base.clear();
+                self.rebuild_items();
+            }
             removed
         } else {
             false
@@ -404,6 +406,13 @@ impl Menu {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn seed_fresh_scripts(&mut self, ask: Ask, scripts: Vec<Item>, at: u64) {
         self.fresh_scripts = Some((ask, scripts, at));
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn seed_scripts_scan(&mut self, ask: Ask, scripts: Vec<Item>, at: u64) {
+        let (send, result) = mpsc::channel();
+        let _ = send.send((scripts, at));
+        self.scan = Some(ScriptScan { ask, result });
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]

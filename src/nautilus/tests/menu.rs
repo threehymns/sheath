@@ -362,17 +362,16 @@ fn dropping_stale_extensions_on_a_scripts_rescan_keeps_the_redraw() {
         let scripts = scripts::discover(&scripts_dir);
         let at = scripts::snapshot_stamp();
         menu.accept_answer(Answer::new(
-            ask,
+            ask.clone(),
             Ok(vec![extension_item("Ext", "token-1")]),
-            scripts,
+            scripts.clone(),
             at,
             host.generation(),
         ))
         .expect("the listing lands");
         assert_eq!(menu.items().len(), 2);
 
-        menu.open_files(&targets, &view);
-        std::thread::sleep(Duration::from_millis(200));
+        menu.seed_scripts_scan(ask, scripts, at);
         host.stop();
 
         let redraw = if preload_first {
@@ -390,6 +389,53 @@ fn dropping_stale_extensions_on_a_scripts_rescan_keeps_the_redraw() {
         assert_eq!(menu.items().len(), 1, "only the Scripts remain");
         assert_eq!(menu.items()[0].label, "Scripts");
     }
+}
+
+#[test]
+fn a_stale_host_generation_without_extension_items_keeps_the_open_submenu() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let scripts_dir = root.path().join("scripts");
+    let view = root.path().join("view");
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    std::fs::create_dir_all(&view).unwrap();
+    let target = view.join("notes.txt");
+    std::fs::write(&target, "").unwrap();
+    let script = scripts_dir.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let targets = [target];
+
+    let host = std::sync::Arc::new(Host::new(Vec::new()));
+    let mut menu = Menu::with(host.clone());
+    menu.scripts = Some(scripts_dir.clone());
+    let ask = Ask::Files {
+        targets: targets.to_vec(),
+        folder: view.clone(),
+    };
+    menu.show_for_test(ask.clone());
+    let scripts = scripts::discover(&scripts_dir);
+    let at = scripts::snapshot_stamp();
+    menu.accept_answer(Answer::new(
+        ask,
+        Ok(Vec::new()),
+        scripts,
+        at,
+        host.generation(),
+    ))
+    .expect("the listing lands");
+    assert_eq!(menu.items().len(), 1);
+    let index = menu.items()[0].index;
+
+    menu.set_submenu(index, true);
+    host.stop();
+    assert!(
+        !menu.preload(&targets, &view),
+        "no extension items were dropped"
+    );
+    assert!(menu.submenu_open(index), "the open Scripts submenu closed");
+    assert_eq!(menu.items().len(), 1);
 }
 
 fn extension_item(label: &str, token: &str) -> Item {
