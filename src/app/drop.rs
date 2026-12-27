@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone)]
 pub struct PlaceAt {
     pub rect: [f32; 4],
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
     pub section: Section,
     pub index: usize,
 }
@@ -335,8 +335,10 @@ impl App {
         if let Some((id, at)) = self.place_at(x, y) {
             let edge = PLACE_EDGE_BAND;
             if (edge..=at.rect[3] - edge).contains(&(y - at.rect[1])) {
-                if !super::files::same_folder(&at.path, &self.cwd) || copy_held {
-                    drag.place = Some(at.path.clone());
+                if let Some(path) = &at.path
+                    && (!super::files::same_folder(path, &self.cwd) || copy_held)
+                {
+                    drag.place = Some(path.clone());
                     drag.place_id = Some(id.clone());
                     // `at.path` is the place's folder — a file place's holding folder — so a
                     // file place is named by that folder here, as the drop lands there.
@@ -347,7 +349,7 @@ impl App {
                             crumb_name(&place.folder())
                         }
                     });
-                    drag.op = self.resolve_transfer(drag, &at.path.clone(), false);
+                    drag.op = self.resolve_transfer(drag, path, false);
                 }
             } else {
                 let index = if y - at.rect[1] < at.rect[3] * 0.5 {
@@ -588,7 +590,7 @@ impl App {
         &mut self,
         id: String,
         rect: [f32; 4],
-        path: PathBuf,
+        path: Option<PathBuf>,
         section: Section,
         index: usize,
     ) -> bool {
@@ -994,10 +996,10 @@ impl App {
     pub fn ext_place_feedback(
         &self,
         info: &DropInfo<'_>,
-        destination: &Path,
+        destination: Option<&Path>,
         destination_name: &str,
     ) -> DropFeedback {
-        let edge = self.own_session()
+        let edge = self.own_session_for(info.paths())
             && info.point().is_some_and(|point| {
                 point.y < PLACE_EDGE_BAND || point.y > point.h - PLACE_EDGE_BAND
             });
@@ -1009,7 +1011,10 @@ impl App {
                     .insert(destination_name),
             );
         }
-        self.ext_drop_feedback(info, destination, destination_name, false)
+        match destination {
+            Some(destination) => self.ext_drop_feedback(info, destination, destination_name, false),
+            None => DropFeedback::none(),
+        }
     }
 
     pub fn ext_row_hover(&mut self, id: &str, over: bool) {
