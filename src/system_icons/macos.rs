@@ -12,18 +12,28 @@ use objc2_app_kit::NSWorkspace;
 use objc2_foundation::NSString;
 use rune::{Image, ImageCache};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The size an icon is shrunk to: the inspector's 52 points at a little over one device pixel
 /// each, which the list and the grid scale down from.
 const ICON_PIXELS: u32 = 64;
+/// The most path-keyed icons kept: browsing keeps the recent rows' custom icons and drops the
+/// oldest entries and their image handles instead of growing for the app's lifetime.
+const MAX_IMAGES: usize = 256;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct IconKey {
+    path: PathBuf,
+    is_dir: bool,
+}
 
 #[derive(Default)]
 pub struct SystemIcons {
     cache: Option<Arc<ImageCache>>,
-    images: RefCell<HashMap<PathBuf, Option<Image>>>,
+    images: RefCell<HashMap<IconKey, Option<Image>>>,
+    order: RefCell<VecDeque<IconKey>>,
 }
 
 impl SystemIcons {
@@ -34,13 +44,24 @@ impl SystemIcons {
     /// The workspace's picture for a row, if it has one for that folder or type.
     pub fn image(&self, entry: &Entry) -> Option<Image> {
         let cache = self.cache.as_ref()?;
-        if let Some(kept) = self.images.borrow().get(&entry.path) {
+        let key = IconKey {
+            path: entry.path.clone(),
+            is_dir: entry.is_dir,
+        };
+        if let Some(kept) = self.images.borrow().get(&key) {
             return kept.clone();
         }
         let image = draw(cache, &entry.path);
-        self.images
-            .borrow_mut()
-            .insert(entry.path.clone(), image.clone());
+        let mut images = self.images.borrow_mut();
+        let mut order = self.order.borrow_mut();
+        if images.len() >= MAX_IMAGES
+            && let Some(oldest) = order.pop_front()
+        {
+            images.remove(&oldest);
+        }
+        if images.insert(key.clone(), image.clone()).is_none() {
+            order.push_back(key);
+        }
         image
     }
 }
