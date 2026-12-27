@@ -404,7 +404,10 @@ fn a_builtin_missing_at_open_appears_when_its_folder_is_created() {
     );
     fs::create_dir(home.path().join("Downloads")).unwrap();
     assert!(
-        places.get("downloads").unwrap().is_available_on(&Drives::default()),
+        places
+            .get("downloads")
+            .unwrap()
+            .is_available_on(&Drives::default()),
         "creating the folder makes the same place available without reopening the list"
     );
 }
