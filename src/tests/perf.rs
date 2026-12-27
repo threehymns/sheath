@@ -1884,6 +1884,84 @@ fn perf_watch_retarget() {
     }
 }
 
+// A watcher that opens asks the frame for one more read, on the theory that the folder was
+// listed before the watcher existed and a change in between went unseen. On a navigation the
+// scan for the new folder and the watcher for it open together, so when that scan's read
+// began after the watcher registered, the read already covers the gap and the extra read
+// is a second full relist plus a second main-thread landing of the same rows. Times
+// alternating navigations between two 10,000-entry folders, frames until quiescent
+// (watcher open, no scan pending, stable across extra frames), and counts the scans that
+// land per navigation: two today (the navigation scan and the reconcile), one once a
+// covered watcher skips it.
+//
+// Run with:
+// cargo test --release perf_watch_reconcile -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_watch_reconcile() {
+    fn quiescent(rt: &mut Runtime<App>) {
+        let mut stable = 0;
+        for _ in 0..500 {
+            rt.frame(0.1);
+            if rt.state.watchers() == 1 && !rt.state.is_scanning() {
+                stable += 1;
+                if stable >= 5 {
+                    return;
+                }
+            } else {
+                stable = 0;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        panic!(
+            "folder never settled: watchers={} scanning={}",
+            rt.state.watchers(),
+            rt.state.is_scanning()
+        );
+    }
+    let dir_a = long_folder(10_000);
+    let dir_b = long_folder(10_000);
+    let mut app = app(&dir_a);
+    let wake: rune::Waker = std::sync::Arc::new(|| {});
+    app.watch(wake);
+    app.settle_scan();
+    let mut rt = runtime(app);
+    quiescent(&mut rt);
+    assert_eq!(rt.state.listing.len(), 10_000, "the starting folder landed");
+    let measure_rep = |rt: &mut Runtime<App>, target: PathBuf| {
+        let before = rt.state.scan_landings();
+        let at = Instant::now();
+        rt.state.navigate(target);
+        quiescent(rt);
+        (
+            rt.state.scan_landings() - before,
+            at.elapsed().as_secs_f64() * 1e3,
+        )
+    };
+    // An untimed first switch warms both folders' caches (and the watcher respawn).
+    measure_rep(&mut rt, dir_b.path().to_path_buf());
+    let folders = [dir_a.path().to_path_buf(), dir_b.path().to_path_buf()];
+    let mut times = Vec::with_capacity(9);
+    let mut all_landings = Vec::with_capacity(9);
+    for rep in 0..9 {
+        let (landings, ms) = measure_rep(&mut rt, folders[rep % 2].clone());
+        assert_eq!(rt.state.listing.len(), 10_000, "rep {rep} landed every row");
+        eprintln!("perf_watch_reconcile rep={rep} landings={landings} ms={ms:.3}");
+        times.push(ms);
+        all_landings.push(landings);
+    }
+    let mut sorted_landings = all_landings.clone();
+    sorted_landings.sort_unstable();
+    eprintln!(
+        "perf_watch_reconcile median_ms={:.3} median_landings={} samples={} landings_min={} landings_max={}",
+        median(&mut times),
+        sorted_landings[sorted_landings.len() / 2],
+        times.len(),
+        sorted_landings[0],
+        sorted_landings[sorted_landings.len() - 1],
+    );
+}
+
 // A column drag lands at display rate with sub-pixel deltas: `Phase::Move` stores the raw
 // float width, so a 100/101pt wobble changed the memo key of every materialized row. The
 // resize runs inside a drag handler in the app, which marks state changed; `invalidate`
