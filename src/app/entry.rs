@@ -302,7 +302,7 @@ impl Entry {
         self.name.starts_with('.')
             || self.relative.as_deref().is_some_and(|relative| {
                 relative
-                    .split(['/', '\\'])
+                    .split(|ch| ch == '/' || (cfg!(windows) && ch == '\\'))
                     .any(|part| part.starts_with('.') && part != "." && part != "..")
             })
     }

@@ -1895,6 +1895,10 @@ mod tests {
         let found = archive.search("file.txt", 10, false);
         assert_eq!(found.entries.len(), 1, "the file under a\\.b is not hidden");
         assert_eq!(found.entries[0].relative.as_deref(), Some("a\\.b"));
+        assert!(
+            !found.entries[0].hidden(),
+            "the backslash folder is not hidden on Unix"
+        );
         std::fs::remove_file(&path).ok();
     }
 
