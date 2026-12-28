@@ -632,6 +632,39 @@ mod tests {
     }
 
     #[test]
+    fn escape_dismisses_a_link_error_without_closing_the_pane() {
+        use crate::grid::Line;
+        use rune::{Key, KeyEvent, Mods};
+
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        let mut term = Terminal::new();
+        term.show_for_test(Frame {
+            lines: vec![Line::default()],
+            ..Frame::default()
+        });
+        term.error = Some("Couldn’t open the link.".to_owned());
+        assert!(term.key(&escape), "Escape dismisses the error");
+        assert!(term.error.is_none(), "the overlay is cleared");
+        assert!(term.is_open(), "the pane stays open");
+        assert!(
+            !term.key(&escape),
+            "the next Escape is not consumed by an error"
+        );
+
+        let mut starting = Terminal::new();
+        starting.open = true;
+        starting.error = Some("The window is not ready for a terminal yet.".to_owned());
+        assert!(
+            !starting.key(&escape),
+            "a start error with no frame is not dismissed"
+        );
+        assert!(starting.error.is_some());
+    }
+
+    #[test]
     fn post_exit_draining_is_bounded() {
         let drain = ExitDrain::default();
         let start = Instant::now();

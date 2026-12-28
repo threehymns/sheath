@@ -386,16 +386,20 @@ impl Terminal {
         // is what makes a blinking cursor feel like it lags the keyboard.
         self.blink_at = Instant::now();
         self.blink_on = true;
-        // Escape ends a selection before the shell sees it: the wash is the pane's own state, so
-        // the key dismisses it the way it dismisses a dialog, and a shell that got it would read
-        // a cancel nobody typed at it. Modifiers keep their meaning and go straight to the shell.
+        // Escape dismisses a link-open error or ends a selection before the shell sees it: both
+        // are the pane's own state, so the key dismisses them the way it dismisses a dialog, and
+        // a shell that got it would read a cancel nobody typed at it. Modifiers keep their
+        // meaning and go straight to the shell.
         let m = event.mods;
-        if matches!(event.key, Key::Escape)
-            && !(m.shift || m.cmd || m.ctrl || m.alt)
-            && self.has_selection()
-        {
-            self.clear_selection();
-            return true;
+        if matches!(event.key, Key::Escape) && !(m.shift || m.cmd || m.ctrl || m.alt) {
+            if self.error.is_some() && !self.frame.lines.is_empty() {
+                self.error = None;
+                return true;
+            }
+            if self.has_selection() {
+                self.clear_selection();
+                return true;
+            }
         }
         #[cfg(has_engine)]
         {
