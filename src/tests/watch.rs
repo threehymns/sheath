@@ -5,13 +5,28 @@ use std::fs;
 /// The inotify instances this process holds open that watch any of `paths`; a count that
 /// keeps climbing means leaked watchers. Matching the watched inodes keeps watchers opened
 /// by other tests running in parallel out of the count.
+/// The major and minor numbers of a Linux `st_dev`, decoded from glibc's `dev_t` layout.
+#[cfg(target_os = "linux")]
+fn dev_major_minor(dev: u64) -> (u32, u32) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000);
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
+    (major as u32, minor as u32)
+}
+
+/// The device number as `/proc/self/fdinfo` prints it: `(major << 20) | minor`.
+#[cfg(target_os = "linux")]
+fn fdinfo_dev(dev: u64) -> u64 {
+    let (major, minor) = dev_major_minor(dev);
+    (u64::from(major) << 20) | u64::from(minor)
+}
+
 #[cfg(target_os = "linux")]
 fn inotify_instances_watching(paths: &[&std::path::Path]) -> usize {
     use std::os::unix::fs::MetadataExt;
     let watched: Vec<String> = paths
         .iter()
         .filter_map(|path| fs::metadata(path).ok())
-        .map(|meta| format!("ino:{:x} sdev:{:x}", meta.ino(), meta.dev()))
+        .map(|meta| format!("ino:{:x} sdev:{:x}", meta.ino(), fdinfo_dev(meta.dev())))
         .collect();
     let Ok(fds) = fs::read_dir("/proc/self/fd") else {
         return 0;
@@ -30,6 +45,18 @@ fn inotify_instances_watching(paths: &[&std::path::Path]) -> usize {
             .is_ok_and(|info| watched.iter().any(|needle| info.contains(needle)))
         })
         .count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fdinfo_device_encoding_uses_the_kernel_layout() {
+    assert_eq!(fdinfo_dev(0x801), 0x800001, "device 8:1");
+    assert_eq!(fdinfo_dev(0x34), 0x34, "device 0:52");
+    assert_eq!(
+        fdinfo_dev(0x120006783459a),
+        (0x12345 << 20) | 0x6789a,
+        "large major and minor numbers"
+    );
 }
 
 fn shown(app: &crate::app::App, name: &str) -> bool {
