@@ -178,6 +178,13 @@ pub struct App {
     pub rule_delete_ask: Option<usize>,
     pub rule_dragged: bool,
     pub visit: Resolved,
+    /// Whether the current listing is a completed successful folder snapshot, so a visit
+    /// override may be pruned against its item count. A pending web placeholder or a failed
+    /// read leaves empty rows that do not represent the folder.
+    visit_snapshot: bool,
+    /// The folder item count from the last completed successful scan, so a rule's item-count
+    /// conditions stay stable while a placeholder or failed read leaves empty rows.
+    visit_count: Option<usize>,
     pub views: Views,
     pub places: Places,
     pub drives: Drives,
@@ -480,6 +487,8 @@ impl App {
             rule_delete_ask: None,
             rule_dragged: false,
             visit: Resolved::default(),
+            visit_snapshot: false,
+            visit_count: None,
             views: Views::default(),
             places: Places::default(),
             drives: Drives::default(),
@@ -977,8 +986,15 @@ impl App {
 
     pub fn rule_presentation(&self) -> Resolved {
         // A search parks the folder's rows while its matches are on screen; a rule that counts a
-        // folder's items counts those rows, not the matches.
-        self.rules.resolve(&self.cwd, self.listing.folder_len())
+        // folder's items counts those rows, not the matches. A pending web placeholder or a
+        // failed read leaves empty rows, so keep the last completed snapshot's count instead.
+        let count = if self.visit_snapshot {
+            self.listing.folder_len()
+        } else {
+            self.visit_count
+                .unwrap_or_else(|| self.listing.folder_len())
+        };
+        self.rules.resolve(&self.cwd, count)
     }
 
     #[cfg(test)]

@@ -223,6 +223,8 @@ impl App {
         // A search parks the folder's rows while its matches are on screen. A read that lands
         // during one replaces that parked list, so clearing the field shows the folder as it is
         // now rather than as it was when the search began.
+        let placeholder = scan.placeholder;
+        let failed = scan.error.is_some();
         self.listing.adopt(scan.entries);
         self.error = scan.error;
         if self
@@ -233,7 +235,11 @@ impl App {
         {
             self.error = Some(error);
         }
-        self.prune_visit();
+        self.visit_snapshot = !placeholder && !failed;
+        if self.visit_snapshot {
+            self.visit_count = Some(self.listing.folder_len());
+            self.prune_visit();
+        }
         self.apply_rules();
         if !scan.sorted || scan.sort != self.sort || scan.folders_first != self.config.folders_first
         {
@@ -349,10 +355,10 @@ impl App {
 
     /// A visit override only stands while the rule it overrode still applies: once the rule
     /// stops matching, a stale override would outvote the next toggle on the following scan.
-    /// A web listing still being fetched reads empty first, so its placeholder is not a
-    /// completed zero-item folder and must not prune the override.
+    /// A web listing still being fetched reads empty first, and a failed read leaves empty
+    /// rows too, so neither is a completed zero-item folder and neither may prune the override.
     fn prune_visit(&mut self) {
-        if self.pick.is_some() || crate::vfs::listing_pending(&self.cwd) {
+        if self.pick.is_some() || !self.visit_snapshot || crate::vfs::listing_pending(&self.cwd) {
             return;
         }
         let rule = self.rule_presentation();
@@ -749,6 +755,108 @@ mod tests {
         app.reload();
         app.settle_scan();
         assert!(app.is_grid(), "and the next scan keeps the toggle");
+    }
+
+    fn scan_for(
+        app: &App,
+        entries: Vec<Entry>,
+        error: Option<String>,
+        placeholder: bool,
+    ) -> crate::app::scan::Scan {
+        crate::app::scan::Scan {
+            path: app.cwd.clone(),
+            entries,
+            error,
+            archived: false,
+            keep: None,
+            sort: app.sort.clone(),
+            folders_first: app.config.folders_first,
+            sorted: true,
+            placeholder,
+        }
+    }
+
+    #[test]
+    fn a_placeholder_scan_does_not_prune_the_visit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        fs::write(
+            dir.path().join("config.kdl"),
+            format!(
+                "folder-rule \"here\" {{\n    match path=\"{}\" min-items=4\n    layout grid\n}}\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let mut app = open_app_in_config_dir(&dir);
+        assert!(app.is_grid());
+        app.toggle_layout();
+        assert!(!app.is_grid());
+        assert!(app.visit.layout.is_some());
+
+        let placeholder = scan_for(&app, Vec::new(), None, true);
+        assert!(app.apply_scan(placeholder));
+        assert!(
+            app.visit.layout.is_some(),
+            "the placeholder scan does not prune the override"
+        );
+        assert!(!app.is_grid(), "the visit override still wins");
+
+        app.reload();
+        app.settle_scan();
+        assert!(
+            app.visit.layout.is_some(),
+            "the completed listing keeps the override"
+        );
+        assert!(!app.is_grid());
+    }
+
+    #[test]
+    fn a_failed_scan_does_not_prune_the_visit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        fs::write(
+            dir.path().join("config.kdl"),
+            format!(
+                "folder-rule \"here\" {{\n    match path=\"{}\" min-items=4\n    layout grid\n}}\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let mut app = open_app_in_config_dir(&dir);
+        assert!(app.is_grid());
+        app.toggle_layout();
+        assert!(!app.is_grid());
+        assert!(app.visit.layout.is_some());
+
+        let failed = scan_for(
+            &app,
+            Vec::new(),
+            Some("Couldn’t open the folder".to_owned()),
+            false,
+        );
+        assert!(app.apply_scan(failed));
+        assert!(
+            app.visit.layout.is_some(),
+            "the failed read does not prune the override"
+        );
+        assert!(!app.is_grid(), "the visit override still wins");
+
+        app.toggle_hidden();
+        assert!(
+            app.visit.layout.is_some(),
+            "a setting action does not prune against the failed snapshot"
+        );
+        app.toggle_layout();
+        assert!(
+            app.is_grid(),
+            "the toggle applies against the last valid count"
+        );
+        assert!(app.visit.layout.is_some());
     }
 
     #[test]
