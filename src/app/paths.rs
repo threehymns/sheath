@@ -186,7 +186,7 @@ pub fn root_dir() -> PathBuf {
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 pub(super) struct ExternalOpen {
-    errors: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    errors: std::sync::Arc<std::sync::Mutex<Vec<(PathBuf, String)>>>,
     wake: Option<rune::Waker>,
 }
 
@@ -196,9 +196,13 @@ impl ExternalOpen {
         self.wake = Some(wake);
     }
 
-    pub(super) fn take_error(&mut self) -> Option<String> {
+    pub(super) fn take_error(&self, cwd: &Path) -> Option<String> {
         let mut errors = self.errors.lock().ok()?;
-        errors.drain(..).next_back()
+        errors
+            .drain(..)
+            .filter(|(folder, _)| folder.as_path() == cwd)
+            .last()
+            .map(|(_, error)| error)
     }
 }
 
@@ -223,6 +227,7 @@ impl App {
     pub(super) fn open_external(&mut self, path: &Path) -> Result<(), String> {
         let label = path.display().to_string();
         let path = path.to_path_buf();
+        let folder = self.cwd.clone();
         let errors = self.external_open.errors.clone();
         let wake = self.external_open.wake.clone();
         std::thread::Builder::new()
@@ -230,7 +235,7 @@ impl App {
             .spawn(move || {
                 if let Err(error) = shell_open(&path) {
                     if let Ok(mut errors) = errors.lock() {
-                        errors.push(error);
+                        errors.push((folder, error));
                     }
                     if let Some(wake) = wake {
                         wake();
@@ -284,14 +289,14 @@ fn shell_open(path: &Path) -> Result<(), String> {
     let wide = |text: &std::ffi::OsStr| -> Vec<u16> {
         text.encode_wide().chain(std::iter::once(0)).collect()
     };
-    let verb = wide(std::ffi::OsStr::new("open"));
     let file = wide(path.as_os_str());
-    // ShellExecuteW takes the path as a wide string, so cmd.exe never parses it: `&`, `%`
-    // and the rest of cmd's metacharacters stay part of the name.
+    // A null verb uses the file type's registered default. ShellExecuteW takes the path as a
+    // wide string, so cmd.exe never parses it: `&`, `%` and the rest of cmd's metacharacters
+    // stay part of the name.
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
-            verb.as_ptr(),
+            std::ptr::null(),
             file.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),

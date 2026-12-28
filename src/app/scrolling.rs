@@ -245,7 +245,7 @@ impl App {
         redraw |= self.land_preview();
         redraw |= self.land_read();
         #[cfg(target_os = "windows")]
-        if let Some(error) = self.external_open.take_error() {
+        if let Some(error) = self.external_open.take_error(&self.cwd) {
             self.error = Some(error);
             redraw = true;
         }
