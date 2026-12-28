@@ -2,6 +2,8 @@
 //! the shell and the frame live beside this module; nothing here touches any of them.
 
 use std::path::PathBuf;
+#[cfg(has_engine)]
+use std::time::Duration;
 use std::time::Instant;
 
 use super::{COLLAPSE_DRAG, MAX_HEIGHT, MIN_HEIGHT, Terminal};
@@ -13,6 +15,43 @@ use nav::{fish_navigation_bytes, navigation_bytes};
 
 #[cfg(has_engine)]
 mod nav;
+
+/// How long a pane keeps draining after the shell exits before reporting the exit even if a
+/// background child keeps the queue non-empty.
+#[cfg(has_engine)]
+const EXIT_DRAIN_LIMIT: Duration = Duration::from_millis(100);
+
+/// Bounds the final drain after the shell exits: bytes already queued get a short grace period
+/// to deliver their last clipboard and notification reports, then the exit is reported anyway.
+#[cfg(has_engine)]
+#[derive(Default)]
+pub(super) struct ExitDrain {
+    deadline: std::cell::Cell<Option<Instant>>,
+}
+
+#[cfg(has_engine)]
+impl ExitDrain {
+    pub(super) fn ready(&self, exited: bool, queued: usize, now: Instant) -> bool {
+        if !exited {
+            self.deadline.set(None);
+            return false;
+        }
+        if queued == 0 {
+            self.deadline.set(None);
+            return true;
+        }
+        let deadline = self.deadline.get().unwrap_or_else(|| {
+            let deadline = now + EXIT_DRAIN_LIMIT;
+            self.deadline.set(Some(deadline));
+            deadline
+        });
+        now >= deadline
+    }
+
+    pub(super) fn reset(&self) {
+        self.deadline.set(None);
+    }
+}
 
 // The pane's state is built on both targets; only the native build has an engine behind it, so
 // the web build's copy has fields and methods nothing reads.
@@ -67,6 +106,8 @@ impl Terminal {
         self.notes.clear();
         self.search = None;
         self.ended = false;
+        #[cfg(has_engine)]
+        self.exit_drain.reset();
         self.opened = false;
         self.resizing = false;
         self.last_resize = None;
@@ -83,7 +124,11 @@ impl Terminal {
         }
         #[cfg(has_engine)]
         if let Some(engine) = &self.engine {
-            return engine.shell_exited() && engine.stats().queued == 0;
+            return self.exit_drain.ready(
+                engine.shell_exited(),
+                engine.stats().queued,
+                Instant::now(),
+            );
         }
         false
     }
@@ -561,6 +606,57 @@ mod tests {
         assert!(term.pending.is_none());
         assert!(term.error.is_none());
         term.close();
+    }
+
+    #[test]
+    fn a_failed_retry_requests_a_redraw_when_the_error_changes() {
+        let theme = crate::theme(true);
+        let mut term = Terminal::new();
+        term.open(std::env::temp_dir());
+        term.error = Some("an earlier failure".to_owned());
+        let retry = term.drain(None, theme);
+        assert_eq!(
+            term.error.as_deref(),
+            Some("The window is not ready for a terminal yet."),
+            "the failed retry replaces the recorded error"
+        );
+        assert!(
+            retry.redraw,
+            "the changed error asks for a redraw even without a blink"
+        );
+        let again = term.drain(None, theme);
+        assert!(
+            !again.redraw,
+            "an unchanged error does not ask for a redraw"
+        );
+    }
+
+    #[test]
+    fn post_exit_draining_is_bounded() {
+        let drain = ExitDrain::default();
+        let start = Instant::now();
+        assert!(
+            !drain.ready(true, 10, start),
+            "queued bytes get a grace period"
+        );
+        assert!(!drain.ready(true, 5, start + EXIT_DRAIN_LIMIT / 2));
+        assert!(
+            drain.ready(true, 1, start + EXIT_DRAIN_LIMIT),
+            "the grace period ends even if bytes remain"
+        );
+        drain.reset();
+        assert!(
+            !drain.ready(true, 1, start + EXIT_DRAIN_LIMIT * 2),
+            "a reset starts a fresh grace period"
+        );
+        assert!(
+            drain.ready(true, 0, start),
+            "an empty queue reports immediately"
+        );
+        assert!(
+            !drain.ready(false, 10, start),
+            "a running shell is not exited"
+        );
     }
 
     #[test]

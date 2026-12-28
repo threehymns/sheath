@@ -107,6 +107,9 @@ pub struct Terminal {
     /// Whether a collapsed shell exited since the last drain, so the exit is still reported
     /// after the engine is dropped.
     ended: bool,
+    /// Bounds the final drain after the shell exits when a background child keeps writing.
+    #[cfg(has_engine)]
+    exit_drain: layout::ExitDrain,
     /// The search field, while the pane is searching its scrollback.
     search: Option<TextEdit>,
     /// The press that opened an OSC 8 link: the rest of its gesture is the link's, not a
@@ -160,6 +163,8 @@ impl Default for Terminal {
             copies: Vec::new(),
             notes: Vec::new(),
             ended: false,
+            #[cfg(has_engine)]
+            exit_drain: layout::ExitDrain::default(),
             search: None,
             link_press: false,
             hover: None,
@@ -241,7 +246,12 @@ impl Terminal {
                 let mut changed = false;
                 if let Some(engine) = self.engine.as_mut() {
                     engine.drain();
-                    if engine.shell_exited() && engine.stats().queued == 0 {
+                    if self.exit_drain.ready(
+                        engine.shell_exited(),
+                        engine.stats().queued,
+                        Instant::now(),
+                    ) {
+                        self.exit_drain.reset();
                         self.copies.extend(engine.take_clipboard());
                         self.notes.extend(engine.take_notifications());
                         self.engine = None;
@@ -257,17 +267,19 @@ impl Terminal {
                 }
                 return changed;
             }
+            let error_before = self.error.clone();
             if let Some(dir) = self.pending.take()
                 && let Err(dir) = self.start(dir, wake, theme)
             {
                 self.pending = Some(dir);
             }
+            let error_changed = self.error != error_before;
             // The cursor's half flips before the engine is borrowed: the view draws the cursor,
             // so the frame is built again but the grid is not read for it.
             let blinked = self.tick_blink(Instant::now());
             let (cols, rows) = self.grid_size();
             let Some(engine) = self.engine.as_mut() else {
-                return blinked;
+                return blinked || error_changed;
             };
             // A switch between light and dark while the shell runs belongs on the screen too,
             // not just on the next shell that starts.
@@ -283,6 +295,7 @@ impl Terminal {
                 redraw = true;
             }
             redraw |= blinked;
+            redraw |= error_changed;
             // A resize drag applies its size at most once per interval (see `resize.rs`);
             // the want is recomputed from the rect each poll, so a deferred size needs
             // no storing — the latest one applies when the interval passes or it ends.
@@ -483,6 +496,7 @@ impl Terminal {
         ) {
             Ok(engine) => {
                 self.engine = Some(engine);
+                self.exit_drain.reset();
                 self.session = self.session.wrapping_add(1);
                 self.error = None;
                 self.notice = None;

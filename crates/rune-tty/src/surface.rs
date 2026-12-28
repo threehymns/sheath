@@ -205,11 +205,11 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
 
 /// The grid as one image, the desktop default. It covers the lead and trail rows as well, hung
 /// one row up inside the scrolled container: the clip cuts the part above the viewport, and the
-/// fraction of a row the scroll shows is already in the image. A notice, an error or an empty
-/// frame is left to the text below.
+/// fraction of a row the scroll shows is already in the image. A notice or an empty frame is
+/// left to the text below.
 #[cfg(all(has_engine, not(feature = "text-renderer")))]
 fn texture(t: &Terminal, scale: f32, k: &'static Kit) -> Option<El> {
-    if t.notice.is_some() || t.error.is_some() || t.frame.lines.is_empty() {
+    if t.notice.is_some() || t.frame.lines.is_empty() {
         return None;
     }
     // The image is the grid itself: the cursor is an element of the view drawn over it, so a
