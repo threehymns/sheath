@@ -268,10 +268,9 @@ fn the_desktops_own_portals_conf_wins_in_lookup_order() {
 fn an_empty_or_relative_scan_folder_is_ignored() {
     assert_eq!(absolute_dir(PathBuf::from("")), None);
     assert_eq!(absolute_dir(PathBuf::from("relative/portals")), None);
-    assert_eq!(
-        absolute_dir(PathBuf::from("/run/portals")),
-        Some(PathBuf::from("/run/portals"))
-    );
+    let dir = tempfile::tempdir().unwrap();
+    let absolute = dir.path().to_path_buf();
+    assert_eq!(absolute_dir(absolute.clone()), Some(absolute));
 }
 
 #[test]
