@@ -312,6 +312,61 @@ fn a_frame_with_more_lines_than_rows_paints_only_its_rows() {
     );
 }
 
+/// A frame that loses rows after an overfilled one clears the removed row instead of keeping
+/// its cached pixels.
+#[test]
+fn an_underfilled_frame_clears_rows_removed_from_an_overfilled_one() {
+    let mut first = Line::default();
+    first.runs.push(run(
+        Pen {
+            bg: Some(rune::Color::WHITE),
+            ..Pen::default()
+        },
+        (0, 1),
+        0,
+        0,
+    ));
+    let mut second = Line::default();
+    second.runs.push(run(
+        Pen {
+            bg: Some(rune::Color {
+                r: 0.0,
+                g: 1.0,
+                b: 0.0,
+                a: 1.0,
+            }),
+            ..Pen::default()
+        },
+        (0, 1),
+        0,
+        0,
+    ));
+    let mut frame = Frame {
+        cols: 2,
+        rows: 2,
+        lines: vec![first.clone(), second.clone(), second],
+        ..Frame::default()
+    };
+    picture(&frame, 10.0, 20.0, 1.0, palette()).expect("an image");
+    frame.lines = vec![first];
+    frame.generation = frame.generation.wrapping_add(1);
+    picture(&frame, 10.0, 20.0, 1.0, palette()).expect("an image");
+    let streamed = streamed_for_test();
+    let (width, height, whole) = Raster::new()
+        .compose(&frame, 10.0, 20.0, 1.0, palette())
+        .expect("an image");
+    assert_eq!((width, height), (20, 80));
+    assert_eq!(
+        pixel(&whole, width, 0, 40),
+        [0, 0, 0, 0],
+        "the removed row is transparent in a whole compose"
+    );
+    assert_eq!(
+        streamed, whole,
+        "the streamed image matches a whole compose"
+    );
+}
+
 /// Cell backgrounds and shapes are drawn to the cell's device-pixel edges, so neighbouring
 /// cells tile instead of leaving a seam.
 #[test]

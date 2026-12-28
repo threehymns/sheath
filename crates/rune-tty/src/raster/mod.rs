@@ -164,8 +164,11 @@ impl Cache {
             line_px,
             palette,
         };
-        let geometry_same =
-            cache.drawn == Some(stamp) && cache.rows.len() == usize::from(frame.rows);
+        // A frame with fewer lines than rows leaves the missing bands transparent; compose it
+        // whole so a row removed since an overfilled frame does not survive in the cached image.
+        let geometry_same = cache.drawn == Some(stamp)
+            && cache.rows.len() == usize::from(frame.rows)
+            && frame.lines.len() >= usize::from(frame.rows);
         // A placement that did not move and whose pixels did not change is already in the image.
         // The engine keeps one `Arc` per image generation, so comparing pointers tells a new
         // frame from the one already composited; a changed one repaints only the bands its old
