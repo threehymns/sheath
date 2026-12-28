@@ -20,6 +20,12 @@ mod mouse;
 #[cfg(feature = "terminal")]
 mod osc;
 mod paint;
+#[cfg(all(
+    feature = "terminal",
+    not(feature = "text-renderer"),
+    not(target_arch = "wasm32")
+))]
+mod paint_errors;
 mod pane;
 #[cfg(feature = "terminal")]
 mod shell;
