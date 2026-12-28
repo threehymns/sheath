@@ -349,8 +349,10 @@ impl App {
 
     /// A visit override only stands while the rule it overrode still applies: once the rule
     /// stops matching, a stale override would outvote the next toggle on the following scan.
+    /// A web listing still being fetched reads empty first, so its placeholder is not a
+    /// completed zero-item folder and must not prune the override.
     fn prune_visit(&mut self) {
-        if self.pick.is_some() {
+        if self.pick.is_some() || crate::vfs::listing_pending(&self.cwd) {
             return;
         }
         let rule = self.rule_presentation();
@@ -720,7 +722,7 @@ mod tests {
         fs::write(
             dir.path().join("config.kdl"),
             format!(
-                "folder-rule \"here\" {{\n    match path=\"{}\" min-items=3\n    layout grid\n}}\n",
+                "folder-rule \"here\" {{\n    match path=\"{}\" min-items=4\n    layout grid\n}}\n",
                 dir.path().display()
             ),
         )
@@ -734,6 +736,14 @@ mod tests {
         }
         app.reload();
         app.settle_scan();
+        assert!(
+            app.rule_presentation().layout.is_none(),
+            "the rule no longer matches after the files are removed"
+        );
+        assert!(
+            app.visit.layout.is_none(),
+            "the stale visit override was pruned with the rule"
+        );
         app.toggle_layout();
         assert!(app.is_grid(), "the toggle after the rule stopped applies");
         app.reload();
