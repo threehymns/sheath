@@ -24,10 +24,7 @@ pub fn invalidate(path: &Path) {
     }
     with(|tree| {
         if granted {
-            tree.listed
-                .retain(|listed| listed != &path && !listed.starts_with(&path));
-            tree.items
-                .retain(|item| item.path == path || !item.path.starts_with(&path));
+            tree.invalidate_folder(&path);
         }
         if let Some(dir) = repo_dir {
             tree.repo.listed.remove(&dir);
@@ -110,7 +107,6 @@ fn unlisted_dirs(gated: &[(PathBuf, bool)]) -> Vec<PathBuf> {
 pub fn require_listed_subtree(path: &Path) -> io::Result<()> {
     let gated = with(|tree| {
         let mut dirs: Vec<PathBuf> = tree
-            .items
             .iter()
             .filter(|item| item.is_dir && (item.path == path || item.path.starts_with(path)))
             .map(|item| item.path.clone())
