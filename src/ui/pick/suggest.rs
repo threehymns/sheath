@@ -19,10 +19,14 @@ pub(super) fn panel(pick: &Pick, k: &Kit) -> El {
         if suggestion.dir {
             name.push(std::path::MAIN_SEPARATOR);
         }
+        let active = pick.suggestion_highlight() == Some(at);
         let mut line = row()
             .key(format!("pick-suggest-{at}"))
             .role("option")
             .label(name.clone())
+            // An option's selected state is what a screen reader reads for the row the arrows
+            // moved to, as the settings search results expose theirs.
+            .checked(active)
             .w_full()
             .h(32.0)
             .px(10.0)
@@ -47,7 +51,7 @@ pub(super) fn panel(pick: &Pick, k: &Kit) -> El {
             );
         // No row is filled until the keyboard moves: a plain Return still answers the dialog,
         // and Tab takes the first name without the panel suggesting Return would.
-        if pick.suggestion_highlight() == Some(at) {
+        if active {
             line = line.fill(k.c.hover).border(1.0, k.c.text_muted);
         }
         list = list.child(line);

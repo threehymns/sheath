@@ -300,6 +300,9 @@ fn toolbar(s: &App, k: &'static Kit) -> Toolbar {
     .key("nav-up");
     let mut search = rune_kit::TextInput::new(&s.search)
         .placeholder("Search this folder and below")
+        // Accessibility-only: the field keeps its contents, so the placeholder alone
+        // cannot name it once a query is typed.
+        .label("Search this folder and below")
         .leading_icon(k.glyph.search)
         .width(Some(248.0))
         .on_edit(|s: &mut App| &mut s.search)
@@ -417,6 +420,9 @@ fn main(s: &App, k: &'static Kit) -> El {
         content = content.child(
             row()
                 .key("error")
+                // Live alert: a screen reader hears a folder error arrive without having
+                // to stumble on the banner above the rows.
+                .role("alert")
                 .w_full()
                 .px(12.0)
                 .py(8.0)
