@@ -158,7 +158,10 @@ impl Engine {
             let mut buf = vec![0u8; size];
             let options = FormatOptions::new().with_trim(true).with_unwrap(true);
             match self.vt.format_selection_buf(options, &mut buf) {
-                Ok(Some(len)) => return String::from_utf8(buf[..len].to_vec()).ok(),
+                Ok(Some(len)) => {
+                    buf.truncate(len);
+                    return String::from_utf8(buf).ok();
+                }
                 Ok(None) => return None,
                 Err(ghostty_vt::Error::OutOfSpace { required }) => {
                     if required <= size {

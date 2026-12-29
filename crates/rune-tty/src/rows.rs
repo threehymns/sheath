@@ -37,7 +37,7 @@ pub(crate) fn line_row(name: String, line: &Line, style: RowStyle, k: &'static K
     // Search matches go in first, so the selection and the cell backgrounds draw over them, the
     // order the texture uses too.
     for mark in &line.matches {
-        let width = f32::from(mark.cols.1.saturating_sub(mark.cols.0) + 1) * cell;
+        let width = span_cells(mark.cols) * cell;
         element = element.child(
             el().key(format!("match{}", mark.cols.0))
                 .absolute(f32::from(mark.cols.0) * cell, 0.0)
@@ -48,7 +48,7 @@ pub(crate) fn line_row(name: String, line: &Line, style: RowStyle, k: &'static K
         );
     }
     if let Some((start, end)) = line.selection {
-        let width = f32::from(end.saturating_sub(start) + 1) * cell;
+        let width = span_cells((start, end)) * cell;
         element = element.child(
             el().key("selected")
                 .absolute(f32::from(start) * cell, 0.0)
@@ -146,6 +146,12 @@ pub(crate) fn line_row(name: String, line: &Line, style: RowStyle, k: &'static K
         body = body.strikes(strikes);
     }
     element.child(body)
+}
+
+/// How many cells an inclusive column span covers, as a float for a width: the `+ 1` is counted in
+/// `u32` so a span ending at the last possible column cannot overflow a `u16`.
+fn span_cells((start, end): (u16, u16)) -> f32 {
+    (u32::from(end.saturating_sub(start)) + 1) as f32
 }
 
 /// The run's foreground, dimmed halfway to the background when the pen is faint, matching the
@@ -268,9 +274,16 @@ impl RowCache {
 
 #[cfg(test)]
 mod tests {
-    use super::pen_color;
+    use super::{pen_color, span_cells};
     use crate::grid::Pen;
     use rune::Color;
+
+    #[test]
+    fn a_span_at_the_last_column_counts_its_cells_without_overflow() {
+        assert_eq!(span_cells((0, 0)), 1.0);
+        assert_eq!(span_cells((4, 6)), 3.0);
+        assert_eq!(span_cells((0, u16::MAX)), 65_536.0);
+    }
 
     #[test]
     fn a_faint_pen_blends_halfway_to_the_background() {

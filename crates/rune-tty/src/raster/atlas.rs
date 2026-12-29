@@ -485,6 +485,13 @@ fn shape(face: &Face, cluster: &str) -> Option<(Vec<(u16, i32)>, u16)> {
     (!glyphs.is_empty()).then_some((glyphs, upem))
 }
 
+/// The RGBA byte length of an image `width` by `height`, or `None` when the dimensions overflow.
+fn rgba_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
 /// A colour image of `id`, when the face draws it as COLR layers or an embedded bitmap. `None`
 /// for a face with no colour tables, or a glyph that is an ordinary outline there.
 fn color(scaler: &mut Scaler, id: u16) -> Option<Glyph> {
@@ -497,11 +504,8 @@ fn color(scaler: &mut Scaler, id: u16) -> Option<Glyph> {
     ])
     .render(scaler, id)?;
     let (width, height) = (image.placement.width, image.placement.height);
-    if image.content != Content::Color
-        || width == 0
-        || height == 0
-        || image.data.len() != (width * height * 4) as usize
-    {
+    let bytes = rgba_bytes(width, height)?;
+    if image.content != Content::Color || width == 0 || height == 0 || image.data.len() != bytes {
         return None;
     }
     Some(Glyph {
@@ -512,4 +516,15 @@ fn color(scaler: &mut Scaler, id: u16) -> Option<Glyph> {
         pixels: image.data,
         color: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rgba_bytes;
+
+    #[test]
+    fn rgba_byte_counts_refuse_overflowing_dimensions() {
+        assert_eq!(rgba_bytes(2, 3), Some(24));
+        assert_eq!(rgba_bytes(u32::MAX, u32::MAX), None);
+    }
 }

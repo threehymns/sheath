@@ -195,12 +195,12 @@ impl Raster {
     ) -> Option<(u32, u32, Vec<u8>)> {
         let cell_px = (cell * scale).round().max(1.0) as u32;
         let line_px = (line * scale).round().max(1.0) as u32;
-        let width = u32::from(frame.cols) * cell_px;
-        let height = (u32::from(frame.rows) + 2) * line_px;
+        let width = u32::from(frame.cols).checked_mul(cell_px)?;
+        let height = (u32::from(frame.rows) + 2).checked_mul(line_px)?;
         if width == 0 || height == 0 {
             return None;
         }
-        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let mut rgba = vec![0u8; super::image_bytes(width, height)?];
         let bands: Vec<usize> = (0..usize::from(frame.rows) + 2).collect();
         self.paint(
             frame,
@@ -301,7 +301,9 @@ impl Cache {
     /// compose's recycled spare does not. `false` when there is nothing to copy back, so the
     /// caller diffs band by band instead.
     pub(super) fn restore_rgba(&mut self) -> bool {
-        let len = (self.width * self.height * 4) as usize;
+        let Some(len) = super::image_bytes(self.width, self.height) else {
+            return false;
+        };
         if self.rgba_current && self.rgba.len() == len {
             return true;
         }

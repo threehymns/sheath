@@ -344,14 +344,14 @@ fn read_cells(
         if width == 2 {
             line.wide.push(col);
         }
+        let cols = (col, col.saturating_add(width));
         // A blank cell still belongs to the row when it carries a background or a style: a
         // full-width bar is spaces, and trimming them would cut the bar short. A shape is
         // visible for the same reason, so its column is kept too.
         if scratch != " " || styled || pen.bg.is_some() || filled {
             used = end;
-            used_cols = col + width;
+            used_cols = cols.1;
         }
-        let cols = (col, col + width);
         col = col.saturating_add(1);
         match line.runs.last_mut() {
             Some(run) if run.pen == pen => {
