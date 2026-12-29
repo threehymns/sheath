@@ -593,7 +593,7 @@ fn a_drag_onto_a_sidebar_place_moves_the_selection_there() {
         "test-place".to_owned(),
         crate::app::PlaceAt {
             rect,
-            path: destination.clone(),
+            path: Some(destination.clone()),
             section: crate::places::Section::Favourites,
             index: 0,
         },
@@ -855,6 +855,77 @@ fn dropping_a_row_on_an_unmounted_drive_does_nothing() {
     rt.pointer_up(x1, y1);
     rt.frame(0.1);
     assert!(dir.path().join("file2.txt").exists());
+}
+
+#[test]
+fn a_copy_drop_on_an_unmounted_volume_place_lands_nothing() {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join("places.kdl");
+    fs::write(
+        &file,
+        "favourites {\n    place \"volume:stick\" name=\"Stick\" path=\"/nonexistent/old-stick\"\n}\n",
+    )
+    .unwrap();
+    let mut app = app(&dir);
+    app.places = crate::places::Places::at(file);
+    app.drives = crate::drives::Drives::fixed(vec![crate::drives::Drive {
+        id: "volume:stick".to_owned(),
+        name: "Stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: None,
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    let (x1, y1) = rt
+        .find("place-volume:stick")
+        .expect("the unmounted volume place is on screen");
+    let before = {
+        let mut names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    click(&mut rt, "f:file2.txt");
+    let (x0, y0) = name_point(&rt, "f:file2.txt");
+    rt.pointer_down(x0, y0);
+    rt.frame(0.05);
+    rt.pointer_move(x1, y1);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.drop_place(),
+        None,
+        "an unmounted volume place takes no center drop"
+    );
+    rt.physical_input(PhysicalInput::Modifiers(copy_key()));
+    rt.pointer_move(x1, y1 + 1.0);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.drop_place(),
+        None,
+        "the copy key does not aim the drop at the current folder"
+    );
+    rt.pointer_up(x1, y1 + 1.0);
+    rt.frame(0.1);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+
+    assert!(
+        dir.path().join("file2.txt").exists(),
+        "the original stayed put"
+    );
+    let after = {
+        let mut names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(after, before, "nothing was copied into the current folder");
 }
 
 #[test]
@@ -1478,6 +1549,77 @@ fn an_own_drag_from_another_window_dropped_on_a_places_edge_adds_the_place_and_k
 
     // A's session ends under the negotiated Move: inserting the place in B must not
     // let A's moved cleanup delete the original.
+    source_window.finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
+    assert!(source.exists(), "inserting a place deleted nothing");
+}
+
+#[test]
+fn an_own_drag_from_another_window_dropped_on_an_unmounted_volumes_edge_adds_the_place_and_keeps_the_file()
+ {
+    let dir = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join("places.kdl");
+    fs::write(
+        &file,
+        "favourites {\n    place \"volume:stick\" name=\"Stick\" path=\"/nonexistent/old-stick\"\n}\n",
+    )
+    .unwrap();
+    let mut source_window = app(&dir);
+    source_window.select_id("f:file2.txt");
+    source_window.own_drag_out = true;
+    source_window.own_drag_pressed = Some("f:file2.txt".to_owned());
+    source_window.clear_own_drop_left();
+
+    let mut app = app(&dir);
+    app.places = crate::places::Places::at(file);
+    app.drives = crate::drives::Drives::fixed(vec![crate::drives::Drive {
+        id: "volume:stick".to_owned(),
+        name: "Stick".to_owned(),
+        device: "/dev/stick".to_owned(),
+        mountpoint: None,
+    }]);
+    app.navigate(dir.path().join("alpha"));
+    app.settle_scan();
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+    rt.frame(0.1);
+    let (rect, _) = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("place-volume:stick"))
+        .map(|e| (e.rect, ()))
+        .expect("the unmounted volume place is in B's sidebar");
+    let edge = (rect[0] + 40.0, rect[1] + 2.0);
+    let source = dir.path().join("file2.txt");
+    let ops = rune::DragOperations::COPY | rune::DragOperations::MOVE;
+
+    rt.drag_files_with(vec![source.clone()], Some(edge), Mods::default(), ops);
+    for _ in 0..5 {
+        rt.frame(0.05);
+    }
+    rt.drop_files_with(
+        vec![source.clone()],
+        Some(edge),
+        Mods::default(),
+        ops,
+        Some(rune::DragOperation::Move),
+    );
+    rt.frame(0.1);
+
+    assert!(
+        rt.state
+            .places
+            .places(crate::places::Section::Favourites)
+            .iter()
+            .any(|place| place.path == source),
+        "the edge drop inserted the file as a place"
+    );
+    assert!(
+        !dir.path().join("alpha").join("file2.txt").exists(),
+        "nothing was transferred into the current folder"
+    );
+    assert!(source.exists());
+
     source_window.finish_external_drag("f:file2.txt", rune::DragOutcome::Moved);
     assert!(source.exists(), "inserting a place deleted nothing");
 }
