@@ -23,9 +23,9 @@ impl Listing {
         let (mut folders, mut bytes) = (0usize, 0u64);
         for entry in self.selected_rows() {
             if entry.is_dir {
-                folders += 1;
+                folders = folders.saturating_add(1);
             } else {
-                bytes += entry.size;
+                bytes = bytes.saturating_add(entry.size);
             }
         }
         self.stats_cache
@@ -36,5 +36,24 @@ impl Listing {
     pub(super) fn bump_selection(&mut self) {
         self.selection_version = self.selection_version.wrapping_add(1);
         self.stats_cache.set(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Listing;
+    use crate::app::Entry;
+
+    #[test]
+    fn a_selection_bigger_than_a_u64_saturates_instead_of_overflowing() {
+        let mut listing = Listing::default();
+        let mut huge = Entry::fixture("huge.bin", false);
+        huge.size = u64::MAX;
+        let mut more = Entry::fixture("more.bin", false);
+        more.size = 1;
+        let folder = Entry::fixture("folder", true);
+        listing.adopt(vec![huge, more, folder]);
+        listing.select_all();
+        assert_eq!(listing.selection_stats(), (1, u64::MAX));
     }
 }
