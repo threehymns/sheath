@@ -16,7 +16,10 @@ pub fn report(text: &str) -> Report {
     let mut report = Report::default();
     for line in text.lines() {
         if let Some(index) = line.strip_prefix("filter ") {
-            report.filter = index.trim().parse().ok();
+            // A malformed line leaves any earlier valid index in place.
+            if let Ok(index) = index.trim().parse() {
+                report.filter = Some(index);
+            }
         } else if let Some(rest) = line.strip_prefix("choice ") {
             let Some((id, value)) = rest.split_once('\t') else {
                 continue;

@@ -103,6 +103,10 @@ fn cached_socket(runtime: &Path, cache: &DisplayCache) -> Option<OsString> {
 }
 
 pub(super) fn wayland_session(session: Option<&OsStr>, display: Option<&OsStr>) -> bool {
+    // An empty variable names nothing: a unit starts a Wayland service with an empty `DISPLAY`
+    // sometimes, and that must count the same as no `DISPLAY` at all.
+    let session = session.filter(|kind| !kind.is_empty());
+    let display = display.filter(|value| !value.is_empty());
     match session {
         Some(kind) => kind.to_str() == Some("wayland"),
         None => display.is_none(),

@@ -474,4 +474,12 @@ fn a_nested_compositor_is_no_display_for_an_x11_session() {
         !wayland_session(None, Some(OsStr::new(":0"))),
         "a DISPLAY without logind's word is an X11 session too"
     );
+    assert!(
+        wayland_session(None, Some(OsStr::new(""))),
+        "an empty DISPLAY names no X server"
+    );
+    assert!(
+        wayland_session(Some(OsStr::new("")), None),
+        "an empty session type is as unset as a missing one"
+    );
 }
