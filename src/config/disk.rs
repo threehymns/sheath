@@ -37,6 +37,24 @@ pub(super) fn text_hash(text: &str) -> u64 {
     hash
 }
 
+/// The stamp to record for `text`, given the metadata stamp taken before the read. A file
+/// whose metadata could not be read still gets a text stamp, so a watcher that missed one
+/// metadata call keeps comparing hashes instead of treating every later read as unchanged.
+fn stamp_with_text(stamp: Option<Stamp>, text: &str) -> Stamp {
+    let hash = Some(text_hash(text));
+    match stamp {
+        Some(mut stamp) => {
+            stamp.hash = hash;
+            stamp
+        }
+        None => Stamp {
+            modified: None,
+            len: text.len() as u64,
+            hash,
+        },
+    }
+}
+
 /// One file as a worker found it: the stamp it had, and its text or why it couldn't be read.
 pub(super) struct Readback {
     pub name: &'static str,
@@ -48,13 +66,14 @@ pub(super) struct Readback {
 pub(super) fn read(name: &'static str, path: PathBuf) -> Readback {
     // The stamp comes first, so a write that lands mid-read is caught by the next read rather
     // than being recorded under an older stamp.
-    let mut stamp = stamp_of(&path);
+    let stamp = stamp_of(&path);
     let text = fs::read_to_string(&path);
     // The hash is of the text just read, on this worker: a rewrite that keeps the size and
     // the mtime still stamps differently from the text it replaced.
-    if let (Some(stamp), Ok(text)) = (&mut stamp, &text) {
-        stamp.hash = Some(text_hash(text));
-    }
+    let stamp = match &text {
+        Ok(text) => Some(stamp_with_text(stamp, text)),
+        Err(_) => stamp,
+    };
     Readback {
         name,
         path,
@@ -68,4 +87,33 @@ pub(super) fn read_all(wanted: Vec<(&'static str, PathBuf)>) -> Vec<Readback> {
         .into_iter()
         .map(|(name, path)| read(name, path))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_without_metadata_still_stamps_the_text() {
+        let first = stamp_with_text(None, "settings {}\n");
+        assert_eq!(first.len, 12);
+        assert_eq!(first.hash, Some(text_hash("settings {}\n")));
+        assert_eq!(first.modified, None);
+
+        let changed = stamp_with_text(None, "settings { show-hidden #true }\n");
+        assert_ne!(first, changed, "a rewrite still changes the text stamp");
+    }
+
+    #[test]
+    fn a_read_with_metadata_keeps_its_metadata_and_adds_the_hash() {
+        let meta = Stamp {
+            modified: Some(SystemTime::UNIX_EPOCH),
+            len: 9,
+            hash: None,
+        };
+        let stamped = stamp_with_text(Some(meta), "a \"11111\"\n");
+        assert_eq!(stamped.modified, meta.modified);
+        assert_eq!(stamped.len, meta.len);
+        assert_eq!(stamped.hash, Some(text_hash("a \"11111\"\n")));
+    }
 }
