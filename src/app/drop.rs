@@ -523,10 +523,13 @@ impl App {
                     // `at.path` is the place's folder — a file place's holding folder — so a
                     // file place is named by that folder here, as the drop lands there.
                     drag.target_name = self.places.get(id).map(|place| {
-                        if place.is_volume() || at.path == place.path {
+                        if place.is_volume() || at.path.as_deref() == Some(place.path.as_path()) {
                             place.name.clone()
                         } else {
-                            crumb_name(&at.path)
+                            at.path
+                                .as_deref()
+                                .map(crumb_name)
+                                .unwrap_or_else(|| place.name.clone())
                         }
                     });
                     drag.op = self.resolve_transfer(drag, path, false);
