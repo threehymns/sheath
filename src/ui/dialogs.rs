@@ -8,7 +8,7 @@ use super::inspector::selection_names;
 mod menus;
 pub(super) use menus::{drive_menu, empty_menu, header_menu, place_menu, row_menu};
 
-pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
+pub(super) fn sheet_layer(_s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
     match sheet.kind {
         SheetKind::Rename => prompt_sheet(
             sheet,
@@ -19,6 +19,7 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             "Choose a new name for the selected item.",
             "Rename",
             "Name",
+            "New name",
             "Press Return to rename. Escape cancels.",
         ),
         SheetKind::RenameMany => prompt_sheet(
@@ -30,6 +31,7 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             "Rename the selected items together, in the order they read.",
             "Rename",
             "Name",
+            "New name",
             "Each item takes this name and a number, keeping its extension: Item 1.txt, \
              Item 2.txt. Press Return to rename. Escape cancels.",
         ),
@@ -42,6 +44,7 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             "Choose a new name for this folder or file itself.",
             "Rename",
             "Name",
+            "New name",
             "Renames it on disk; the sidebar follows. Press Return to rename. Escape cancels.",
         ),
         SheetKind::Move => prompt_sheet(
@@ -56,6 +59,7 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
                 "Move the selected item into another folder."
             },
             "Move",
+            "Destination folder",
             "Destination folder",
             "A folder path. Use ~ for your home folder.",
         ),
@@ -72,10 +76,11 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             },
             "Extract",
             "Destination folder",
+            "Destination folder",
             "A folder path. Use ~ for your home folder.",
         ),
-        SheetKind::Trash => trash_sheet(s, sheet, k, layers),
-        SheetKind::Delete => delete_sheet(s, sheet, k, layers),
+        SheetKind::Trash => trash_sheet(sheet, k, layers),
+        SheetKind::Delete => delete_sheet(sheet, k, layers),
         SheetKind::Navigate => prompt_sheet(
             sheet,
             k,
@@ -84,6 +89,7 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             "Go to Folder",
             "Type a path to open its folder.",
             "Go",
+            "Folder path",
             "Folder path",
             "Use ~ for your home folder. Press Return to go. Escape cancels.",
         ),
@@ -100,10 +106,14 @@ fn prompt_sheet(
     description: &str,
     action: &str,
     placeholder: &str,
+    // The field's accessible name: what the field is for, spoken even when it already
+    // holds text the placeholder no longer shows. Accessibility-only; nothing paints.
+    label: &str,
     hint: &str,
 ) {
     let input = TextInput::new(&sheet.edit)
         .placeholder(placeholder)
+        .label(label)
         .width(None)
         .on_edit(|s: &mut App| s.sheet_edit())
         .on_submit(|s: &mut App, tx| s.submit_sheet(tx))
@@ -161,85 +171,64 @@ fn prompt_sheet(
         .build(k, layers);
 }
 
-fn trash_sheet(_s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
-    let mut body = col()
-        .key("trash-body")
-        .w_full()
-        .px(16.0)
-        .pb(16.0)
-        .gap(10.0)
-        .child(
-            text(sheet.name.clone())
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .max_lines(2)
-                .w_full(),
-        );
-    if sheet.many() {
-        body = body.child(selection_names(sheet, k));
-    }
-    if let Some(error) = &sheet.error {
-        body = body.child(error_text(k, error));
-    }
-    let cancel = Button::new("Cancel")
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Regular)
-        .on_press(|s: &mut App| s.close_sheet())
-        .build(k)
-        .key("trash-cancel")
-        .default_button();
+fn trash_sheet(sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
     // A browser tab has no system Trash: trashing there removes the item for good (see
     // `trash_targets` in the app), so the sheet says so instead of promising a Trash.
     let on_web = cfg!(target_arch = "wasm32");
-    let confirm = Button::new(if on_web {
-        "Delete Permanently"
+    let (title, description, confirm) = if on_web {
+        (
+            "Delete Permanently?",
+            if sheet.many() {
+                "The items will be deleted permanently and cannot be undone."
+            } else {
+                "The item will be deleted permanently and cannot be undone."
+            },
+            "Delete Permanently",
+        )
     } else {
-        "Move to Trash"
-    })
-    .variant(ButtonVariant::Danger)
-    .icon(&theme::icons::TRASH)
-    .control_size(ControlSize::Regular)
-    .on_press(|s: &mut App, tx: &mut rune::Tx| s.submit_sheet(tx))
-    .build(k)
-    .key("trash-submit");
-    body = body.child(
-        row()
-            .w_full()
-            .justify_end()
-            .gap(8.0)
-            .child(cancel)
-            .child(confirm),
-    );
-    Dialog::new(
-        "trash",
-        if on_web {
-            "Delete Permanently?"
-        } else {
-            "Move to Trash?"
-        },
-    )
-    .description(if on_web {
-        if sheet.many() {
-            "The items will be deleted permanently and cannot be undone."
-        } else {
-            "The item will be deleted permanently and cannot be undone."
-        }
-    } else if sheet.many() {
-        "The items will move to the system Trash."
-    } else {
-        "The item will move to the system Trash."
-    })
-    .width(400.0)
-    .fit()
-    .open(true)
-    .child(body)
-    .on_close(|s: &mut App| s.close_sheet())
-    .build(k, layers);
+        (
+            "Move to Trash?",
+            if sheet.many() {
+                "The items will move to the system Trash."
+            } else {
+                "The item will move to the system Trash."
+            },
+            "Move to Trash",
+        )
+    };
+    confirm_sheet(sheet, k, layers, "trash", title, description, confirm);
 }
 
-fn delete_sheet(_s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
+fn delete_sheet(sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
+    confirm_sheet(
+        sheet,
+        k,
+        layers,
+        "delete",
+        "Delete Permanently?",
+        if sheet.many() {
+            "The items will be deleted and cannot be recovered from the Trash."
+        } else {
+            "The item will be deleted and cannot be recovered from the Trash."
+        },
+        "Delete",
+    );
+}
+
+/// The sheet that asks before a destructive action: the item's name, the selection when there
+/// is more than one, any error the last attempt left, and Cancel beside the confirming button.
+#[allow(clippy::too_many_arguments)]
+fn confirm_sheet(
+    sheet: &Sheet,
+    k: &Kit,
+    layers: &mut Vec<El>,
+    id: &str,
+    title: &str,
+    description: &str,
+    confirm: &str,
+) {
     let mut body = col()
-        .key("delete-body")
+        .key(format!("{id}-body"))
         .w_full()
         .px(16.0)
         .pb(16.0)
@@ -262,15 +251,15 @@ fn delete_sheet(_s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
         .control_size(ControlSize::Regular)
         .on_press(|s: &mut App| s.close_sheet())
         .build(k)
-        .key("delete-cancel")
+        .key(format!("{id}-cancel"))
         .default_button();
-    let confirm = Button::new("Delete")
+    let confirm = Button::new(confirm)
         .variant(ButtonVariant::Danger)
         .icon(&theme::icons::TRASH)
         .control_size(ControlSize::Regular)
         .on_press(|s: &mut App, tx: &mut rune::Tx| s.submit_sheet(tx))
         .build(k)
-        .key("delete-submit");
+        .key(format!("{id}-submit"));
     body = body.child(
         row()
             .w_full()
@@ -279,12 +268,8 @@ fn delete_sheet(_s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
             .child(cancel)
             .child(confirm),
     );
-    Dialog::new("delete", "Delete Permanently?")
-        .description(if sheet.many() {
-            "The items will be deleted and cannot be recovered from the Trash."
-        } else {
-            "The item will be deleted and cannot be recovered from the Trash."
-        })
+    Dialog::new(id, title)
+        .description(description)
         .width(400.0)
         .fit()
         .open(true)

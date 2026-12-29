@@ -1,11 +1,11 @@
-use crate::app::{App, FILES, ROW_HEIGHT};
+use crate::app::{App, Entry, FILES, ROW_HEIGHT};
 use crate::format;
 use crate::icons;
 use crate::keybinds::Action;
 use chrono::{DateTime, Local};
 use rune::{
-    Align, Cursor, Drag, El, GrowthSpec, Key, Orientation, Phase, Spring, SurfaceFit, Transition,
-    Tx, col, el, icon, memo, row, text,
+    Align, Cursor, Drag, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec, Spring, SurfaceFit,
+    Transition, Tx, col, el, icon, memo, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SortDir, TableStyle, file_icon, glyphs};
 use std::borrow::Cow;
@@ -84,12 +84,21 @@ pub(super) fn file_table(s: &App, k: &'static Kit, cut: bool) -> El {
             .h_full()
             .min_h(0.0),
     );
-    table.child(file_header(s, k, &style)).child(scroll::area(
-        s,
-        FILES,
-        viewport,
-        file_rows(s, k, style),
-    ))
+    let scroll = s.files_scroll();
+    table.child(file_header(s, k, &style)).child(
+        viewport
+            .key(FILES)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .on_scroll_offset(move |at| scroll.set(at))
+            .on_layout_tx(|s: &mut App, rect, tx: &mut Tx| {
+                if !s.record_view(rect) {
+                    tx.live_only();
+                }
+            })
+            .child(file_rows(s, k, style)),
+    )
 }
 
 fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
@@ -103,6 +112,9 @@ fn file_header(s: &App, k: &Kit, style: &TableStyle) -> El {
         .h(style.header_height)
         .center_y()
         .on_secondary_press(|s: &mut App, press, _: &mut Tx| s.open_header_menu(press))
+        // The header sits beside the viewport: a wheel or an edge drag over it belongs to
+        // the list underneath, as the dropped files it already takes do.
+        .wheel_scrolls(FILES)
         .child(
             el().key("header-rule")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))
@@ -326,7 +338,7 @@ fn file_rows(s: &App, k: &'static Kit, style: TableStyle) -> El {
         })
         .virtual_rows(
             s.listing.len(),
-            ROW_HEIGHT,
+            style.row_height,
             |s: &App, i| Cow::Borrowed(s.listing.row_id(i).unwrap_or_default()),
             move |s: &App, i| file_row(s, i, k, style, now),
         )
@@ -341,6 +353,51 @@ fn visible_columns(s: &App) -> usize {
         + usize::from(s.config.show_modified)
 }
 
+/// The size a row shows for `entry`: a folder has no size to show, so its cell is a dash,
+/// and a file's is the same formatted size its Size cell carries.
+pub(super) fn entry_size_text(entry: &Entry) -> String {
+    if entry.is_dir {
+        "—".to_owned()
+    } else {
+        format::size(entry.size)
+    }
+}
+
+/// What assistive technology hears for a file entry, composed in one place so the list and
+/// the grid cannot drift apart: the name and its search folder when it was found below the
+/// one on screen, then — where the entry does not already carry its own cells for them, as
+/// a grid tile's single cell must — its kind, size and modified date, and finally the
+/// states painting alone would show: a cut entry's dimming and a loaded thumbnail. This
+/// sets only the accessible name; the strings drawn on screen are the separate `text(..)`
+/// elements beside it, so neither changes what is painted.
+pub(super) fn entry_a11y_label(
+    entry: &Entry,
+    now: DateTime<Local>,
+    cut: bool,
+    thumbnail_loaded: bool,
+    with_details: bool,
+) -> String {
+    let mut label = match entry.relative.as_deref() {
+        Some(relative) => format!("{}, {}", entry.name, relative),
+        None => entry.name.clone(),
+    };
+    if with_details {
+        label.push_str(", ");
+        label.push_str(entry.kind());
+        label.push_str(", ");
+        label.push_str(&entry_size_text(entry));
+        label.push_str(", ");
+        label.push_str(&format::table_time(entry.modified, now));
+    }
+    if cut {
+        label.push_str(", cut");
+    }
+    if with_details && thumbnail_loaded {
+        label.push_str(", thumbnail loaded");
+    }
+    label
+}
+
 fn file_row(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime<Local>) -> El {
     let Some(entry) = s.listing.row(i) else {
         return row().key(format!("row-{i}"));
@@ -348,7 +405,7 @@ fn file_row(s: &App, i: usize, k: &'static Kit, style: TableStyle, now: DateTime
     let version = row_version(s, entry, i, &style, now);
     let picked = version.picked;
     memo(entry.id.clone(), version, || {
-        file_row_body(s, i, k, style, now, picked)
+        file_row_body(s, entry, i, k, style, now, picked)
     })
 }
 
@@ -389,7 +446,7 @@ struct RowVersion<'a> {
 
 fn row_version<'a>(
     s: &App,
-    entry: &'a crate::app::Entry,
+    entry: &'a Entry,
     i: usize,
     style: &TableStyle,
     now: DateTime<Local>,
@@ -434,22 +491,20 @@ fn row_version<'a>(
 
 fn file_row_body(
     s: &App,
+    entry: &Entry,
     i: usize,
     k: &'static Kit,
     style: TableStyle,
     now: DateTime<Local>,
     picked: bool,
 ) -> El {
-    let Some(entry) = s.listing.row(i) else {
-        return row().key(format!("row-{i}"));
-    };
     let mut line = row()
         .key(entry.id.clone())
         .role("row")
         .focus_selected(s.is_selected(&entry.id))
         .row_index(i + 2)
         .w_full()
-        .h(ROW_HEIGHT)
+        .h(style.row_height)
         .center_y()
         .transition(Transition::none())
         .hover_motion(Spring::NONE, Spring::NONE);
@@ -478,18 +533,26 @@ fn file_row_body(
         line = line.outline(1.0, -1.0, k.c.border_focus);
     }
     let mut column = 1;
-    line = line.child(name_cell(s, i, k, style));
+    line = line.child(name_cell(s, entry, i, k, style, now));
     if s.config.show_kind {
         column += 1;
-        line = line.child(kind_cell(s, i, style, s.kind_width, column));
+        let cell = TextCell(entry, i, style, s.kind_width, column);
+        line = line.child(cell.text("kind", entry.kind(), style.font));
     }
     if s.config.show_size {
         column += 1;
-        line = line.child(size_cell(s, i, style, s.size_width, column));
+        let font = if entry.is_dir { style.font } else { style.mono };
+        let cell = TextCell(entry, i, style, s.size_width, column);
+        line = line.child(
+            cell.text("size", entry_size_text(entry), font)
+                .justify_end(),
+        );
     }
     if s.config.show_modified {
         column += 1;
-        line = line.child(modified_cell(s, i, style, s.date_width, now, column));
+        let modified = format::table_time(entry.modified, now);
+        let cell = TextCell(entry, i, style, s.date_width, column);
+        line = line.child(cell.text("modified", modified, style.font));
     }
     // A folder row takes files dropped from another app into itself; a file row takes none,
     // and the drop falls through to the folder on screen around it.
@@ -509,10 +572,14 @@ fn file_row_body(
     line
 }
 
-fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle) -> El {
-    let Some(entry) = s.listing.row(i) else {
-        return row();
-    };
+fn name_cell(
+    s: &App,
+    entry: &Entry,
+    i: usize,
+    k: &'static Kit,
+    style: TableStyle,
+    now: DateTime<Local>,
+) -> El {
     let glyph = if entry.is_dir {
         &glyphs::FOLDER
     } else {
@@ -564,6 +631,16 @@ fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle) -> El {
     row()
         .key(format!("cell-name-{}", entry.id))
         .role("gridcell")
+        // The list's kind, size and date are their own cells, so this cell names only the
+        // entry (and its search folder): a cut entry says so here, where its dimming is
+        // otherwise painting alone.
+        .label(entry_a11y_label(
+            entry,
+            now,
+            s.is_cut(&entry.path),
+            false,
+            false,
+        ))
         .row_index(i + 2)
         .column_index(1)
         .w_full()
@@ -581,7 +658,7 @@ fn name_cell(s: &App, i: usize, k: &'static Kit, style: TableStyle) -> El {
 fn leading(
     s: &App,
     k: &'static Kit,
-    entry: &crate::app::Entry,
+    entry: &Entry,
     glyph: &'static rune::Icon,
     icon_color: rune::Color,
 ) -> El {
@@ -637,77 +714,24 @@ pub(super) fn drag_handle(pic: El, id: &str) -> El {
         })
 }
 
-fn kind_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) -> El {
-    let Some(entry) = s.listing.row(i) else {
-        return row();
-    };
-    row()
-        .key(format!("cell-kind-{}", entry.id))
-        .role("gridcell")
-        .row_index(i + 2)
-        .column_index(column)
-        .w(width)
-        .h_full()
-        .px(style.cell_pad)
-        .center_y()
-        .child(
-            text(entry.kind().to_owned())
-                .font(style.font)
-                .color(style.muted)
-                .truncate()
-                .shrink(),
-        )
-}
+/// The shared frame of the list's kind, size and modified cells: one gridcell's geometry,
+/// with the text and font each column chooses.
+struct TextCell<'a>(&'a Entry, usize, TableStyle, f32, usize);
 
-fn size_cell(s: &App, i: usize, style: TableStyle, width: f32, column: usize) -> El {
-    let Some(entry) = s.listing.row(i) else {
-        return row();
-    };
-    let (body, font) = if entry.is_dir {
-        ("—".to_owned(), style.font)
-    } else {
-        (format::size(entry.size), style.mono)
-    };
-    row()
-        .key(format!("cell-size-{}", entry.id))
-        .role("gridcell")
-        .row_index(i + 2)
-        .column_index(column)
-        .w(width)
-        .h_full()
-        .px(style.cell_pad)
-        .justify_end()
-        .center_y()
-        .child(text(body).font(font).color(style.muted).truncate().shrink())
-}
-
-fn modified_cell(
-    s: &App,
-    i: usize,
-    style: TableStyle,
-    width: f32,
-    now: DateTime<Local>,
-    column: usize,
-) -> El {
-    let Some(entry) = s.listing.row(i) else {
-        return row();
-    };
-    row()
-        .key(format!("cell-modified-{}", entry.id))
-        .role("gridcell")
-        .row_index(i + 2)
-        .column_index(column)
-        .w(width)
-        .h_full()
-        .px(style.cell_pad)
-        .center_y()
-        .child(
-            text(format::table_time(entry.modified, now))
-                .font(style.font)
-                .color(style.muted)
-                .truncate()
-                .shrink(),
-        )
+impl TextCell<'_> {
+    fn text(self, kind: &str, body: impl rune::IntoTextStr, font: rune::TextStyle) -> El {
+        let TextCell(entry, index, style, width, column) = self;
+        row()
+            .key(format!("cell-{kind}-{}", entry.id))
+            .role("gridcell")
+            .row_index(index + 2)
+            .column_index(column)
+            .w(width)
+            .h_full()
+            .px(style.cell_pad)
+            .center_y()
+            .child(text(body).font(font).color(style.muted).truncate().shrink())
+    }
 }
 
 pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {

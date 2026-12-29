@@ -2,9 +2,11 @@ use crate::app::App;
 use crate::config;
 use crate::keybinds::{Action, Keybinds};
 use crate::settings::Setting;
+use crate::settings_search::SettingsTarget;
 use actions::{Outcome, Recorder, default_shortcut};
 use actions_ui::{KeybindHost, Palette, PaletteHost};
-use rune::{El, PhysicalInput, Shortcut, ShortcutError, Tx, col};
+use rune::{El, PhysicalInput, Shortcut, ShortcutError, Tx};
+use rune_kit::Kit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -60,6 +62,7 @@ impl App {
 
     pub fn open_settings(&mut self) {
         if self.settings.is_none() {
+            self.reset_settings_search();
             self.settings = Some(SettingsTab::General);
         }
     }
@@ -87,6 +90,16 @@ impl App {
         self.close_settings();
     }
 
+    /// Escape from inside the dialog clears an active search first; with the query empty it
+    /// dismisses the dialog (or a rule form) as before.
+    pub fn escape_settings(&mut self) {
+        if !self.settings_search.query_text().is_empty() {
+            self.clear_settings_query();
+            return;
+        }
+        self.dismiss_settings();
+    }
+
     pub fn close_settings(&mut self) {
         self.settings = None;
         self.rule_edit = None;
@@ -94,6 +107,7 @@ impl App {
         self.rule_drag = Default::default();
         self.rule_query = None;
         self.rule_reveal = None;
+        self.reset_settings_search();
     }
 
     pub fn open_config_in_editor(&mut self) {
@@ -164,9 +178,9 @@ impl App {
     }
 
     pub fn action_enabled(&self, action: Action) -> bool {
-        // A browser tab has no filesystem aliases to make and no file manager to reveal
-        // in, so neither command is offered there however it is reached.
-        if cfg!(target_arch = "wasm32") && matches!(action, Action::MakeAlias | Action::Reveal) {
+        // A browser tab has no filesystem aliases to make, so that command is not offered
+        // there however it is reached.
+        if cfg!(target_arch = "wasm32") && matches!(action, Action::MakeAlias) {
             return false;
         }
         // A picker changes nothing on disk beyond its New Folder: the commands that would
@@ -216,7 +230,6 @@ impl App {
                     | Action::MakeAlias
                     | Action::NewFolder
                     | Action::NewFile
-                    | Action::Reveal
             )
         {
             return false;
@@ -226,7 +239,7 @@ impl App {
             Action::Forward => self.can_forward(),
             Action::EnclosingFolder => self.in_archive() || self.can_up(),
             Action::Rename => self.selection_len() > 0,
-            Action::CopyPath | Action::CopyName => self.selection_len() > 0,
+            Action::CopyPath => self.selection_len() > 0,
             Action::Move
             | Action::Trash
             | Action::Delete
@@ -241,7 +254,6 @@ impl App {
             Action::Extract => self.in_archive() && self.selection_len() > 0,
             Action::SelectAll => !self.listing.is_empty(),
             Action::OpenTerminal => !self.in_archive() && crate::vfs::is_dir(&self.cwd),
-            Action::Reveal => self.listing.focused().is_some(),
             Action::DeselectAll => self.selection_len() > 0,
             Action::InvertSelection => !self.listing.is_empty(),
             Action::SaveLayoutRule => !self.rules_read_only(),
@@ -279,7 +291,6 @@ impl App {
             Action::Delete => self.begin_delete(),
             Action::Copy => self.copy_selection(false, tx),
             Action::CopyPath => self.copy_paths(tx),
-            Action::CopyName => self.copy_names(tx),
             Action::AddPlace => self.add_current_place(),
             Action::MakeAlias => self.make_aliases(),
             Action::Extract => self.begin_extract(),
@@ -299,7 +310,6 @@ impl App {
             Action::HideEntry => self.pin_entry(true),
             Action::PickRule => self.open_rule_picker(),
             Action::OpenTerminal => self.toggle_terminal(),
-            Action::Reveal => self.reveal_selected(),
         }
     }
 }
@@ -336,22 +346,6 @@ impl PaletteHost<Action> for App {
     fn palette_close(&mut self) {
         self.close_palette();
     }
-
-    fn palette_scroll(&self, content: El) -> El {
-        scroll::area(
-            self,
-            "command-scroll",
-            col()
-                .w_full()
-                .max_h(380.0)
-                .scroll_edge_fade(12.0)
-                .scroll_margin(
-                    actions_ui::palette::CLEARANCE_ROWS
-                        * (actions_ui::palette::ROW_HEIGHT + actions_ui::palette::ROW_GAP),
-                ),
-            content,
-        )
-    }
 }
 
 impl KeybindHost<Action> for App {
@@ -386,5 +380,17 @@ impl KeybindHost<Action> for App {
             .write_error
             .clone()
             .or_else(|| self.store.error(config::KEYBINDS).map(str::to_owned))
+    }
+
+    fn decorate_keybind_row(&self, action: Action, row: El, k: &Kit) -> El {
+        let target = SettingsTarget::Keybind(action);
+        let mut row = row.key(target.dom_key(&self.rules));
+        if let Some(strength) = self.settings_search.pulse(target) {
+            row = row
+                .radius(k.radius.md)
+                .fill(k.c.bg_base.mix(k.c.border_focus, 0.10 * strength))
+                .border(1.0, k.alpha(k.c.border_focus, 0.65 * strength));
+        }
+        row
     }
 }

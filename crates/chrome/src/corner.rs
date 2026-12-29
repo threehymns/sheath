@@ -144,9 +144,9 @@ impl CornerControl {
 
     pub fn backdrop(&self, backdrop: Color, edge: Color) -> El {
         let cut = self.cut();
-        let (width, _) = cut.bounds();
+        let (width, height) = cut.bounds();
         cut.build(backdrop, edge)
-            .absolute(self.left(width), self.top())
+            .absolute(self.left(width), self.cut_top(height))
             .key("corner-cut")
     }
 
@@ -173,6 +173,13 @@ impl CornerControl {
             Corner::BottomRight | Corner::BottomLeft => {
                 self.panel[1] + self.panel[3] - self.inset - self.size.1
             }
+        }
+    }
+
+    fn cut_top(&self, height: f32) -> f32 {
+        match self.corner {
+            Corner::TopRight | Corner::TopLeft => self.top(),
+            Corner::BottomRight | Corner::BottomLeft => self.top() + self.size.1 - height,
         }
     }
 }
@@ -208,5 +215,38 @@ mod tests {
             points.iter().any(|[x, _]| (*x - width).abs() < 0.01),
             "a mirrored bite reaches the drawing's right edge"
         );
+    }
+
+    #[test]
+    fn a_bottom_corner_cut_ends_on_the_controls_bottom() {
+        for corner in [Corner::BottomRight, Corner::BottomLeft] {
+            let control = CornerControl {
+                panel: [0.0, 0.0, 880.0, 600.0],
+                corner,
+                radius: 16.0,
+                inset: 8.0,
+                size: (76.0, 26.0),
+                gap: 8.0,
+            };
+            let cut = control.cut();
+            let (width, height) = cut.bounds();
+            let top = control.cut_top(height);
+            let bottom = control.top() + control.size.1;
+            assert_eq!(bottom, 600.0 - 8.0);
+            assert_eq!(top + height, bottom, "the cut ends on the control's bottom");
+            assert!(top >= 0.0, "the cut stays inside the panel");
+            let right = match corner {
+                Corner::BottomRight => 880.0 - 8.0,
+                Corner::BottomLeft => 8.0 + width,
+                _ => unreachable!(),
+            };
+            assert_eq!(control.left(width) + width, right);
+            let points = cut.edge();
+            assert!(points.iter().all(|[_, y]| (0.0..=height).contains(y)));
+            assert!(
+                points.iter().any(|[_, y]| (*y - height).abs() < 0.01),
+                "a bottom bite reaches the drawing's bottom edge"
+            );
+        }
     }
 }

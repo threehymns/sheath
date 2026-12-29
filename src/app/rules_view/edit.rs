@@ -36,38 +36,51 @@ impl App {
         self.rule_reveal = Some((format!("rule-editor-{index}"), 1));
     }
 
-    fn new_rule(&self, kind: Kind) -> Rule {
-        let mut rule = Rule {
-            name: None,
-            kind,
-            matches: Vec::new(),
-            excludes: Vec::new(),
-            props: Props::default(),
-        };
+    pub(super) fn new_rule(&self, kind: Kind) -> Rule {
         match kind {
-            Kind::Folder => {
-                rule.matches.push(Matcher {
+            Kind::Folder => Rule {
+                name: None,
+                kind,
+                matches: vec![Matcher {
                     path: Some(App::short_path(&self.cwd)),
                     ..Matcher::default()
-                });
-                rule.props.layout = Prop::Set(self.layout);
-                rule.props.sort =
-                    Prop::Set(SortKey::from_column(&self.sort.0).unwrap_or(SortKey::Name));
-                rule.props.direction = Prop::Set(self.sort.1);
-                rule.props.show_hidden = Prop::Set(self.show_hidden);
-            }
-            Kind::Entry => {
-                let entry = self.listing.focused().and_then(|id| self.listing.find(id));
-                if let Some(entry) = entry {
-                    rule.matches.push(Matcher {
-                        path: Some(App::short_path(&entry.path)),
-                        ..Matcher::default()
-                    });
-                    rule.props.hidden = Prop::Set(false);
-                }
-            }
+                }],
+                excludes: Vec::new(),
+                props: Props {
+                    layout: Prop::Set(self.layout),
+                    sort: Prop::Set(SortKey::from_column(&self.sort.0).unwrap_or(SortKey::Name)),
+                    direction: Prop::Set(self.sort.1),
+                    show_hidden: Prop::Set(self.show_hidden),
+                    hidden: Prop::Unset,
+                },
+            },
+            Kind::Entry => self.focused_entry_rule(false).unwrap_or(Rule {
+                name: None,
+                kind,
+                matches: Vec::new(),
+                excludes: Vec::new(),
+                props: Props::default(),
+            }),
         }
-        rule
+    }
+
+    /// A rule for the selected entry, with its hidden property set to `hidden`.
+    pub(super) fn focused_entry_rule(&self, hidden: bool) -> Option<Rule> {
+        let id = self.listing.focused()?;
+        let entry = self.listing.find(id)?;
+        Some(Rule {
+            name: None,
+            kind: Kind::Entry,
+            matches: vec![Matcher {
+                path: Some(App::short_path(&entry.path)),
+                ..Matcher::default()
+            }],
+            excludes: Vec::new(),
+            props: Props {
+                hidden: Prop::Set(hidden),
+                ..Props::default()
+            },
+        })
     }
 
     pub fn toggle_rule_edit(&mut self, index: usize) {
@@ -101,9 +114,6 @@ impl App {
     }
 
     pub fn discard_rule_edit(&mut self) {
-        if let Some(edit) = self.rule_edit.as_mut() {
-            edit.discard();
-        }
         self.rule_edit = None;
     }
 
@@ -215,7 +225,8 @@ impl App {
         let Some(edit) = self.rule_edit.as_mut() else {
             return;
         };
-        debug_assert!(prop.set(&mut edit.draft.props, prop.initial()));
+        let written = prop.set(&mut edit.draft.props, prop.initial());
+        debug_assert!(written);
         edit.menu = None;
         self.apply_rule_fields();
     }
@@ -275,6 +286,7 @@ impl App {
             return self.append_rule(&rule);
         }
         let index = edit.index;
+        let mut parse_error = None;
         let written = self.store.edit(config::CONFIG, |doc| {
             let Some(&at) = rule_positions(doc).get(index) else {
                 return;
@@ -283,10 +295,18 @@ impl App {
                 .format()
                 .map(|format| format.leading.clone())
                 .unwrap_or_default();
-            if let Ok(node) = format!("{leading}{text}").parse::<KdlNode>() {
-                doc.nodes_mut()[at] = node;
+            match format!("{leading}{text}").parse::<KdlNode>() {
+                Ok(node) => doc.nodes_mut()[at] = node,
+                Err(err) => parse_error = Some(format!("Couldn’t write the rule: {err}")),
             }
         });
+        if let Some(error) = parse_error {
+            self.store.write_error = Some(error.clone());
+            if let Some(edit) = self.rule_edit.as_mut() {
+                edit.error = Some(error);
+            }
+            return false;
+        }
         self.after_rule_change();
         written.is_ok()
     }

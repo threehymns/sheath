@@ -40,9 +40,11 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         || s.header_menu.is_some()
         || s.place_menu.is_some()
         || s.drive_menu.is_some()
-        || s.settings.is_some()
     {
         return false;
+    }
+    if s.settings.is_some() {
+        return s.settings_window_key(event, tx);
     }
     if s.place_rename.is_some() {
         return false;
@@ -202,18 +204,18 @@ pub fn list_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if mods.cmd || mods.ctrl || mods.alt {
         return false;
     }
-    // The grid walks by sight — rows and columns of tiles, clamped to the row a tile is
-    // in — while the list walks by line. A page is the rows that fit the viewport either
-    // way, at that layout's own row height.
+    // The grid walks by visual row — Up, Down and paging keep their column, while Left and
+    // Right cross row edges — and the list walks by line. A page is the rows that fit the
+    // viewport either way, at that layout's own row height.
     let grid = s.is_grid();
     let page = s.page_rows(if grid { GRID_ROW_HEIGHT } else { ROW_HEIGHT });
     match event.key {
-        Key::Up if grid => s.move_selection_grid(-1, 0, mods, tx),
-        Key::Down if grid => s.move_selection_grid(1, 0, mods, tx),
-        Key::Left if grid => s.move_selection_grid(0, -1, mods, tx),
-        Key::Right if grid => s.move_selection_grid(0, 1, mods, tx),
-        Key::PageUp if grid => s.move_selection_grid(-page, 0, mods, tx),
-        Key::PageDown if grid => s.move_selection_grid(page, 0, mods, tx),
+        Key::Up if grid => s.move_selection_grid(-1, mods, tx),
+        Key::Down if grid => s.move_selection_grid(1, mods, tx),
+        Key::Left if grid => s.move_selection(-1, mods, tx),
+        Key::Right if grid => s.move_selection(1, mods, tx),
+        Key::PageUp if grid => s.move_selection_grid(-page, mods, tx),
+        Key::PageDown if grid => s.move_selection_grid(page, mods, tx),
         Key::Up => s.move_selection(-1, mods, tx),
         Key::Down => s.move_selection(1, mods, tx),
         Key::PageUp => s.move_selection(-page, mods, tx),

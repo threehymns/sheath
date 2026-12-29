@@ -49,8 +49,8 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   esac
 done
 
-# Rune's release profile already builds small; wasm-opt -Oz then removes roughly 40% of the
-# bytes, so it runs by default. Binaryen may not be installed, but npm and Bun both carry it.
+# Rune's release profile already builds small; wasm-opt -Oz then shrinks it further, so it runs
+# by default. Binaryen may not be installed, but npm and Bun both carry it.
 if ((opt && !dev)); then
   if ! command -v wasm-opt >/dev/null 2>&1; then
     runner=

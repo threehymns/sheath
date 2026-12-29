@@ -60,6 +60,10 @@ fn kind(path: &Path) -> Option<Format> {
     }
 }
 
+/// One ZIP member queued for streaming extraction: its central-directory index, the name it
+/// was listed under, where it lands, and the mode and modification time to stamp on it.
+type ZipTarget = (usize, String, PathBuf, Option<u32>, Option<SystemTime>);
+
 pub(super) struct Archive {
     pub(super) file: PathBuf,
     /// The folder inside the archive on screen, empty at its root.
@@ -100,6 +104,9 @@ fn stat_for<'a>(stats: &'a mut HashMap<String, DirStat>, key: &str) -> &'a mut D
 fn dir_stats(items: &[Item]) -> HashMap<String, DirStat> {
     let mut stats: HashMap<String, DirStat> = HashMap::new();
     for item in items {
+        if archive_path_unsafe(&item.inner) {
+            continue;
+        }
         let parent = match item.inner.rsplit_once('/') {
             Some((parent, _)) => parent,
             None => "",
@@ -273,6 +280,9 @@ impl Archive {
         self.prefix_range(&prefix)
             .iter()
             .filter_map(|item| {
+                if archive_path_unsafe(&item.inner) {
+                    return None;
+                }
                 let rest = item.inner.strip_prefix(&prefix)?;
                 if rest.is_empty() || rest.contains('/') {
                     return None;
@@ -306,6 +316,9 @@ impl Archive {
         let mut entries = Vec::new();
         let mut truncated = false;
         for item in self.prefix_range(&prefix) {
+            if archive_path_unsafe(&item.inner) {
+                continue;
+            }
             let Some(rest) = item.inner.strip_prefix(&prefix) else {
                 continue;
             };
@@ -317,8 +330,8 @@ impl Archive {
             // here, as the disk walk never visits a hidden folder when they are off.
             if !show_hidden
                 && rest
-                    .split('/')
-                    .any(|part| part.starts_with('.') && part != "." && part != "..")
+                    .split(|ch| ch == '/' || (cfg!(windows) && ch == '\\'))
+                    .any(|part| part.starts_with('.'))
             {
                 continue;
             }
@@ -348,6 +361,7 @@ impl Archive {
     }
 
     /// The entry's uncompressed size, or None when the name is not a file in here.
+    #[cfg(test)]
     fn size_of(&self, inner: &str) -> Option<u64> {
         self.file_item(inner).map(|item| item.size)
     }
@@ -378,23 +392,18 @@ impl Archive {
     /// entry; links that could not be made are reported as one skipped count in the
     /// error, with the rest left in place.
     pub(super) fn write_entry(&self, inner: &str, to: &Path) -> Result<(), String> {
-        let existed = fs::lexists(to);
-        match self.write_entry_inner(inner, to) {
-            Ok(0) => Ok(()),
-            Ok(skipped) => Err(format!(
+        match self.write_entry_inner(inner, to)? {
+            0 => Ok(()),
+            skipped => Err(format!(
                 "Extracted “{}”, but {skipped} link(s) were skipped.",
                 to.display()
             )),
-            Err(error) => {
-                if !existed {
-                    remove_created(to);
-                }
-                Err(error)
-            }
         }
     }
 
     /// [`write_entry`](Self::write_entry)'s work, returning how many links were skipped.
+    /// Cleanup on failure happens only after this call has claimed `to` exclusively, so a
+    /// destination another process created first is never removed.
     fn write_entry_inner(&self, inner: &str, to: &Path) -> Result<usize, String> {
         let item = self
             .item(inner)
@@ -431,8 +440,13 @@ impl Archive {
                 fs::create_dir_all(parent)
                     .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
             }
-            self.stream_entry_to_file_exclusive(inner, to)?;
-            apply_metadata(to, item.mode, item.modified)?;
+            let mut out = create_out(to)?;
+            let result = self.stream_entry_into(inner, &mut out, to);
+            drop(out);
+            if let Err(error) = result.and_then(|()| apply_metadata(to, item.mode, item.modified)) {
+                remove_created(to);
+                return Err(error);
+            }
             return Ok(0);
         }
         // The folder's members first, every relative path checked before anything is
@@ -470,31 +484,49 @@ impl Archive {
                 format!("Couldn’t create “{}”: {err}", to.display())
             }
         })?;
+        match self.write_folder_contents(inner, to, item, &subs) {
+            Ok(skipped) => Ok(skipped),
+            Err(error) => {
+                remove_created(to);
+                Err(error)
+            }
+        }
+    }
+
+    /// Writes a folder's members into `to`, which this call has already claimed exclusively.
+    fn write_folder_contents(
+        &self,
+        inner: &str,
+        to: &Path,
+        item: &Item,
+        subs: &[(&Item, String)],
+    ) -> Result<usize, String> {
+        let prefix = format!("{inner}/");
         let mut folders: Vec<(PathBuf, Option<u32>, Option<SystemTime>)> =
             vec![(to.to_path_buf(), item.mode, item.modified)];
-        let mut hardlinks: Vec<&Item> = Vec::new();
-        let mut symlinks: Vec<&Item> = Vec::new();
+        let mut hardlinks: Vec<(&Item, &String)> = Vec::new();
+        let mut symlinks: Vec<(&Item, &String)> = Vec::new();
         let mut regulars: Vec<(&Item, String)> = Vec::new();
-        for (sub, rel) in &subs {
+        for (sub, rel) in subs {
             if sub.symlink_target.is_some() {
-                symlinks.push(sub);
+                symlinks.push((*sub, rel));
             } else if sub.hardlink_target.is_some() {
-                hardlinks.push(sub);
+                hardlinks.push((*sub, rel));
             } else if sub.is_dir {
                 let target = to.join(rel);
                 fs::create_dir_all(&target)
                     .map_err(|err| format!("Couldn’t create “{}”: {err}", target.display()))?;
                 folders.push((target, sub.mode, sub.modified));
             } else {
-                regulars.push((sub, rel.clone()));
+                regulars.push((*sub, rel.clone()));
             }
         }
         // Regular content lands first, streamed in bounded chunks and claimed
         // exclusively. Each archive is read once for all of them: restarting a tar
         // reader per member would re-decompress everything before it, and restarting
         // a ZIP reader would re-parse its central directory per member.
-        match kind(&self.file) {
-            Some(Format::Tar(gz)) => {
+        match kind(&self.file).expect("an open archive has a format") {
+            Format::Tar(gz) => {
                 let mut targets: BTreeMap<String, (PathBuf, Option<u32>, Option<SystemTime>)> =
                     BTreeMap::new();
                 for (sub, rel) in &regulars {
@@ -502,9 +534,8 @@ impl Archive {
                 }
                 stream_tar_matches(&self.file, gz, &targets)?;
             }
-            Some(Format::Zip) => {
-                let mut targets: Vec<(usize, String, PathBuf, Option<u32>, Option<SystemTime>)> =
-                    Vec::new();
+            Format::Zip => {
+                let mut targets: Vec<ZipTarget> = Vec::new();
                 for (sub, rel) in &regulars {
                     let target = to.join(rel);
                     if let Some(parent) = target.parent() {
@@ -512,30 +543,35 @@ impl Archive {
                             format!("Couldn’t create “{}”: {err}", parent.display())
                         })?;
                     }
-                    let Some(index) = sub.zip_index else {
-                        return Err(format!("“{}” is no longer in the archive.", sub.inner));
-                    };
+                    let index = sub
+                        .zip_index
+                        .expect("a ZIP regular entry carries its index");
                     targets.push((index, sub.source.clone(), target, sub.mode, sub.modified));
                 }
                 if !targets.is_empty() {
                     stream_zip_matches(&self.file, &targets)?;
                 }
             }
-            None => return Err("That file is not an archive.".into()),
         }
         let mut skipped = 0;
-        for sub in hardlinks {
-            let rel = sub.inner.strip_prefix(&prefix).unwrap_or_default();
+        for (sub, rel) in hardlinks {
             let dest = to.join(rel);
-            let target_inner = sub.hardlink_target.as_deref().unwrap_or_default();
+            let target_inner = sub
+                .hardlink_target
+                .as_deref()
+                .expect("a hardlink entry carries its target");
             let Some(target_rel) = target_inner.strip_prefix(&prefix) else {
                 skipped += 1;
                 continue;
             };
+            if target_rel.is_empty() || archive_path_unsafe(target_rel) {
+                skipped += 1;
+                continue;
+            }
             let source = to.join(target_rel);
             // Only a regular file this extraction made may be copied from: a link (none
             // exist yet) or a folder is not its content.
-            if target_rel.is_empty() || !fs::is_file(&source) || fs::is_symlink(&source) {
+            if !fs::is_file(&source) || fs::is_symlink(&source) {
                 skipped += 1;
                 continue;
             }
@@ -550,8 +586,7 @@ impl Archive {
                 .map_err(|err| format!("Couldn’t write “{}”: {err}", dest.display()))?;
             apply_metadata(&dest, sub.mode, sub.modified)?;
         }
-        for sub in &symlinks {
-            let rel = sub.inner.strip_prefix(&prefix).unwrap_or_default();
+        for (sub, rel) in symlinks {
             let dest = to.join(rel);
             if fs::lexists(&dest) {
                 return Err(already_exists(&dest));
@@ -560,7 +595,11 @@ impl Archive {
                 fs::create_dir_all(parent)
                     .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
             }
-            if create_symlink(sub.symlink_target.as_deref().unwrap_or_default(), &dest)? {
+            let target = sub
+                .symlink_target
+                .as_deref()
+                .expect("a symlink entry carries its target");
+            if create_symlink(target, &dest)? {
                 skipped += 1;
             }
         }
@@ -574,35 +613,17 @@ impl Archive {
         Ok(skipped)
     }
 
-    /// Streams one entry's bytes to `to` in bounded chunks, however large the entry
-    /// declares itself: the declared size is checked against what arrived, but no total
-    /// cap is imposed, so a large entry extracts without ever being held whole in memory.
-    /// An existing file at `to` is replaced — this is the cache path `open_archived`
-    /// writes, where the same entry is opened again and again.
-    fn stream_entry_to_file(&self, inner: &str, to: &Path) -> Result<(), String> {
-        self.stream_entry_to_file_inner(inner, to, false)
-    }
-
-    /// [`stream_entry_to_file`](Self::stream_entry_to_file) as an extraction writes it:
-    /// the destination is claimed exclusively, so a name taken since it was chosen is a
-    /// collision to report, never a file to replace underneath its owner.
-    fn stream_entry_to_file_exclusive(&self, inner: &str, to: &Path) -> Result<(), String> {
-        self.stream_entry_to_file_inner(inner, to, true)
-    }
-
-    fn stream_entry_to_file_inner(
-        &self,
-        inner: &str,
-        to: &Path,
-        exclusive: bool,
-    ) -> Result<(), String> {
+    /// Streams one entry's bytes into `out`, which the caller has already claimed at `to`,
+    /// in bounded chunks however large the entry declares itself: the declared size is
+    /// checked against what arrived, but no total cap is imposed, so a large entry extracts
+    /// without ever being held whole in memory.
+    fn stream_entry_into(&self, inner: &str, out: &mut File, to: &Path) -> Result<(), String> {
         let source = self
             .source_of(inner)
             .ok_or_else(|| format!("“{inner}” is no longer in the archive."))?;
-        match kind(&self.file) {
-            Some(Format::Zip) => stream_zip_entry(&self.file, &source, to, exclusive),
-            Some(Format::Tar(gz)) => stream_tar_entry(&self.file, gz, &source, to, exclusive),
-            None => Err("That file is not an archive.".into()),
+        match kind(&self.file).expect("an open archive has a format") {
+            Format::Zip => stream_zip_entry(&self.file, &source, out, to),
+            Format::Tar(gz) => stream_tar_entry(&self.file, gz, &source, out, to),
         }
     }
 }
@@ -615,7 +636,11 @@ impl App {
         if rest.as_os_str().is_empty() {
             return Some(String::new());
         }
-        Some(rest.to_string_lossy().replace('\\', "/"))
+        Some(if cfg!(windows) {
+            rest.to_string_lossy().replace('\\', "/")
+        } else {
+            rest.to_string_lossy().into_owned()
+        })
     }
 
     /// Opens a row that names an archive, or an entry inside the open one. `false` leaves the row
@@ -623,10 +648,13 @@ impl App {
     pub(super) fn open_archived_entry(&mut self, path: &Path, is_dir: bool) -> bool {
         if let Some(inner) = self.archive_inner(path) {
             if is_dir {
-                let file = self.archive.as_ref().map(|archive| archive.file.clone());
-                if let Some(file) = file {
-                    self.navigate_archive(file, inner);
-                }
+                let file = self
+                    .archive
+                    .as_ref()
+                    .expect("archive_inner found the archive")
+                    .file
+                    .clone();
+                self.navigate_archive(file, inner);
             } else if let Err(error) = self.open_archived(&inner) {
                 self.error = Some(error);
             }
@@ -641,35 +669,34 @@ impl App {
 
     /// Shows an archive's root as a folder.
     pub(crate) fn open_archive(&mut self, file: PathBuf) {
-        self.show_archive_location(Location::Archive {
-            file,
-            inner: String::new(),
-        });
+        self.show_archive_location(file, String::new());
     }
 
     /// Shows a folder inside an archive.
     pub(super) fn navigate_archive(&mut self, file: PathBuf, inner: String) {
-        self.show_archive_location(Location::Archive { file, inner });
+        self.show_archive_location(file, inner);
     }
 
     /// Shows an archive location only once it opens: the archive is parsed before the
     /// location is pushed, so a corrupt archive reports its error without entering the
     /// history (or truncating the forward steps) as if the window had gone there.
-    fn show_archive_location(&mut self, location: Location) {
+    fn show_archive_location(&mut self, file: PathBuf, inner: String) {
+        let location = Location::Archive {
+            file: file.clone(),
+            inner: inner.clone(),
+        };
         if self.location() == location {
             self.reload();
             return;
         }
-        if let Location::Archive { file, inner } = &location {
-            match Archive::open(file.clone(), inner.clone()) {
-                // Parked in `self.archive` for `show` to take: the archive is parsed
-                // once for this navigation, not once to prove it opens and again to
-                // show it.
-                Ok(opened) => self.archive = Some(opened),
-                Err(error) => {
-                    self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
-                    return;
-                }
+        match Archive::open(file.clone(), inner) {
+            // Parked in `self.archive` for `show` to take: the archive is parsed
+            // once for this navigation, not once to prove it opens and again to
+            // show it.
+            Ok(opened) => self.archive = Some(opened),
+            Err(error) => {
+                self.error = Some(format!("Couldn’t open “{}”: {error}", file.display()));
+                return;
             }
         }
         self.push(location.clone());
@@ -724,26 +751,38 @@ impl App {
             return Err(format!("“{inner}” is no longer in the archive."));
         };
         let file = archive.file.clone();
+        let scale = self.image_scale();
         Ok(self
             .previews
-            .request_archive(path, modified, size, &file, source))
+            .request_archive(path, modified, size, scale, &file, source))
     }
 
     /// Extracts one entry to the cache folder and hands it to the desktop, the way a file
     /// manager opens a file that lives inside an archive.
     pub(super) fn open_archived(&mut self, inner: &str) -> Result<(), String> {
         let archive = self.archive.as_ref().ok_or("No archive is open.")?;
+        if archive_path_unsafe(inner) {
+            return Err(format!(
+                "“{inner}” names a place outside the extraction folder."
+            ));
+        }
         let file = archive.file.clone();
-        let mut target = extracted_dir(&file);
-        for part in inner.split('/').filter(|part| !part.is_empty()) {
-            target.push(part);
-        }
+        let root = extracted_dir(&file)?;
+        let target = archived_target_in(&root, inner)?;
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
         }
-        if let Err(error) = archive.stream_entry_to_file(inner, &target) {
-            remove_created(&target);
+        let (temp, mut out) = create_cache_file(&target)?;
+        let result = archive.stream_entry_into(inner, &mut out, &temp);
+        drop(out);
+        if let Err(error) = result {
+            let _ = fs::remove_file(&temp);
             return Err(error);
+        }
+        if let Err(error) = fs::rename(&temp, &target) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("Couldn’t write “{}”: {error}", target.display()));
         }
         super::paths::open_external(&target)
     }
@@ -828,8 +867,14 @@ fn apply_metadata(
 }
 
 /// Where an archive's entry is extracted, one folder per archive so two packages with the same
-/// inner name never overwrite each other.
-fn extracted_dir(file: &Path) -> PathBuf {
+/// inner name never overwrite each other. The cache lives under the user's state folder, never
+/// the shared temp folder, and is created private to the user.
+fn extracted_dir(file: &Path) -> Result<PathBuf, String> {
+    let root = archive_cache_root()?;
+    extracted_dir_in(&root, file)
+}
+
+fn extracted_dir_in(root: &Path, file: &Path) -> Result<PathBuf, String> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     file.hash(&mut hasher);
@@ -837,9 +882,114 @@ fn extracted_dir(file: &Path) -> PathBuf {
         .file_stem()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "archive".into());
-    std::env::temp_dir()
-        .join("sheath-archives")
-        .join(format!("{:016x}-{name}", hasher.finish()))
+    let dir = root.join(format!("{:016x}-{name}", hasher.finish()));
+    create_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// The per-user folder extracted archive entries are cached under.
+fn archive_cache_root() -> Result<PathBuf, String> {
+    let base = crate::config::state_dir()
+        .ok_or_else(|| "Couldn’t find a folder to cache extracted archive entries.".to_owned())?;
+    let root = base.join("archives");
+    create_private_dir(&root)?;
+    Ok(root)
+}
+
+/// Creates `dir` as a folder only this user can enter, refusing a link or a file in its place.
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|err| format!("Couldn’t read “{}”: {err}", dir.display()))?;
+            if !meta.is_dir() {
+                return Err(format!("“{}” is not a folder.", dir.display()));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|err| format!("Couldn’t secure “{}”: {err}", dir.display()))?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(format!("Couldn’t create “{}”: {err}", dir.display())),
+    }
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Couldn’t create “{}”: {err}", parent.display()))?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|err| format!("Couldn’t read “{}”: {err}", dir.display()))?;
+            if !meta.is_dir() {
+                return Err(format!("“{}” is not a folder.", dir.display()));
+            }
+            Ok(())
+        }
+        Err(err) => Err(format!("Couldn’t create “{}”: {err}", dir.display())),
+    }
+}
+
+/// The cache path an archived entry opens from, refusing a path that would leave `root`.
+fn archived_target_in(root: &Path, inner: &str) -> Result<PathBuf, String> {
+    if archive_path_unsafe(inner) {
+        return Err(format!(
+            "“{inner}” names a place outside the extraction folder."
+        ));
+    }
+    let mut target = root.to_path_buf();
+    for part in inner.split('/').filter(|part| !part.is_empty()) {
+        target.push(part);
+    }
+    Ok(target)
+}
+
+static CACHE_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Creates a fresh temporary file beside `target` for the cache write to stream into, then
+/// rename over `target`; an existing file or link at `target` is replaced, never followed.
+fn create_cache_file(target: &Path) -> Result<(PathBuf, File), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("“{}” has no folder.", target.display()))?;
+    for _ in 0..16 {
+        let count = CACHE_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!(
+            ".sheath-{}-{count}-{:016x}.tmp",
+            std::process::id(),
+            random_token()
+        );
+        let temp = parent.join(name);
+        match create_new_file(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Couldn’t write “{}”: {err}", temp.display())),
+        }
+    }
+    Err(format!(
+        "Couldn’t write “{}”: no free temporary name.",
+        target.display()
+    ))
+}
+
+/// A per-call value from the standard library's randomly seeded hasher, for cache temp names.
+fn random_token() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(std::process::id() as u64);
+    hasher.finish()
 }
 
 fn read_items(file: &Path) -> Result<Vec<Item>, String> {
@@ -904,10 +1054,25 @@ fn zip_items(file: &Path) -> Result<Vec<Item>, String> {
 }
 
 fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
-    let reader = open_reader(file, gz)?;
-    let mut archive = tar::Archive::new(reader);
+    // Gzip cannot seek, so it keeps the streaming reader; an uncompressed tar can seek past
+    // each entry, never reading the bytes before the one wanted.
+    if gz {
+        let reader = open_reader(file, gz)?;
+        let mut archive = tar::Archive::new(reader);
+        let entries = archive.entries().map_err(|err| err.to_string())?;
+        tar_items_from(entries)
+    } else {
+        let handle = File::open(file).map_err(|err| err.to_string())?;
+        let mut archive = tar::Archive::new(handle);
+        let entries = archive.entries_with_seek().map_err(|err| err.to_string())?;
+        tar_items_from(entries)
+    }
+}
+
+fn tar_items_from<'a, R: Read + 'a>(
+    entries: impl Iterator<Item = std::io::Result<tar::Entry<'a, R>>>,
+) -> Result<Vec<Item>, String> {
     let mut items = BTreeMap::new();
-    let entries = archive.entries().map_err(|err| err.to_string())?;
     for entry in entries {
         let entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path().map_err(|err| err.to_string())?;
@@ -931,7 +1096,7 @@ fn tar_items(file: &Path, gz: bool) -> Result<Vec<Item>, String> {
         let modified = header
             .mtime()
             .ok()
-            .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+            .and_then(|seconds| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
         let link_name = header
             .link_name()
             .ok()
@@ -995,7 +1160,10 @@ fn add(
         return Ok(());
     }
     let mut parts: Vec<&str> = inner.split('/').collect();
-    let leaf = parts.pop().unwrap_or_default().to_owned();
+    let leaf = parts
+        .pop()
+        .expect("a non-empty inner path has a leaf")
+        .to_owned();
     let mut path = String::new();
     for part in parts {
         if !path.is_empty() {
@@ -1038,28 +1206,45 @@ fn add(
         hardlink_target,
         zip_index,
     };
-    match items.entry(inner.clone()) {
-        std::collections::btree_map::Entry::Vacant(slot) => {
-            slot.insert(entry);
+    if let Some(existing) = items.get(&inner) {
+        // A synthesized placeholder gives way to the explicit entry (its flags,
+        // unsupported included); a second explicit entry under one normalized path is a
+        // duplicate and fails the open instead of hiding one member. A non-folder entry
+        // cannot replace a synthesized folder that already has children: those children
+        // would be orphaned under a file.
+        if existing.explicit {
+            return Err(format!("duplicate entry “{inner}”"));
         }
-        std::collections::btree_map::Entry::Occupied(mut slot) => {
-            // A synthesized placeholder gives way to the explicit entry (its flags,
-            // unsupported included); a second explicit entry under one normalized
-            // path is a duplicate and fails the open instead of hiding one member.
-            if slot.get().explicit {
-                return Err(format!("duplicate entry “{inner}”"));
-            }
-            *slot.get_mut() = entry;
+        if !is_dir && has_children(items, &inner) {
+            return Err(format!("duplicate entry “{inner}”"));
         }
     }
+    items.insert(inner, entry);
     Ok(())
+}
+
+/// Whether any item in `items` sits below the folder `inner`.
+fn has_children(items: &BTreeMap<String, Item>, inner: &str) -> bool {
+    let prefix = format!("{inner}/");
+    items
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|(key, _)| key.starts_with(&prefix))
 }
 
 /// An archive's own path, with `/` separators and no `.` or `..` parts. An absolute path loses
 /// its root, so an entry can never name a place outside the archive; a Windows drive (`C:` in
-/// `C:\foo` or `C:/foo`) loses its drive the same way, so no part starts with one.
+/// `C:\foo` or `C:/foo`) loses its drive the same way, so no part starts with one. A backslash
+/// separates parts only on Windows, or in a path carrying a Windows drive; on Unix it is a
+/// character a name can carry.
 fn normalize(name: &str) -> String {
-    let name = name.replace('\\', "/");
+    let windows_drive =
+        name.len() >= 2 && name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[1] == b':';
+    let name = if cfg!(windows) || windows_drive {
+        name.replace('\\', "/")
+    } else {
+        name.to_owned()
+    };
     let mut parts = Vec::new();
     for part in name.split('/') {
         // A drive component is only a drive while nothing has been kept yet: past that, a
@@ -1124,17 +1309,12 @@ fn too_large(limit: u64) -> String {
     )
 }
 
-fn read_zip_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, String> {
-    let handle = File::open(file).map_err(|err| err.to_string())?;
-    let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
-    let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
-    if entry.size() > limit {
-        return Err(too_large(limit));
-    }
-    // The declared size is untrusted: cap the preallocation (a crafted header can
-    // claim exabytes) and let the read grow only as bytes actually arrive.
-    let mut bytes = Vec::with_capacity(entry.size().min(8 * 1024 * 1024) as usize);
-    (&mut entry)
+/// Reads an entry's bytes up to `limit`. The declared size is untrusted: cap the
+/// preallocation (a crafted header can claim exabytes) and let the read grow only as bytes
+/// actually arrive; one byte past the limit is enough to refuse it.
+fn read_bounded(reader: &mut impl Read, declared: u64, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(declared.min(8 * 1024 * 1024) as usize);
+    reader
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| err.to_string())?;
@@ -1144,10 +1324,36 @@ fn read_zip_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, Stri
     Ok(bytes)
 }
 
+fn read_zip_bounded(file: &Path, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let handle = File::open(file).map_err(|err| err.to_string())?;
+    let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
+    let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
+    let declared = entry.size();
+    if declared > limit {
+        return Err(too_large(limit));
+    }
+    read_bounded(&mut entry, declared, limit)
+}
+
 fn read_tar_bounded(file: &Path, gz: bool, name: &str, limit: u64) -> Result<Vec<u8>, String> {
-    let reader = open_reader(file, gz)?;
-    let mut archive = tar::Archive::new(reader);
-    let entries = archive.entries().map_err(|err| err.to_string())?;
+    if gz {
+        let reader = open_reader(file, gz)?;
+        let mut archive = tar::Archive::new(reader);
+        let entries = archive.entries().map_err(|err| err.to_string())?;
+        read_tar_bounded_from(entries, name, limit)
+    } else {
+        let handle = File::open(file).map_err(|err| err.to_string())?;
+        let mut archive = tar::Archive::new(handle);
+        let entries = archive.entries_with_seek().map_err(|err| err.to_string())?;
+        read_tar_bounded_from(entries, name, limit)
+    }
+}
+
+fn read_tar_bounded_from<'a, R: Read + 'a>(
+    entries: impl Iterator<Item = std::io::Result<tar::Entry<'a, R>>>,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
     for entry in entries {
         let mut entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path().map_err(|err| err.to_string())?;
@@ -1159,16 +1365,7 @@ fn read_tar_bounded(file: &Path, gz: bool, name: &str, limit: u64) -> Result<Vec
         if declared > limit {
             return Err(too_large(limit));
         }
-        // The declared size is untrusted: cap the preallocation (a crafted header can
-        // claim exabytes) and let the read grow only as bytes actually arrive.
-        let mut bytes = Vec::with_capacity(declared.min(8 * 1024 * 1024) as usize);
-        (&mut entry)
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|err| err.to_string())?;
-        if bytes.len() as u64 > limit {
-            return Err(too_large(limit));
-        }
+        let bytes = read_bounded(&mut entry, declared, limit)?;
         if entry.header().entry_type() != tar::EntryType::GNUSparse
             && bytes.len() as u64 != declared
         {
@@ -1180,16 +1377,20 @@ fn read_tar_bounded(file: &Path, gz: bool, name: &str, limit: u64) -> Result<Vec
 }
 
 /// Whether an archive path could escape the folder it is joined to: a Windows prefix or
-/// root component (the `C:` a member path can carry past the folder being extracted), or a
-/// drive-shaped segment, which is a prefix waiting at the join on Windows.
+/// root component (the `C:` a member path can carry past the folder being extracted), a
+/// parent step, or a drive-shaped segment, which is a prefix waiting at the join on Windows.
 fn archive_path_unsafe(path: &str) -> bool {
     use std::path::Component;
-    Path::new(path)
-        .components()
-        .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
-        || path.split('/').any(|part| {
+    Path::new(path).components().any(|component| {
+        matches!(
+            component,
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir
+        )
+    }) || path
+        .split(|ch| ch == '/' || (cfg!(windows) && ch == '\\'))
+        .any(|part| {
             let bytes = part.as_bytes();
-            bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
         })
 }
 
@@ -1223,12 +1424,9 @@ fn create_new_file(target: &Path) -> std::io::Result<File> {
     }
 }
 
-/// The file an entry streams into: claimed exclusively where an extraction writes it,
-/// created fresh where the cache path reopens the same entry.
-fn create_out(to: &Path, exclusive: bool) -> Result<File, String> {
-    if !exclusive {
-        return File::create(to).map_err(|err| format!("Couldn’t write “{}”: {err}", to.display()));
-    }
+/// The file an entry streams into, claimed exclusively so an existing file or link at `to`
+/// is never replaced or followed.
+fn create_out(to: &Path) -> Result<File, String> {
     match create_new_file(to) {
         Ok(file) => Ok(file),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(already_exists(to)),
@@ -1247,10 +1445,29 @@ fn stream_tar_matches(
     gz: bool,
     targets: &BTreeMap<String, (PathBuf, Option<u32>, Option<SystemTime>)>,
 ) -> Result<(), String> {
-    let reader = open_reader(file, gz)?;
-    let mut archive = tar::Archive::new(reader);
-    let entries = archive.entries().map_err(|err| err.to_string())?;
     let mut done: BTreeSet<String> = BTreeSet::new();
+    if gz {
+        let reader = open_reader(file, gz)?;
+        let mut archive = tar::Archive::new(reader);
+        let entries = archive.entries().map_err(|err| err.to_string())?;
+        stream_tar_matches_from(entries, targets, &mut done)?;
+    } else {
+        let handle = File::open(file).map_err(|err| err.to_string())?;
+        let mut archive = tar::Archive::new(handle);
+        let entries = archive.entries_with_seek().map_err(|err| err.to_string())?;
+        stream_tar_matches_from(entries, targets, &mut done)?;
+    }
+    if let Some(missing) = targets.keys().find(|name| !done.contains(*name)) {
+        return Err(format!("“{missing}” is no longer in the archive."));
+    }
+    Ok(())
+}
+
+fn stream_tar_matches_from<'a, R: Read + 'a>(
+    entries: impl Iterator<Item = std::io::Result<tar::Entry<'a, R>>>,
+    targets: &BTreeMap<String, (PathBuf, Option<u32>, Option<SystemTime>)>,
+    done: &mut BTreeSet<String>,
+) -> Result<(), String> {
     for entry in entries {
         let mut entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path().map_err(|err| err.to_string())?;
@@ -1267,14 +1484,11 @@ fn stream_tar_matches(
         } else {
             Some(declared)
         };
-        let mut out = create_out(target, true)?;
+        let mut out = create_out(target)?;
         copy_entry_chunks(&mut entry, &mut out, declared, target)?;
         drop(out);
         apply_metadata(target, *mode, *modified)?;
         done.insert(name);
-    }
-    if let Some(missing) = targets.keys().find(|name| !done.contains(*name)) {
-        return Err(format!("“{missing}” is no longer in the archive."));
     }
     Ok(())
 }
@@ -1321,10 +1535,7 @@ fn copy_entry_chunks<R: Read>(
 /// extraction reports it. Each member is claimed exclusively,
 /// streamed in bounded chunks, and stamped with the mode and time the archive
 /// carried it, as a single-entry extraction stamps it.
-fn stream_zip_matches(
-    file: &Path,
-    targets: &[(usize, String, PathBuf, Option<u32>, Option<SystemTime>)],
-) -> Result<(), String> {
+fn stream_zip_matches(file: &Path, targets: &[ZipTarget]) -> Result<(), String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
     for (index, source, target, mode, modified) in targets {
@@ -1333,7 +1544,7 @@ fn stream_zip_matches(
             return Err(format!("“{source}” is no longer in the archive."));
         }
         let declared = entry.size();
-        let mut out = create_out(target, true)?;
+        let mut out = create_out(target)?;
         copy_entry_chunks(&mut entry, &mut out, Some(declared), target)?;
         drop(out);
         apply_metadata(target, *mode, *modified)?;
@@ -1341,25 +1552,40 @@ fn stream_zip_matches(
     Ok(())
 }
 
-fn stream_zip_entry(file: &Path, name: &str, to: &Path, exclusive: bool) -> Result<(), String> {
+fn stream_zip_entry(file: &Path, name: &str, out: &mut File, to: &Path) -> Result<(), String> {
     let handle = File::open(file).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(handle).map_err(|err| err.to_string())?;
     let mut entry = archive.by_name(name).map_err(|err| err.to_string())?;
     let declared = entry.size();
-    let mut out = create_out(to, exclusive)?;
-    copy_entry_chunks(&mut entry, &mut out, Some(declared), to)
+    copy_entry_chunks(&mut entry, out, Some(declared), to)
 }
 
 fn stream_tar_entry(
     file: &Path,
     gz: bool,
     name: &str,
+    out: &mut File,
     to: &Path,
-    exclusive: bool,
 ) -> Result<(), String> {
-    let reader = open_reader(file, gz)?;
-    let mut archive = tar::Archive::new(reader);
-    let entries = archive.entries().map_err(|err| err.to_string())?;
+    if gz {
+        let reader = open_reader(file, gz)?;
+        let mut archive = tar::Archive::new(reader);
+        let entries = archive.entries().map_err(|err| err.to_string())?;
+        stream_tar_entry_from(entries, name, out, to)
+    } else {
+        let handle = File::open(file).map_err(|err| err.to_string())?;
+        let mut archive = tar::Archive::new(handle);
+        let entries = archive.entries_with_seek().map_err(|err| err.to_string())?;
+        stream_tar_entry_from(entries, name, out, to)
+    }
+}
+
+fn stream_tar_entry_from<'a, R: Read + 'a>(
+    entries: impl Iterator<Item = std::io::Result<tar::Entry<'a, R>>>,
+    name: &str,
+    out: &mut File,
+    to: &Path,
+) -> Result<(), String> {
     for entry in entries {
         let mut entry = entry.map_err(|err| err.to_string())?;
         let path = entry.path().map_err(|err| err.to_string())?;
@@ -1372,8 +1598,7 @@ fn stream_tar_entry(
         } else {
             Some(declared)
         };
-        let mut out = create_out(to, exclusive)?;
-        return copy_entry_chunks(&mut entry, &mut out, declared, to);
+        return copy_entry_chunks(&mut entry, out, declared, to);
     }
     Err(format!("“{name}” is no longer in the archive."))
 }
@@ -1477,6 +1702,266 @@ mod tests {
             "an entry that is no longer there previews nothing"
         );
         std::fs::remove_file(&zip_path).ok();
+    }
+
+    #[test]
+    fn a_tar_mtime_past_the_system_time_range_does_not_panic() {
+        let path = temp("mtime-overflow.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&path).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_mtime(u64::MAX);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "file.txt", &b"x"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        assert_eq!(
+            archive.item("file.txt").unwrap().modified,
+            None,
+            "an mtime outside SystemTime's range is dropped, not a panic"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn an_explicit_file_cannot_replace_a_synthesized_folder() {
+        let path = temp("folder-conflict.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("a/b.txt", options).unwrap();
+            writer.write_all(b"child").unwrap();
+            writer.start_file("a", options).unwrap();
+            writer.write_all(b"file").unwrap();
+            writer.finish().unwrap();
+        }
+        let error = Archive::open(path.clone(), String::new())
+            .err()
+            .expect("the conflicting entry refuses the open");
+        assert!(error.contains("duplicate entry"), "{error}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn an_explicit_folder_takes_over_its_synthesized_placeholder() {
+        let path = temp("folder-takeover.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("a/b.txt", options).unwrap();
+            writer.write_all(b"child").unwrap();
+            writer.add_directory("a/", options).unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        let folder = archive.item("a").unwrap();
+        assert!(folder.is_dir && folder.explicit);
+        assert!(archive.item("a/b.txt").is_some());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn drive_shaped_segments_are_unsafe_at_any_depth() {
+        assert!(archive_path_unsafe("C:/Windows/win.ini"));
+        assert!(archive_path_unsafe("dir/C:/evil"));
+        assert!(archive_path_unsafe("dir/C:evil"));
+        assert!(archive_path_unsafe("/etc/passwd"));
+        assert!(archive_path_unsafe("a/../b"));
+        assert!(!archive_path_unsafe("dir/file.txt"));
+        assert!(!archive_path_unsafe("xa:b.txt"));
+    }
+
+    #[test]
+    fn unsafe_entries_are_not_listed_or_searched() {
+        let path = temp("unsafe.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("dir/C:/evil.txt", options).unwrap();
+            writer.write_all(b"evil").unwrap();
+            writer.start_file("dir/ok.txt", options).unwrap();
+            writer.write_all(b"ok").unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), "dir".to_owned()).unwrap();
+        let names: Vec<String> = archive.listing().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["ok.txt"]);
+        assert!(archive.search("evil", 10, true).entries.is_empty());
+        assert_eq!(archive.children("dir"), 1);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_hardlink_with_a_drive_shaped_target_is_skipped() {
+        let path = temp("hardlink-escape.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&path).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_link_name("pkg/C:/Windows/win.ini").unwrap();
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "pkg/copy.txt", &[][..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        let out = temp("hardlink-escape-out");
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let error = archive.write_entry("pkg", &out.join("pkg")).unwrap_err();
+        assert!(error.contains("1 link(s) were skipped"), "{error}");
+        assert!(!out.join("pkg/copy.txt").exists());
+        assert!(!out.join("pkg/C:").exists());
+        std::fs::remove_dir_all(&out).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_failed_extraction_leaves_a_destination_it_did_not_claim() {
+        let path = temp("existing-dest.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("file.txt", options).unwrap();
+            writer.write_all(b"new").unwrap();
+            writer.start_file("pkg/a.txt", options).unwrap();
+            writer.write_all(b"a").unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        let out = temp("existing-dest-out");
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let dest = out.join("file.txt");
+        std::fs::write(&dest, "old").unwrap();
+        let error = archive.write_entry("file.txt", &dest).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
+
+        let folder_dest = out.join("pkg");
+        std::fs::create_dir(&folder_dest).unwrap();
+        std::fs::write(folder_dest.join("keep.txt"), "keep").unwrap();
+        let error = archive.write_entry("pkg", &folder_dest).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(folder_dest.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        std::fs::remove_dir_all(&out).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_writes_do_not_follow_a_symlink_at_the_destination() {
+        use std::os::unix::fs::symlink;
+        let dir = temp("symlink-cache");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "precious").unwrap();
+        let link = dir.join("entry.txt");
+        symlink(&victim, &link).unwrap();
+        let error = create_out(&link).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+
+        let (temp, mut out) = create_cache_file(&link).unwrap();
+        out.write_all(b"new").unwrap();
+        drop(out);
+        std::fs::rename(&temp, &link).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "new");
+        assert!(
+            !std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the rename replaced the link itself"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_archive_cache_folder_is_private_and_never_a_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = temp("private-cache");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.join("link");
+        symlink(&real, &link).unwrap();
+        assert!(create_private_dir(&link).is_err(), "a symlink is refused");
+        let cache = dir.join("cache");
+        create_private_dir(&cache).unwrap();
+        let mode = std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn extracted_entries_live_under_the_private_cache_root() {
+        let root = temp("cache-root");
+        let _ = std::fs::remove_dir_all(&root);
+        let first = extracted_dir_in(&root, Path::new("/tmp/some/bundle.zip")).unwrap();
+        let second = extracted_dir_in(&root, Path::new("/tmp/other/bundle.zip")).unwrap();
+        assert!(first.starts_with(&root));
+        assert!(first.is_dir());
+        assert_ne!(first, second);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn archived_targets_refuse_paths_that_leave_the_cache() {
+        let root = Path::new("/cache/root");
+        assert_eq!(
+            archived_target_in(root, "dir/file.txt").unwrap(),
+            root.join("dir").join("file.txt")
+        );
+        assert!(archived_target_in(root, "dir/C:/evil").is_err());
+        assert!(archived_target_in(root, "dir/C:evil").is_err());
+        assert!(archived_target_in(root, "../escape").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_backslash_is_data_unless_the_path_carries_a_windows_drive() {
+        assert_eq!(normalize("a\\.b/file.txt"), "a\\.b/file.txt");
+        assert_eq!(normalize("C:\\bar\\baz.txt"), "bar/baz.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_backslash_folder_is_not_hidden_in_search() {
+        let path = temp("unix-backslash.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("a\\.b/file.txt", options).unwrap();
+            writer.write_all(b"data").unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = Archive::open(path.clone(), String::new()).unwrap();
+        let root: Vec<String> = archive.listing().into_iter().map(|e| e.name).collect();
+        assert_eq!(root, vec!["a\\.b"]);
+        let found = archive.search("file.txt", 10, false);
+        assert_eq!(found.entries.len(), 1, "the file under a\\.b is not hidden");
+        assert_eq!(found.entries[0].relative.as_deref(), Some("a\\.b"));
+        assert!(
+            !found.entries[0].hidden(),
+            "the backslash folder is not hidden on Unix"
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     // Benchmarks for the archive index scans. Fixtures are built before any timing, and
@@ -1656,6 +2141,48 @@ mod tests {
             builder.finish().unwrap();
         }
         bench_folder_extract("tar", &tar_path);
+        std::fs::remove_file(&tar_path).ok();
+    }
+
+    /// Manual benchmark: a tar whose last entry sits after a large member. Streaming
+    /// `.entries()` reads and discards every preceding byte just to reach the end; seeking
+    /// skips them. Run with:
+    /// `cargo test --release perf_tar_late_entry_seek -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_tar_late_entry_seek() {
+        let tar_path = temp("perf-tar-late-entry.tar");
+        const BIG: u64 = 64 * 1024 * 1024;
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(BIG);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "big.bin", std::io::repeat(0).take(BIG))
+                .unwrap();
+            let mut late = tar::Header::new_gnu();
+            late.set_size(4);
+            late.set_mode(0o644);
+            late.set_cksum();
+            builder
+                .append_data(&mut late, "late.txt", &b"late"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let at = std::time::Instant::now();
+        let archive = Archive::open(tar_path.clone(), String::new()).unwrap();
+        let open_ms = at.elapsed().as_secs_f64() * 1e3;
+        assert!(archive.file_item("late.txt").is_some());
+        let at = std::time::Instant::now();
+        let bytes = read_entry_bounded(&tar_path, "late.txt", 64).unwrap();
+        let read_ms = at.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(bytes, b"late");
+        println!(
+            "perf_tar_late_entry_seek open {open_ms:.4} ms, read late entry {read_ms:.4} ms \
+             (archive bytes {BIG})"
+        );
         std::fs::remove_file(&tar_path).ok();
     }
 }

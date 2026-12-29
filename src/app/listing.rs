@@ -7,9 +7,10 @@
 use super::Entry;
 pub(crate) use super::scan::sort_rows;
 use super::scan::{Found, contains_folded};
-use crate::rules::{EntryRef, Rules};
+use crate::rules::{EntryPlan, EntryRef, Rules};
 use rune_kit::SortDir;
-use std::collections::{BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod names;
 mod stats;
@@ -45,7 +46,34 @@ pub(crate) struct Listing {
     // (`phrase_for_count`, the inspector) hold only `&self`.
     selection_version: u64,
     stats_cache: std::cell::Cell<Option<(u64, usize, u64)>>,
+    // Bumped whenever `rows` itself changes, so the id lookup table below never answers
+    // from a row set it was built for.
+    rows_version: u64,
+    // The id-to-row table behind `find`, built once repeated lookups make it worth its
+    // build; see `IdIndex`.
+    ids: RefCell<IdIndex>,
 }
+
+/// The id-to-row lookup table behind [`Listing::find`].
+///
+/// One lookup scans the rows. Only a loop over many ids — a multi-selection's sheet actions,
+/// its name list, batch resolution — repays building a table, so `lookups` counts scans since
+/// `rows` last changed and the table is built once that count crosses [`ID_INDEX_AFTER`]. The
+/// table stores hashes only: a collision falls back to the exact scan, so it can never change
+/// which row an id answers.
+#[derive(Default)]
+struct IdIndex {
+    rows_version: u64,
+    lookups: u32,
+    map: Option<HashMap<u64, usize>>,
+}
+
+// Scans before building the lookup table. A batch loop crosses it within its first rows; a
+// view build that asks once per frame stays on the plain scan until enough frames have passed
+// for the table to repay its build.
+const ID_INDEX_AFTER: u32 = 32;
+// Below this row count the table costs more than the scans it replaces.
+const ID_INDEX_MIN_ROWS: usize = 128;
 
 impl Listing {
     pub(crate) fn len(&self) -> usize {
@@ -71,6 +99,24 @@ impl Listing {
     }
 
     pub(crate) fn find(&self, id: &str) -> Option<&Entry> {
+        {
+            let mut index = self.ids.borrow_mut();
+            if index.rows_version != self.rows_version {
+                index.rows_version = self.rows_version;
+                index.lookups = 0;
+                index.map = None;
+            }
+            if let Some(map) = &index.map {
+                return lookup_id(&self.rows, map, id);
+            }
+            index.lookups = index.lookups.saturating_add(1);
+            if index.lookups >= ID_INDEX_AFTER && self.rows.len() >= ID_INDEX_MIN_ROWS {
+                let map = build_id_index(&self.rows);
+                let found = lookup_id(&self.rows, &map, id);
+                index.map = Some(map);
+                return found;
+            }
+        }
         self.rows.iter().find(|entry| entry.id == id)
     }
 
@@ -103,13 +149,11 @@ impl Listing {
     }
 
     pub(crate) fn selected_ids(&self) -> Vec<String> {
-        self.order
-            .iter()
-            .filter_map(|&row| {
-                let entry = &self.rows[row];
-                self.selection.contains(&entry.id).then(|| entry.id.clone())
-            })
-            .collect()
+        self.selected_rows().map(|entry| entry.id.clone()).collect()
+    }
+
+    pub(crate) fn first_selected_id(&self) -> Option<String> {
+        self.selected_rows().next().map(|entry| entry.id.clone())
     }
 
     pub(crate) fn selected_rows(&self) -> impl Iterator<Item = &Entry> + '_ {
@@ -145,6 +189,7 @@ impl Listing {
             return;
         }
         self.rows = rows;
+        self.rows_version = self.rows_version.wrapping_add(1);
         self.order = (0..self.rows.len()).collect();
         self.total = self.rows.len();
         self.truncated = false;
@@ -155,6 +200,7 @@ impl Listing {
     pub(crate) fn reset(&mut self) {
         self.bump_selection();
         self.rows.clear();
+        self.rows_version = self.rows_version.wrapping_add(1);
         self.order.clear();
         self.parked = None;
         self.total = 0;
@@ -176,6 +222,7 @@ impl Listing {
         show_hidden: bool,
     ) {
         self.bump_selection();
+        self.rows_version = self.rows_version.wrapping_add(1);
         if query.is_empty() {
             if let Some(parked) = self.parked.take() {
                 self.rows = parked;
@@ -191,14 +238,15 @@ impl Listing {
             self.truncated = false;
         }
         let searching = self.parked.is_some();
-        let (has_entries, needs_path) = rules.entry_flags();
+        let plan = rules.entry_plan();
+        let needs_path = plan.needs_path();
         let mut order = Vec::with_capacity(self.rows.len());
         // The folder count is the unhidden rows, counted in this same pass: a second walk
         // would re-run every row's rule checks for a number already known here. While
         // searching the count is the parked folder's, which this pass never sees.
         let mut unhidden = 0;
         for (index, entry) in self.rows.iter().enumerate() {
-            if Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path) {
+            if Self::hidden_with(entry, rules, &plan, show_hidden, needs_path) {
                 continue;
             }
             unhidden += 1;
@@ -211,8 +259,8 @@ impl Listing {
             Self::count_unhidden_rows(
                 self.parked.as_deref().unwrap_or(&[]),
                 rules,
+                &plan,
                 show_hidden,
-                has_entries,
                 needs_path,
             )
         } else {
@@ -225,12 +273,12 @@ impl Listing {
     fn count_unhidden_rows(
         rows: &[Entry],
         rules: &Rules,
+        plan: &EntryPlan,
         show_hidden: bool,
-        has_entries: bool,
         needs_path: bool,
     ) -> usize {
         rows.iter()
-            .filter(|entry| !Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path))
+            .filter(|entry| !Self::hidden_with(entry, rules, plan, show_hidden, needs_path))
             .count()
     }
 
@@ -240,9 +288,17 @@ impl Listing {
     pub(crate) fn sort(&mut self, sort: &(String, SortDir), folders_first: bool) {
         if let Some(parked) = &mut self.parked {
             sort_rows(parked, &sort.0, sort.1, folders_first);
+            self.version = self.version.wrapping_add(1);
         } else {
-            sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
+            self.sort_shown(sort, folders_first);
         }
+    }
+
+    /// Sorts the shown rows themselves, whatever set they are: the worker-sort fallback for
+    /// the set a permutation failed to reorder.
+    pub(crate) fn sort_shown(&mut self, sort: &(String, SortDir), folders_first: bool) {
+        sort_rows(&mut self.rows, &sort.0, sort.1, folders_first);
+        self.rows_version = self.rows_version.wrapping_add(1);
         self.version = self.version.wrapping_add(1);
     }
 
@@ -270,7 +326,11 @@ impl Listing {
     /// length, an index out of range, or an index twice — so a stale or corrupt answer can
     /// never half-shuffle the listing; the caller sorts synchronously instead.
     pub(crate) fn reorder_rows(&mut self, permutation: &[usize]) -> bool {
-        permute(&mut self.rows, permutation)
+        let reordered = permute(&mut self.rows, permutation);
+        if reordered {
+            self.rows_version = self.rows_version.wrapping_add(1);
+        }
+        reordered
     }
 
     /// `reorder_rows` for the parked folder rows.
@@ -301,15 +361,21 @@ impl Listing {
             mix(row.kind().as_bytes());
             mix(&[0xff, u8::from(row.is_dir)]);
             mix(&row.size.to_le_bytes());
-            match row
-                .modified
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            {
-                Some(during) => {
-                    mix(&during.as_secs().to_le_bytes());
-                    mix(&during.subsec_nanos().to_le_bytes());
-                }
-                None => mix(&[0xff]),
+            match row.modified {
+                Some(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(during) => {
+                        mix(&[1]);
+                        mix(&during.as_secs().to_le_bytes());
+                        mix(&during.subsec_nanos().to_le_bytes());
+                    }
+                    Err(before) => {
+                        let before = before.duration();
+                        mix(&[2]);
+                        mix(&before.as_secs().to_le_bytes());
+                        mix(&before.subsec_nanos().to_le_bytes());
+                    }
+                },
+                None => mix(&[0]),
             }
         }
         hash
@@ -407,7 +473,7 @@ impl Listing {
             self.focused = None;
             return;
         }
-        let first = self.selected_ids().first().cloned();
+        let first = self.first_selected_id();
         self.anchor = first.clone();
         self.focused = first;
     }
@@ -426,7 +492,7 @@ impl Listing {
             .as_deref()
             .is_none_or(|id| !self.selection.contains(id))
         {
-            self.focused = self.selected_ids().first().cloned();
+            self.focused = self.first_selected_id();
         }
     }
 
@@ -508,34 +574,66 @@ impl Listing {
         }
     }
 
-    pub(crate) fn hidden(entry: &Entry, rules: &Rules, show_hidden: bool) -> bool {
-        let (has_entries, needs_path) = rules.entry_flags();
-        Self::hidden_with(entry, rules, show_hidden, has_entries, needs_path)
-    }
-
-    // `has_entries`/`needs_path` are the caller's once-per-pass `entry_flags`: asking per row
-    // would rescan every rule for every row. With no entry rules a row hides nothing by rule,
-    // and with no path pattern no matcher reads the path, so the empty path stands in for it
-    // and the row's path is never turned into a string.
+    // `plan`/`needs_path` are the caller's once-per-pass entry plan: asking per row would
+    // rescan every rule for every row. With no active entry rules a row hides nothing by
+    // rule, and with no path pattern no matcher reads the path, so the empty path stands in
+    // for it and the row's path is never turned into a string.
     fn hidden_with(
         entry: &Entry,
         rules: &Rules,
+        plan: &EntryPlan,
         show_hidden: bool,
-        has_entries: bool,
         needs_path: bool,
     ) -> bool {
-        if has_entries {
+        if plan.has_entries() {
             let path = needs_path.then(|| entry.path.to_string_lossy());
-            if let Some(hidden) = rules.hidden(&EntryRef {
-                path: path.as_deref().unwrap_or(""),
-                name: &entry.name,
-                is_dir: entry.is_dir,
-            }) {
+            if let Some(hidden) = plan.hidden(
+                rules,
+                &EntryRef {
+                    path: path.as_deref().unwrap_or(""),
+                    name: &entry.name,
+                    is_dir: entry.is_dir,
+                },
+            ) {
                 return hidden;
             }
         }
         !show_hidden && entry.hidden()
     }
+}
+
+/// FNV-1a over a row id: cheap enough to build the table from a whole folder's ids and to
+/// hash every lookup without allocating.
+fn id_hash(id: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in id.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The row index for each id hash, keeping the first row for a repeated hash, as the linear
+/// scan kept the first match.
+fn build_id_index(rows: &[Entry]) -> HashMap<u64, usize> {
+    let mut map = HashMap::with_capacity(rows.len());
+    for (index, entry) in rows.iter().enumerate() {
+        map.entry(id_hash(&entry.id)).or_insert(index);
+    }
+    map
+}
+
+/// The row named `id` through the hash table, with an exact id check: a hash collision (or a
+/// repeated id) takes the same exact scan the table replaced, so the answer is always the
+/// first row whose id equals `id`.
+fn lookup_id<'a>(rows: &'a [Entry], map: &HashMap<u64, usize>, id: &str) -> Option<&'a Entry> {
+    if let Some(&index) = map.get(&id_hash(id))
+        && let Some(entry) = rows.get(index)
+        && entry.id == id
+    {
+        return Some(entry);
+    }
+    rows.iter().find(|entry| entry.id == id)
 }
 
 /// Reorders `rows` so the row at each new position is the one `permutation` names from the
@@ -559,4 +657,26 @@ fn permute(rows: &mut Vec<Entry>, permutation: &[usize]) -> bool {
             .map(|&index| taken[index].take().expect("the permutation was checked")),
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn the_fingerprint_tells_a_pre_epoch_time_from_no_time() {
+        let mut none = Entry::fixture("notes.txt", false);
+        none.modified = None;
+        let mut before = Entry::fixture("notes.txt", false);
+        before.modified = Some(UNIX_EPOCH - Duration::from_secs(60));
+        let mut epoch = Entry::fixture("notes.txt", false);
+        epoch.modified = Some(UNIX_EPOCH);
+        let none = Listing::fingerprint(&[none]);
+        let before = Listing::fingerprint(&[before]);
+        let epoch = Listing::fingerprint(&[epoch]);
+        assert_ne!(none, before);
+        assert_ne!(before, epoch);
+        assert_ne!(none, epoch);
+    }
 }

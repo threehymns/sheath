@@ -13,11 +13,6 @@ fn inside(rect: [f32; 4], (x, y): (f32, f32)) -> bool {
     x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
 }
 
-/// Whether a point falls in a pane's header, the strip a drag picks it up by.
-fn inside_header(rect: [f32; 4], (x, y): (f32, f32)) -> bool {
-    x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + HEADER
-}
-
 /// How far into a pane's edge a header lands to split beside it rather than swap, as a share of
 /// the pane's width or height.
 const EDGE_BAND: f32 = 0.25;
@@ -57,13 +52,6 @@ pub enum DropTarget {
 }
 
 impl DropTarget {
-    /// The pane the drop lands on.
-    pub(super) fn pane(self) -> u64 {
-        match self {
-            DropTarget::Swap(pane) | DropTarget::Split { pane, .. } => pane,
-        }
-    }
-
     /// What a header let go at `at` means for the pane whose rect it is over: an edge band
     /// splits the pane, and the body swaps the two.
     fn at(rect: [f32; 4], pane: u64, at: (f32, f32)) -> DropTarget {
@@ -95,7 +83,10 @@ impl Panes {
         let Some(id) = self
             .blocks
             .iter()
-            .find(|block| inside_header(block.rect, at))
+            .find(|block| {
+                let [x, y, w, _] = block.rect;
+                inside([x, y, w, HEADER], at)
+            })
             .map(|block| block.id)
         else {
             return;
@@ -111,14 +102,10 @@ impl Panes {
     /// own pane counts too, so an edge drop can turn the split it sits in.
     pub fn drag_over(&mut self, travel: (f32, f32)) {
         let Some(from) = self.dragging else {
-            self.press = None;
-            self.drop = None;
-            self.preview = None;
+            self.clear_drag();
             return;
         };
-        let Some(press) = self.press else {
-            return;
-        };
+        let press = self.press.expect("a dragged pane keeps its press");
         let at = (press.0 + travel.0, press.1 + travel.1);
         self.drop = self
             .blocks
@@ -137,14 +124,12 @@ impl Panes {
     /// goes and nothing moves.
     pub fn drag_end(&mut self, cancelled: bool) {
         let Some(from) = self.dragging.take() else {
-            self.press = None;
-            self.drop = None;
-            self.preview = None;
+            self.clear_drag();
             return;
         };
-        self.press = None;
-        self.preview = None;
-        let Some(drop) = self.drop.take().filter(|_| !cancelled) else {
+        let drop = self.drop.take();
+        self.clear_drag();
+        let Some(drop) = drop.filter(|_| !cancelled) else {
             return;
         };
         match drop {
@@ -191,7 +176,8 @@ impl Panes {
         let split = self.next;
         self.next += 1;
         let root = std::mem::replace(&mut self.root, Node::Block(0));
-        self.root = beside(root, from, pane, edge, split).unwrap_or(Node::Block(from));
+        self.root = beside(root, from, pane, edge, split)
+            .expect("a drop beside another pane leaves the tree divided");
     }
 }
 
@@ -215,4 +201,75 @@ fn beside(mut root: Node, from: u64, pane: u64, edge: Edge, split: u64) -> Optio
     };
     place(&mut root, pane, divided);
     Some(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair() -> (Panes, u64, u64) {
+        let mut p = Panes::new(std::env::temp_dir());
+        p.split(Side::Right);
+        let left = 1;
+        let right = p.focus_id();
+        p.set_rect(left, [0.0, 0.0, 100.0, 100.0]);
+        p.set_rect(right, [100.0, 0.0, 100.0, 100.0]);
+        (p, left, right)
+    }
+
+    fn share(p: &Panes) -> f32 {
+        match &p.root {
+            Node::Split { share, .. } => *share,
+            _ => panic!("expected a split"),
+        }
+    }
+
+    fn split_id(p: &Panes) -> u64 {
+        match &p.root {
+            Node::Split { id, .. } => *id,
+            _ => panic!("expected a split"),
+        }
+    }
+
+    #[test]
+    fn a_cancelled_divider_drag_puts_the_share_back() {
+        let (mut p, _, _) = pair();
+        let split = split_id(&p);
+        p.set_length(split, 200.0);
+        p.begin_resize(split);
+        p.drag_resize(split, 40.0);
+        assert!((share(&p) - 0.7).abs() < 1e-4);
+        p.end_resize(true);
+        assert!(
+            (share(&p) - 0.5).abs() < 1e-4,
+            "a cancel restores the share"
+        );
+    }
+
+    #[test]
+    fn closing_another_block_drops_a_stale_preview_and_resize() {
+        let mut p = Panes::new(std::env::temp_dir());
+        p.split(Side::Right);
+        let right = p.focus_id();
+        p.split(Side::Down);
+        let bottom = p.focus_id();
+        let left = 1;
+        p.set_rect(left, [0.0, 0.0, 100.0, 100.0]);
+        p.set_rect(right, [100.0, 0.0, 100.0, 100.0]);
+        p.set_rect(bottom, [100.0, 100.0, 100.0, 100.0]);
+        p.drag_begin((50.0, 10.0));
+        p.drag_over((140.0, 40.0));
+        assert!(p.preview.is_some(), "the drag is previewing a swap");
+        let split = split_id(&p);
+        p.set_length(split, 200.0);
+        p.begin_resize(split);
+        p.drag_resize(split, 30.0);
+        assert!((share(&p) - 0.65).abs() < 1e-4);
+        p.close(bottom);
+        assert!(p.preview.is_none(), "the stale preview is dropped");
+        assert!(p.dragging.is_none());
+        assert!(p.drop.is_none());
+        assert!(p.resizing.is_none(), "the resize is cancelled");
+        assert!((share(&p) - 0.5).abs() < 1e-4, "the share is restored");
+    }
 }

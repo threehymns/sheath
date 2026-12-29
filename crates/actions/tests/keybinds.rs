@@ -42,6 +42,10 @@ fn chord(text: &str) -> Shortcut {
     text.parse().expect("the test's chord parses")
 }
 
+fn mods_of(text: &str) -> Mods {
+    chord(text).modifiers()
+}
+
 fn press(key: Key) -> KeyEvent {
     KeyEvent {
         key,
@@ -69,13 +73,17 @@ fn defaults_are_bound_and_an_unbound_action_has_no_chord() {
 #[test]
 fn a_chord_taken_by_another_action_is_a_conflict() {
     let mut binds = Keybinds::<Test>::defaults();
-    assert!(
-        matches!(
-            binds.set(Test::Rename, Some(&chord("ctrl+c"))),
-            Err(ShortcutError::Conflict)
-        ),
+    assert_eq!(
+        binds.set(Test::Rename, Some(&chord("ctrl+c"))),
+        Err(ShortcutError::Conflict),
         "Copy already holds Ctrl+C"
     );
+    assert_eq!(
+        binds.chord(Test::Rename),
+        Some(&chord("f2")),
+        "a refused chord leaves the existing binding alone"
+    );
+    assert_eq!(binds.chord(Test::Copy), Some(&chord("ctrl+c")));
     assert!(binds.set(Test::Rename, Some(&chord("ctrl+r"))).is_ok());
     assert!(binds.is_custom(Test::Rename));
 }
@@ -156,12 +164,7 @@ fn press_with(key: Key, mods: Mods) -> KeyEvent {
 
 #[test]
 fn a_shifted_glyph_matches_the_key_it_is_shifted_from() {
-    let shift_ctrl = Mods {
-        shift: true,
-        ctrl: true,
-        cmd: true,
-        ..Mods::default()
-    };
+    let shift_ctrl = mods_of("shift+ctrl+period");
     let mut binds = Keybinds::<Test>::defaults();
     // The shipped Linux form of ToggleHidden is Shift+Ctrl+Period: its event carries `>`.
     binds
@@ -178,9 +181,8 @@ fn a_shifted_glyph_matches_the_key_it_is_shifted_from() {
             &press_with(
                 Key::Command('>'),
                 Mods {
-                    ctrl: true,
-                    cmd: true,
-                    ..Mods::default()
+                    shift: false,
+                    ..shift_ctrl
                 }
             )
         ),
@@ -194,40 +196,17 @@ fn a_shifted_glyph_matches_the_key_it_is_shifted_from() {
     binds
         .set(Test::Rename, Some(&chord("ctrl+1")))
         .expect("Ctrl+1 is free once Shift+Ctrl+1 let go");
+    let ctrl = mods_of("ctrl+1");
     assert!(
-        !binds.matches(
-            Test::Rename,
-            &press_with(
-                Key::Command('!'),
-                Mods {
-                    ctrl: true,
-                    cmd: true,
-                    ..Mods::default()
-                }
-            )
-        ),
+        !binds.matches(Test::Rename, &press_with(Key::Command('!'), ctrl)),
         "a shifted glyph without Shift held is not the unshifted key"
     );
-    assert!(binds.matches(
-        Test::Rename,
-        &press_with(
-            Key::Command('1'),
-            Mods {
-                ctrl: true,
-                cmd: true,
-                ..Mods::default()
-            }
-        )
-    ));
+    assert!(binds.matches(Test::Rename, &press_with(Key::Command('1'), ctrl)));
 }
 
 #[test]
 fn insert_and_printscreen_match_their_chords() {
-    let ctrl = Mods {
-        ctrl: true,
-        cmd: true,
-        ..Mods::default()
-    };
+    let ctrl = mods_of("ctrl+insert");
     let mut binds = Keybinds::<Test>::defaults();
     binds
         .set(Test::Rename, Some(&chord("ctrl+insert")))
@@ -247,15 +226,7 @@ fn an_altgr_glyph_matches_the_key_its_layout_puts_it_on() {
         .expect("Ctrl+Alt+E is free");
     assert!(binds.matches(
         Test::Rename,
-        &press_with(
-            Key::Command('€'),
-            Mods {
-                ctrl: true,
-                cmd: true,
-                alt: true,
-                ..Mods::default()
-            }
-        )
+        &press_with(Key::Command('€'), mods_of("ctrl+alt+e"))
     ));
 }
 
@@ -263,16 +234,12 @@ fn an_altgr_glyph_matches_the_key_its_layout_puts_it_on() {
 fn a_recorded_shift_digit_matches_the_shifted_glyph_event() {
     // The recorder binds the physical key and the held modifiers, so recording
     // Shift+Ctrl+Digit1 must be the chord the `!` event carries.
+    let mods = mods_of("shift+ctrl+1");
     let mut recorder = Recorder::default();
     recorder.begin();
     let outcome = recorder.input(&PhysicalInput::Key {
         key: PhysicalKeyCode::Digit1,
-        mods: Mods {
-            shift: true,
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods,
         pressed: true,
         repeat: false,
         text: None,
@@ -287,18 +254,7 @@ fn a_recorded_shift_digit_matches_the_shifted_glyph_event() {
     binds
         .set(Test::Rename, Some(&recorded))
         .expect("the recorded chord is free");
-    assert!(binds.matches(
-        Test::Rename,
-        &press_with(
-            Key::Command('!'),
-            Mods {
-                shift: true,
-                ctrl: true,
-                cmd: true,
-                ..Mods::default()
-            }
-        )
-    ));
+    assert!(binds.matches(Test::Rename, &press_with(Key::Command('!'), mods)));
 }
 
 #[test]

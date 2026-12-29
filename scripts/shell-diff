@@ -170,11 +170,11 @@ def main() -> int:
                 diff_pixels[base : base + 3] = bytes((shade, shade, shade))
             if pixel_delta == 0:
                 continue
-            delta_sum += pixel_delta
             if pixel_delta > worst_delta:
                 worst_delta = pixel_delta
             if pixel_delta > tolerance:
                 differing += 1
+                delta_sum += pixel_delta
                 min_x, min_y = min(min_x, x), min(min_y, y)
                 max_x, max_y = max(max_x, x), max(max_y, y)
                 if diff_pixels is not None:

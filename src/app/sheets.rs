@@ -1,4 +1,5 @@
 use crate::app::App;
+use crate::vfs as fs;
 use rune::{TextEdit, Tx};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -85,7 +86,6 @@ pub(super) fn validate_name(name: &str) -> Result<(), String> {
 /// the stem before the first dot, so `con.txt` is reserved too. Compiled under test on every
 /// platform so the rule is exercised where it does not run.
 #[cfg(any(target_os = "windows", test))]
-#[allow(dead_code)]
 fn windows_name_problem(name: &str) -> Option<&'static str> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Some("Names can’t end with a dot or a space on Windows.");
@@ -96,7 +96,7 @@ fn windows_name_problem(name: &str) -> Option<&'static str> {
     {
         return Some("That name contains an invalid character.");
     }
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
     let upper = stem.to_ascii_uppercase();
     let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (upper.len() == 4
@@ -107,6 +107,43 @@ fn windows_name_problem(name: &str) -> Option<&'static str> {
         return Some("That name is reserved.");
     }
     None
+}
+
+/// Whether renaming `old_path` to `new_path` lands on a free name: a name already held by
+/// another entry refuses, while the same entry spelled another way (a case-only rename on a
+/// folding volume) passes.
+pub(super) fn rename_target_free(old_path: &Path, new_path: &Path) -> bool {
+    if !fs::lexists(new_path) {
+        return true;
+    }
+    fs::canonicalize(new_path)
+        .ok()
+        .zip(fs::canonicalize(old_path).ok())
+        .is_some_and(|(a, b)| a == b)
+}
+
+/// `path` with its `.` and `..` steps resolved lexically: a destination typed with `..`
+/// lands on the folder it names, so crumbs, Up and prefix checks see the same spelling the
+/// disk does. A `..` at the root stays at the root.
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let absolute = path.is_absolute();
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !absolute {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn destination_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
@@ -122,11 +159,12 @@ fn destination_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
     } else {
         PathBuf::from(raw)
     };
-    Ok(if expanded.is_absolute() {
+    let joined = if expanded.is_absolute() {
         expanded
     } else {
         cwd.join(expanded)
-    })
+    };
+    Ok(normalize_path(&joined))
 }
 
 // The listed names for `names` remaining targets, in the sheet_names shape: the first
@@ -236,19 +274,24 @@ impl App {
         // The offered destination is where the items already are when they share a folder —
         // for search hits below the folder on screen that is their own folder, not the root
         // the search ran from, so submitting unchanged stays a no-op for them too.
-        let mut parents: Vec<PathBuf> = Vec::new();
+        let mut shared_parent: Option<PathBuf> = None;
+        let mut all_share_parent = true;
         for id in &targets {
             if let Some((path, _, _)) = self.entry_snapshot(id)
                 && let Some(parent) = path.parent()
             {
-                let parent = parent.to_path_buf();
-                if !parents.contains(&parent) {
-                    parents.push(parent);
+                match &shared_parent {
+                    None => shared_parent = Some(parent.to_path_buf()),
+                    Some(first) if first.as_path() != parent => {
+                        all_share_parent = false;
+                        break;
+                    }
+                    Some(_) => {}
                 }
             }
         }
-        let start = if parents.len() == 1 {
-            parents.into_iter().next().expect("one parent was counted")
+        let start = if all_share_parent {
+            shared_parent.unwrap_or_else(|| self.cwd.clone())
         } else {
             self.cwd.clone()
         };
@@ -266,7 +309,7 @@ impl App {
         });
     }
 
-    pub fn begin_trash(&mut self) {
+    fn begin_removal(&mut self, kind: SheetKind, confirm: bool) {
         if self.archive_read_only() {
             return;
         }
@@ -274,15 +317,23 @@ impl App {
         let Some(name) = self.sheet_name(&targets) else {
             return;
         };
-        if !self.config.confirm_trash {
-            if let Err(message) = self.trash_targets(&targets) {
+        if !confirm {
+            let result = match kind {
+                SheetKind::Trash => self.trash_targets(&targets),
+                SheetKind::Delete => self.delete_targets(&targets),
+                _ => unreachable!("only Trash and Delete ask before removing"),
+            };
+            if let Err(message) = result {
+                if self.is_scanning() {
+                    self.deferred_error = Some((self.cwd.clone(), message.clone()));
+                }
                 self.error = Some(message);
             }
             return;
         }
         let names = self.sheet_names(&targets);
         self.sheet = Some(Sheet {
-            kind: SheetKind::Trash,
+            kind,
             targets,
             name,
             names,
@@ -292,30 +343,14 @@ impl App {
         });
     }
 
+    pub fn begin_trash(&mut self) {
+        let confirm = self.config.confirm_trash;
+        self.begin_removal(SheetKind::Trash, confirm);
+    }
+
     pub fn begin_delete(&mut self) {
-        if self.archive_read_only() {
-            return;
-        }
-        let targets = self.selected_ids();
-        let Some(name) = self.sheet_name(&targets) else {
-            return;
-        };
-        if !self.config.confirm_delete {
-            if let Err(message) = self.delete_targets(&targets) {
-                self.error = Some(message);
-            }
-            return;
-        }
-        let names = self.sheet_names(&targets);
-        self.sheet = Some(Sheet {
-            kind: SheetKind::Delete,
-            targets,
-            name,
-            names,
-            edit: TextEdit::new(""),
-            error: None,
-            missing: 0,
-        });
+        let confirm = self.config.confirm_delete;
+        self.begin_removal(SheetKind::Delete, confirm);
     }
 
     pub fn begin_go_to(&mut self) {
@@ -476,14 +511,13 @@ impl App {
         }
     }
 
-    fn sheet_entries(&self, sheet: &Sheet) -> Result<Vec<(PathBuf, String, bool)>, String> {
-        let items: Vec<_> = sheet
-            .targets
+    fn entries_for(&self, targets: &[String]) -> Result<Vec<(PathBuf, String, bool)>, String> {
+        let items: Vec<_> = targets
             .iter()
             .filter_map(|id| self.entry_snapshot(id))
             .collect();
         if items.is_empty() {
-            return Err(if sheet.many() {
+            return Err(if targets.len() > 1 {
                 "Those items are no longer in this folder.".into()
             } else {
                 "That item is no longer in this folder.".into()
@@ -495,7 +529,26 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{batch_failure, windows_name_problem};
+    use super::{batch_failure, destination_path, normalize_path, windows_name_problem};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn destination_paths_resolve_dot_and_dot_dot_steps() {
+        let cwd = Path::new("/home/me/project");
+        assert_eq!(
+            destination_path("alpha/../beta", cwd).unwrap(),
+            PathBuf::from("/home/me/project/beta")
+        );
+        assert_eq!(
+            destination_path("./alpha", cwd).unwrap(),
+            PathBuf::from("/home/me/project/alpha")
+        );
+        assert_eq!(
+            destination_path("/tmp/a/../b", cwd).unwrap(),
+            PathBuf::from("/tmp/b")
+        );
+        assert_eq!(normalize_path(Path::new("/../..")), PathBuf::from("/"));
+    }
 
     #[test]
     fn a_batch_failure_with_nothing_done_keeps_the_single_error() {

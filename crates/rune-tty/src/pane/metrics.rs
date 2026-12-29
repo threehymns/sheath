@@ -95,12 +95,6 @@ mod tests {
 
     use super::Terminal;
 
-    // Every poll measures the mono font again, over the same style and scale the last poll
-    // used, so the advance and line-box measure of "M" run even when nothing that could
-    // change the cell has changed. This times 100k `measure` calls with an unchanged style
-    // and scale: the first call puts the font's cell in place, the warmup and every timed
-    // call after it re-measure over those same inputs.
-    //
     // Run with:
     //
     // ```sh

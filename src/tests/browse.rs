@@ -4,6 +4,14 @@ use rune::{Key, KeyEvent, Mods, PointerButton};
 use rune_kit::SortDir;
 use std::fs;
 
+fn matching_notes(app: &crate::app::App) -> Vec<Option<String>> {
+    (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .filter(|entry| entry.name == "notes.txt")
+        .map(|entry| entry.relative.as_ref().map(|relative| relative.to_owned()))
+        .collect()
+}
+
 #[test]
 fn folders_sort_first_and_names_sort_naturally() {
     let dir = fixture();
@@ -156,7 +164,7 @@ fn selecting_a_text_file_fills_the_preview() {
     let dir = fixture();
     let mut app = app(&dir);
     app.select_id("f:notes.md");
-    assert_eq!(app.selected().as_deref(), Some("f:notes.md"));
+    assert_eq!(app.selected(), Some("f:notes.md"));
     assert!(
         matches!(app.preview, Some(Preview::Reading)),
         "the file is read on a worker, not on the frame that selected it"
@@ -394,14 +402,14 @@ fn typing_a_name_jumps_to_the_row() {
         mods: Mods::default(),
     });
     rt.frame(0.1);
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.listing.focused(), Some("f:notes.md"));
 
     rt.key(KeyEvent {
         key: Key::Text("o".into()),
         mods: Mods::default(),
     });
     rt.frame(0.1);
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.listing.focused(), Some("f:notes.md"));
 
     rt.state.clear_typeahead();
     for expected in ["f:file2.txt", "f:file10.txt"] {
@@ -410,7 +418,7 @@ fn typing_a_name_jumps_to_the_row() {
             mods: Mods::default(),
         });
         rt.frame(0.1);
-        assert_eq!(rt.state.listing.focused().as_deref(), Some(expected));
+        assert_eq!(rt.state.listing.focused(), Some(expected));
     }
 }
 
@@ -421,7 +429,7 @@ fn typing_a_name_still_jumps_to_the_row_after_a_click() {
     rt.frame(0.0);
 
     click(&mut rt, "f:alpha");
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:alpha"));
+    assert_eq!(rt.state.listing.focused(), Some("f:alpha"));
     rt.state.clear_typeahead();
 
     rt.key(KeyEvent {
@@ -430,7 +438,7 @@ fn typing_a_name_still_jumps_to_the_row_after_a_click() {
     });
     rt.frame(0.1);
     assert_eq!(
-        rt.state.listing.focused().as_deref(),
+        rt.state.listing.focused(),
         Some("f:notes.md"),
         "the clicked list still takes letters as names to jump to"
     );
@@ -506,7 +514,7 @@ fn clicking_a_row_takes_the_keyboard_from_the_search_field() {
         rt.state.search.text, "",
         "the letter no longer reaches the field"
     );
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:notes.md"));
+    assert_eq!(rt.state.listing.focused(), Some("f:notes.md"));
 }
 
 #[test]
@@ -772,7 +780,7 @@ fn a_read_that_lands_after_a_click_keeps_the_clicked_row() {
     app.select_id("f:notes.md");
     app.settle_scan();
     assert_eq!(
-        app.selected().as_deref(),
+        app.selected(),
         Some("f:notes.md"),
         "the read does not take the focus back to the row it started on"
     );
@@ -932,38 +940,23 @@ fn an_ignored_file_that_arrives_late_waits_for_the_reload_that_rebuilds_the_supp
 
 #[test]
 fn an_archive_search_skips_matches_under_hidden_folders_when_hidden_rows_are_off() {
-    use std::io::Write as _;
-
     let dir = fixture();
-    let archive = dir.path().join("bundle.zip");
-    {
-        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        for (inner, body) in [
-            (".config/notes.txt", &b"hidden\n"[..]),
-            ("visible/notes.txt", &b"seen\n"[..]),
-            ("notes.txt", &b"root\n"[..]),
-        ] {
-            writer
-                .start_file(inner, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            writer.write_all(body).unwrap();
-        }
-        writer.finish().unwrap();
-    }
+    let archive = super::archive::zip_with(
+        &dir,
+        "bundle.zip",
+        &[
+            (".config/notes.txt", b"hidden\n"),
+            ("visible/notes.txt", b"seen\n"),
+            ("notes.txt", b"root\n"),
+        ],
+    );
     let mut app = app(&dir);
     app.open_archive(archive);
     assert!(!app.show_hidden, "hidden rows start off");
 
-    let matching = |app: &crate::app::App| {
-        (0..app.listing.len())
-            .filter_map(|i| app.listing.row(i))
-            .filter(|entry| entry.name == "notes.txt")
-            .map(|entry| entry.relative.as_ref().map(|relative| relative.to_owned()))
-            .collect::<Vec<_>>()
-    };
     app.search = rune::TextEdit::new("notes");
     app.apply_filter();
-    let found = matching(&app);
+    let found = matching_notes(&app);
     assert_eq!(
         found.len(),
         2,
@@ -977,7 +970,7 @@ fn an_archive_search_skips_matches_under_hidden_folders_when_hidden_rows_are_off
     );
 
     app.toggle_hidden();
-    let found = matching(&app);
+    let found = matching_notes(&app);
     assert!(
         found
             .iter()
@@ -996,17 +989,10 @@ fn a_disk_search_hit_under_a_hidden_folder_stays_out_until_hidden_rows_are_shown
     let mut app = app(&dir);
     assert!(!app.show_hidden, "hidden rows start off");
 
-    let matching = |app: &crate::app::App| {
-        (0..app.listing.len())
-            .filter_map(|i| app.listing.row(i))
-            .filter(|entry| entry.name == "notes.txt")
-            .map(|entry| entry.relative.as_ref().map(|relative| relative.to_owned()))
-            .collect::<Vec<_>>()
-    };
     app.search = rune::TextEdit::new("notes");
     app.apply_filter();
     app.settle_find();
-    let found = matching(&app);
+    let found = matching_notes(&app);
     assert!(
         found
             .iter()
@@ -1021,7 +1007,7 @@ fn a_disk_search_hit_under_a_hidden_folder_stays_out_until_hidden_rows_are_shown
     );
 
     app.toggle_hidden();
-    let found = matching(&app);
+    let found = matching_notes(&app);
     assert!(
         found
             .iter()
@@ -1048,18 +1034,8 @@ fn navigation_clears_the_error_banner_of_the_folder_left_behind() {
 
 #[test]
 fn up_is_available_from_an_archive_root_even_at_the_filesystem_root() {
-    use std::io::Write as _;
-
     let dir = fixture();
-    let archive = dir.path().join("bundle.zip");
-    {
-        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        writer
-            .start_file("notes.txt", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(b"root\n").unwrap();
-        writer.finish().unwrap();
-    }
+    let archive = super::archive::zip_with(&dir, "bundle.zip", &[("notes.txt", b"root\n")]);
     let mut app = app(&dir);
     app.cwd = std::path::PathBuf::from("/");
     assert!(!app.can_up(), "no Up above the filesystem root");

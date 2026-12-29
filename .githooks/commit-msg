@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+#
+# Commit rules a machine can check; activated by `scripts/install-hooks`.
+
+set -uo pipefail
+
+msg_file=${1:?commit-msg needs the path to the message file}
+raw=$(cat -- "$msg_file" 2>/dev/null) || exit 0
+
+# Git cleans the message after this hook runs: it drops comments, leading and
+# trailing blank lines, and anything from the scissors line down (git commit -v
+# and --cleanup=scissors). Check what Git will store, not the raw editor buffer.
+#
+# core.commentChar and core.commentString are aliases: the last one set wins, and
+# Git before 2.45 ignores core.commentString. `auto` picks one character for the
+# message, so read it from the scissors line Git or the author wrote.
+cut_line='------------------------ >8 ------------------------'
+comment='#'
+have_char=0
+last_char=''
+last_key=''
+last_value=''
+while IFS= read -r -d '' entry; do
+  key=${entry%%$'\n'*}
+  value=${entry#*$'\n'}
+  if [[ $key == core.commentchar ]]; then
+    have_char=1
+    last_char=$value
+  fi
+  last_key=$key
+  last_value=$value
+done < <(git config -z --get-regexp '^core\.comment(char|string)$' 2>/dev/null || true)
+if [[ $last_key == core.commentchar ]]; then
+  comment=$last_value
+elif [[ $last_key == core.commentstring ]]; then
+  if [[ $(git -c core.commentString=// stripspace -c <<<'x' 2>/dev/null || true) == '// x' ]]; then
+    comment=$last_value
+  elif ((have_char)); then
+    comment=$last_char
+  fi
+fi
+[[ -n $comment ]] || comment='#'
+
+scissors=''
+case $comment in
+  [aA][uU][tT][oO])
+    while IFS= read -r line; do
+      case $line in
+        "# $cut_line"*|"; $cut_line"*|"@ $cut_line"*|"! $cut_line"*|"\$ $cut_line"*|"% $cut_line"*|"^ $cut_line"*|"& $cut_line"*|"| $cut_line"*|": $cut_line"*)
+          scissors="${line%% *} $cut_line" ;;
+      esac
+    done <<<"$raw"
+    ;;
+  *)
+    scissors="$comment $cut_line"
+    ;;
+esac
+if [[ -n $scissors ]]; then
+  message=$(CUT_PREFIX="$scissors" awk 'index($0, ENVIRON["CUT_PREFIX"]) == 1 { exit } { print }' <<<"$raw")
+else
+  message=$raw
+fi
+message=$(git stripspace -s <<<"$message")
+subject=${message%%$'\n'*}
+
+fail() {
+  printf '\n✗ commit-msg: %s\n\n' "$1" >&2
+  exit 1
+}
+
+# A merge or a revert is written by git itself, not by the author.
+case $subject in
+  "Merge "*|"Revert \""*) exit 0 ;;
+esac
+
+types='feat|fix|docs|test|refactor|perf|chore|build|ci|style|revert'
+grep -qE "^($types)(\([a-z0-9._/-]+\))?!?: .{3,}" <<<"$subject" ||
+  fail "subject must read '<type>(<scope>): <what changed>', with the type one of $types.
+    now: $subject"
+
+attribution=''
+while IFS= read -r line; do
+  if [[ $line == 'Created with '* ]]; then
+    attribution=$line
+  fi
+done <<<"$message"
+
+if [[ -z $attribution ]]; then
+  fail "end the description with a line naming the public model and harness, e.g.
+    Created with <model> in <harness>
+  Include subagent models that wrote part of the change. Use the model name the harness
+  reports. If model identity is unavailable, name only the harness."
+fi
+if [[ $attribution == *'<'* || $attribution == *'>'* ]]; then
+  fail "replace the placeholders with the real model and harness:
+    $attribution"
+fi
+rest=${attribution#Created with }
+rest=${rest#"${rest%%[![:space:]]*}"}
+rest=${rest%"${rest##*[![:space:]]}"}
+if [[ -z $rest || $rest == in || $rest == 'in '* || $rest == *' in' ]]; then
+  fail "name the model and harness, or only the harness when the model is unknown:
+    $attribution"
+fi
+if [[ $rest == *' in '* ]]; then
+  model=${rest%% in *}
+  harness=${rest#* in }
+  if [[ -z ${model//[[:space:]]/} || -z ${harness//[[:space:]]/} ]]; then
+    fail "name both the model and the harness around 'in':
+    $attribution"
+  fi
+fi
+
+exit 0

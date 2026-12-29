@@ -47,6 +47,12 @@ pub(super) struct Scan {
     // in directory order and `apply_scan` routes them through `sort_entries` like a header
     // click, so a big archive's name sort runs on the worker instead of the frame.
     pub(super) sorted: bool,
+    // Whether this scan is an empty placeholder for a web listing still being fetched, recorded
+    // when the scan is produced so a listing that completes before landing still defers pruning.
+    pub(super) placeholder: bool,
+    // Whether the directory read skipped an entry it could not read, so the row count is not the
+    // folder's full count and must not prune a visit override whose rule still matches.
+    pub(super) partial: bool,
 }
 
 /// The fields of one row that a sort compares, borrowed or owned behind the same shape: the
@@ -453,13 +459,18 @@ impl Scan {
         sort: (String, SortDir),
         folders_first: bool,
     ) -> Scan {
+        // Record the pending state before reading: a browser listing that completes while the
+        // read runs must not make the empty placeholder look like a completed empty folder.
+        let pending = crate::vfs::listing_pending(&path);
         let mut entries = Vec::new();
         let mut error = None;
+        let mut partial = false;
         match fs::read_dir(&path) {
             Ok(read) => {
-                for item in read.flatten() {
-                    if let Some(entry) = Entry::read(&item) {
-                        entries.push(entry);
+                for item in read {
+                    match item.ok().and_then(|item| Entry::read(&item)) {
+                        Some(entry) => entries.push(entry),
+                        None => partial = true,
                     }
                 }
             }
@@ -467,6 +478,7 @@ impl Scan {
                 error = Some(format!("Couldn’t open {}: {err}", path.display()));
             }
         }
+        let placeholder = pending && error.is_none() && entries.is_empty();
         sort_rows(&mut entries, &sort.0, sort.1, folders_first);
         Scan {
             path,
@@ -477,6 +489,8 @@ impl Scan {
             sort,
             folders_first,
             sorted: true,
+            placeholder,
+            partial,
         }
     }
 }

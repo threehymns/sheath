@@ -7,7 +7,7 @@ use crate::app::files;
 use crate::vfs as fs;
 use std::path::{Path, PathBuf};
 
-use super::{Sheet, batch_failure, destination_path, validate_name};
+use super::{Sheet, batch_failure, destination_path, rename_target_free, validate_name};
 
 impl App {
     pub(super) fn rename_entry(&mut self, sheet: &Sheet) -> Result<(), String> {
@@ -27,14 +27,8 @@ impl App {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.cwd.clone());
         let new_path = folder.join(&new_name);
-        if fs::lexists(&new_path) {
-            let same = fs::canonicalize(&new_path)
-                .ok()
-                .zip(fs::canonicalize(&old_path).ok())
-                .is_some_and(|(a, b)| a == b);
-            if !same {
-                return Err(format!("An item named “{new_name}” already exists."));
-            }
+        if !rename_target_free(&old_path, &new_path) {
+            return Err(format!("An item named “{new_name}” already exists."));
         }
         fs::rename(&old_path, &new_path)
             .map_err(|err| format!("Couldn’t rename “{old_name}”: {err}"))?;
@@ -129,15 +123,9 @@ impl App {
     }
 
     pub(super) fn move_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        self.sheet_entries(sheet)?;
-        let targets: Vec<String> = sheet
-            .targets
-            .iter()
-            .filter(|id| self.entry_snapshot(id).is_some())
-            .cloned()
-            .collect();
+        self.entries_for(&sheet.targets)?;
         let destination = destination_path(&sheet.edit.text, &self.cwd)?;
-        self.move_targets(&targets, &destination)
+        self.move_targets(&sheet.targets, &destination)
     }
 
     pub(crate) fn move_targets(
@@ -145,23 +133,22 @@ impl App {
         targets: &[String],
         destination: &Path,
     ) -> Result<(), String> {
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err(if targets.len() > 1 {
-                "Those items are no longer in this folder.".into()
-            } else {
-                "That item is no longer in this folder.".into()
-            });
-        }
+        let items = self.entries_for(targets)?;
         let destination = fs::canonicalize(destination)
             .map_err(|_| format!("“{}” isn’t a folder.", destination.display()))?;
         if !fs::is_dir(&destination) {
             return Err(format!("“{}” isn’t a folder.", destination.display()));
         }
         let many = items.len() > 1;
+        // A folder and something inside it chosen together move once, under the folder: the
+        // descendant's own move would fail on the path the folder's move took away. Remove
+        // descendants before dropping same-folder items, so a folder already in the
+        // destination still suppresses its descendant instead of letting it move out.
+        let items = files::without_descendants(
+            &items,
+            |(path, _, _)| path.as_path(),
+            |(_, _, is_dir)| *is_dir,
+        );
         // Moving an item to the folder it already sits in is nothing to do, not a collision
         // with itself: the sheet opens prefilled with that folder, and submitting it unchanged
         // must not refuse.
@@ -173,13 +160,6 @@ impl App {
                     .is_some_and(|dir| files::same_folder(dir, &destination))
             })
             .collect();
-        // A folder and something inside it chosen together move once, under the folder: the
-        // descendant's own move would fail on the path the folder's move took away.
-        let items = files::without_descendants(
-            &items,
-            |(path, _, _)| path.as_path(),
-            |(_, _, is_dir)| *is_dir,
-        );
         let mut planned: Vec<String> = Vec::new();
         for (path, name, _) in &items {
             if files::into_itself(path, &destination) {
@@ -226,81 +206,67 @@ impl App {
     }
 
     pub(super) fn trash_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        self.sheet_entries(sheet)?;
         self.trash_targets(&sheet.targets)
     }
 
     pub(super) fn trash_targets(&mut self, targets: &[String]) -> Result<(), String> {
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err(if targets.len() > 1 {
-                "Those items are no longer in this folder.".into()
+        self.remove_targets(
+            targets,
+            |path, name, _| {
+                // A browser tab has no system Trash, so the web build removes the item instead.
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    trash::delete(path)
+                        .map_err(|err| format!("Couldn’t move “{name}” to the Trash: {err}"))
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    fs::remove_all(path).map_err(|err| format!("Couldn’t delete “{name}”: {err}"))
+                }
+            },
+            if cfg!(target_arch = "wasm32") {
+                "Deleted"
             } else {
-                "That item is no longer in this folder.".into()
-            });
-        }
-        // A folder and something inside it chosen together go once, under the folder.
-        let items = files::without_descendants(
-            &items,
-            |(path, _, _)| path.as_path(),
-            |(_, _, is_dir)| *is_dir,
-        );
-        let total = items.len();
-        for (done, (path, name, _)) in items.iter().enumerate() {
-            // A browser tab has no system Trash, so the web build removes the item instead.
-            #[cfg(not(target_arch = "wasm32"))]
-            let removed = trash::delete(path)
-                .map_err(|err| format!("Couldn’t move “{name}” to the Trash: {err}"));
-            #[cfg(target_arch = "wasm32")]
-            let removed =
-                fs::remove_all(path).map_err(|err| format!("Couldn’t delete “{name}”: {err}"));
-            if let Err(failure) = removed {
-                // Stop at the first failure, but reload first: the items already moved are
-                // gone from this folder, and leaving the old listing up would show them
-                // still sitting there beside the error.
-                self.reload();
-                return Err(batch_failure(
-                    done,
-                    total,
-                    if cfg!(target_arch = "wasm32") {
-                        "Deleted"
-                    } else {
-                        "Moved"
-                    },
-                    if cfg!(target_arch = "wasm32") {
-                        ""
-                    } else {
-                        " to Trash"
-                    },
-                    failure,
-                ));
-            }
-        }
-        self.reload();
-        self.clear_error();
-        Ok(())
+                "Moved"
+            },
+            if cfg!(target_arch = "wasm32") {
+                ""
+            } else {
+                " to Trash"
+            },
+        )
     }
 
     pub(super) fn delete_entries(&mut self, sheet: &Sheet) -> Result<(), String> {
-        self.sheet_entries(sheet)?;
         self.delete_targets(&sheet.targets)
     }
 
     pub(super) fn delete_targets(&mut self, targets: &[String]) -> Result<(), String> {
-        let items: Vec<(PathBuf, String, bool)> = targets
-            .iter()
-            .filter_map(|id| self.entry_snapshot(id))
-            .collect();
-        if items.is_empty() {
-            return Err(if targets.len() > 1 {
-                "Those items are no longer in this folder.".into()
-            } else {
-                "That item is no longer in this folder.".into()
-            });
-        }
+        self.remove_targets(
+            targets,
+            |path, name, is_dir| {
+                // A link to a folder is removed as a link: following it would delete the
+                // target's contents instead of the row that was chosen.
+                let removed = if fs::is_symlink(path) || !is_dir {
+                    fs::remove_file(path)
+                } else {
+                    fs::remove_dir_all(path)
+                };
+                removed.map_err(|err| format!("Couldn’t delete “{name}”: {err}"))
+            },
+            "Deleted",
+            "",
+        )
+    }
+
+    fn remove_targets(
+        &mut self,
+        targets: &[String],
+        remove: impl Fn(&Path, &str, bool) -> Result<(), String>,
+        verb: &str,
+        rest: &str,
+    ) -> Result<(), String> {
+        let items = self.entries_for(targets)?;
         // A folder and something inside it chosen together go once, under the folder.
         let items = files::without_descendants(
             &items,
@@ -309,25 +275,12 @@ impl App {
         );
         let total = items.len();
         for (done, (path, name, is_dir)) in items.iter().enumerate() {
-            // A link to a folder is removed as a link: following it would delete the target's
-            // contents instead of the row that was chosen.
-            let removed = if fs::is_symlink(path) || !*is_dir {
-                fs::remove_file(path)
-            } else {
-                fs::remove_dir_all(path)
-            };
-            if let Err(err) = removed {
-                // Stop at the first failure, but reload first: the items already deleted are
+            if let Err(failure) = remove(path, name, *is_dir) {
+                // Stop at the first failure, but reload first: the items already removed are
                 // gone from this folder, and leaving the old listing up would show them still
                 // sitting there beside the error.
                 self.reload();
-                return Err(batch_failure(
-                    done,
-                    total,
-                    "Deleted",
-                    "",
-                    format!("Couldn’t delete “{name}”: {err}"),
-                ));
+                return Err(batch_failure(done, total, verb, rest, failure));
             }
         }
         self.reload();
@@ -347,7 +300,7 @@ impl App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.sheet_entries(sheet)?;
+            self.entries_for(&sheet.targets)?;
             let destination = destination_path(&sheet.edit.text, &self.cwd)?;
             if !fs::is_dir(&destination) {
                 return Err(format!("“{}” isn’t a folder.", destination.display()));
