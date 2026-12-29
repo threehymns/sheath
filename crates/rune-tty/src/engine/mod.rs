@@ -278,6 +278,9 @@ pub struct Engine {
     /// Whether input was written since that prompt began, through [`write`](Engine::write) or
     /// a key in `send_key`: a half-typed command the follow-up `cd` must not append itself to.
     input_since_prompt: bool,
+    /// Bytes ever queued when that input was written, so a prompt cycle already queued before
+    /// the input does not clear the guard.
+    input_seq: u64,
     /// Whether the cursor line holds typed input cells, as last read off the screen.
     line_has_input: bool,
     /// The search over the screen and its history, while the pane's search field is open.
@@ -407,6 +410,7 @@ impl Engine {
             prompt_marked: false,
             prompt_marks: PromptMarks::default(),
             input_since_prompt: false,
+            input_seq: 0,
             line_has_input: false,
             find: None,
             search_pending: false,
@@ -561,8 +565,13 @@ impl Engine {
 
     /// Writes VT bytes into the parser, tracking OSC 133 prompt-cycle boundaries first so a
     /// complete command cycle in one batch still clears the input typed at the previous prompt.
-    fn write_vt(&mut self, bytes: &[u8]) {
-        if self.prompt_marks.scan(bytes) {
+    /// `base` is the stream index of `bytes[0]` when the bytes came from the PTY queue; a cycle
+    /// that began before the latest input write belongs to the new prompt and must not clear
+    /// that input's guard.
+    fn write_vt(&mut self, bytes: &[u8], base: Option<u64>) {
+        if let Some(start) = self.prompt_marks.scan(bytes, base.unwrap_or(0))
+            && (base.is_none() || start >= self.input_seq)
+        {
             self.input_since_prompt = false;
         }
         self.vt.vt_write(bytes);
@@ -572,7 +581,7 @@ impl Engine {
     /// the way the parse loop would. Tests use it to put an exact screen in front of the render
     /// path, and an exact clipboard, title or progress report in front of the app.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.write_vt(bytes);
+        self.write_vt(bytes, None);
         let mut replies = Vec::new();
         self.absorb_all(&mut replies);
         self.sync_prompt();
@@ -602,6 +611,7 @@ impl Engine {
     fn write_inner(&mut self, bytes: &[u8], user_input: bool) {
         if user_input && !bytes.is_empty() {
             self.input_since_prompt = true;
+            self.input_seq = self.incoming.pushed();
         }
         if let Some(writer) = self.writer.as_mut() {
             let _ = writer.write_all(bytes);
@@ -787,6 +797,78 @@ mod tests {
         engine.kill();
     }
 
+    /// A UTF-8 continuation byte is text, not a C1 OSC introducer, even when the sequence is
+    /// split across chunks: the VT parser decodes `Ý` and sees no command-start mark, so a
+    /// later prompt redraw must not clear the pending input guard.
+    #[test]
+    fn a_utf8_continuation_byte_does_not_start_an_osc() {
+        let dir = std::env::temp_dir();
+        for chunks in [
+            &[b"\xc3\x9d133;C\x07\r\x1b[2K\x1b]133;A\x07$ \x1b]133;B\x07".as_slice()][..],
+            &[
+                b"\xc3".as_slice(),
+                b"\x9d133;C\x07\r\x1b[2K\x1b]133;A\x07$ \x1b]133;B\x07".as_slice(),
+            ][..],
+        ] {
+            let mut engine = spawned(&dir);
+            engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+            assert!(engine.send_key(&key(Key::Text("x".to_owned()))));
+            assert!(!engine.shell_input_ready(), "typed input closes the gate");
+            for chunk in chunks {
+                engine.feed(chunk);
+            }
+            assert!(
+                engine.input_since_prompt,
+                "a UTF-8 continuation byte is not an OSC introducer"
+            );
+            assert!(!engine.shell_input_ready());
+            engine.kill();
+        }
+    }
+
+    /// Input typed at the new prompt after its C/D/A cycle was already queued must keep its
+    /// guard when that older cycle is parsed, so a follow-up `cd` cannot append to it.
+    #[test]
+    fn input_typed_after_a_queued_prompt_cycle_stays_guarded() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(engine.shell_input_ready());
+        engine
+            .incoming
+            .push(b"\x1b]133;C\x07out\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(engine.send_key(&key(Key::Text("x".to_owned()))));
+        assert!(!engine.shell_input_ready(), "typed input closes the gate");
+        engine.drain();
+        assert!(
+            engine.input_since_prompt,
+            "a cycle queued before the input does not clear its guard"
+        );
+        assert!(!engine.shell_input_ready());
+        assert!(!engine.at_prompt(), "at_prompt agrees");
+        engine.kill();
+    }
+
+    /// Input typed before the next cycle was queued still clears when that cycle is parsed.
+    #[test]
+    fn input_typed_before_a_queued_prompt_cycle_is_cleared() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(engine.send_key(&key(Key::Text("x".to_owned()))));
+        assert!(!engine.shell_input_ready(), "typed input closes the gate");
+        engine
+            .incoming
+            .push(b"\x1b]133;C\x07out\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        engine.drain();
+        assert!(
+            !engine.input_since_prompt,
+            "a cycle queued after the input clears the guard"
+        );
+        assert!(engine.prompt_marked, "the new prompt is marked");
+        engine.kill();
+    }
+
     /// Windows drive URIs arrive as `file:///C:/...` or `file://C:/...`, and the drive is the
     /// root of the path rather than a host or a directory under `/`. On Unix the leading slash
     /// before a drive-like segment is part of an absolute path.
@@ -844,27 +926,30 @@ mod tests {
     }
 
     /// A silent synchronized-output hold is released after its limit and asks for the frame
-    /// that shows the screen, even though no more bytes arrive.
+    /// that shows the screen, even though no more bytes arrive. The timer's wake is counted on
+    /// its own callback, so PTY reader wakes from the shell cannot satisfy the assertion.
     #[test]
     fn a_silent_hold_wakes_the_pane_when_its_limit_passes() {
         use std::sync::atomic::AtomicUsize;
 
         let dir = std::env::temp_dir();
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&wakes);
-        let wake: Waker = Arc::new(move || {
+        let timer_wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&timer_wakes);
+        let timer_wake: Waker = Arc::new(move || {
             counted.fetch_add(1, Ordering::SeqCst);
         });
-        let mut engine = Engine::spawn(&dir, 40, 10, (8.0, 16.0), 2.0, crate::theme(true), wake)
-            .expect("a shell on a pty");
-        // Settle the shell's startup output so the only wake left is the hold timer's.
-        for _ in 0..100 {
-            if !engine.drain() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let before = wakes.load(Ordering::SeqCst);
+        let mut engine = Engine::spawn(
+            &dir,
+            40,
+            10,
+            (8.0, 16.0),
+            2.0,
+            crate::theme(true),
+            Arc::new(|| {}),
+        )
+        .expect("a shell on a pty");
+        engine.hold_timer.stop();
+        engine.hold_timer = HoldTimer::start(timer_wake);
         engine.feed(b"\x1b[?2026h");
         assert!(engine.holding(), "the program holds the screen");
         let started = engine.hold.expect("the hold started");
@@ -873,7 +958,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            wakes.load(Ordering::SeqCst) > before,
+            timer_wakes.load(Ordering::SeqCst) > 0,
             "the hold timeout asked for a frame"
         );
         assert!(engine.drain(), "the drain releases the expired hold");

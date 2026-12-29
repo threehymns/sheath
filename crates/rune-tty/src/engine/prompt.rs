@@ -14,12 +14,21 @@ use super::Engine;
 /// that starts and finishes inside one parse batch still clears the input typed at the last
 /// prompt. libghostty only exposes the final cursor-at-prompt state, which is true both before
 /// and after a fast command's C/D/A marks; the scanner sees the transition between them.
+///
+/// At ground only ESC starts a sequence: libghostty decodes ground bytes as UTF-8 and ignores
+/// C1 controls that arrive that way, so a UTF-8 continuation byte such as the 0x9d in `Ý` is
+/// text, not an OSC introducer. C1 introducers are recognized only inside an escape sequence,
+/// matching the VT parser.
 #[derive(Default)]
 pub(super) struct PromptMarks {
     state: ScanState,
     payload: [u8; 6],
     len: u8,
     marked: bool,
+    /// Absolute stream index where the current escape sequence began.
+    start: u64,
+    /// Absolute stream index where the current OSC sequence began.
+    osc_start: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -42,51 +51,81 @@ enum PromptMark {
 }
 
 impl PromptMarks {
-    /// Scans `bytes` for OSC 133 marks and says whether a new prompt cycle started: a prompt
-    /// or input mark seen while the previous state was not at a prompt. A repeated prompt mark
-    /// while already marked (a redraw) does not count, so input whose echo has not arrived
-    /// stays protected.
-    pub(super) fn scan(&mut self, bytes: &[u8]) -> bool {
-        let mut started = false;
-        for &byte in bytes {
+    /// Scans `bytes` for OSC 133 marks and returns the stream index where the last new prompt
+    /// cycle began: a prompt or input mark seen while the previous state was not at a prompt.
+    /// A repeated prompt mark while already marked (a redraw) does not count, so input whose
+    /// echo has not arrived stays protected. `base` is the stream index of `bytes[0]`.
+    pub(super) fn scan(&mut self, bytes: &[u8], base: u64) -> Option<u64> {
+        let mut started = None;
+        for (offset, &byte) in bytes.iter().enumerate() {
+            let pos = base.saturating_add(offset as u64);
             match self.state {
-                ScanState::Ground => match byte {
-                    0x1b => self.state = ScanState::Escape,
-                    0x9d => self.begin_osc(),
-                    _ => {}
-                },
+                ScanState::Ground => {
+                    if byte == 0x1b {
+                        self.state = ScanState::Escape;
+                        self.start = pos;
+                    }
+                }
                 ScanState::Escape => match byte {
-                    b']' => self.begin_osc(),
-                    b'P' | b'X' | b'^' | b'_' => self.state = ScanState::String,
+                    b']' | 0x9d => self.begin_osc(self.start),
+                    b'P' | 0x90 | b'X' | b'^' | b'_' | 0x98 | 0x9e | 0x9f => {
+                        self.state = ScanState::String;
+                    }
                     0x1b => {}
+                    0x18 | 0x1a | 0x9c => self.state = ScanState::Ground,
                     _ => self.state = ScanState::Ground,
                 },
                 ScanState::Osc => match byte {
-                    0x07 | 0x9c => started |= self.finish_osc(),
-                    0x1b => self.state = ScanState::OscEscape,
-                    _ => {
-                        if usize::from(self.len) < self.payload.len() {
-                            self.payload[usize::from(self.len)] = byte;
-                            self.len += 1;
+                    0x07 => {
+                        if self.finish_osc() {
+                            started = Some(self.osc_start);
                         }
                     }
+                    0x18 | 0x1a => {
+                        self.state = ScanState::Ground;
+                        self.len = 0;
+                    }
+                    0x1b => {
+                        self.state = ScanState::OscEscape;
+                        self.start = pos;
+                    }
+                    _ if byte >= 0x20 && usize::from(self.len) < self.payload.len() => {
+                        self.payload[usize::from(self.len)] = byte;
+                        self.len += 1;
+                    }
+                    _ => {}
                 },
                 ScanState::OscEscape => match byte {
-                    b'\\' => started |= self.finish_osc(),
-                    b']' => self.begin_osc(),
+                    b'\\' => {
+                        if self.finish_osc() {
+                            started = Some(self.osc_start);
+                        }
+                    }
+                    b']' | 0x9d => self.begin_osc(self.start),
+                    b'P' | 0x90 | b'X' | b'^' | b'_' | 0x98 | 0x9e | 0x9f => {
+                        self.state = ScanState::String;
+                    }
                     0x1b => {}
-                    b'P' | b'X' | b'^' | b'_' => self.state = ScanState::String,
+                    0x18 | 0x1a | 0x9c => self.state = ScanState::Ground,
                     _ => self.state = ScanState::Ground,
                 },
                 ScanState::String => match byte {
-                    0x9c => self.state = ScanState::Ground,
-                    0x1b => self.state = ScanState::StringEscape,
+                    0x9c | 0x18 | 0x1a => self.state = ScanState::Ground,
+                    0x1b => {
+                        self.state = ScanState::StringEscape;
+                        self.start = pos;
+                    }
                     _ => {}
                 },
                 ScanState::StringEscape => match byte {
                     b'\\' => self.state = ScanState::Ground,
+                    b']' | 0x9d => self.begin_osc(self.start),
+                    b'P' | 0x90 | b'X' | b'^' | b'_' | 0x98 | 0x9e | 0x9f => {
+                        self.state = ScanState::String;
+                    }
                     0x1b => {}
-                    _ => self.state = ScanState::String,
+                    0x18 | 0x1a | 0x9c => self.state = ScanState::Ground,
+                    _ => self.state = ScanState::Ground,
                 },
             }
         }
@@ -99,9 +138,10 @@ impl PromptMarks {
         self.marked = marked;
     }
 
-    fn begin_osc(&mut self) {
+    fn begin_osc(&mut self, start: u64) {
         self.state = ScanState::Osc;
         self.len = 0;
+        self.osc_start = start;
     }
 
     fn finish_osc(&mut self) -> bool {

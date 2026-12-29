@@ -17,11 +17,11 @@ impl Engine {
         let mut changed = false;
         let mut bytes = std::mem::take(&mut self.buffers.parse);
         loop {
-            self.incoming.take_into(PARSE_CHUNK, &mut bytes);
+            let base = self.incoming.take_into(PARSE_CHUNK, &mut bytes);
             if bytes.is_empty() {
                 break;
             }
-            self.write_vt(&bytes);
+            self.write_vt(&bytes, Some(base));
             self.parsed += bytes.len() as u64;
             changed = true;
             changed |= self.absorb_all(replies);

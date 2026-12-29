@@ -54,6 +54,7 @@ impl Engine {
             // counting them declines a follow-up `cd` until the next prompt cycle — the safe
             // direction, since the screen's input cells only catch what echoes back marked.
             self.input_since_prompt = true;
+            self.input_seq = self.incoming.pushed();
             if let Some(writer) = self.writer.as_mut() {
                 let _ = writer.write_all(&self.keybuf);
                 let _ = writer.flush();
