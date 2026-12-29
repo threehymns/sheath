@@ -76,13 +76,15 @@ impl App {
             pick.stop_suggesting();
             return stale;
         }
-        let text = pick.name.text.clone();
-        if pick.suggested_for == text
+        // Compare before cloning: the common frame types nothing, and the field already
+        // matches the list it was built for.
+        if pick.suggested_for == pick.name.text
             && pick.suggested_in == self.cwd
             && pick.suggested_hidden == self.show_hidden
         {
             return false;
         }
+        let text = pick.name.text.clone();
         let list = suggestions(
             &self.cwd,
             &text,

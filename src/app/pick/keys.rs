@@ -253,14 +253,16 @@ impl App {
         if event.mods.cmd || event.mods.ctrl || event.mods.alt {
             return false;
         }
-        let last = pick
+        // The open index comes from picker state: a stale one closes its menu instead of
+        // panicking on a choice list that no longer holds that entry.
+        let Some(last) = pick
             .choices
             .get(index)
-            .expect("an open choice menu names a choice")
-            .choice
-            .values
-            .len()
-            .saturating_sub(1);
+            .map(|choice| choice.choice.values.len().saturating_sub(1))
+        else {
+            pick.choice_menu = None;
+            return true;
+        };
         match event.key {
             Key::Escape => pick.choice_menu = None,
             Key::Up => pick.choice_at = pick.choice_at.saturating_sub(1),
@@ -429,5 +431,47 @@ impl App {
             }
             None => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Mode, Pick, Request};
+    use super::*;
+    use crate::settings::Settings;
+
+    #[test]
+    fn a_stale_choice_menu_index_closes_itself_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::open_with(dir.path().to_path_buf(), Settings::default());
+        let request = Request {
+            mode: Mode::Open,
+            multiple: false,
+            modal: true,
+            print0: false,
+            name: String::new(),
+            name_bytes: None,
+            filters: Vec::new(),
+            filter_current: None,
+            filter_out: None,
+            accept_label: None,
+            start: None,
+            title: None,
+            parent_window: None,
+            choices: Vec::new(),
+        };
+        let mut pick = Pick::new(&request);
+        pick.choice_menu = Some(0);
+        app.pick = Some(pick);
+        let event = KeyEvent {
+            key: Key::Down,
+            mods: rune::Mods::default(),
+        };
+        assert!(app.pick_choice_key(&event, &mut Tx::default()));
+        assert_eq!(
+            app.pick.as_ref().and_then(|pick| pick.choice_menu),
+            None,
+            "the stale menu closed instead of indexing past the choices"
+        );
     }
 }
