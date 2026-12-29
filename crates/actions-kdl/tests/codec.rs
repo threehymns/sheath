@@ -148,3 +148,53 @@ fn a_setting_parses_writes_and_removes_in_place() {
     assert!(!doc.to_string().contains("grid"));
     assert!(doc.to_string().contains("// keep"));
 }
+
+#[test]
+fn removing_a_string_setting_clears_it_from_every_settings_block() {
+    let mut doc: KdlDocument = "settings {\n    grid #true\n    window-material \"acrylic\"\n}\nsettings {\n    inspector #false\n    window-material \"mica\"\n}\n"
+        .parse()
+        .expect("the fixture parses");
+    assert_eq!(
+        actions_kdl::settings::read_string(&doc, "window-material"),
+        Some("acrylic".to_owned()),
+        "the first block's value is the one read"
+    );
+
+    actions_kdl::settings::remove_string(&mut doc, "window-material");
+
+    assert_eq!(
+        actions_kdl::settings::read_string(&doc, "window-material"),
+        None,
+        "no later block brings the value back"
+    );
+    let text = doc.to_string();
+    assert!(!text.contains("window-material"), "{text}");
+    assert!(
+        text.contains("grid #true"),
+        "the first block's unrelated setting stays: {text}"
+    );
+    assert!(
+        text.contains("inspector #false"),
+        "the second block's unrelated setting stays: {text}"
+    );
+}
+
+#[test]
+fn a_string_setting_escapes_special_characters_so_any_value_round_trips() {
+    let mut doc: KdlDocument = "settings {\n    grid #true\n}\n"
+        .parse()
+        .expect("the fixture parses");
+    let value =
+        "a \"quoted\" \\ path\nnext\u{0001}\u{007F}\u{0085}\u{200E}\u{2028}\u{2029}\u{FEFF}";
+
+    actions_kdl::settings::write_string(&mut doc, "window-material", value);
+
+    let text = doc.to_string();
+    let reparsed: KdlDocument = text.parse().expect("the written file parses");
+    assert_eq!(
+        actions_kdl::settings::read_string(&reparsed, "window-material").as_deref(),
+        Some(value),
+        "the value survives the write: {text}"
+    );
+    assert!(text.contains("grid #true"), "{text}");
+}

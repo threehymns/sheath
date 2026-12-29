@@ -12,19 +12,22 @@ use rune::Shortcut;
 
 use crate::app::SettingsTab;
 use crate::keybinds::{Action, Keybinds};
+use crate::material::Material;
 use crate::rules::Rules;
 use crate::settings::Setting;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsGroup {
     Browser,
+    Window,
     Behavior,
     Columns,
 }
 
 impl SettingsGroup {
-    pub const ALL: [SettingsGroup; 3] = [
+    pub const ALL: [SettingsGroup; 4] = [
         SettingsGroup::Browser,
+        SettingsGroup::Window,
         SettingsGroup::Behavior,
         SettingsGroup::Columns,
     ];
@@ -47,6 +50,7 @@ impl SettingsGroup {
     pub fn label(self) -> &'static str {
         match self {
             SettingsGroup::Browser => "Browser",
+            SettingsGroup::Window => "Window",
             SettingsGroup::Behavior => "Behavior",
             SettingsGroup::Columns => "Columns",
         }
@@ -55,6 +59,7 @@ impl SettingsGroup {
     pub fn key(self) -> &'static str {
         match self {
             SettingsGroup::Browser => "settings-browser",
+            SettingsGroup::Window => "settings-window",
             SettingsGroup::Behavior => "settings-behavior",
             SettingsGroup::Columns => "settings-columns",
         }
@@ -155,6 +160,7 @@ impl FileRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTarget {
     Setting(Setting),
+    WindowMaterial,
     File(FileRow),
     FolderRules,
     EntryRules,
@@ -165,7 +171,9 @@ pub enum SettingsTarget {
 impl SettingsTarget {
     pub fn tab(self) -> SettingsTab {
         match self {
-            SettingsTarget::Setting(_) | SettingsTarget::File(_) => SettingsTab::General,
+            SettingsTarget::Setting(_)
+            | SettingsTarget::WindowMaterial
+            | SettingsTarget::File(_) => SettingsTab::General,
             SettingsTarget::FolderRules | SettingsTarget::EntryRules | SettingsTarget::Rule(_) => {
                 SettingsTab::Rules
             }
@@ -177,6 +185,7 @@ impl SettingsTarget {
     pub fn id(self) -> String {
         match self {
             SettingsTarget::Setting(setting) => format!("setting-{}", setting.id()),
+            SettingsTarget::WindowMaterial => "window-material".to_owned(),
             SettingsTarget::File(file) => format!("file-{}", file.id()),
             SettingsTarget::FolderRules => "folder-rules".to_owned(),
             SettingsTarget::EntryRules => "entry-rules".to_owned(),
@@ -195,6 +204,7 @@ impl SettingsTarget {
             SettingsTarget::Setting(setting) => {
                 format!("settings-target-setting-{}", setting.id())
             }
+            SettingsTarget::WindowMaterial => "settings-target-window-material".to_owned(),
             SettingsTarget::File(file) => format!("settings-target-file-{}", file.id()),
             SettingsTarget::FolderRules => "settings-folder-rules".to_owned(),
             SettingsTarget::EntryRules => "settings-entry-rules".to_owned(),
@@ -211,6 +221,7 @@ impl SettingsTarget {
     pub fn focus_key(self, rules: &Rules) -> String {
         match self {
             SettingsTarget::Setting(setting) => format!("setting-{}", setting.id()),
+            SettingsTarget::WindowMaterial => "window-material".to_owned(),
             SettingsTarget::File(_) => self.dom_key(rules),
             SettingsTarget::FolderRules => "settings-folder-rules".to_owned(),
             SettingsTarget::EntryRules => "settings-entry-rules".to_owned(),
@@ -279,8 +290,20 @@ impl Catalog {
     }
 }
 
+/// Search for a desktop window that can draw a material; the tests use this default.
+#[cfg(test)]
 pub fn search(query: &str, keybinds: &Keybinds, rules: &Rules) -> Vec<SettingsSearchHit> {
-    search_on(query, keybinds, rules, cfg!(target_arch = "wasm32"))
+    search_on(
+        query,
+        keybinds,
+        rules,
+        cfg!(target_arch = "wasm32"),
+        cfg!(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux"
+        )) && !cfg!(feature = "hot"),
+    )
 }
 
 pub fn search_on(
@@ -288,13 +311,14 @@ pub fn search_on(
     keybinds: &Keybinds,
     rules: &Rules,
     web: bool,
+    material_supported: bool,
 ) -> Vec<SettingsSearchHit> {
     let query = normalize(query);
     if query.is_empty() {
         return Vec::new();
     }
     let tokens: Vec<&str> = query.split(' ').collect();
-    let entries = catalog(keybinds, rules, web);
+    let entries = catalog(keybinds, rules, web, material_supported);
     let mut matches: Vec<(u8, Entry)> = Vec::new();
     for entry in entries.entries {
         if !tokens
@@ -334,7 +358,7 @@ pub fn search_on(
         .collect()
 }
 
-fn catalog(keybinds: &Keybinds, rules: &Rules, web: bool) -> Catalog {
+fn catalog(keybinds: &Keybinds, rules: &Rules, web: bool, material_supported: bool) -> Catalog {
     let mut catalog = Catalog::new();
 
     for &setting in Setting::ALL {
@@ -358,6 +382,26 @@ fn catalog(keybinds: &Keybinds, rules: &Rules, web: bool) -> Catalog {
                 if let Some(help) = setting_help(setting) {
                     push_field(fields, help);
                 }
+                push_field(fields, "settings setting");
+            },
+        );
+    }
+
+    if material_supported && !web {
+        catalog.push(
+            SettingsTarget::WindowMaterial,
+            "Window material",
+            "General › Window",
+            false,
+            |fields| {
+                push_field(fields, "General");
+                push_field(fields, "Window");
+                push_field(fields, Material::FILE_NAME);
+                push_field(fields, Material::HELP);
+                push_field(
+                    fields,
+                    "backdrop blur transparency translucent mica acrylic vibrancy glass see through",
+                );
                 push_field(fields, "settings setting");
             },
         );

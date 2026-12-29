@@ -49,6 +49,9 @@ struct SelectedResult {
 #[derive(Default)]
 pub struct SettingsSearch {
     pub query: TextEdit,
+    /// Whether the desktop behind this window draws a material, as the last view found it;
+    /// the catalog offers the window material choice only where the row is on the page.
+    pub material_supported: std::cell::Cell<bool>,
     selected: Option<SelectedResult>,
     target: Option<SettingsTarget>,
     reveal: Option<PendingReveal>,
@@ -116,10 +119,12 @@ impl SettingsSearch {
 
 impl App {
     pub fn settings_search_hits(&self) -> Vec<SettingsSearchHit> {
-        settings_search::search(
+        settings_search::search_on(
             self.settings_search.query_text(),
             &self.keybinds,
             &self.rules,
+            cfg!(target_arch = "wasm32"),
+            self.settings_search.material_supported.get(),
         )
     }
 

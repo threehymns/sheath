@@ -152,6 +152,7 @@ fn search_result_row(k: &Kit, hit: &SettingsSearchHit, active: bool) -> El {
 fn hit_icon(target: SettingsTarget, k: &Kit) -> &'static Icon {
     match target {
         SettingsTarget::Setting(setting) => super::setting_icon(setting, k),
+        SettingsTarget::WindowMaterial => &crate::icons::INSPECTOR,
         SettingsTarget::File(FileRow::Keybinds) => &glyphs::KEYBOARD,
         SettingsTarget::File(FileRow::Settings) => &theme::icons::SETTINGS_GEAR,
         SettingsTarget::FolderRules | SettingsTarget::EntryRules | SettingsTarget::Rule(_) => {

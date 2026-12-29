@@ -2,6 +2,7 @@ use crate::app::{App, SettingsTab};
 use crate::config;
 use crate::icons;
 use crate::keybinds::Action;
+use crate::material::Material;
 use crate::settings::Setting;
 use crate::settings_search::{
     FileRow, SettingsGroup, SettingsTarget, available, setting_help, setting_label,
@@ -9,7 +10,8 @@ use crate::settings_search::{
 use chrome::{Corner, CornerControl};
 use rune::{DragAutoScroll, El, Icon, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Switch, glyphs, scrim,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
+    Switch, glyphs, scrim,
 };
 
 use rune_theme_opencode as theme;
@@ -24,7 +26,13 @@ pub(super) use actions_ui::settings::{settings_row, settings_section, settings_s
 pub(super) use metrics::*;
 use search::{search_field, search_results};
 
-pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>, window_width: f32) {
+pub(super) fn settings_layer(
+    s: &App,
+    k: &Kit,
+    layers: &mut Vec<El>,
+    window_width: f32,
+    material_supported: bool,
+) {
     let Some(tab) = s.settings else {
         return;
     };
@@ -97,7 +105,7 @@ pub(super) fn settings_layer(s: &App, k: &Kit, layers: &mut Vec<El>, window_widt
     }
     let sidebar = sidebar.child(version);
     let body = match tab {
-        SettingsTab::General => general_settings(s, k),
+        SettingsTab::General => general_settings(s, k, material_supported),
         SettingsTab::Rules => super::rules::rules_settings(s, k, layout.card),
         SettingsTab::Keybinds => keybinds_settings(s, k),
     };
@@ -235,15 +243,25 @@ fn tab_icon(tab: SettingsTab) -> &'static Icon {
 
 // These switches edit the fallbacks, not what the open folder resolved to, so they read
 // `config`. The order of `Setting::ALL` is the order inside each section.
-fn general_settings(s: &App, k: &Kit) -> El {
+fn general_settings(s: &App, k: &Kit, material_supported: bool) -> El {
     let mut page = col().key("settings-general").w_full().gap(24.0);
     for group in SettingsGroup::ALL {
-        let rows: Vec<El> = Setting::ALL
-            .iter()
-            .copied()
-            .filter(|setting| SettingsGroup::of(*setting) == group && available(*setting))
-            .map(|setting| setting_row_for(s, k, setting))
-            .collect();
+        let rows: Vec<El> = if group == SettingsGroup::Window {
+            // Where the desktop draws no material there is no row to offer, and the section
+            // is not there at all.
+            if material_supported {
+                vec![window_material_row(s, k)]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Setting::ALL
+                .iter()
+                .copied()
+                .filter(|setting| SettingsGroup::of(*setting) == group && available(*setting))
+                .map(|setting| setting_row_for(s, k, setting))
+                .collect()
+        };
         if !rows.is_empty() {
             page = page.child(settings_section(k, group.key(), group.label(), rows));
         }
@@ -256,6 +274,58 @@ fn general_settings(s: &App, k: &Kit) -> El {
         page = page.child(error_text(k, error));
     }
     page
+}
+
+/// The window's backdrop: one of the system's materials, or its own solid background.
+fn window_material_row(s: &App, k: &Kit) -> El {
+    let labels: Vec<&str> = Material::choices()
+        .iter()
+        .map(|material| material.label())
+        .collect();
+    let chosen = s.config.material.choice();
+    let selected = Material::choices()
+        .iter()
+        .position(|material| *material == chosen);
+    let control = SegmentedControl::new(&labels, selected)
+        .label("Window material")
+        .fit()
+        .on_pick(|s: &mut App, index, _: &mut Tx| {
+            if let Some(material) = Material::choices().get(index) {
+                s.set_material(*material);
+            }
+        })
+        .build(k)
+        .key("window-material");
+    let mut choice = row().gap(6.0).center_y();
+    if s.config.material_set {
+        choice = choice.child(
+            IconButton::new(&icons::UNDO)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label("Reset window material")
+                .help("Reset to the default, taking the key out of config.kdl")
+                .on_press(|s: &mut App| s.reset_material())
+                .build(k)
+                .key("reset-window-material"),
+        );
+    }
+    choice = choice.child(control);
+    let target = SettingsTarget::WindowMaterial;
+    let mut row = settings_row(
+        k,
+        &icons::INSPECTOR,
+        "Window material",
+        Some(Material::HELP),
+        choice,
+    )
+    .key(target.dom_key(&s.rules));
+    if let Some(strength) = s.settings_search.pulse(target) {
+        row = row
+            .radius(k.radius.md)
+            .fill(k.c.bg_base.mix(k.c.border_focus, 0.10 * strength))
+            .border(1.0, k.alpha(k.c.border_focus, 0.65 * strength));
+    }
+    row
 }
 
 fn setting_row_for(s: &App, k: &Kit, setting: Setting) -> El {
