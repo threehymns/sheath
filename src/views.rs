@@ -59,17 +59,43 @@ impl Views {
 
     /// Follows a folder that moved, so the next visit still opens the way it was left.
     pub fn move_path(&mut self, old: &Path, new: &Path) {
-        let mut moved = false;
-        for (path, _) in &mut self.entries {
-            let Ok(rest) = path.strip_prefix(old).map(Path::to_path_buf) else {
+        if old == new {
+            return;
+        }
+        let mut moved_at = Vec::new();
+        for (index, (path, _)) in self.entries.iter_mut().enumerate() {
+            let Ok(rest) = path.strip_prefix(old) else {
                 continue;
             };
-            *path = new.join(rest);
-            moved = true;
+            // `join` with an empty rest appends a trailing slash, which a later move would
+            // carry into the saved path; the moved folder itself is exactly `new`.
+            *path = if rest.as_os_str().is_empty() {
+                new.to_path_buf()
+            } else {
+                new.join(rest)
+            };
+            moved_at.push(index);
         }
-        if moved {
-            self.save();
+        if moved_at.is_empty() {
+            return;
         }
+        // A stale record already holding the destination would shadow the moved one on the
+        // next visit (`get` reads the first match), so each moved path keeps only its newest
+        // moved entry.
+        let moved_paths: Vec<(PathBuf, usize)> = moved_at
+            .iter()
+            .map(|&index| (self.entries[index].0.clone(), index))
+            .collect();
+        let mut at = 0;
+        self.entries.retain(|(path, _)| {
+            let keep = moved_paths
+                .iter()
+                .find(|(moved, _)| moved == path)
+                .is_none_or(|(_, last)| *last == at);
+            at += 1;
+            keep
+        });
+        self.save();
     }
 
     pub fn set(&mut self, path: &Path, state: Resolved) {
@@ -155,9 +181,11 @@ fn parse(text: &str) -> Result<Vec<(PathBuf, Resolved)>, String> {
         entries.push((path, state));
     }
     // The cap `set` enforces one push at a time, enforced whole here: a file that grew past
-    // it (hand-edited, merged) loads only its newest `LIMIT` folders.
-    while entries.len() > LIMIT {
-        entries.remove(0);
+    // it (hand-edited, merged) loads only its newest `LIMIT` folders. `drain` drops the
+    // oldest in one shift rather than one `remove(0)` per entry, which a large file would
+    // turn into quadratic work.
+    if entries.len() > LIMIT {
+        entries.drain(..entries.len() - LIMIT);
     }
     Ok(entries)
 }
@@ -205,5 +233,42 @@ mod tests {
             Some(Path::new("/tmp/5")),
             "the oldest five fell off, as set() drops the oldest"
         );
+    }
+
+    #[test]
+    fn a_move_keeps_moved_records_over_stale_ones_and_keeps_the_new_path_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut views = Views::at(dir.path().join(FILE));
+        let old = Path::new("/tmp/old");
+        let new = Path::new("/tmp/new");
+        let grid = Resolved {
+            layout: Some(Layout::Grid),
+            ..Resolved::default()
+        };
+        let listing = Resolved {
+            layout: Some(Layout::List),
+            ..Resolved::default()
+        };
+        // A stale record for the destination sits ahead of the moved folder's record.
+        views.entries.push((new.to_path_buf(), listing));
+        views.entries.push((old.to_path_buf(), grid));
+        views.entries.push((old.join("child"), grid));
+
+        views.move_path(old, new);
+
+        assert_eq!(views.get(new).layout, Some(Layout::Grid));
+        assert_eq!(views.get(&new.join("child")).layout, Some(Layout::Grid));
+        assert_eq!(
+            views.entries.iter().filter(|(path, _)| path == new).count(),
+            1,
+            "one record per folder after the move"
+        );
+        assert!(
+            views.entries.iter().any(|(path, _)| path == new),
+            "the moved folder is stored without a trailing slash"
+        );
+        let reloaded = Views::at(dir.path().join(FILE));
+        assert_eq!(reloaded.get(new).layout, Some(Layout::Grid));
+        assert!(reloaded.error().is_none(), "the saved file loads cleanly");
     }
 }
