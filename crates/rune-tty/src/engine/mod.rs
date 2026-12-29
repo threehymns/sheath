@@ -134,6 +134,11 @@ pub struct Engine {
     history: usize,
     tracking: bool,
     keys_stale: bool,
+    /// Whether the mouse encoder's copy of the terminal's modes is out of date after output.
+    mouse_stale: bool,
+    /// The pixel size the mouse encoder was last told about, so a drag does not re-set it per
+    /// event when the grid and its cell did not change.
+    mouse_size: Option<(u32, u32, u32, u32)>,
     /// One wake per batch of output: the reader asks for a frame only when none is pending, and
     /// a drain that left bytes queued asks again.
     pending: Arc<AtomicBool>,
@@ -174,6 +179,9 @@ pub struct Engine {
     find: Option<ghostty_vt::search::Search>,
     /// Whether that search has more of the scrollback to walk through.
     search_pending: bool,
+    /// Whether a completed search should scroll its selected match into view. A search the user
+    /// started does; a refresh after output keeps the viewport where the user left it.
+    search_scroll: bool,
     /// The kitty graphics placements, walked when a frame is read back.
     placements: Option<ghostty_vt::kitty::graphics::PlacementIterator>,
     /// Decoded pixels per placed image id, with the image generation they were read at.
@@ -222,8 +230,12 @@ impl Engine {
         )));
         // The pixel size of a cell as well as the grid's: image placements and the pixel size a
         // program can query (CSI 14/16/18 t, and the in-band reports of mode 2048) are answered
-        // in these units, and a terminal that never resized has a cell of no pixels at all.
-        let _ = vt.resize(cols, rows, cell.0.max(1.0) as u32, cell.1.max(1.0) as u32);
+        // in these units, and a terminal that never resized has a cell of no pixels at all. A
+        // cell is a whole number of device pixels, so the display scale applies here as it does
+        // in `resize`.
+        let cell_px = (cell.0.max(1.0) * scale).round().max(1.0) as u32;
+        let line_px = (cell.1.max(1.0) * scale).round().max(1.0) as u32;
+        let _ = vt.resize(cols, rows, cell_px, line_px);
         // Kitty graphics: the image storage, every transmission medium the protocol defines (the
         // escape-code payload, files, temporary files and shared memory), the PNG decoder
         // libghostty calls for `f=100` payloads, and the same storage limit Ghostty sets. The
@@ -243,7 +255,7 @@ impl Engine {
         )));
 
         let bell = Rc::new(Cell::new(false));
-        let session = pty::spawn(dir, cols, rows, cell, wake.clone())?;
+        let session = pty::spawn(dir, cols, rows, (cell_px, line_px), wake.clone())?;
 
         let history = vt.scrollback_rows().unwrap_or(0);
         let tracking = vt.is_mouse_tracking().unwrap_or(false);
@@ -264,7 +276,7 @@ impl Engine {
             applied: 0,
             cols,
             rows,
-            cell: (cell.0.max(1.0) as u32, cell.1.max(1.0) as u32),
+            cell: (cell_px, line_px),
             metrics: Metrics {
                 cell: cell.0.max(1.0),
                 line: cell.1.max(1.0),
@@ -288,6 +300,8 @@ impl Engine {
             history,
             tracking,
             keys_stale: true,
+            mouse_stale: true,
+            mouse_size: None,
             pending: session.pending,
             wake,
             events: Vec::new(),
@@ -305,6 +319,7 @@ impl Engine {
             line_has_input: false,
             find: None,
             search_pending: false,
+            search_scroll: false,
             placements: ghostty_vt::kitty::graphics::PlacementIterator::new().ok(),
             images: HashMap::new(),
         })
@@ -334,7 +349,8 @@ impl Engine {
         let at = Instant::now();
         let mut replies = std::mem::take(&mut self.buffers.replies);
         replies.clear();
-        changed |= self.parse(&mut replies, at + PARSE_BUDGET);
+        let parsed = self.parse(&mut replies, at + PARSE_BUDGET);
+        changed |= parsed;
         if let Some(writer) = self.writer.as_mut() {
             if !replies.is_empty() {
                 let _ = writer.write_all(&replies);
@@ -358,11 +374,26 @@ impl Engine {
         if changed {
             // The modes and the page list only move when bytes did.
             self.keys_stale = true;
+            self.mouse_stale = true;
             self.history = self.vt.scrollback_rows().unwrap_or(self.history);
             self.tracking = self.vt.is_mouse_tracking().unwrap_or(false);
             // The prompt mark moves with the bytes too (OSC 133): sampled here, between
             // chunks of output, so a command's C/D and the next prompt's A are each seen.
             self.sync_prompt();
+        }
+        // A search that already caught up only learns the new screen from `feed`: its matches
+        // and counts would otherwise describe the screen as it was before these bytes. A search
+        // the user started keeps its auto-scroll; a refresh keeps the viewport where it is.
+        if parsed && self.find.is_some() {
+            if let Some(find) = self.find.as_mut() {
+                let _ = find.feed(&self.vt);
+            }
+            if !self.search_pending {
+                self.search_scroll = false;
+                self.search_pending = true;
+                self.search_step(SEARCH_BUDGET);
+            }
+            changed = true;
         }
         // Bytes left over from the budget, and bytes that arrived while this drain ran, get the
         // next frame, not the one after. Clear pending unconditionally, before looking at what
@@ -453,15 +484,30 @@ impl Engine {
 
     /// Writes VT bytes straight into the parser, without the PTY, and applies what they raised
     /// the way the parse loop would. Tests use it to put an exact screen in front of the render
-    /// path, and an exact clipboard, title or progress report in front of the app.
+    /// path, and an exact clipboard, title or progress report in front of the app. The modes,
+    /// history and an open search are refreshed too, as a drain would.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.vt.vt_write(bytes);
         let mut replies = Vec::new();
         self.absorb_all(&mut replies);
         self.sync_prompt();
         // The parse loop refreshes the history count from the same place, and a test that scrolls
-        // the viewport needs it to have moved with the bytes it fed.
+        // the viewport needs it to have moved with the bytes it fed. The modes and the search
+        // follow the same rule, so a test sees what a frame's drain would.
+        self.keys_stale = true;
+        self.mouse_stale = true;
         self.history = self.vt.scrollback_rows().unwrap_or(self.history);
+        self.tracking = self.vt.is_mouse_tracking().unwrap_or(false);
+        if self.find.is_some() {
+            if let Some(find) = self.find.as_mut() {
+                let _ = find.feed(&self.vt);
+            }
+            if !self.search_pending {
+                self.search_scroll = false;
+                self.search_pending = true;
+                self.search_step(SEARCH_BUDGET);
+            }
+        }
         // The replies the query asked for, which a test has no pty to write them to. Tests that
         // are only feeding output are free to drop them.
         replies
@@ -500,9 +546,9 @@ impl Engine {
     /// Applies the theme the app is drawing in, for a switch between light and dark while the
     /// shell is running: the cells resolve against these defaults, and the light/dark answer
     /// programs query moves with them.
-    pub fn set_theme(&mut self, theme: Theme) {
+    pub fn set_theme(&mut self, theme: Theme) -> bool {
         if self.theme == theme {
-            return;
+            return false;
         }
         self.theme = theme;
         let _ = self
@@ -512,6 +558,7 @@ impl Engine {
             .and_then(|vt| vt.set_default_cursor_color(Some(theme.cursor)));
         self.vt.set_color_scheme(Some(parse::scheme(theme)));
         self.force_full = true;
+        true
     }
 
     pub fn mouse_tracking(&self) -> bool {
@@ -550,6 +597,139 @@ mod tests {
             key,
             mods: Mods::default(),
         }
+    }
+
+    /// The cell is a whole number of device pixels from the first frame: at a scale of two the
+    /// VT and the PTY are given twice the logical cell, not the logical size the pane measured.
+    #[test]
+    fn the_spawned_cell_uses_device_pixel_metrics() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        assert_eq!(engine.cell, (16, 32), "8x16 points at scale two");
+        assert!(
+            !engine.resize(40, 10, (8.0, 16.0), 2.0),
+            "the same geometry is not a resize"
+        );
+        assert_eq!(
+            engine.cell,
+            (16, 32),
+            "and the device-pixel cell stays in place"
+        );
+        engine.kill();
+    }
+
+    /// Switching the app between light and dark while the shell runs has to ask the pane for a
+    /// frame; an unchanged theme asks for none.
+    #[test]
+    fn switching_theme_asks_for_a_redraw_once() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        let dark = crate::theme(true);
+        let light = crate::theme(false);
+        assert_ne!(dark, light, "the two themes differ");
+        assert!(engine.set_theme(light), "the switch moved the colours");
+        assert!(!engine.set_theme(light), "the same theme is a no-op");
+        engine.kill();
+    }
+
+    /// Feeding output applies the terminal's modes the way a drain does, so a test sees mouse
+    /// tracking turn on and off with the bytes it fed.
+    #[test]
+    fn feed_refreshes_tracking_like_a_drain() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        assert!(!engine.mouse_tracking());
+        engine.feed(b"\x1b[?1000h");
+        assert!(
+            engine.mouse_tracking(),
+            "mouse tracking follows the fed mode"
+        );
+        engine.feed(b"\x1b[?1000l");
+        assert!(!engine.mouse_tracking(), "and turns off again");
+        engine.kill();
+    }
+
+    /// A match in the scrollback is brought to the top of the viewport, the way Ghostty's search
+    /// places it; the row is the first one the frame draws, not one at the bottom edge.
+    #[test]
+    fn searching_scrollback_puts_the_match_at_the_top_of_the_viewport() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        let mut screen = String::from("\x1b[2J\x1b[H");
+        for row in 0..25 {
+            if row > 0 {
+                screen.push_str("\r\n");
+            }
+            if row == 10 {
+                screen.push_str("line-10 needle");
+            } else {
+                screen.push_str(&format!("line-{row:02}"));
+            }
+        }
+        engine.feed(screen.as_bytes());
+        assert!(
+            engine.scrollback() >= 15,
+            "25 lines at 10 rows leave scrollback to search"
+        );
+        assert!(engine.search("needle"));
+        let frame = engine.frame();
+        assert_eq!(
+            frame.lines[0].text.trim_end(),
+            "line-10 needle",
+            "the match sits on the first viewport row"
+        );
+        engine.kill();
+    }
+
+    /// A search over an open field learns about output only from a feed: new matches must be
+    /// found and drawn without applying the query again.
+    #[test]
+    fn output_while_searching_refreshes_the_matches() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        engine.feed(b"\x1b[2J\x1b[Hneedle\r\n");
+        assert!(engine.search("needle"));
+        assert_eq!(engine.search_count(), Some((1, Some(0))));
+        engine.feed(b"\r\nneedle again");
+        let (count, selected) = engine.search_count().expect("the search is complete");
+        assert_eq!(count, 2, "the new output holds another match");
+        assert!(selected.is_some(), "a match stays selected");
+        let drawn: usize = engine
+            .frame()
+            .lines
+            .iter()
+            .map(|line| line.matches.len())
+            .sum();
+        assert_eq!(drawn, 2, "both matches draw on the screen");
+        engine.kill();
+    }
+
+    /// OSC 7 percent escapes must be two hexadecimal digits and must decode to UTF-8: `+` is
+    /// not a hex digit (though `from_str_radix` accepts it), and bytes that do not decode name
+    /// no path at all.
+    #[test]
+    fn directory_decoding_rejects_non_hex_and_invalid_utf8_escapes() {
+        use std::path::PathBuf;
+
+        assert_eq!(
+            directory("file:///tmp/a%20b"),
+            Some(PathBuf::from("/tmp/a b"))
+        );
+        assert_eq!(
+            directory("file:///tmp/%+f"),
+            Some(PathBuf::from("/tmp/%+f")),
+            "`+` is literal, not a control byte"
+        );
+        assert_eq!(
+            directory("file:///tmp/100%"),
+            Some(PathBuf::from("/tmp/100%")),
+            "a trailing percent is literal"
+        );
+        assert_eq!(
+            directory("file:///tmp/%FF"),
+            None,
+            "bytes that are not UTF-8 name no path"
+        );
     }
 
     /// The spawn folder seeds `pwd` for the header and a new pane's guess, but it is not a

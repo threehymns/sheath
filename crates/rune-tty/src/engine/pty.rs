@@ -318,15 +318,21 @@ pub fn spawn(
     dir: &Path,
     cols: u16,
     rows: u16,
-    cell: (f32, f32),
+    cell_px: (u32, u32),
     wake: Waker,
 ) -> Result<Session, String> {
+    // The PTY reports its pixel size to the shell's programs (TIOCGWINSZ), so it takes the
+    // same device-pixel cell the VT was given rather than the logical point size.
     let pair = native_pty_system()
         .openpty(PtySize {
             rows,
             cols,
-            pixel_width: (cols as f32 * cell.0) as u16,
-            pixel_height: (rows as f32 * cell.1) as u16,
+            pixel_width: u32::from(cols)
+                .saturating_mul(cell_px.0)
+                .min(u32::from(u16::MAX)) as u16,
+            pixel_height: u32::from(rows)
+                .saturating_mul(cell_px.1)
+                .min(u32::from(u16::MAX)) as u16,
         })
         .map_err(|err| format!("Couldn't open a terminal: {err}"))?;
     let shell = shell(

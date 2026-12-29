@@ -134,7 +134,7 @@ pub fn directory(report: &str) -> Option<PathBuf> {
         Some(rest) => &rest[rest.find('/')?..],
         None => report,
     };
-    let path = decode(path);
+    let path = decode(path)?;
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
@@ -148,24 +148,28 @@ pub fn trim_trailing(mut text: String) -> String {
 }
 
 /// The percent-decoded form of a URI path, which is how a directory with a space in it arrives.
-fn decode(path: &str) -> String {
+/// Both escape digits must be hexadecimal: `u8::from_str_radix` accepts a leading `+`, which would
+/// turn `%+f` into a control byte. Bytes that do not decode to UTF-8 name no path, so they are
+/// dropped rather than kept as their percent-escaped spelling.
+fn decode(path: &str) -> Option<String> {
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] == b'%'
             && at + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[at + 1..at + 3])
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
+            && bytes[at + 1].is_ascii_hexdigit()
+            && bytes[at + 2].is_ascii_hexdigit()
         {
-            out.push(byte);
+            let hex = std::str::from_utf8(&bytes[at + 1..at + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
             at += 3;
             continue;
         }
         out.push(bytes[at]);
         at += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| path.to_owned())
+    String::from_utf8(out).ok()
 }
 
 /// OSC 9;4's state, in the pane's own terms: `Remove` means there is nothing left to draw, and

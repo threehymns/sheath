@@ -161,20 +161,36 @@ impl Engine {
             } else {
                 key::Mods::empty()
             });
-        self.mouse.set_options_from_terminal(&self.vt);
+        if self.mouse_stale {
+            // Like the key encoder, the mouse encoder reads the terminal's tracking modes once
+            // per output change instead of once per pointer event: a drag sends one event per
+            // cell crossed.
+            self.mouse.set_options_from_terminal(&self.vt);
+            self.mouse_stale = false;
+        }
         // The encoder drops a position outside the screen it was told about, and its default
         // screen is one cell: telling it the grid the pane draws is what makes a click past the
-        // first cell reach the program at all.
-        self.mouse.set_size(mouse::EncoderSize {
-            screen_width: u32::from(self.cols) * cell_px,
-            screen_height: u32::from(self.rows) * line_px,
-            cell_width: cell_px,
-            cell_height: line_px,
-            padding_top: 0,
-            padding_bottom: 0,
-            padding_right: 0,
-            padding_left: 0,
-        });
+        // first cell reach the program at all. The screen size only moves on a resize, so the
+        // encoder is told again only when it did.
+        let size = (
+            u32::from(self.cols).saturating_mul(cell_px),
+            u32::from(self.rows).saturating_mul(line_px),
+            cell_px,
+            line_px,
+        );
+        if self.mouse_size != Some(size) {
+            self.mouse.set_size(mouse::EncoderSize {
+                screen_width: size.0,
+                screen_height: size.1,
+                cell_width: size.2,
+                cell_height: size.3,
+                padding_top: 0,
+                padding_bottom: 0,
+                padding_right: 0,
+                padding_left: 0,
+            });
+            self.mouse_size = Some(size);
+        }
     }
 
     pub fn paste(&mut self, text: &str) {

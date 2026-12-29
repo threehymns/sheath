@@ -39,8 +39,13 @@ impl Engine {
             if find.set_needle(&self.vt, Some(needle)).is_err() {
                 return false;
             }
+            // An unchanged needle keeps the results from the last feed, and a needle set while
+            // the search was already complete is not fed again by `tick`: read the terminal now
+            // so matches from output that arrived since are seen.
+            let _ = find.feed(&self.vt);
         }
         self.search_pending = true;
+        self.search_scroll = true;
         // No full readback: the grid did not move, and `fill_matches` redraws the highlights
         // from the search alone on the next fill. A completion that scrolls to its match
         // forces one through `set_scroll`, the only path here that changes the rows.
@@ -94,6 +99,7 @@ impl Engine {
     pub fn end_search(&mut self) {
         if self.find.take().is_some() {
             self.search_pending = false;
+            self.search_scroll = false;
             // No full readback: the viewport did not move, and `fill_matches` clears the
             // marks on the next fill now that there is no search to read them from.
         }
@@ -137,15 +143,19 @@ impl Engine {
         }
         if complete {
             self.search_pending = false;
-            self.scroll_to_match();
+            if self.search_scroll {
+                self.scroll_to_match();
+            }
+            self.search_scroll = false;
             self.history = self.vt.scrollback_rows().unwrap_or(self.history);
         } else {
             (self.wake)();
         }
     }
 
-    /// Scrolls the viewport so the selected match is visible, placing it at the top of the
-    /// viewport the way Ghostty's search does.
+    /// Scrolls the viewport so the selected match is on its first row, placing it at the top of
+    /// the viewport the way Ghostty's search does. A match already inside the viewport stays
+    /// where it is on screen rather than moving up: the scroll stops at the bottom.
     fn scroll_to_match(&mut self) -> bool {
         let back = {
             let Some(find) = self.find.as_ref() else {
@@ -159,7 +169,9 @@ impl Engine {
                 return false;
             };
             let total = self.vt.total_rows().unwrap_or(0);
-            total.saturating_sub(1).saturating_sub(point.y as usize)
+            total
+                .saturating_sub(usize::from(self.rows))
+                .saturating_sub(point.y as usize)
         };
         self.set_scroll(back)
     }
