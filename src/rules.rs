@@ -143,8 +143,11 @@ pub struct EntryRef<'a> {
 
 impl EntryRef<'_> {
     fn extension(&self) -> &str {
+        // A leading dot names a hidden file, not an extension: `.bashrc` has none, matching
+        // `Path::extension` and the kind column. `..foo` still ends in `.foo`.
         self.name
             .rsplit_once('.')
+            .filter(|(stem, _)| !stem.is_empty())
             .map(|(_, extension)| extension)
             .unwrap_or("")
     }
@@ -660,6 +663,9 @@ fn parse_rule(node: &KdlNode, kind: Kind) -> Result<Rule, String> {
                 let Some(entry) = child.get(0) else {
                     return Err(format!("`{other}` needs a value"));
                 };
+                if child.entries().len() > 1 {
+                    return Err(format!("`{other}` takes one value, not several"));
+                }
                 let value = if let Some(text) = entry.as_string() {
                     text.to_owned()
                 } else if let Some(flag) = entry.as_bool() {
@@ -678,13 +684,11 @@ fn parse_rule(node: &KdlNode, kind: Kind) -> Result<Rule, String> {
 
 fn parse_matcher(node: &KdlNode, kind: Kind) -> Result<Matcher, String> {
     let mut matcher = Matcher::default();
-    let mut positional = false;
     for entry in node.entries() {
         let Some(key) = entry.name().map(|name| name.value()) else {
-            if positional {
+            if matcher.path.is_some() {
                 return Err("a matcher takes one path, not several".to_owned());
             }
-            positional = true;
             let path = entry
                 .value()
                 .as_string()
@@ -699,7 +703,12 @@ fn parse_matcher(node: &KdlNode, kind: Kind) -> Result<Matcher, String> {
             .or_else(|| entry.value().as_integer().map(|number| number.to_string()))
             .ok_or_else(|| format!("`{key}` needs a string or a number"))?;
         match key {
-            "path" => matcher.path = Some(value),
+            "path" => {
+                if matcher.path.is_some() {
+                    return Err("a matcher takes one path, not several".to_owned());
+                }
+                matcher.path = Some(value);
+            }
             "name" => matcher.name = Some(value),
             "kind" => {
                 matcher.kind = Some(match value.as_str() {
@@ -738,4 +747,69 @@ fn parse_count(key: &str, value: &str) -> Result<usize, String> {
     value
         .parse()
         .map_err(|_| format!("`{key}` needs a whole number, not `{value}`"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_rules(text: &str) -> Rules {
+        let doc: KdlDocument = text.parse().expect("the test's KDL parses");
+        Rules::parse(&doc).expect("the test's rules parse")
+    }
+
+    fn entry<'a>(path: &'a str, name: &'a str) -> EntryRef<'a> {
+        EntryRef {
+            path,
+            name,
+            is_dir: false,
+        }
+    }
+
+    #[test]
+    fn a_dotfile_has_no_extension_for_entry_rules() {
+        let rules = parse_rules(
+            "entry-rule \"shell\" {\n    match extension=\"bashrc\"\n    hidden #true\n}\n",
+        );
+        assert_eq!(rules.hidden(&entry("/w/.bashrc", ".bashrc")), None);
+        assert_eq!(rules.hidden(&entry("/w/x.bashrc", "x.bashrc")), Some(true));
+        let plan = rules.entry_plan();
+        assert_eq!(
+            plan.hidden(&rules, &entry("/w/.bashrc", ".bashrc")),
+            None,
+            "the extension bucket agrees a dotfile has no extension"
+        );
+
+        let inherited = parse_rules(
+            "entry-rule \"conf\" {\n    match extension=\"conf\"\n    hidden #true\n}\n",
+        );
+        assert_eq!(
+            inherited.hidden(&entry("/w/.config/app.conf", "app.conf")),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_property_takes_one_value() {
+        for text in [
+            "folder-rule \"x\" {\n    match path=\"/w\"\n    layout grid list\n}\n",
+            "entry-rule \"x\" {\n    match path=\"/w\"\n    hidden #true #false\n}\n",
+        ] {
+            let doc: KdlDocument = text.parse().unwrap();
+            let error = Rules::parse(&doc).expect_err("a property takes one value");
+            assert!(error.contains("takes one value"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_matcher_takes_one_path() {
+        for text in [
+            "entry-rule \"x\" {\n    match \"/a\" path=\"/b\"\n    hidden #true\n}\n",
+            "entry-rule \"x\" {\n    match path=\"/a\" path=\"/b\"\n    hidden #true\n}\n",
+        ] {
+            let doc: KdlDocument = text.parse().unwrap();
+            let error = Rules::parse(&doc).expect_err("a matcher takes one path");
+            assert!(error.contains("one path"), "{error}");
+        }
+    }
 }

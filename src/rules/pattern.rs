@@ -282,24 +282,45 @@ pub fn path_match(pattern: &str, path: &str) -> bool {
 }
 
 pub fn expand_home(pattern: &str) -> String {
+    expand_home_in(pattern, crate::app::home_dir().as_deref())
+}
+
+fn expand_home_in(pattern: &str, home: Option<&std::path::Path>) -> String {
     let Some(rest) = pattern.strip_prefix('~') else {
         return pattern.to_owned();
     };
     if !rest.is_empty() && !rest.starts_with(['/', '\\']) {
         return pattern.to_owned();
     }
-    let Some(home) = crate::app::home_dir() else {
+    let Some(home) = home else {
         return pattern.to_owned();
     };
-    format!(
-        "{}{rest}",
-        home.to_string_lossy().trim_end_matches(['/', '\\'])
-    )
+    let home = home.to_string_lossy();
+    let trimmed = home.trim_end_matches(['/', '\\']);
+    if !trimmed.is_empty() || home.is_empty() {
+        return format!("{trimmed}{rest}");
+    }
+    // A home that is all separators is a root (`/`, or a drive-less `\`): keep the root
+    // instead of dropping it, so `~` names the root and `~/x` is `/x`.
+    if rest.is_empty() {
+        home.into_owned()
+    } else {
+        rest.to_owned()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_home_keeps_its_separator() {
+        let root = std::path::Path::new("/");
+        assert_eq!(expand_home_in("~", Some(root)), "/");
+        assert_eq!(expand_home_in("~/work", Some(root)), "/work");
+        assert_eq!(expand_home_in("~bob/work", Some(root)), "~bob/work");
+        assert_eq!(expand_home_in("~", None), "~");
+    }
 
     #[test]
     fn a_tilde_only_expands_for_the_home_folder() {
