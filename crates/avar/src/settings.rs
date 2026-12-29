@@ -217,6 +217,46 @@ pub fn layer(s: &Window, tab: SettingsTab, k: &Kit, layers: &mut Vec<El>) {
     layers.extend(menus);
 }
 
+/// One appearance dropdown: the field trigger, the open state it shares with the window's
+/// `Pick`, and the choice it writes back.
+fn motion_select<T: Copy + 'static>(
+    s: &Window,
+    k: &Kit,
+    menus: &mut Vec<El>,
+    pick: Pick,
+    disabled: bool,
+    parse: fn(&str) -> Option<T>,
+    apply: fn(&mut Window, T),
+) -> El {
+    let transitions = TabTransition::ALL.map(TabTransition::label);
+    let timings = TabTiming::ALL.map(TabTiming::label);
+    let directions = TabDirection::ALL.map(TabDirection::label);
+    let (key, options, current): (&str, &[&str], &str) = match pick {
+        Pick::Transition => ("tab-transition", &transitions, s.tab_transition().label()),
+        Pick::Timing => ("tab-transition-timing", &timings, s.tab_timing().label()),
+        Pick::Direction => (
+            "tab-transition-direction",
+            &directions,
+            s.tab_direction().label(),
+        ),
+    };
+    Select::new(key, options)
+        .appearance(SelectAppearance::Field)
+        .width(176.0)
+        .current(Some(current))
+        .open(s.pick() == Some(pick))
+        .disabled(disabled)
+        .on_toggle(move |s: &mut Window| s.toggle_pick(pick))
+        .on_close(|s: &mut Window| s.clear_pick())
+        .on_choose(move |s: &mut Window, value: &str, _: &mut Tx| {
+            if let Some(choice) = parse(value) {
+                apply(s, choice);
+            }
+            s.clear_pick();
+        })
+        .build(k, menus)
+}
+
 /// The appearance page: the layout the window draws its tabs and panes in, and the motion a tab
 /// swap runs on.
 fn appearance_page(s: &Window, k: &Kit, menus: &mut Vec<El>) -> El {
@@ -225,56 +265,36 @@ fn appearance_page(s: &Window, k: &Kit, menus: &mut Vec<El>) -> El {
         .on_toggle(|s: &mut Window| s.set_horizontal_tabs(!s.horizontal_tabs()))
         .build(k)
         .key("horizontal-tabs");
-    let transitions = TabTransition::ALL.map(TabTransition::label);
-    let transition = Select::new("tab-transition", &transitions)
-        .appearance(SelectAppearance::Field)
-        .width(176.0)
-        .current(Some(s.tab_transition().label()))
-        .open(s.pick() == Some(Pick::Transition))
-        .on_toggle(|s: &mut Window| s.toggle_pick(Pick::Transition))
-        .on_close(|s: &mut Window| s.clear_pick())
-        .on_choose(|s: &mut Window, value: &str, _: &mut Tx| {
-            if let Some(transition) = TabTransition::from_label(value) {
-                s.set_tab_transition(transition);
-            }
-            s.clear_pick();
-        })
-        .build(k, menus);
-    let timings = TabTiming::ALL.map(TabTiming::label);
-    let timing = Select::new("tab-transition-timing", &timings)
-        .appearance(SelectAppearance::Field)
-        .width(176.0)
-        .current(Some(s.tab_timing().label()))
-        .open(s.pick() == Some(Pick::Timing))
-        .disabled(s.tab_transition() == TabTransition::Cut)
-        .on_toggle(|s: &mut Window| s.toggle_pick(Pick::Timing))
-        .on_close(|s: &mut Window| s.clear_pick())
-        .on_choose(|s: &mut Window, value: &str, _: &mut Tx| {
-            if let Some(timing) = TabTiming::from_label(value) {
-                s.set_tab_timing(timing);
-            }
-            s.clear_pick();
-        })
-        .build(k, menus);
-    let directions = TabDirection::ALL.map(TabDirection::label);
-    let direction = Select::new("tab-transition-direction", &directions)
-        .appearance(SelectAppearance::Field)
-        .width(176.0)
-        .current(Some(s.tab_direction().label()))
-        .open(s.pick() == Some(Pick::Direction))
-        .disabled(!matches!(
+    let transition = motion_select(
+        s,
+        k,
+        menus,
+        Pick::Transition,
+        false,
+        TabTransition::from_label,
+        Window::set_tab_transition,
+    );
+    let timing = motion_select(
+        s,
+        k,
+        menus,
+        Pick::Timing,
+        s.tab_transition() == TabTransition::Cut,
+        TabTiming::from_label,
+        Window::set_tab_timing,
+    );
+    let direction = motion_select(
+        s,
+        k,
+        menus,
+        Pick::Direction,
+        !matches!(
             s.tab_transition(),
             TabTransition::SlideHorizontal | TabTransition::SlideVertical
-        ))
-        .on_toggle(|s: &mut Window| s.toggle_pick(Pick::Direction))
-        .on_close(|s: &mut Window| s.clear_pick())
-        .on_choose(|s: &mut Window, value: &str, _: &mut Tx| {
-            if let Some(direction) = TabDirection::from_label(value) {
-                s.set_tab_direction(direction);
-            }
-            s.clear_pick();
-        })
-        .build(k, menus);
+        ),
+        TabDirection::from_label,
+        Window::set_tab_direction,
+    );
     let headers = Switch::new(s.pane_headers())
         .hide_label()
         .on_toggle(|s: &mut Window| s.set_pane_headers(!s.pane_headers()))

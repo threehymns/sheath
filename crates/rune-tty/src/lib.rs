@@ -40,6 +40,10 @@ use ghostty_vt::style::RgbColor;
 
 pub use pane::{COLLAPSE_DRAG, Drain, MAX_HEIGHT, MIN_HEIGHT, Terminal, split};
 
+/// Whether this build compiles the terminal engine into the pane. A build without it keeps the
+/// stub that shows a notice instead of starting a shell.
+pub const HAS_ENGINE: bool = cfg!(has_engine);
+
 /// The faces the pane draws with: Inter (variable, so every weight) and IBM Plex Mono Regular
 /// for the grid, at the weight the theme's `mono` style asks for. The theme also ships Plex Mono
 /// Medium, which nothing asks for, and carrying it costs the web build about 157 KB, 55 KB
@@ -138,8 +142,10 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
     let mut command = Command::new("open");
     #[cfg(target_os = "windows")]
     let mut command = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", ""]);
+        // `rundll32` takes the URL as its own argument, so cmd's metacharacters (`&`, `%VAR%`)
+        // never parse it.
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]

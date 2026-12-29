@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use super::preview::{Finished, HandedOffs, Key, decode_at};
+use super::preview::{Finished, HandedOffs, Key, render};
 use super::{App, GRID_ROW_HEIGHT, ROW_HEIGHT};
 
 /// The grid's 44 pt tile with a little headroom, decoded at the device scale: 48 px at 1x and
@@ -150,7 +150,13 @@ impl Thumbs {
         // picture itself; `take` lands its pixels once they arrive. Its answer waits on its
         // own queue, so it cannot steal the inspector's.
         #[cfg(target_arch = "wasm32")]
-        if crate::vfs::request_thumbnail(&key.path, key.modified, key.size, key.pixels, key.scale) {
+        if crate::vfs::request_thumbnail(
+            &key.path,
+            key.modified,
+            key.size,
+            key.pixels,
+            key.scale.get(),
+        ) {
             self.waiting.insert(key.clone());
             return;
         }
@@ -166,12 +172,7 @@ impl Thumbs {
         // idle window draws nothing for it. A failure still lands, as
         // `Finished` with its error, and is remembered as failed in `take`.
         job.request_opt(key.clone(), move |key| {
-            let (image, error) = decode_at(&key).into_image(cache.as_deref(), &key, &handed);
-            if image.is_none() && error.is_none() {
-                None
-            } else {
-                Some(Finished { key, image, error })
-            }
+            render(&key, cache.as_deref(), &handed)
         });
         self.pending.insert(key, job);
     }
@@ -254,49 +255,25 @@ impl Thumbs {
         modified: Option<SystemTime>,
         size: u64,
     ) -> Option<Image> {
-        if let Some(image) = self.done.get(&Key::file(
-            path,
-            modified,
-            size,
-            thumb_pixels(self.scale),
-            self.scale,
-        )) {
-            return Some(image.clone());
-        }
-        // The web build's browser answers were stored under the unknown-size sentinel, so
-        // there the path and time are all a lookup can match on.
-        #[cfg(target_arch = "wasm32")]
-        return self
-            .done
-            .iter()
-            .find(|(key, _)| {
-                key.path == path
-                    && key.modified == modified
-                    && key.scale == self.scale
-                    && key.pixels == thumb_pixels(self.scale)
-            })
-            .map(|(_, image)| image.clone());
-        #[cfg(not(target_arch = "wasm32"))]
-        None
+        self.done
+            .get(&Key::file(
+                path,
+                modified,
+                size,
+                thumb_pixels(self.scale),
+                self.scale,
+            ))
+            .cloned()
     }
 
     pub(super) fn has(&self, path: &Path, modified: Option<SystemTime>, size: u64) -> bool {
-        let exact = self.done.contains_key(&Key::file(
+        self.done.contains_key(&Key::file(
             path,
             modified,
             size,
             thumb_pixels(self.scale),
             self.scale,
-        ));
-        #[cfg(target_arch = "wasm32")]
-        let exact = exact
-            || self.done.keys().any(|key| {
-                key.path == path
-                    && key.modified == modified
-                    && key.scale == self.scale
-                    && key.pixels == thumb_pixels(self.scale)
-            });
-        exact
+        ))
     }
 
     fn store(&mut self, key: Key, image: Option<Image>) {

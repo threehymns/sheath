@@ -81,6 +81,12 @@ fn the_search_field_opens_focused_and_closes_clean() {
 fn a_stub_pane_consumes_the_keys_it_is_offered() {
     use rune::{Key, KeyEvent, Mods};
 
+    // A workspace build can turn on rune-tty's engine through another member while sheath's
+    // terminal feature stays off, so only check the stub when no engine was compiled in.
+    if rune_tty::HAS_ENGINE {
+        return;
+    }
+
     let backspace = KeyEvent {
         key: Key::Backspace,
         mods: Mods::default(),

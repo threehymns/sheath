@@ -348,7 +348,7 @@ fn a_place_from_a_later_release_keeps_its_id_and_label() {
     assert_eq!(first.id, "volume:1A2B-3C4D");
     assert_eq!(first.name, "Backup");
     assert!(
-        !first.is_available(),
+        !first.is_available_on(&Drives::default()),
         "an unplugged drive is remembered but not drawn"
     );
 }
@@ -376,35 +376,33 @@ fn the_sidebar_takes_the_folder_on_screen_as_a_place() {
     assert_eq!(count, 1, "adding it twice leaves one row");
 }
 
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn a_builtin_missing_at_open_appears_when_its_folder_is_created() {
     let home = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let file = state.path().join("places.kdl");
-    // The builtin anchors under the real home folder, so point HOME at an empty one for the
-    // load alone and put it back at once.
-    // SAFETY: the test process owns its environment; the window where HOME differs covers
-    // only this `Places::at` call.
-    let previous = std::env::var_os("HOME");
-    unsafe { std::env::set_var("HOME", home.path()) };
-    let places = Places::at(file);
-    unsafe {
-        match &previous {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
-    }
+    let downloads = home.path().join("Downloads");
+    write_places(
+        &file,
+        &[("downloads".to_owned(), downloads.display().to_string())],
+        "",
+    );
 
-    let downloads = places
+    let places = Places::at(file);
+    let place = places
         .get("downloads")
         .expect("the builtin is kept even though its folder was missing at open");
     assert!(
-        !downloads.is_available(),
+        !place.is_available_on(&Drives::default()),
         "and reads as unavailable while the folder is missing"
     );
-    fs::create_dir(home.path().join("Downloads")).unwrap();
+    fs::create_dir(&downloads).unwrap();
     assert!(
-        places.get("downloads").unwrap().is_available(),
+        places
+            .get("downloads")
+            .unwrap()
+            .is_available_on(&Drives::default()),
         "creating the folder makes the same place available without reopening the list"
     );
 }

@@ -56,21 +56,23 @@ pub fn view(s: &Window, cx: &mut Cx<Window>) -> El {
     // or Rune draws its own client-side titlebar, X11's window managers draw theirs, and Windows
     // keeps the system frame, so a bar of the app's own would be a second titlebar.
     let top_bar = s.top_bar() && !system_titlebar();
+    // The strip across the top is the same workspace whether or not the window draws a top
+    // bar around it: wrap the tab once, then let the frame decide what surrounds it.
+    let main = if horizontal && tabs {
+        col()
+            .key("workspace")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .fill(k.c.bg_deep)
+            .child(s.tabs.strip(k, &s.keybinds))
+            .child(main.grow(1.0).min_h(0.0))
+    } else {
+        main
+    };
     let content = if single {
         main
     } else if top_bar {
-        let main = if horizontal && tabs {
-            col()
-                .key("workspace")
-                .w_full()
-                .h_full()
-                .min_h(0.0)
-                .fill(k.c.bg_deep)
-                .child(s.tabs.strip(k, &s.keybinds))
-                .child(main.grow(1.0).min_h(0.0))
-        } else {
-            main
-        };
         let mut shell = SplitView::new(main)
             .titlebar_inset(cx.titlebar_inset())
             .frame_inset(FRAME)
@@ -97,16 +99,7 @@ pub fn view(s: &Window, cx: &mut Cx<Window>) -> El {
                 );
         }
         shell.build(k)
-    } else if horizontal && tabs {
-        col()
-            .key("workspace")
-            .w_full()
-            .h_full()
-            .min_h(0.0)
-            .fill(k.c.bg_deep)
-            .child(s.tabs.strip(k, &s.keybinds))
-            .child(main.grow(1.0).min_h(0.0))
-    } else if tabs {
+    } else if tabs && !horizontal {
         row()
             .key("workspace")
             .w_full()
@@ -162,12 +155,18 @@ fn rail(s: &Window, k: &Kit) -> El {
         .transition(rune::Transition::none())
         .on_drag(|s: &mut Window, d: &mut Drag, tx: &mut Tx| match d.phase {
             Phase::Down => {
+                s.rail_drag_open = s.rail.is_open();
                 d.data = s.rail.width();
                 tx.instant();
             }
             Phase::Move => {
                 tx.instant();
                 s.rail.drag_to(d.data + d.dx);
+            }
+            Phase::Up if d.cancelled() => {
+                s.rail.set_open(s.rail_drag_open);
+                s.rail.set_width(d.data);
+                tx.instant();
             }
             Phase::Up => {}
         })
@@ -190,4 +189,51 @@ fn rail(s: &Window, k: &Kit) -> El {
                 .child(s.tabs.rail(k)),
         )
         .child(grip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::text::TextSystem;
+    use rune::{Env, Runtime};
+
+    fn rail_window() -> crate::Window {
+        let mut window = crate::Window::start();
+        window.tabs.open(std::env::temp_dir());
+        window.horizontal = false;
+        window.top_bar = false;
+        window.headers = false;
+        window.palette = None;
+        window.settings = None;
+        window
+    }
+
+    fn runtime(window: crate::Window) -> Runtime<crate::Window> {
+        let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
+        let mut rt = Runtime::with_text(window, view, (1000.0, 700.0), Env::new(true, 1.0), text);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn a_cancelled_rail_grip_drag_restores_the_starting_width_and_open_state() {
+        for open in [true, false] {
+            let mut window = rail_window();
+            if !open {
+                window.rail.drag_to(0.0);
+            }
+            let width = window.rail.width();
+            let mut rt = runtime(window);
+            let (x, y) = rt.find("rail-grip").expect("the rail grip");
+            rt.pointer_down(x, y);
+            rt.frame(0.0);
+            rt.pointer_move(x + 40.0, y);
+            rt.frame(0.0);
+            rt.cancel_pointer();
+            rt.frame(0.0);
+            assert_eq!(rt.state.rail.is_open(), open, "open state restored");
+            assert_eq!(rt.state.rail.width(), width, "width restored");
+        }
+    }
 }

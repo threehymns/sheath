@@ -167,6 +167,10 @@ mod browser_hooks {
     pub fn require_listed_subtree(_path: &Path) -> std::io::Result<()> {
         Ok(())
     }
+
+    pub fn listing_pending(_path: &Path) -> bool {
+        false
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

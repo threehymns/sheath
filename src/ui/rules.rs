@@ -219,10 +219,8 @@ fn rule_row(
     read_only: bool,
     card_width: f32,
 ) -> El {
-    let Some(rule) = s.rules.rules.get(index) else {
-        return row();
-    };
-    let key = rule_key(&s.rules.rules, index).unwrap_or_default();
+    let rule = &s.rules.rules[index];
+    let key = rule_key(&s.rules.rules, index).expect("a rule index names a rule");
     let mut line = row()
         .key(key)
         .role("listitem")
@@ -309,12 +307,7 @@ fn rule_row(
                             s.close_rule_edit();
                         }
                         tx.animated();
-                        let count = s
-                            .rules
-                            .rules
-                            .iter()
-                            .filter(|rule| rule.kind == kind)
-                            .count();
+                        let count = section_indices(s, kind).len();
                         s.rule_drag.follow(
                             kind,
                             slot,
@@ -330,12 +323,7 @@ fn rule_row(
                     Phase::Up => {
                         if s.rule_drag.dragging().is_some() {
                             let travel = s.rule_drag.travel(drag.dy, s.settings_scroll_offset());
-                            let count = s
-                                .rules
-                                .rules
-                                .iter()
-                                .filter(|rule| rule.kind == kind)
-                                .count();
+                            let count = section_indices(s, kind).len();
                             s.rule_drag.follow(
                                 kind,
                                 slot,

@@ -251,6 +251,8 @@ impl App {
             self.term.follow(path);
         }
         self.visit = Default::default();
+        self.visit_snapshot = false;
+        self.visit_count = None;
         // A shown location is a departure and arrival: forget which folder
         // was last announced, so returning (including out of an archive back
         // to its holding folder, whose reload bypasses `land_scan` while
@@ -288,6 +290,8 @@ impl App {
             sort,
             folders_first,
             sorted: false,
+            placeholder: false,
+            partial: false,
         })
     }
 }

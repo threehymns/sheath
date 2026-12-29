@@ -1,4 +1,5 @@
 use super::helpers::*;
+use super::rules::many_rules_config;
 use rune::accesskit::Role;
 use std::fs;
 
@@ -526,7 +527,7 @@ fn cancelling_the_rule_editor_leaves_the_file_alone() {
 }
 
 #[test]
-fn a_dirty_rule_form_refuses_another_row_a_new_rule_and_another_tab() {
+fn a_dirty_rule_form_refuses_another_row_and_a_new_rule() {
     let dir = fixture();
     fs::write(
         dir.path().join("config.kdl"),
@@ -650,13 +651,7 @@ fn the_settings_scrim_discards_a_rule_form_before_the_settings() {
 #[test]
 fn the_rule_picker_walks_by_page_home_and_end_and_scrolls() {
     let dir = fixture();
-    let mut config = String::new();
-    for at in 0..30 {
-        config.push_str(&format!(
-            "folder-rule \"r{at}\" {{\n    match path=\"/p{at}\"\n    layout list\n}}\n"
-        ));
-    }
-    fs::write(dir.path().join("config.kdl"), config).unwrap();
+    fs::write(dir.path().join("config.kdl"), many_rules_config()).unwrap();
 
     let (app, _path) = app_in_config_dir(&dir);
     let mut rt = runtime(app);

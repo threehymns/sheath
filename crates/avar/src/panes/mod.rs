@@ -234,18 +234,19 @@ impl Panes {
             return;
         };
         self.blocks.remove(index).term.close();
-        if self.dragging == Some(id) || self.drop.is_some_and(|drop| drop.pane() == id) {
-            self.dragging = None;
-            self.press = None;
-            self.drop = None;
-            self.preview = None;
-        }
-        // The tree is rebuilt from what is left: `remove` takes the node it walks, and the
-        // placeholder is never drawn because the last block was handled above.
+        // The tree changed under any gesture in flight: a preview built from the old tree would
+        // still draw the closed block, and a resize may have lost its split.
         let root = std::mem::replace(&mut self.root, Node::Block(0));
-        if let Some(root) = remove(root, id) {
-            self.root = root;
+        self.root = remove(root, id).expect("the closed block is in the tree");
+        if let Some(resizing) = self.resizing.take() {
+            if let Some((share, _)) = split_parts(&mut self.root, resizing.split) {
+                *share = resizing.share;
+            }
+            for block in &mut self.blocks {
+                block.term.end_drag();
+            }
         }
+        self.clear_drag();
         self.zoomed = false;
         // The keyboard goes to the block that took the closed one's place: the one after it in
         // the layout, or the last one when it was the end.
@@ -253,7 +254,16 @@ impl Panes {
             .blocks
             .get(index)
             .or_else(|| self.blocks.last())
-            .map_or(0, |block| block.id);
+            .expect("a block remains after closing one")
+            .id;
+    }
+
+    /// Drops any header drag in flight: the preview and the drop it was aiming at.
+    fn clear_drag(&mut self) {
+        self.dragging = None;
+        self.press = None;
+        self.drop = None;
+        self.preview = None;
     }
 
     /// Ends every shell, whatever the layout holds.
@@ -264,10 +274,7 @@ impl Panes {
         self.blocks.clear();
         self.zoomed = false;
         self.resizing = None;
-        self.dragging = None;
-        self.press = None;
-        self.drop = None;
-        self.preview = None;
+        self.clear_drag();
     }
 
     /// Gives the keyboard to a block, which is how a press in a grid says which shell to type at.
@@ -317,10 +324,7 @@ impl Panes {
     pub fn toggle_zoom(&mut self) {
         self.zoomed = !self.zoomed;
         // A zoomed tab has no second pane to drop a header on.
-        self.dragging = None;
-        self.press = None;
-        self.drop = None;
-        self.preview = None;
+        self.clear_drag();
     }
 
     /// Rex's `pane.resize`: the focused block grows toward `dir` by `amount` percent of the split
@@ -345,9 +349,8 @@ impl Panes {
         }) else {
             return;
         };
-        let Some((share, _)) = split_parts(&mut self.root, split) else {
-            return;
-        };
+        let (share, _) =
+            split_parts(&mut self.root, split).expect("the split is on the focused block's path");
         // The split's share is the first child's part, so a block that is the second child grows
         // by taking from it.
         let step = amount.max(0.0) / 100.0;
@@ -425,8 +428,13 @@ impl Panes {
         *share = wanted.clamp(MIN_SHARE, 1.0 - MIN_SHARE);
     }
 
-    pub fn end_resize(&mut self) {
-        self.resizing = None;
+    pub fn end_resize(&mut self, cancelled: bool) {
+        if let Some(resizing) = self.resizing.take()
+            && cancelled
+            && let Some((share, _)) = split_parts(&mut self.root, resizing.split)
+        {
+            *share = resizing.share;
+        }
         // The drag's final sizes apply on the next poll, throttle or not.
         for block in &mut self.blocks {
             block.term.end_drag();

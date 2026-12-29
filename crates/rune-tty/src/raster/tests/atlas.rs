@@ -200,7 +200,7 @@ fn returning_to_a_cleared_size_resolves_as_a_fresh_atlas() {
         }
         assert_eq!(
             cycled.ascii_glyph(1, a, bold),
-            fresh.ascii_glyph(1, a, bold),
+            None,
             "a byte never preloaded stays unloaded, bold={bold}"
         );
     }

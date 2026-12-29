@@ -4,6 +4,13 @@ use crate::keybinds::Action;
 use rune::{Key, KeyEvent, Mods, Tx};
 use std::fs;
 
+fn key(key: Key) -> KeyEvent {
+    KeyEvent {
+        key,
+        mods: Mods::default(),
+    }
+}
+
 #[test]
 fn renaming_moves_the_file_and_selects_the_new_name() {
     let dir = fixture();
@@ -67,6 +74,76 @@ fn moving_puts_the_file_in_the_destination_folder() {
         "two"
     );
     assert!(app.listing.focused().is_none());
+}
+
+#[test]
+fn move_sheet_offers_a_shared_folder_for_a_selection_in_one_folder() {
+    let dir = fixture();
+    fs::write(dir.path().join("alpha").join("alpha-one.txt"), "one").unwrap();
+    fs::write(dir.path().join("alpha").join("alpha-two.txt"), "two").unwrap();
+    let mut app = app(&dir);
+    app.search.text = "alpha-".into();
+    app.apply_filter();
+    app.settle_find();
+    app.select_id("f:alpha:alpha-one.txt");
+    app.listing.toggle("f:alpha:alpha-two.txt");
+    app.sync_focus();
+
+    app.begin_move();
+    let sheet = app.sheet.as_ref().expect("the move sheet opens");
+    assert_eq!(sheet.kind, SheetKind::Move);
+    assert_eq!(
+        sheet.edit.text,
+        dir.path().join("alpha").display().to_string()
+    );
+}
+
+#[test]
+fn move_sheet_uses_the_current_folder_when_selected_rows_have_different_parents() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("bravo")).unwrap();
+    fs::write(dir.path().join("alpha").join("shared-a.txt"), "a").unwrap();
+    fs::write(dir.path().join("bravo").join("shared-b.txt"), "b").unwrap();
+    let mut app = app(&dir);
+    app.search.text = "shared-".into();
+    app.apply_filter();
+    app.settle_find();
+    app.select_id("f:alpha:shared-a.txt");
+    app.listing.toggle("f:bravo:shared-b.txt");
+    app.sync_focus();
+
+    app.begin_move();
+    let sheet = app.sheet.as_ref().expect("the move sheet opens");
+    assert_eq!(sheet.kind, SheetKind::Move);
+    assert_eq!(sheet.edit.text, dir.path().display().to_string());
+}
+
+#[test]
+fn move_sheet_handles_a_large_selection_across_many_folders() {
+    let dir = fixture();
+    for i in 0..64 {
+        let parent = dir.path().join(format!("parent-{i:02}"));
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join(format!("hit-{i:02}.txt")), "x").unwrap();
+    }
+    let mut app = app(&dir);
+    app.search.text = "hit-".into();
+    app.apply_filter();
+    app.settle_find();
+    let hits: std::collections::BTreeSet<String> = (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .filter(|entry| !entry.is_dir && entry.name.starts_with("hit-"))
+        .map(|entry| entry.id.clone())
+        .collect();
+    assert_eq!(hits.len(), 64);
+    app.listing.set_selection(hits);
+    app.sync_focus();
+    assert_eq!(app.selection_len(), 64);
+
+    app.begin_move();
+    let sheet = app.sheet.as_ref().expect("the move sheet opens");
+    assert_eq!(sheet.kind, SheetKind::Move);
+    assert_eq!(sheet.edit.text, dir.path().display().to_string());
 }
 
 #[test]
@@ -166,10 +243,7 @@ fn escape_dismisses_the_trash_confirmation() {
     let mut rt = runtime(app);
     rt.frame(0.0);
     assert!(rt.find("trash-dialog").is_some());
-    rt.key(KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Escape));
     rt.frame(0.1);
     assert!(rt.state.sheet.is_none());
     assert!(dir.path().join("file2.txt").exists());
@@ -236,10 +310,7 @@ fn renaming_needs_a_row_and_batches_a_whole_selection() {
     click_with(&mut rt, "f:notes.md", shift());
     assert!(rt.state.action_enabled(Action::Rename));
 
-    rt.key(KeyEvent {
-        key: Key::Function(2),
-        mods: Mods::default(),
-    });
+    rt.key(key(Key::Function(2)));
     rt.frame(0.1);
     assert_eq!(
         rt.state.sheet.as_ref().map(|s| s.kind),
@@ -255,10 +326,7 @@ fn the_delete_key_asks_before_trashing() {
     let mut app = app(&dir);
     let mut tx = Tx::default();
     app.select_id("f:file2.txt");
-    let delete = KeyEvent {
-        key: Key::Delete,
-        mods: Mods::default(),
-    };
+    let delete = key(Key::Delete);
     assert!(crate::app::on_key(&mut app, &delete, &mut tx));
     assert_eq!(app.sheet.as_ref().map(|s| s.kind), Some(SheetKind::Trash));
     assert_eq!(

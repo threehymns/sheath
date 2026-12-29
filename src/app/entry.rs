@@ -122,6 +122,10 @@ pub struct Entry {
     kind: String,
     pub is_dir: bool,
     pub is_symlink: bool,
+    // The entry's own device and inode when the listing metadata already had them, so
+    // drag-out cleanup need not stat unchanged rows again. Links keep None (their own
+    // identity is read by `file_identity`), as do non-Unix builds.
+    pub(crate) identity: Option<(u64, u64)>,
     // Whether the name says the file is a picture, so the rows can ask for a thumbnail while
     // the kind and size already came from the target's metadata.
     pub is_image: bool,
@@ -247,6 +251,11 @@ impl Entry {
             kind,
             is_dir,
             is_symlink,
+            identity: if is_symlink {
+                None
+            } else {
+                metadata_identity(&meta)
+            },
             is_image,
             is_apk,
             relative: None,
@@ -284,6 +293,7 @@ impl Entry {
             kind,
             is_dir,
             is_symlink: false,
+            identity: None,
             is_image,
             is_apk,
             relative,
@@ -298,11 +308,12 @@ impl Entry {
     pub fn hidden(&self) -> bool {
         // A search hit under a hidden folder is hidden itself, however plain its leaf
         // name reads: the folder part of its id (`relative`) carries the folders it was
-        // found under, and any dot component among them hides the row.
+        // found under, and any dot component among them hides the row. A backslash only
+        // separates components on Windows; on Unix it is data a name can carry.
         self.name.starts_with('.')
             || self.relative.as_deref().is_some_and(|relative| {
                 relative
-                    .split(['/', '\\'])
+                    .split(|ch| ch == '/' || (cfg!(windows) && ch == '\\'))
                     .any(|part| part.starts_with('.') && part != "." && part != "..")
             })
     }
@@ -352,6 +363,7 @@ impl Entry {
             },
             is_dir,
             is_symlink: false,
+            identity: None,
             is_image: false,
             is_apk: false,
             relative: None,
@@ -362,6 +374,18 @@ impl Entry {
             permissions: Permissions::ReadOnly,
         }
     }
+}
+
+/// The entry's own device and inode from metadata already read for its listing row.
+#[cfg(unix)]
+fn metadata_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn metadata_identity(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -393,10 +417,34 @@ pub(super) fn compare_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Orde
 /// [`Preview::Image`] and its bytes are decoded elsewhere.
 pub(super) fn read_preview(path: &Path) -> Option<Preview> {
     let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     if meta.len() > PREVIEW_LIMIT {
         return Some(Preview::TooLarge);
     }
-    let bytes = fs::read(path).ok()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = {
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        fs::File::open(path)
+            .ok()?
+            .take(PREVIEW_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > PREVIEW_LIMIT {
+            return Some(Preview::TooLarge);
+        }
+        bytes
+    };
+    #[cfg(target_arch = "wasm32")]
+    let bytes = {
+        let bytes = fs::read(path).ok()?;
+        if bytes.len() as u64 > PREVIEW_LIMIT {
+            return Some(Preview::TooLarge);
+        }
+        bytes
+    };
     Some(preview_bytes(&bytes))
 }
 

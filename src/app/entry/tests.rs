@@ -220,3 +220,50 @@ fn image_detection_ignores_extension_case() {
         assert!(!entry.is_image, "{name} is not a picture");
     }
 }
+
+#[test]
+fn a_preview_past_the_limit_is_too_large_and_one_at_it_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let at_limit = dir.path().join("at-limit.txt");
+    std::fs::write(&at_limit, vec![b'a'; PREVIEW_LIMIT as usize]).unwrap();
+    assert!(matches!(read_preview(&at_limit), Some(Preview::Text(_))));
+    let past_limit = dir.path().join("past-limit.txt");
+    std::fs::write(&past_limit, vec![b'a'; PREVIEW_LIMIT as usize + 1]).unwrap();
+    assert!(matches!(read_preview(&past_limit), Some(Preview::TooLarge)));
+}
+
+#[test]
+fn a_preview_refuses_a_non_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(read_preview(dir.path()).is_none(), "a folder is not a file");
+    #[cfg(unix)]
+    if std::path::Path::new("/dev/zero").exists() {
+        assert!(
+            read_preview(std::path::Path::new("/dev/zero")).is_none(),
+            "a character device is not read"
+        );
+    }
+}
+
+#[test]
+fn a_backslash_in_a_unix_folder_name_does_not_hide_a_search_hit() {
+    let mut entry = Entry::fixture("notes.txt", false);
+    entry.relative = Some("plain\\.hidden".to_owned());
+    if cfg!(windows) {
+        assert!(
+            entry.hidden(),
+            "a backslash separates components on Windows"
+        );
+    } else {
+        assert!(
+            !entry.hidden(),
+            "on Unix the backslash is part of the folder name, which is not hidden"
+        );
+    }
+    let mut hidden = Entry::fixture("notes.txt", false);
+    hidden.relative = Some("plain/.hidden".to_owned());
+    assert!(
+        hidden.hidden(),
+        "a slash-separated hidden folder still hides"
+    );
+}

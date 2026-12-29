@@ -42,6 +42,12 @@ impl Session {
         Session::open(config::State::at(path))
     }
 
+    /// A session with no state file, so an app opened without a loaded session saves silently.
+    #[cfg(test)]
+    pub(crate) fn unbacked() -> Session {
+        Session::open(config::State::none())
+    }
+
     fn open(state: config::State) -> Session {
         let mut session = Session {
             state,

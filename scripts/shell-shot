@@ -37,7 +37,10 @@ if [[ -z $chrome ]]; then
 fi
 
 out=${out:-target/shell-$theme.png}
-mkdir -p "$(dirname "$out")"
+if [[ $out != /* ]]; then
+    out="$root/$out"
+fi
+mkdir -p "$(dirname "$out")" "$root/target"
 
 # The shell is self-contained (inline CSS and SVG symbols), so the snapshot needs no server and
 # no wasm. Removing every <script> keeps the page from booting the app and replacing the shell.
@@ -65,7 +68,7 @@ flags=(
     --disable-features=Translate,MediaRouter
     --window-size="${size/x/,}"
     --virtual-time-budget=800
-    --screenshot="$root/$out"
+    --screenshot="$out"
 )
 if [[ $theme == dark ]]; then
     flags+=(--force-dark-mode --blink-settings=preferredColorScheme=0)
@@ -76,7 +79,7 @@ fi
     exit 1
 }
 
-python3 - "$root/$out" <<'PY'
+python3 - "$out" <<'PY'
 import pathlib, struct, sys
 
 path = pathlib.Path(sys.argv[1])

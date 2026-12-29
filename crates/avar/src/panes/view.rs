@@ -7,6 +7,7 @@ use rune::{Color, Cursor, Drag, El, Phase, Spring, Tx, col, el, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 use rune_tty::{ProgressKind, screen_of, wire};
 
+use super::tree::contains;
 use super::{Block, GAP, HEADER, Node, Panes, Side};
 use crate::Window;
 use crate::action::Action;
@@ -46,8 +47,8 @@ pub fn tree(p: &Panes, tab: u64, node: &Node, scale: f32, k: &'static Kit, chrom
             let split = *id;
             let side = *side;
             let column = side == Side::Right;
-            let first_holds = chrome.zoom.is_some_and(|focus| holds(first, focus));
-            let second_holds = chrome.zoom.is_some_and(|focus| holds(second, focus));
+            let first_holds = chrome.zoom.is_some_and(|focus| contains(first, focus));
+            let second_holds = chrome.zoom.is_some_and(|focus| contains(second, focus));
             let zoomed = first_holds || second_holds;
             // Zoomed, the focused pane takes the whole split and the other side is empty, so
             // the pane widens (or narrows) on the layout spring instead of flying there with
@@ -93,38 +94,17 @@ pub fn tree(p: &Panes, tab: u64, node: &Node, scale: f32, k: &'static Kit, chrom
                     p.set_length(split, if column { rect[2] } else { rect[3] });
                 }
             });
-            let a = if column {
-                col()
-                    .key(format!("split-{split}-first"))
-                    .grow(first_share)
-                    .min_w(0.0)
-                    .h_full()
-                    .child(first)
-            } else {
-                col()
-                    .key(format!("split-{split}-first"))
-                    .grow(first_share)
-                    .w_full()
-                    .min_h(0.0)
-                    .child(first)
+            let child = |key: String, share: f32, content: El| {
+                let box_ = col().key(key).grow(share);
+                let box_ = if column {
+                    box_.min_w(0.0).h_full()
+                } else {
+                    box_.w_full().min_h(0.0)
+                };
+                box_.child(content).transition(rune::Transition::none())
             };
-            let b = if column {
-                col()
-                    .key(format!("split-{split}-second"))
-                    .grow(second_share)
-                    .min_w(0.0)
-                    .h_full()
-                    .child(second)
-            } else {
-                col()
-                    .key(format!("split-{split}-second"))
-                    .grow(second_share)
-                    .w_full()
-                    .min_h(0.0)
-                    .child(second)
-            };
-            let a = a.transition(rune::Transition::none());
-            let b = b.transition(rune::Transition::none());
+            let a = child(format!("split-{split}-first"), first_share, first);
+            let b = child(format!("split-{split}-second"), second_share, second);
             // A zoomed split has no divider: its whole extent goes to the pane on the path.
             container = container.child(a);
             if !zoomed {
@@ -168,7 +148,10 @@ fn divider(tab: u64, split: u64, side: Side, k: &'static Kit) -> El {
                 tx.instant();
                 p.drag_resize(split, if column { d.dx } else { d.dy });
             }
-            Phase::Up => p.end_resize(),
+            Phase::Up => {
+                tx.instant();
+                p.end_resize(d.cancelled());
+            }
         }
     })
     .on_double_press(move |s: &mut Window| {
@@ -178,10 +161,9 @@ fn divider(tab: u64, split: u64, side: Side, k: &'static Kit) -> El {
     })
 }
 
-/// A tab's only block, with no chrome around it: the window opens as a terminal, so a fresh one
-/// shows a prompt and nothing else. The chrome arrives with the second pane or the second tab.
-pub fn bare(tab: u64, block: &Block, scale: f32, k: &'static Kit) -> El {
-    let id = block.id;
+/// The box a block draws in: its layout rect is recorded for directional focus, and its grid
+/// fills it.
+fn block_box(tab: u64, id: u64) -> El {
     col()
         .key(format!("block-{id}"))
         .w_full()
@@ -194,7 +176,13 @@ pub fn bare(tab: u64, block: &Block, scale: f32, k: &'static Kit) -> El {
                 p.set_rect(id, rect);
             }
         })
-        .child(grid(block, tab, scale, k))
+}
+
+/// A tab's only block, with no chrome around it: the window opens as a terminal, so a fresh one
+/// shows a prompt and nothing else. The chrome arrives with the second pane or the second tab.
+pub fn bare(tab: u64, block: &Block, scale: f32, k: &'static Kit) -> El {
+    let id = block.id;
+    block_box(tab, id).child(grid(block, tab, scale, k))
 }
 
 /// One block: its shell, and the header naming it when the settings ask for headers. The pane
@@ -209,19 +197,7 @@ pub fn pane(
     chrome: &Chrome,
 ) -> El {
     let id = block.id;
-    let mut body = col()
-        .key(format!("block-{id}"))
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .motion(k.motion.disclosure)
-        .clip_rounded(0.0)
-        .transition(rune::Transition::none())
-        .on_layout_tx(move |s: &mut Window, rect, _: &mut Tx| {
-            if let Some(p) = s.tabs.panes_mut(tab) {
-                p.set_rect(id, rect);
-            }
-        });
+    let mut body = block_box(tab, id).motion(k.motion.disclosure);
     if chrome.headers {
         let name = p.name(id);
         let header = header(
@@ -415,12 +391,4 @@ pub(super) fn shell_quote(path: &str) -> String {
     }
     quoted.push('\'');
     quoted
-}
-
-/// Whether `node` is, or holds, block `id`.
-fn holds(node: &Node, id: u64) -> bool {
-    match node {
-        Node::Block(block) => *block == id,
-        Node::Split { first, second, .. } => holds(first, id) || holds(second, id),
-    }
 }

@@ -13,12 +13,14 @@ use super::*;
 
 impl App {
     pub fn select_id(&mut self, id: &str) {
+        self.pending_select = None;
         self.listing.select_only(id);
         self.previewed = None;
         self.sync_focus();
     }
 
     pub fn clear_selection(&mut self) {
+        self.pending_select = None;
         self.listing.clear_selection();
         self.previewed = None;
         self.preview = None;
@@ -372,6 +374,18 @@ impl App {
         self.typeahead_at = None;
     }
 
+    fn scroll_to_row(&self, index: usize, tx: &mut Tx) {
+        if let Some(key) = self.scroll_key(index) {
+            tx.scroll_into_view_in(FILES, key);
+        }
+    }
+
+    fn center_row(&self, index: usize, tx: &mut Tx) {
+        if let Some(key) = self.scroll_key(index) {
+            tx.scroll_center_in_instant(FILES, key);
+        }
+    }
+
     pub fn typeahead_select(&mut self, typed: &str, tx: &mut Tx) -> bool {
         let now = Instant::now();
         let fresh = self
@@ -407,17 +421,18 @@ impl App {
         let Some(&index) = matches.get(skip % matches.len().max(1)) else {
             return false;
         };
-        let Some(id) = self.listing.row_id(index).map(str::to_owned) else {
-            return false;
-        };
+        let id = self
+            .listing
+            .row_id(index)
+            .expect("a matched row has an id")
+            .to_owned();
         self.select_id(&id);
-        if let Some(key) = self.scroll_key(index) {
-            tx.scroll_center_in_instant("files-table", key);
-        }
+        self.center_row(index, tx);
         true
     }
 
     pub fn select_all(&mut self) {
+        self.pending_select = None;
         self.listing.select_all();
         self.sync_focus();
     }
@@ -427,6 +442,7 @@ impl App {
     }
 
     pub fn invert_selection(&mut self) {
+        self.pending_select = None;
         self.listing.invert();
         self.sync_focus();
     }
@@ -442,12 +458,11 @@ impl App {
     pub fn click_row(&mut self, index: usize, mods: Mods, tx: &mut Tx) {
         self.select_at(index, mods);
         self.pick_adopt_selection();
-        if let Some(key) = self.scroll_key(index) {
-            tx.scroll_into_view_in("files-table", key);
-        }
+        self.scroll_to_row(index, tx);
     }
 
     fn select_at(&mut self, index: usize, mods: Mods) {
+        self.pending_select = None;
         let toggle = mods.cmd || mods.ctrl;
         let mode = if mods.shift {
             if toggle {
@@ -524,9 +539,7 @@ impl App {
 
     fn select_visible(&mut self, index: usize, mods: Mods, tx: &mut Tx) {
         self.select_at(index, mods);
-        if let Some(key) = self.scroll_key(index) {
-            tx.scroll_center_in_instant("files-table", key);
-        }
+        self.center_row(index, tx);
     }
 
     pub fn open_selected(&mut self) {
@@ -595,6 +608,7 @@ impl App {
             self.menu = None;
             return;
         };
+        self.pending_select = None;
         if !(self.listing.selection_len() > 1 && self.listing.is_selected(&id)) {
             self.listing.select_only(&id);
         } else {
