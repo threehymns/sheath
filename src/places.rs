@@ -226,22 +226,53 @@ impl Places {
     }
 
     pub fn move_path(&mut self, old: &Path, new: &Path) -> bool {
+        if old == new {
+            return false;
+        }
         let derived = label_for(old);
         let mut moved = false;
+        let mut moved_ids = BTreeSet::new();
+        let mut moved_positions = Vec::new();
         for section in Section::ALL {
-            for place in section.list_mut(self) {
-                if place.path != old {
+            let list = section.list_mut(self);
+            for (index, place) in list.iter_mut().enumerate() {
+                // A place for a folder inside the moved one follows its ancestor too: the
+                // folder's new path carries every remembered folder under it.
+                let Ok(rest) = place.path.strip_prefix(old) else {
                     continue;
-                }
-                moved = true;
-                if place.name == derived {
+                };
+                if place.path == old && place.name == derived {
                     place.name = label_for(new);
                 }
-                place.path = new.to_path_buf();
+                // `join` with an empty rest appends a trailing slash; the moved folder itself
+                // is exactly `new`, so its id and path stay in the same spelling as a fresh one.
+                place.path = if rest.as_os_str().is_empty() {
+                    new.to_path_buf()
+                } else {
+                    new.join(rest)
+                };
                 if let Some((kind @ ("folder" | "file"), _)) = place.id.split_once(':') {
-                    place.id = format!("{kind}:{}", new.display());
+                    place.id = format!("{kind}:{}", place.path.display());
                 }
+                moved_ids.insert(place.id.clone());
+                moved_positions.push((section, index));
+                moved = true;
             }
+        }
+        if !moved {
+            return false;
+        }
+        // A stale place already holding a moved destination id would shadow the moved row, so
+        // only the moved copy of each id survives.
+        for section in Section::ALL {
+            let list = section.list_mut(self);
+            let mut at = 0;
+            list.retain(|place| {
+                let keep =
+                    !moved_ids.contains(&place.id) || moved_positions.contains(&(section, at));
+                at += 1;
+                keep
+            });
         }
         moved
     }
@@ -878,6 +909,53 @@ mod tests {
                 old / new
             );
         }
+    }
+
+    #[test]
+    fn moving_a_folder_follows_places_inside_it_and_drops_stale_destination_copies() {
+        let mut places = Places::default();
+        places
+            .favourites
+            .push(place("folder:/tmp/old", "old", "/tmp/old", false));
+        places.favourites.push(place(
+            "folder:/tmp/old/child",
+            "child",
+            "/tmp/old/child",
+            false,
+        ));
+        places
+            .locations
+            .push(place("folder:/tmp/new", "new", "/tmp/new", true));
+
+        assert!(places.move_path(Path::new("/tmp/old"), Path::new("/tmp/new")));
+
+        let moved = places
+            .get("folder:/tmp/new")
+            .expect("the moved place takes the destination id");
+        assert_eq!(moved.path, PathBuf::from("/tmp/new"));
+        assert_eq!(moved.name, "new", "a derived name follows the rename");
+        assert!(
+            !moved.hidden,
+            "the moved place replaces the stale hidden copy"
+        );
+        let child = places
+            .get("folder:/tmp/new/child")
+            .expect("a place inside the folder follows the folder");
+        assert_eq!(child.path, PathBuf::from("/tmp/new/child"));
+        assert_eq!(child.name, "child");
+        assert_eq!(
+            Section::ALL
+                .iter()
+                .flat_map(|section| places.places(*section))
+                .filter(|place| place.id == "folder:/tmp/new")
+                .count(),
+            1,
+            "one place holds the destination id"
+        );
+        assert!(
+            !places.move_path(Path::new("/tmp/old"), Path::new("/tmp/old")),
+            "a move to the same path changes nothing"
+        );
     }
 
     #[test]
