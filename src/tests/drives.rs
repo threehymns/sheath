@@ -1,6 +1,44 @@
 use super::helpers::*;
-use crate::drives::{Drive, DriveAction, Drives, Finished, gone_mounts};
+use crate::drives::{Drive, DriveAction, DriveKind, Drives, Finished, gone_mounts};
 use std::path::PathBuf;
+
+#[test]
+fn each_device_kind_has_its_own_icon() {
+    let mut drive = unmounted("stick");
+    assert_eq!(drive.icon().name, "sheath-drive");
+    drive.kind = DriveKind::Optical;
+    assert_eq!(drive.icon().name, "sheath-disc");
+    drive.kind = DriveKind::Phone;
+    assert_eq!(drive.icon().name, "sheath-phone");
+    drive.kind = DriveKind::Camera;
+    assert_eq!(drive.icon().name, "sheath-camera");
+}
+
+#[test]
+fn a_mounted_phone_opens_its_gvfs_folder() {
+    let dir = fixture();
+    let mount = dir.path().join("alpha");
+    let mut app = app(&dir);
+    app.drives = Drives::fixed(vec![Drive {
+        id: "afc:00008130".to_owned(),
+        name: "GM’s iPhone".to_owned(),
+        device: "afc://00008130/".to_owned(),
+        mountpoint: Some(mount.clone()),
+        kind: DriveKind::Phone,
+    }]);
+    let mut rt = runtime(app);
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("drive-afc:00008130").is_some(),
+        "a phone is listed beside drives"
+    );
+    click(&mut rt, "drive-afc:00008130");
+    assert_eq!(
+        rt.state.cwd, mount,
+        "pressing a mounted phone opens its gvfs folder"
+    );
+}
 
 fn mounted(name: &str, path: PathBuf) -> Drive {
     Drive {
@@ -8,6 +46,7 @@ fn mounted(name: &str, path: PathBuf) -> Drive {
         name: name.to_owned(),
         device: format!("/dev/{name}"),
         mountpoint: Some(path),
+        kind: DriveKind::Storage,
     }
 }
 
@@ -17,6 +56,7 @@ fn unmounted(name: &str) -> Drive {
         name: name.to_owned(),
         device: format!("/dev/{name}"),
         mountpoint: None,
+        kind: DriveKind::Storage,
     }
 }
 
