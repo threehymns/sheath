@@ -124,7 +124,7 @@ svg:not([width]){width:16px;height:16px}
 
   <g id="g-chevron-down"><path d="M5 6.5L8 9.5L11 6.5" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></g>
 </defs></svg>
-<div id="boot">
+<div id="boot" inert aria-hidden="true">
   <aside class="rail">
     <div class="rail-head">
       <span class="toggle"><svg><use href="#g-panel"/></svg></span>
@@ -281,9 +281,12 @@ try {
     await new Promise(requestAnimationFrame);
     shell.remove();
 } catch (error) {
+    shell.removeAttribute('inert');
+    shell.removeAttribute('aria-hidden');
     shell.innerHTML = '';
     const message = document.createElement('div');
     message.className = 'error';
+    message.setAttribute('role', 'alert');
     message.textContent = String(error);
     shell.append(message);
     console.error(error);
