@@ -10,6 +10,132 @@ use ghostty_vt::screen::{CellSemanticContent, RowSemanticPrompt};
 
 use super::Engine;
 
+/// Tracks OSC 133 semantic prompt marks in the byte stream as it is parsed, so a prompt cycle
+/// that starts and finishes inside one parse batch still clears the input typed at the last
+/// prompt. libghostty only exposes the final cursor-at-prompt state, which is true both before
+/// and after a fast command's C/D/A marks; the scanner sees the transition between them.
+#[derive(Default)]
+pub(super) struct PromptMarks {
+    state: ScanState,
+    payload: [u8; 6],
+    len: u8,
+    marked: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ScanState {
+    #[default]
+    Ground,
+    Escape,
+    Osc,
+    OscEscape,
+    String,
+    StringEscape,
+}
+
+#[derive(Clone, Copy)]
+enum PromptMark {
+    Start,
+    InputStart,
+    OutputStart,
+    CommandEnd,
+}
+
+impl PromptMarks {
+    /// Scans `bytes` for OSC 133 marks and says whether a new prompt cycle started: a prompt
+    /// or input mark seen while the previous state was not at a prompt. A repeated prompt mark
+    /// while already marked (a redraw) does not count, so input whose echo has not arrived
+    /// stays protected.
+    pub(super) fn scan(&mut self, bytes: &[u8]) -> bool {
+        let mut started = false;
+        for &byte in bytes {
+            match self.state {
+                ScanState::Ground => match byte {
+                    0x1b => self.state = ScanState::Escape,
+                    0x9d => self.begin_osc(),
+                    _ => {}
+                },
+                ScanState::Escape => match byte {
+                    b']' => self.begin_osc(),
+                    b'P' | b'X' | b'^' | b'_' => self.state = ScanState::String,
+                    0x1b => {}
+                    _ => self.state = ScanState::Ground,
+                },
+                ScanState::Osc => match byte {
+                    0x07 | 0x9c => started |= self.finish_osc(),
+                    0x1b => self.state = ScanState::OscEscape,
+                    _ => {
+                        if usize::from(self.len) < self.payload.len() {
+                            self.payload[usize::from(self.len)] = byte;
+                            self.len += 1;
+                        }
+                    }
+                },
+                ScanState::OscEscape => match byte {
+                    b'\\' => started |= self.finish_osc(),
+                    b']' => self.begin_osc(),
+                    0x1b => {}
+                    b'P' | b'X' | b'^' | b'_' => self.state = ScanState::String,
+                    _ => self.state = ScanState::Ground,
+                },
+                ScanState::String => match byte {
+                    0x9c => self.state = ScanState::Ground,
+                    0x1b => self.state = ScanState::StringEscape,
+                    _ => {}
+                },
+                ScanState::StringEscape => match byte {
+                    b'\\' => self.state = ScanState::Ground,
+                    0x1b => {}
+                    _ => self.state = ScanState::String,
+                },
+            }
+        }
+        started
+    }
+
+    /// Keeps the scanner's prompt state aligned with libghostty's after a sync, so a mark the
+    /// scanner could not see (or a reset) does not leave the two disagreeing.
+    pub(super) fn set_marked(&mut self, marked: bool) {
+        self.marked = marked;
+    }
+
+    fn begin_osc(&mut self) {
+        self.state = ScanState::Osc;
+        self.len = 0;
+    }
+
+    fn finish_osc(&mut self) -> bool {
+        let payload = &self.payload[..usize::from(self.len)];
+        let mark = if payload == b"133;A" || payload == b"133;A;" {
+            Some(PromptMark::Start)
+        } else if payload == b"133;B" || payload == b"133;B;" {
+            Some(PromptMark::InputStart)
+        } else if payload == b"133;C" || payload == b"133;C;" {
+            Some(PromptMark::OutputStart)
+        } else if payload == b"133;D" || payload == b"133;D;" {
+            Some(PromptMark::CommandEnd)
+        } else {
+            None
+        };
+        self.state = ScanState::Ground;
+        self.len = 0;
+        let Some(mark) = mark else {
+            return false;
+        };
+        match mark {
+            PromptMark::Start | PromptMark::InputStart => {
+                let started = !self.marked;
+                self.marked = true;
+                started
+            }
+            PromptMark::OutputStart | PromptMark::CommandEnd => {
+                self.marked = false;
+                false
+            }
+        }
+    }
+}
+
 /// One look at the prompt, as [`prompt_probe`](Engine::prompt_probe) read it.
 pub struct PromptProbe {
     /// libghostty reported the cursor at an OSC 133 prompt (A seen, no command running).
@@ -112,6 +238,7 @@ impl Engine {
             self.input_since_prompt = false;
         }
         self.prompt_marked = marked;
+        self.prompt_marks.set_marked(marked);
         marked
     }
 

@@ -80,7 +80,11 @@ fn a_placement_carries_its_own_position_and_source_rectangle() {
         .iter()
         .find(|placement| placement.x > 0.0)
         .expect("the second placement is off the origin");
-    assert_eq!((placed.x, placed.y), (5.0 * 8.0 + 2.0, 3.0 * 16.0 + 3.0));
+    assert_eq!(
+        (placed.x, placed.y),
+        (5.0 * 8.0 + 2.0 / 2.0, 3.0 * 16.0 + 3.0 / 2.0),
+        "cell offsets are device pixels, converted to the point space the frame draws in"
+    );
     assert_eq!(placed.source, [0, 0, 1, 1]);
 }
 

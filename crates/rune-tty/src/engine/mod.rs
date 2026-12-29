@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use buffers::Buffers;
 use find::SEARCH_BUDGET;
+use prompt::PromptMarks;
 pub use prompt::PromptProbe;
 use pty::Incoming;
 pub use pty::{ShellFamily, ShellKind};
@@ -271,6 +272,9 @@ pub struct Engine {
     family: ShellFamily,
     /// Whether libghostty last reported the cursor at an OSC 133 prompt or input area.
     prompt_marked: bool,
+    /// Tracks OSC 133 prompt marks in the bytes being parsed, so a prompt cycle that starts and
+    /// ends inside one parse batch still clears `input_since_prompt`.
+    prompt_marks: PromptMarks,
     /// Whether input was written since that prompt began, through [`write`](Engine::write) or
     /// a key in `send_key`: a half-typed command the follow-up `cd` must not append itself to.
     input_since_prompt: bool,
@@ -401,6 +405,7 @@ impl Engine {
             reported: false,
             family: session.family,
             prompt_marked: false,
+            prompt_marks: PromptMarks::default(),
             input_since_prompt: false,
             line_has_input: false,
             find: None,
@@ -554,11 +559,20 @@ impl Engine {
         self.reported
     }
 
+    /// Writes VT bytes into the parser, tracking OSC 133 prompt-cycle boundaries first so a
+    /// complete command cycle in one batch still clears the input typed at the previous prompt.
+    fn write_vt(&mut self, bytes: &[u8]) {
+        if self.prompt_marks.scan(bytes) {
+            self.input_since_prompt = false;
+        }
+        self.vt.vt_write(bytes);
+    }
+
     /// Writes VT bytes straight into the parser, without the PTY, and applies what they raised
     /// the way the parse loop would. Tests use it to put an exact screen in front of the render
     /// path, and an exact clipboard, title or progress report in front of the app.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.vt.vt_write(bytes);
+        self.write_vt(bytes);
         let mut replies = Vec::new();
         self.absorb_all(&mut replies);
         self.sync_prompt();
@@ -731,10 +745,54 @@ mod tests {
         engine.kill();
     }
 
+    /// A command that finishes and returns its next prompt in one parse batch still starts a
+    /// new prompt cycle, so input typed at the old prompt no longer closes the readiness gate.
+    #[test]
+    fn a_complete_prompt_cycle_in_one_batch_clears_input_since_the_prompt() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(
+            engine.shell_input_ready(),
+            "an empty marked prompt is ready"
+        );
+        assert!(engine.send_key(&key(Key::Text("x".to_owned()))));
+        assert!(!engine.shell_input_ready(), "typed input closes the gate");
+
+        engine.feed(b"\x1b]133;C\x07out\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(
+            engine.shell_input_ready(),
+            "the next empty prompt reopens the gate even in one batch"
+        );
+        assert!(engine.at_prompt(), "and at_prompt agrees");
+        assert!(engine.prompt_probe().ready, "and the probe agrees");
+        engine.kill();
+    }
+
+    /// A repeated prompt mark while the cursor is already marked (a redraw) does not clear
+    /// input typed at that prompt whose echo has not arrived yet.
+    #[test]
+    fn a_repeated_prompt_mark_keeps_input_since_the_prompt() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(engine.send_key(&key(Key::Text("x".to_owned()))));
+        assert!(!engine.shell_input_ready(), "typed input closes the gate");
+
+        engine.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(
+            !engine.shell_input_ready(),
+            "a redrawn prompt mark keeps the typed input marked"
+        );
+        engine.kill();
+    }
+
     /// Windows drive URIs arrive as `file:///C:/...` or `file://C:/...`, and the drive is the
-    /// root of the path rather than a host or a directory under `/`.
+    /// root of the path rather than a host or a directory under `/`. On Unix the leading slash
+    /// before a drive-like segment is part of an absolute path.
     #[test]
     fn windows_drive_file_uris_decode_to_the_drive_path() {
+        #[cfg(windows)]
         for uri in [
             "file:///C:/Users/me",
             "file://C:/Users/me",
@@ -744,6 +802,21 @@ mod tests {
                 directory(uri).as_deref(),
                 Some(Path::new("C:/Users/me")),
                 "{uri}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            for uri in ["file:///C:/Users/me", "file://localhost/C:/Users/me"] {
+                assert_eq!(
+                    directory(uri).as_deref(),
+                    Some(Path::new("/C:/Users/me")),
+                    "{uri}"
+                );
+            }
+            assert_eq!(
+                directory("file://C:/Users/me").as_deref(),
+                Some(Path::new("C:/Users/me")),
+                "a drive URI without a leading slash still names the drive path"
             );
         }
     }

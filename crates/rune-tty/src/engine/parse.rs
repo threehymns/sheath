@@ -21,7 +21,7 @@ impl Engine {
             if bytes.is_empty() {
                 break;
             }
-            self.vt.vt_write(&bytes);
+            self.write_vt(&bytes);
             self.parsed += bytes.len() as u64;
             changed = true;
             changed |= self.absorb_all(replies);
@@ -151,7 +151,8 @@ fn uri_path(rest: &str) -> Option<&str> {
         &rest[rest.find('/')?..]
     };
     // On Windows `file:///C:/...` arrives as `/C:/...`: the drive is the root, not a directory
-    // under `/`.
+    // under `/`. On Unix the leading slash is part of the absolute path.
+    #[cfg(windows)]
     if let Some(drive) = path.strip_prefix('/')
         && starts_with_drive(drive)
     {
