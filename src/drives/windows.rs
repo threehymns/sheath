@@ -58,13 +58,21 @@ pub(super) fn unmount(drive: &Drive) -> Result<(), String> {
     // optical drive keeps its letter when the disc comes out, so there the wait is for the
     // drive to stop reporting media. The timeout turns a stuck eject into an error instead of a
     // spinner that never ends.
-    let gone = if drive.kind == DriveKind::Optical {
-        format!(
-            "if (-not (Get-CimInstance Win32_CDROMDrive -ErrorAction SilentlyContinue | Where-Object {{ $_.Drive -eq '{letter}:' -and $_.MediaLoaded }})) {{ exit 0 }}"
+    // Only a query that succeeds and finds the drive without media confirms the eject. A
+    // failed query leaves the answer unknown, so the loop retries it until the deadline.
+    let (gone, still_there) = if drive.kind == DriveKind::Optical {
+        (
+            format!(
+                "$disc = @(); try {{ $disc = @(Get-CimInstance Win32_CDROMDrive -ErrorAction Stop | Where-Object {{ $_.Drive -eq '{letter}:' }}) }} catch {{ }}; if ($disc.Count -ge 1 -and $disc[0].MediaLoaded -eq $false) {{ exit 0 }}"
+            ),
+            "The disc did not eject in time.",
         )
     } else {
-        format!(
-            "if (-not (Get-Volume -DriveLetter '{letter}' -ErrorAction SilentlyContinue)) {{ exit 0 }}"
+        (
+            format!(
+                "if (-not (Get-Volume -DriveLetter '{letter}' -ErrorAction SilentlyContinue)) {{ exit 0 }}"
+            ),
+            "The drive did not disappear after ejecting.",
         )
     };
     let script = format!(
@@ -77,7 +85,7 @@ pub(super) fn unmount(drive: &Drive) -> Result<(), String> {
              Start-Sleep -Milliseconds 200; \
              {gone} \
          }}; \
-         Write-Error 'The drive did not disappear after ejecting.'; \
+         Write-Error '{still_there}'; \
          exit 1"
     );
     powershell(&script)
