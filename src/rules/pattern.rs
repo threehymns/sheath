@@ -75,13 +75,45 @@ fn tokens(pattern: &[u8]) -> Vec<Token> {
 pub(crate) struct CompiledGlob {
     source: String,
     tokens: Vec<Token>,
+    /// Exact bytes before the first wildcard, which every match starts with.
+    prefix: Vec<u8>,
+    /// Exact bytes after the last wildcard, which every match ends with, except that a
+    /// whole-component `**` before `/` may skip that `/` with it (`**/a` matches `a`).
+    suffix: Vec<u8>,
+    wildcard: bool,
+    /// Exactly one `*` and nothing else wildcarded: matching is the prefix and suffix
+    /// with a separator-free run between them.
+    single_star: bool,
 }
 
 impl CompiledGlob {
     pub(crate) fn compile(pattern: &str) -> Self {
+        let tokens = tokens(pattern.as_bytes());
+        let wildcards = tokens
+            .iter()
+            .filter(|token| matches!(token, Token::Any | Token::Star | Token::GlobStar))
+            .count();
+        let wildcard = wildcards > 0;
+        let single_star = wildcards == 1 && tokens.iter().any(|token| matches!(token, Token::Star));
+        let prefix: Vec<u8> = tokens
+            .iter()
+            .map_while(|token| match token {
+                Token::Literal(byte) | Token::Separator(byte) => Some(*byte),
+                _ => None,
+            })
+            .collect();
+        let suffix = if wildcard {
+            suffix_bytes(&tokens)
+        } else {
+            Vec::new()
+        };
         Self {
             source: pattern.to_owned(),
-            tokens: tokens(pattern.as_bytes()),
+            tokens,
+            prefix,
+            suffix,
+            wildcard,
+            single_star,
         }
     }
 
@@ -90,7 +122,24 @@ impl CompiledGlob {
     }
 
     pub(crate) fn matches(&self, text: &[u8]) -> bool {
+        if !self.wildcard {
+            return text == self.prefix.as_slice();
+        }
+        // A match must hold the literal bytes before the first wildcard at the start and
+        // the literal bytes after the last wildcard at the end, with room for both. This
+        // rejects most non-matching rows in constant time without building the DP tables;
+        // a trailing `*.log` against a `.txt` folder, say.
+        if text.len() < self.prefix.len() + self.suffix.len()
+            || !text.starts_with(&self.prefix)
+            || !text.ends_with(&self.suffix)
+        {
+            return false;
+        }
         let len = text.len();
+        if self.single_star {
+            let middle = &text[self.prefix.len()..len - self.suffix.len()];
+            return !middle.iter().any(|&byte| is_separator(byte));
+        }
         // Three rows of the suffix table, token by token from the last: `next` is the row for
         // the tokens after the current one, `after` the row after those (only a `GlobStar`
         // reads it, for the tokens past its separator), and `current` is filled in for the
@@ -135,14 +184,7 @@ impl CompiledGlob {
                             current[at] = crossed || (separator == b'/' && after[at]);
                         }
                     }
-                    // Unreachable by construction — a whole-component `**` is only compiled
-                    // before a separator or the pattern's end — but a crossing star is the
-                    // sound reading if it ever happens.
-                    Some(_) => {
-                        for at in (0..=len).rev() {
-                            current[at] = next[at] || (at < len && current[at + 1]);
-                        }
-                    }
+                    Some(_) => unreachable!(),
                 },
             }
             std::mem::swap(&mut next, &mut after);
@@ -150,6 +192,26 @@ impl CompiledGlob {
         }
         next[0]
     }
+}
+
+/// The literal bytes after a glob's last wildcard. A whole-component `**` followed by `/`
+/// may skip that separator, so the leading `/` of the suffix is dropped for that pair.
+fn suffix_bytes(tokens: &[Token]) -> Vec<u8> {
+    let mut suffix = Vec::new();
+    for index in (0..tokens.len()).rev() {
+        match tokens[index] {
+            Token::Literal(byte) | Token::Separator(byte) => suffix.push(byte),
+            Token::GlobStar => {
+                if matches!(tokens.get(index + 1), Some(Token::Separator(b'/'))) {
+                    suffix.pop();
+                }
+                break;
+            }
+            Token::Any | Token::Star => break,
+        }
+    }
+    suffix.reverse();
+    suffix
 }
 
 /// A path pattern compiled once: `~` expanded and `\` folded to `/` at compile time, plus the
@@ -178,16 +240,41 @@ impl CompiledPathGlob {
     }
 
     pub(crate) fn matches(&self, path: &str) -> bool {
-        let path = path.replace('\\', "/");
-        let path = path.trim_end_matches('/');
-        let path = if path.is_empty() { "/" } else { path };
-        let hits = self.glob.matches(path.as_bytes());
-        let base_hits = self
-            .base
-            .as_ref()
-            .is_some_and(|base| base.matches(path.as_bytes()));
+        let path = normalized_path(path);
+        let bytes = path.as_bytes();
+        let hits = self.glob.matches(bytes);
+        let base_hits = self.base.as_ref().is_some_and(|base| base.matches(bytes));
         hits || base_hits
     }
+}
+
+/// A path as `CompiledPathGlob` compares it: backslashes folded, trailing slashes dropped,
+/// and an empty path standing for the root. Borrows the input when it is already in that form.
+pub(crate) fn normalized_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.is_empty() && !path.contains('\\') && !path.ends_with('/') {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let folded = path.replace('\\', "/");
+    let trimmed = folded.trim_end_matches('/');
+    if trimmed.is_empty() {
+        std::borrow::Cow::Borrowed("/")
+    } else {
+        std::borrow::Cow::Owned(trimmed.to_owned())
+    }
+}
+
+/// The normalized path an exact literal matcher can match, if its pattern has no wildcard and
+/// is already in normalized form. Patterns with a wildcard, a non-root trailing slash, or an
+/// empty body are left to the ordinary matcher.
+pub(crate) fn exact_literal_path(pattern: &str) -> Option<String> {
+    let expanded = expand_home(pattern).replace('\\', "/");
+    if expanded.is_empty() || expanded.bytes().any(|byte| byte == b'*' || byte == b'?') {
+        return None;
+    }
+    if expanded.len() > 1 && expanded.ends_with('/') {
+        return None;
+    }
+    Some(expanded)
 }
 
 pub fn path_match(pattern: &str, path: &str) -> bool {
@@ -198,6 +285,9 @@ pub fn expand_home(pattern: &str) -> String {
     let Some(rest) = pattern.strip_prefix('~') else {
         return pattern.to_owned();
     };
+    if !rest.is_empty() && !rest.starts_with(['/', '\\']) {
+        return pattern.to_owned();
+    }
     let Some(home) = crate::app::home_dir() else {
         return pattern.to_owned();
     };
@@ -205,4 +295,24 @@ pub fn expand_home(pattern: &str) -> String {
         "{}{rest}",
         home.to_string_lossy().trim_end_matches(['/', '\\'])
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tilde_only_expands_for_the_home_folder() {
+        assert_eq!(expand_home("~bob/work"), "~bob/work");
+        assert_eq!(expand_home("/plain"), "/plain");
+        let Some(home) = crate::app::home_dir() else {
+            return;
+        };
+        let home = home
+            .to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .to_owned();
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home("~/work"), format!("{home}/work"));
+    }
 }

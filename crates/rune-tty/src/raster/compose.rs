@@ -6,22 +6,22 @@ use crate::grid::{Frame, ImageLayer, Line, Placement};
 
 use super::atlas::Atlas;
 use super::image::{Canvas, paint_image};
-use super::paint::{Surface, glyph_size, paint_line};
+use super::paint::{Surface, glyph_size, paint_background, paint_text};
 use super::{Cache, Palette, band_line};
 
 pub(super) struct Raster {
     atlas: Atlas,
 }
 
-/// Composites every placement on one side of the text into the bands being painted again, and
-/// only those rows: an unchanged video frame under a changed overlay band costs that band.
+/// Composites every placement on one layer into the bands being painted again, and only those
+/// rows: an unchanged video frame under a changed overlay band costs that band.
 fn paint_image_bands(
     rgba: &mut [u8],
     canvas: Canvas,
     frame: &Frame,
     bands: &[usize],
     bg: [u8; 3],
-    above: bool,
+    layer: ImageLayer,
 ) {
     for &band in bands {
         let top = band as i32 * canvas.line_px as i32;
@@ -29,7 +29,7 @@ fn paint_image_bands(
         for placement in frame
             .images
             .iter()
-            .filter(|placement| (placement.layer == ImageLayer::AboveText) == above)
+            .filter(|placement| placement.layer == layer)
         {
             paint_image(rgba, canvas, placement, bg, (top, bottom));
         }
@@ -68,18 +68,79 @@ pub(super) fn placement_bands(
     }
 }
 
-/// Paints one band: one row of the image and the line that belongs on it.
-fn paint_band(
-    atlas: &Atlas,
-    pixels: &mut [u8],
+/// Which half of a row a paint pass draws: the backgrounds, or the text over them.
+#[derive(Clone, Copy)]
+enum Phase {
+    Background,
+    Text,
+}
+
+/// The geometry and palette a row is painted with.
+#[derive(Clone, Copy)]
+struct RowPaint {
     width: u32,
-    line_px: u32,
     cell_px: u32,
+    line_px: u32,
     palette: Palette,
-    line: &Line,
+}
+
+/// Paints one band: one row of the image and the line that belongs on it.
+fn paint_band(atlas: &Atlas, pixels: &mut [u8], row: RowPaint, line: &Line, phase: Phase) {
+    let mut surface = Surface::new(pixels, row.width, row.line_px, row.palette.bg);
+    match phase {
+        Phase::Background => {
+            paint_background(&mut surface, line, row.cell_px, row.line_px, row.palette)
+        }
+        Phase::Text => paint_text(
+            atlas,
+            &mut surface,
+            line,
+            row.cell_px,
+            row.line_px,
+            row.palette,
+        ),
+    }
+}
+
+/// Paints `bands` of the frame in one phase, on this thread or split across the cores.
+fn paint_rows(
+    atlas: &Atlas,
+    rgba: &mut [u8],
+    frame: &Frame,
+    bands: &[usize],
+    row: RowPaint,
+    workers: usize,
+    phase: Phase,
 ) {
-    let mut surface = Surface::new(pixels, width, line_px, palette.bg);
-    paint_line(atlas, &mut surface, line, cell_px, line_px, palette);
+    let row_bytes = row.width as usize * 4 * row.line_px as usize;
+    if workers <= 1 {
+        for &band in bands {
+            let Some(line) = band_line(frame, band) else {
+                continue;
+            };
+            let at = band * row_bytes;
+            paint_band(atlas, &mut rgba[at..at + row_bytes], row, line, phase);
+        }
+        return;
+    }
+    let per = (usize::from(frame.rows) + 2).div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (index, pixels) in rgba.chunks_mut(per * row_bytes).enumerate() {
+            let first = index * per;
+            scope.spawn(move || {
+                for (offset, pixels) in pixels.chunks_mut(row_bytes).enumerate() {
+                    let band = first + offset;
+                    if !bands.contains(&band) {
+                        continue;
+                    }
+                    let Some(line) = band_line(frame, band) else {
+                        continue;
+                    };
+                    paint_band(atlas, pixels, row, line, phase);
+                }
+            });
+        }
+    });
 }
 
 /// The pixel geometry one image is painted at.
@@ -170,33 +231,33 @@ impl Raster {
             line_px,
             scale,
         } = geometry;
-        // The images a program placed go under the text when their z-index says so: under the
-        // cell backgrounds for the smallest values, under the glyphs for the other negatives.
-        // Painting them before the rows is what keeps text over an image readable, and it is
-        // the order Ghostty's own renderer uses.
         let canvas = Canvas {
             width,
             height,
             scale,
             line_px,
         };
-        if pass.full {
-            for placement in frame
-                .images
-                .iter()
-                .filter(|placement| placement.layer != ImageLayer::AboveText)
-            {
-                paint_image(rgba, canvas, placement, pass.palette.bg, (0, height as i32));
+        let paint_images = |rgba: &mut [u8], layer: ImageLayer| {
+            if pass.full {
+                for placement in frame
+                    .images
+                    .iter()
+                    .filter(|placement| placement.layer == layer)
+                {
+                    paint_image(rgba, canvas, placement, pass.palette.bg, (0, height as i32));
+                }
+            } else {
+                paint_image_bands(rgba, canvas, frame, pass.bands, pass.palette.bg, layer);
             }
-        } else {
-            // The placements are the ones already in the image; only the bands painted again
-            // need them composited under their text.
-            paint_image_bands(rgba, canvas, frame, pass.bands, pass.palette.bg, false);
-        }
+        };
+        // The images a program placed go under the text when their z-index says so: under the
+        // cell backgrounds for the smallest values, over the backgrounds and under the glyphs
+        // for the other negatives. Painting them in that order is what keeps text over an image
+        // readable, and it is the order Ghostty's own renderer uses.
+        paint_images(rgba, ImageLayer::BelowBackground);
         let size = glyph_size(line_px);
         self.atlas.preload(frame, size, pass.bands);
         let atlas = &self.atlas;
-        let row_bytes = width as usize * 4 * line_px as usize;
         // Spawning a thread costs more than painting a band of a pane-sized grid. On an eight-core
         // machine a 140x14 pane at 2x paints a whole screen in 0.51 ms on one thread and 0.79 ms
         // on eight, because the spawns and the joins outweigh the pixels; a fullscreened 274x72
@@ -211,57 +272,26 @@ impl Raster {
                 .unwrap_or(1)
                 .min(pass.bands.len())
         };
-        if workers <= 1 {
-            for &band in pass.bands {
-                let Some(line) = band_line(frame, band) else {
-                    continue;
-                };
-                let at = band * row_bytes;
-                paint_band(
-                    atlas,
-                    &mut rgba[at..at + row_bytes],
-                    width,
-                    line_px,
-                    cell_px,
-                    pass.palette,
-                    line,
-                );
-            }
-        } else {
-            let bands = pass.bands;
-            let palette = pass.palette;
-            let per = (usize::from(frame.rows) + 2).div_ceil(workers);
-            std::thread::scope(|scope| {
-                for (index, pixels) in rgba.chunks_mut(per * row_bytes).enumerate() {
-                    let first = index * per;
-                    scope.spawn(move || {
-                        for (offset, pixels) in pixels.chunks_mut(row_bytes).enumerate() {
-                            let band = first + offset;
-                            if !bands.contains(&band) {
-                                continue;
-                            }
-                            let Some(line) = band_line(frame, band) else {
-                                continue;
-                            };
-                            paint_band(atlas, pixels, width, line_px, cell_px, palette, line);
-                        }
-                    });
-                }
-            });
-        }
+        let row = RowPaint {
+            width,
+            cell_px,
+            line_px,
+            palette: pass.palette,
+        };
+        paint_rows(
+            atlas,
+            rgba,
+            frame,
+            pass.bands,
+            row,
+            workers,
+            Phase::Background,
+        );
+        paint_images(rgba, ImageLayer::BelowText);
+        paint_rows(atlas, rgba, frame, pass.bands, row, workers, Phase::Text);
         // A placement above the text is drawn last, over the glyphs, which is where a plain
         // `a=T` image lands.
-        if pass.full {
-            for placement in frame
-                .images
-                .iter()
-                .filter(|placement| placement.layer == ImageLayer::AboveText)
-            {
-                paint_image(rgba, canvas, placement, pass.palette.bg, (0, height as i32));
-            }
-        } else {
-            paint_image_bands(rgba, canvas, frame, pass.bands, pass.palette.bg, true);
-        }
+        paint_images(rgba, ImageLayer::AboveText);
     }
 }
 

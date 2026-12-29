@@ -325,14 +325,13 @@ fn folder_rules_count_the_rows_a_search_parks() {
     rt.state.settle_find();
     rt.state.settle_scan();
     rt.state.show_folder_rules();
-    rt.frame(0.05);
-
-    assert!(
-        rt.find("rules-no-match").is_none(),
-        "the count rule matched the folder's parked rows, not the one match"
-    );
     assert!(
         rt.state.rule_reveal.is_some(),
+        "the count rule matched the folder's parked rows, not the one match"
+    );
+    rt.frame(0.05);
+    assert!(
+        rt.find("rules-no-match").is_none(),
         "and the tab jumps to the rule that matched"
     );
 }

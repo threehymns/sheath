@@ -136,8 +136,9 @@ impl App {
         Location::Folder(self.cwd.clone())
     }
 
-    /// Shows a location and lists it. `select` names a row chosen once the read lands, which is
-    /// how Up leaves the archive's own row chosen in the folder around it.
+    /// Shows a location and lists it. `select` names a row chosen and revealed once the read
+    /// lands, which is how Up leaves the archive's own row chosen — and centred — in the
+    /// folder around it.
     pub(super) fn show(&mut self, location: Location, select: Option<String>) {
         #[cfg(not(target_arch = "wasm32"))]
         let shown = self.location();
@@ -184,7 +185,6 @@ impl App {
                 }
             }
         };
-        self.stop_scrolling();
         // A reveal, an error banner or a watcher reconcile owed by the folder being left
         // must not land in this one. (The archive failure above returns before this and
         // keeps the error it just raised.)
@@ -207,7 +207,6 @@ impl App {
         self.ext_drop_crumb = None;
         self.crumbs_at.clear();
         self.menu = None;
-        self.menu_rules = false;
         self.empty_menu = None;
         self.header_menu = None;
         self.place_menu = None;
@@ -252,7 +251,15 @@ impl App {
             self.term.follow(path);
         }
         self.visit = Default::default();
-        self.pending_select = select.map(|name| (vec![super::entry::row_id(None, &name)], false));
+        self.visit_snapshot = false;
+        self.visit_count = None;
+        // A shown location is a departure and arrival: forget which folder
+        // was last announced, so returning (including out of an archive back
+        // to its holding folder, whose reload bypasses `land_scan` while
+        // open) speaks its readiness again. Watcher reloads never reach
+        // `show`, so same-folder silence is preserved.
+        self.announced_folder = None;
+        self.pending_select = select.map(|name| (vec![super::entry::row_id(None, &name)], true));
         self.apply_rules();
         self.reload();
     }
@@ -283,6 +290,8 @@ impl App {
             sort,
             folders_first,
             sorted: false,
+            placeholder: false,
+            partial: false,
         })
     }
 }

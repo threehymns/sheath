@@ -272,7 +272,10 @@ fn an_accepted_save_answers_without_creating_the_file() {
     rt.frame(0.0);
     let target = dir.path().join("report.txt");
     assert!(!target.exists(), "the fixture has no file by that name yet");
-    assert_eq!(rt.state.pick_answer(), [target.clone()]);
+    assert_eq!(
+        rt.state.pick_answer().as_slice(),
+        std::slice::from_ref(&target)
+    );
 
     let _status = super::status_lock();
     click(&mut rt, "pick-accept");

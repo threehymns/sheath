@@ -4,19 +4,29 @@
 
 #![cfg(any(feature = "text-renderer", not(has_engine)))]
 
-use crate::grid::{Line, UnderlineKind};
+use crate::grid::{Line, Pen, UnderlineKind};
 use rune::{El, Span, Transition, el, text};
 use rune_kit::Kit;
 
-pub(crate) fn line_row(
-    name: String,
-    line: &Line,
-    mono: rune::TextStyle,
-    cell: f32,
-    height: f32,
-    scale: f32,
-    k: &'static Kit,
-) -> El {
+/// The geometry and colours a row is built with: the terminal's background, the mono style,
+/// and the cell and row size.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct RowStyle {
+    pub(crate) background: rune::Color,
+    pub(crate) mono: rune::TextStyle,
+    pub(crate) cell: f32,
+    pub(crate) height: f32,
+    pub(crate) scale: f32,
+}
+
+pub(crate) fn line_row(name: String, line: &Line, style: RowStyle, k: &'static Kit) -> El {
+    let RowStyle {
+        background,
+        mono,
+        cell,
+        height,
+        scale,
+    } = style;
     // Rows are cut, never faded: a row slipping past an edge is clipped by the clip box, and a
     // mount or exit fade would make it pop in and out instead.
     let mut element = el()
@@ -100,20 +110,21 @@ pub(crate) fn line_row(
     let mut spans = Vec::with_capacity(line.runs.len());
     let mut default = k.c.text_base;
     for run in &line.runs {
-        default = run.pen.fg;
+        let fg = pen_color(run.pen, background);
+        default = fg;
         spans.push(Span {
             start: run.start as u32,
             end: run.end as u32,
             weight: run.pen.bold.then_some(700.0),
             mono: true,
             size: None,
-            color: Some(run.pen.fg),
+            color: Some(fg),
             bg: None,
             bg_pad: 0.0,
             // A span can carry one rule, not the style SGR 4 asked for: the raster renderer
             // draws the squiggle and the doubled rule, and this one underlines the text.
             underline: (run.pen.underline != UnderlineKind::None)
-                .then(|| run.pen.underline_color.unwrap_or(run.pen.fg)),
+                .then(|| run.pen.underline_color.unwrap_or(fg)),
             italic: run.pen.italic,
         });
     }
@@ -129,12 +140,29 @@ pub(crate) fn line_row(
         .runs
         .iter()
         .filter(|run| run.pen.strike)
-        .map(|run| (run.start, run.end, Some(run.pen.fg)))
+        .map(|run| (run.start, run.end, Some(pen_color(run.pen, background))))
         .collect();
     if !strikes.is_empty() {
         body = body.strikes(strikes);
     }
     element.child(body)
+}
+
+/// The run's foreground, dimmed halfway to the background when the pen is faint, matching the
+/// raster renderer.
+fn pen_color(pen: Pen, background: rune::Color) -> rune::Color {
+    if !pen.faint {
+        return pen.fg;
+    }
+    let encode = rune::color::srgb_encode;
+    let decode = rune::color::srgb_decode;
+    let mix = |fg: f32, bg: f32| decode((encode(fg) + encode(bg)) / 2.0);
+    rune::Color {
+        r: mix(pen.fg.r, background.r),
+        g: mix(pen.fg.g, background.g),
+        b: mix(pen.fg.b, background.b),
+        a: pen.fg.a,
+    }
 }
 
 /// One built row and everything it was built from: its line, its style and geometry, and the
@@ -143,51 +171,26 @@ pub(crate) fn line_row(
 struct CachedRow {
     line: Line,
     el: El,
-    mono: rune::TextStyle,
-    cell: f32,
-    height: f32,
-    scale: f32,
+    style: RowStyle,
     accent: rune::Color,
     base: rune::Color,
     blend: Option<rune::Color>,
 }
 
 impl CachedRow {
-    fn fresh(
-        &self,
-        line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
-        k: &Kit,
-    ) -> bool {
+    fn fresh(&self, line: &Line, style: RowStyle, k: &Kit) -> bool {
         self.line == *line
-            && self.mono == mono
-            && self.cell == cell
-            && self.height == height
-            && self.scale == scale
+            && self.style == style
             && self.accent == k.c.text_accent
             && self.base == k.c.text_base
             && self.blend == k.blend_over
     }
 
-    fn build(
-        name: String,
-        line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
-        k: &'static Kit,
-    ) -> CachedRow {
+    fn build(name: String, line: &Line, style: RowStyle, k: &'static Kit) -> CachedRow {
         CachedRow {
             line: line.clone(),
-            el: line_row(name, line, mono, cell, height, scale, k),
-            mono,
-            cell,
-            height,
-            scale,
+            el: line_row(name, line, style, k),
+            style,
             accent: k.c.text_accent,
             base: k.c.text_base,
             blend: k.blend_over,
@@ -207,75 +210,93 @@ pub(crate) struct RowCache {
 }
 
 impl RowCache {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn row(
         &mut self,
         index: usize,
         line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
+        style: RowStyle,
         k: &'static Kit,
     ) -> El {
         if self.rows.len() <= index {
             self.rows.resize_with(index + 1, || None);
         }
-        if let Some(cached) = &self.rows[index]
-            && cached.fresh(line, mono, cell, height, scale, k)
-        {
-            return cached.el.clone();
-        }
-        let built = CachedRow::build(format!("t{index}"), line, mono, cell, height, scale, k);
-        let el = built.el.clone();
-        self.rows[index] = Some(built);
-        el
+        Self::cached(
+            &mut self.rows[index],
+            || format!("t{index}"),
+            line,
+            style,
+            k,
+        )
     }
 
-    pub(crate) fn lead(
-        &mut self,
-        line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
-        k: &'static Kit,
-    ) -> El {
-        Self::edge(&mut self.lead, "lead", line, mono, cell, height, scale, k)
+    pub(crate) fn lead(&mut self, line: &Line, style: RowStyle, k: &'static Kit) -> El {
+        Self::edge(&mut self.lead, "lead", line, style, k)
     }
 
-    pub(crate) fn trail(
-        &mut self,
-        line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
-        k: &'static Kit,
-    ) -> El {
-        Self::edge(&mut self.trail, "trail", line, mono, cell, height, scale, k)
+    pub(crate) fn trail(&mut self, line: &Line, style: RowStyle, k: &'static Kit) -> El {
+        Self::edge(&mut self.trail, "trail", line, style, k)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn edge(
         slot: &mut Option<CachedRow>,
         name: &str,
         line: &Line,
-        mono: rune::TextStyle,
-        cell: f32,
-        height: f32,
-        scale: f32,
+        style: RowStyle,
+        k: &'static Kit,
+    ) -> El {
+        Self::cached(slot, || name.to_owned(), line, style, k)
+    }
+
+    fn cached(
+        slot: &mut Option<CachedRow>,
+        name: impl FnOnce() -> String,
+        line: &Line,
+        style: RowStyle,
         k: &'static Kit,
     ) -> El {
         if let Some(cached) = slot.as_ref()
-            && cached.fresh(line, mono, cell, height, scale, k)
+            && cached.fresh(line, style, k)
         {
             return cached.el.clone();
         }
-        let built = CachedRow::build(name.to_owned(), line, mono, cell, height, scale, k);
+        let built = CachedRow::build(name(), line, style, k);
         let el = built.el.clone();
         *slot = Some(built);
         el
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pen_color;
+    use crate::grid::Pen;
+    use rune::Color;
+
+    #[test]
+    fn a_faint_pen_blends_halfway_to_the_background() {
+        let pen = Pen {
+            fg: Color::WHITE,
+            faint: true,
+            ..Pen::default()
+        };
+        let background = Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let dim = pen_color(pen, background);
+        assert!(dim.r < pen.fg.r && dim.r > background.r);
+        assert_eq!(
+            pen_color(
+                Pen {
+                    faint: false,
+                    ..pen
+                },
+                background
+            ),
+            pen.fg
+        );
     }
 }
 

@@ -1,7 +1,3 @@
-//! The command line a picker child is given, and the `%XX` encoding it and the portal's
-//! report share: a label's colon, a glob's comma and a path that is not UTF-8 each survive
-//! the trip as bytes rather than as separators.
-
 use super::Request;
 use std::path::{Path, PathBuf};
 
@@ -16,13 +12,8 @@ pub fn child_args(request: &Request) -> Vec<String> {
         args.push("--multiple".to_owned());
     }
     if !request.modal {
-        // The frontend asked for a dialog that does not take its window's input, which only
-        // this flag can say on a command line.
         args.push("--non-modal".to_owned());
     }
-    // Every value travels inline (`--name=report.pdf`), so a title, a name or a path that
-    // starts with `--` is the value of the option that named it and not a flag of the tooling
-    // parser the picker shares its command line with.
     if !request.title.is_empty() {
         args.push(format!("--title={}", request.title));
     }
@@ -33,15 +24,12 @@ pub fn child_args(request: &Request) -> Vec<String> {
         args.push(format!("--name={}", request.name));
     }
     if let Some(name) = &request.name_bytes {
-        // A name that is not UTF-8 has no `--name` spelling the picker could keep: it travels
-        // as its bytes, as a folder that is not UTF-8 does.
         args.push(format!(
             "--name-encoded={}",
             encode_bytes(&path_bytes(name))
         ));
     }
     for filter in &request.filters {
-        // Encoded, so a label's own colon and a glob's comma reach the picker unchanged.
         let globs: Vec<String> = filter.globs.iter().map(|glob| encode_field(glob)).collect();
         args.push(format!(
             "--filter-encoded={}:{}",
@@ -49,9 +37,6 @@ pub fn child_args(request: &Request) -> Vec<String> {
             globs.join(",")
         ));
     }
-    // A choice is one argument: its id, label and current value, then each combo value as a
-    // pair. Every field is encoded, so a label's own colon or a value's comma does not divide
-    // it into another choice.
     for choice in &request.choices {
         let mut spec = format!(
             "{}:{}:{}",
@@ -72,8 +57,6 @@ pub fn child_args(request: &Request) -> Vec<String> {
         args.push(format!("--accept-label={label}"));
     }
     if let Some(path) = &request.filter_out {
-        // As the start folder below: a report path that is not UTF-8 (a non-UTF-8
-        // `TMPDIR`) travels as its bytes, so the picker can still write the report there.
         match path.to_str() {
             Some(text) => args.push(format!("--filter-out={text}")),
             None => args.push(format!(
@@ -83,8 +66,6 @@ pub fn child_args(request: &Request) -> Vec<String> {
         }
     }
     if let Some(start) = &request.start {
-        // A folder the portal decoded from bytes need not be UTF-8; that one travels as its
-        // bytes, so the picker opens the folder that was asked for rather than a replacement.
         match start.to_str() {
             Some(text) => args.push(format!("--in={text}")),
             None => args.push(format!("--in-encoded={}", encode_bytes(&path_bytes(start)))),
@@ -106,7 +87,6 @@ pub fn encode_field(text: &str) -> String {
     encoded
 }
 
-/// A report field back from its `%XX` encoding: what the picker wrote for a choice id or value.
 pub(super) fn decode_field(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());

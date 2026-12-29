@@ -37,6 +37,19 @@ pub fn invalidate(path: &Path) {
     });
 }
 
+/// Whether `path`'s listing is still being fetched from the browser, so its empty read is a
+/// placeholder rather than a completed empty folder.
+pub fn listing_pending(path: &Path) -> bool {
+    let path = normalize(path);
+    if grant_for(&path).is_some() {
+        return !with(|tree| tree.listed.contains(&path));
+    }
+    if let Some((dir, ..)) = repo_for(&path) {
+        return !with(|tree| tree.repo.listed.contains(Path::new(dir)));
+    }
+    false
+}
+
 pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
     let path = normalize(path);
     if let Some((id, rel)) = grant_for(&path) {

@@ -76,7 +76,7 @@ impl Index {
             let name = relative
                 .rsplit(['/', '\\'])
                 .next()
-                .unwrap_or(relative)
+                .expect("a split yields one part")
                 .to_owned();
             let folder = Path::new(relative)
                 .parent()

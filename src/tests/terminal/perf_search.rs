@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use rune_tty::engine::Engine;
 use rune_tty::grid::Frame;
 
-fn stats(mut samples: Vec<f64>) -> (f64, f64) {
+/// Median and p95 of the samples, sorted in place.
+pub(super) fn stats(mut samples: Vec<f64>) -> (f64, f64) {
     samples.sort_by(f64::total_cmp);
     (
         samples[samples.len() / 2],

@@ -14,6 +14,7 @@ mod portal;
 mod rules;
 mod session;
 mod settings;
+mod settings_search;
 mod stall;
 mod system_icons;
 mod ui;

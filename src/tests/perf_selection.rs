@@ -12,11 +12,6 @@ use super::helpers::*;
 use std::hint::black_box;
 use std::time::Instant;
 
-fn median(samples: &mut [f64]) -> f64 {
-    samples.sort_by(f64::total_cmp);
-    samples[samples.len() / 2]
-}
-
 #[test]
 #[ignore]
 fn perf_selection_stats() {
@@ -77,8 +72,7 @@ fn perf_selection_stats() {
         rt.frame(1.0 / 60.0);
         frames.push(at.elapsed().as_secs_f64() * 1e3);
     }
-    frames.sort_by(f64::total_cmp);
-    let median_ms = frames[frames.len() / 2];
+    let median_ms = median(&mut frames);
     let p95_ms = frames[(frames.len() as f64 * 0.95) as usize];
     let mean_ms = frames.iter().sum::<f64>() / frames.len() as f64;
     println!(

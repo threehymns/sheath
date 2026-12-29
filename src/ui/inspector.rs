@@ -1,6 +1,6 @@
 use crate::app::{App, PREVIEW_LIMIT, Preview};
 use crate::format;
-use rune::{Align, El, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Align, DragAutoScroll, El, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, file_icon, glyphs};
 
 use super::entry_icon;
@@ -237,7 +237,7 @@ fn info_section(s: &App, k: &Kit, entry: &crate::app::Entry, parent: &str) -> El
         .child(info_row(k, "Size", size_label(s, entry)))
         .child(info_row(k, "Created", format::full_time(entry.created)))
         .child(info_row(k, "Modified", format::full_time(entry.modified)))
-        .child(info_row(k, "Permissions", entry.permissions.clone()))
+        .child(info_row(k, "Permissions", entry.permissions()))
         .child(info_row_with_help(
             k,
             "Where",
@@ -339,21 +339,30 @@ fn preview_section(s: &App, k: &'static Kit) -> El {
         }
         Some(Preview::Text(body)) => {
             let body = preview_text(body);
-            panel = panel.child(scroll::area(
-                s,
-                "preview-scroll",
-                col().w_full().grow(1.0).min_h(0.0).scroll_edge_fade(12.0),
-                el().w_full()
-                    .padding(10.0)
-                    .radius(k.radius.md)
-                    .fill(k.c.layer_02)
+            panel = panel.child(
+                col()
+                    .key("preview-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll_edge_fade(12.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true))
                     .child(
-                        text(body)
-                            .font(k.ty.mono.lh(16.0))
-                            .color(k.c.text_muted)
-                            .wrap_anywhere(),
+                        el().w_full()
+                            .padding(10.0)
+                            .radius(k.radius.md)
+                            .fill(k.c.layer_02)
+                            .child(
+                                text(body)
+                                    .font(k.ty.mono.lh(16.0))
+                                    .color(k.c.text_muted)
+                                    .wrap_anywhere(),
+                            ),
                     ),
-            ));
+            );
         }
         Some(Preview::Image) => {
             let picture = s.preview_image.as_ref().and_then(|image| {
@@ -409,7 +418,7 @@ fn preview_section(s: &App, k: &'static Kit) -> El {
     panel
 }
 
-fn note(k: &Kit, body: impl Into<String> + rune::IntoTextStr) -> El {
+fn note(k: &Kit, body: impl rune::IntoTextStr) -> El {
     text(body)
         .font(k.ty.caption())
         .color(k.c.text_faint)

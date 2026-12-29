@@ -144,7 +144,7 @@ fn a_box_that_scrolls_a_screen_keeps_the_rows_that_left_it() {
     rt.pointer_move(x, to);
     rt.frame(0.05);
 
-    for _ in 0..40 {
+    for _ in 0..60 {
         rt.frame(1.0 / 60.0);
     }
     assert!(

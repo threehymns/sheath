@@ -415,7 +415,7 @@ fn a_break_keeps_the_settings_the_file_last_gave() {
 }
 
 #[test]
-fn the_report_points_at_a_url_the_reader_can_fetch() {
+fn the_report_describes_the_schema_without_pointing_at_a_doc() {
     let dir = fixture();
     fs::write(
         dir.path().join("config.kdl"),
@@ -428,12 +428,12 @@ fn the_report_points_at_a_url_the_reader_can_fetch() {
         .expect("the file does not parse")
         .report;
     assert!(
-        report.contains("https://raw.githubusercontent.com/"),
-        "the schema pointer has to be something the reader can open: {report}"
+        report.contains("top-level nodes: `settings"),
+        "the report tells the reader what the file holds: {report}"
     );
     assert!(
-        report.contains("section: Configuration"),
-        "and say where inside it to look: {report}"
+        !report.contains("http"),
+        "the report stays self-contained instead of linking a doc: {report}"
     );
 }
 

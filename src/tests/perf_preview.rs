@@ -149,21 +149,18 @@ fn perf_preview_stream_decode() {
         std::hint::black_box(&decoded);
         samples.push(elapsed);
     }
+    let mut sorted = samples.clone();
+    let median = median(&mut sorted);
     println!(
-        "perf_preview_stream_decode 12 MP png -> 96 px: median {:.2} ms (file {:.1} MB, runs {:?})",
-        median(samples.clone()),
+        "perf_preview_stream_decode 12 MP png -> 96 px: median {median:.2} ms (file {:.1} MB, runs {:?})",
         photo.bytes as f64 / 1e6,
         samples,
     );
 }
 
-fn median(mut samples: Vec<f64>) -> f64 {
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    samples[samples.len() / 2]
-}
-
 fn time_median(runs: usize, mut each: impl FnMut() -> f64) -> f64 {
-    median((0..runs).map(|_| each()).collect())
+    let mut samples: Vec<f64> = (0..runs).map(|_| each()).collect();
+    median(&mut samples)
 }
 
 // Where the milliseconds go, Rune's cache against the app's decoder. Rune decodes the full

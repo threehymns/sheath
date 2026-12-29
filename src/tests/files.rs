@@ -12,12 +12,12 @@ fn new_folder_picks_a_free_name_and_selects_it() {
     app.new_folder(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New Folder").is_dir());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New Folder"));
+    assert_eq!(app.listing.focused(), Some("f:New Folder"));
 
     app.new_folder(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New Folder 2").is_dir());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New Folder 2"));
+    assert_eq!(app.listing.focused(), Some("f:New Folder 2"));
     assert!(names(&app).contains(&"New Folder 2"));
 }
 
@@ -34,7 +34,7 @@ fn the_toolbar_button_creates_and_selects_a_folder() {
     rt.frame(0.1);
     rt.frame(0.1);
     assert!(dir.path().join("New Folder").is_dir());
-    assert_eq!(rt.state.listing.focused().as_deref(), Some("f:New Folder"));
+    assert_eq!(rt.state.listing.focused(), Some("f:New Folder"));
 }
 
 #[test]
@@ -152,18 +152,8 @@ fn a_pane_width_change_is_remembered_once_the_frame_settles() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn copy_path_for_an_archive_entry_is_the_archive_itself() {
-    use std::io::Write as _;
-
     let dir = fixture();
-    let archive = dir.path().join("bundle.zip");
-    {
-        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        writer
-            .start_file("readme.txt", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(b"hello\n").unwrap();
-        writer.finish().unwrap();
-    }
+    let archive = super::archive::zip_with(&dir, "bundle.zip", &[("readme.txt", b"hello\n")]);
     let mut plain = app(&dir);
     plain.select_id("f:notes.md");
 
@@ -184,6 +174,15 @@ fn copy_path_for_an_archive_entry_is_the_archive_itself() {
         app.copied_path(&entry_path),
         archive,
         "Copy Path carries the archive, the real path the entry lives at"
+    );
+    let mut rt = runtime(app);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.update(|app, tx| app.copy_paths(tx));
+    assert_eq!(
+        clipboard.text().map(|t| t.to_string()),
+        Some(crate::app::App::short_path(&archive)),
+        "Copy Path copies the archive for an archive entry"
     );
     let entry_path = plain
         .selected_entry()
@@ -637,6 +636,171 @@ fn a_cut_paste_of_two_sources_with_one_name_moves_nothing() {
 }
 
 #[test]
+fn a_cut_paste_from_two_folders_reports_unique_collisions_in_order() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    let destination = dir.path().join("destination");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(first.join("clash.txt"), "first clash").unwrap();
+    fs::write(first.join("dup.txt"), "first dup").unwrap();
+    fs::write(second.join("dup.txt"), "second dup").unwrap();
+    fs::write(second.join("clash.txt"), "second clash").unwrap();
+    fs::write(destination.join("clash.txt"), "already here").unwrap();
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![
+            first.join("clash.txt"),
+            first.join("dup.txt"),
+            second.join("dup.txt"),
+            second.join("clash.txt"),
+        ],
+        true,
+    ));
+    let mut rt = runtime(app);
+    rt.state.navigate(destination.clone());
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+    let error = rt.state.error.as_deref().unwrap_or("");
+    assert!(
+        error.contains("An item named “clash.txt” already exists"),
+        "the on-disk collision is named once: {error}"
+    );
+    assert!(
+        error.contains("Two items named “dup.txt” can’t both land"),
+        "the duplicate name is named once: {error}"
+    );
+    let existing_at = error
+        .find("clash.txt")
+        .expect("existing collision is named");
+    let duplicate_at = error.find("dup.txt").expect("duplicate collision is named");
+    assert!(
+        existing_at < duplicate_at,
+        "existing collisions are named before duplicates: {error}"
+    );
+    for (folder, name, text) in [
+        (&first, "clash.txt", "first clash"),
+        (&first, "dup.txt", "first dup"),
+        (&second, "dup.txt", "second dup"),
+        (&second, "clash.txt", "second clash"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(folder.join(name)).unwrap(),
+            text,
+            "{name} stays put"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(destination.join("clash.txt")).unwrap(),
+        "already here"
+    );
+    assert!(!destination.join("dup.txt").exists());
+    assert!(rt.state.clipboard.as_ref().is_some_and(|held| held.cut));
+}
+
+#[test]
+fn a_cut_paste_with_a_spelled_around_parent_still_sees_the_same_folder() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let alpha = dir.path().join("alpha");
+    fs::write(alpha.join("one.txt"), "one").unwrap();
+    fs::write(alpha.join("two.txt"), "two").unwrap();
+    let spelled = alpha.join("..").join("alpha");
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![spelled.join("one.txt"), spelled.join("two.txt")],
+        true,
+    ));
+    let mut rt = runtime(app);
+    rt.state.navigate(alpha.clone());
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+    let error = rt.state.error.as_deref().unwrap_or("");
+    assert!(
+        error.contains("“one.txt”") && error.contains("“two.txt”"),
+        "both files are named: {error}"
+    );
+    assert!(
+        error.contains("already in this folder"),
+        "the canonically equal parent is still refused: {error}"
+    );
+    assert_eq!(fs::read_to_string(alpha.join("one.txt")).unwrap(), "one");
+    assert_eq!(fs::read_to_string(alpha.join("two.txt")).unwrap(), "two");
+    assert!(rt.state.clipboard.as_ref().is_some_and(|held| held.cut));
+}
+
+#[test]
+fn a_cut_paste_caches_each_source_parent_independently() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let source = dir.path().join("source");
+    let destination = dir.path().join("destination");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(source.join("moved.txt"), "moved").unwrap();
+    fs::write(destination.join("stays.txt"), "stays").unwrap();
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![source.join("moved.txt"), destination.join("stays.txt")],
+        true,
+    ));
+    let mut rt = runtime(app);
+    rt.state.navigate(destination.clone());
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+    assert!(
+        rt.state.error.is_none(),
+        "the other parent lands: {:?}",
+        rt.state.error
+    );
+    assert!(!source.join("moved.txt").exists());
+    assert_eq!(
+        fs::read_to_string(destination.join("moved.txt")).unwrap(),
+        "moved"
+    );
+    assert_eq!(
+        fs::read_to_string(destination.join("stays.txt")).unwrap(),
+        "stays"
+    );
+}
+
+#[test]
+fn a_cut_paste_of_folded_twins_moves_nothing() {
+    let dir = fixture();
+    let mut app = app(&dir);
+    let other = dir.path().join("other");
+    let destination = dir.path().join("destination");
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(dir.path().join("Notes.txt"), "root").unwrap();
+    fs::write(other.join("notes.txt"), "other").unwrap();
+    app.clipboard = Some(crate::app::Clipboard::new(
+        vec![dir.path().join("Notes.txt"), other.join("notes.txt")],
+        true,
+    ));
+    let mut rt = runtime(app);
+    rt.state.navigate(destination.clone());
+    rt.state.settle_scan();
+    paste_via_key(&mut rt);
+    let error = rt.state.error.as_deref().unwrap_or("");
+    assert!(
+        error.contains("both land") && error.contains("notes.txt"),
+        "the folded twin is refused: {error}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("Notes.txt")).unwrap(),
+        "root"
+    );
+    assert_eq!(
+        fs::read_to_string(other.join("notes.txt")).unwrap(),
+        "other"
+    );
+    assert!(!destination.join("Notes.txt").exists());
+    assert!(!destination.join("notes.txt").exists());
+    assert!(rt.state.clipboard.as_ref().is_some_and(|held| held.cut));
+}
+
+#[test]
 fn a_copy_batch_numbers_a_name_claimed_earlier_in_the_batch() {
     let dir = fixture();
     let mut app = app(&dir);
@@ -897,7 +1061,7 @@ fn new_file_picks_a_free_name_and_selects_it() {
     app.new_file(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New File.txt").is_file());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New File.txt"));
+    assert_eq!(app.listing.focused(), Some("f:New File.txt"));
     assert_eq!(
         fs::read_to_string(dir.path().join("New File.txt")).unwrap(),
         ""
@@ -906,7 +1070,7 @@ fn new_file_picks_a_free_name_and_selects_it() {
     app.new_file(&mut tx);
     app.settle_scan();
     assert!(dir.path().join("New File 2.txt").is_file());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New File 2.txt"));
+    assert_eq!(app.listing.focused(), Some("f:New File 2.txt"));
 }
 
 #[cfg(unix)]
@@ -921,7 +1085,7 @@ fn new_file_numbers_past_a_dangling_link_holding_its_name() {
     app.settle_scan();
 
     assert!(dir.path().join("New File 2.txt").is_file());
-    assert_eq!(app.listing.focused().as_deref(), Some("f:New File 2.txt"));
+    assert_eq!(app.listing.focused(), Some("f:New File 2.txt"));
     let held = dir.path().join("New File.txt");
     assert!(
         held.symlink_metadata().unwrap().file_type().is_symlink(),
@@ -1086,10 +1250,7 @@ fn a_picture_previews_responsively_in_the_inspector() {
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100"><rect width="200" height="100"/></svg>"#;
     fs::write(dir.path().join("drawing.svg"), svg).unwrap();
     let mut app = app(&dir);
-    let (wake_tx, _) = std::sync::mpsc::channel();
-    app.use_images(rune::ImageCache::new(std::sync::Arc::new(move || {
-        let _ = wake_tx.send(());
-    })));
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.select_id("f:drawing.svg");
     app.settle_preview();
 
@@ -1102,13 +1263,11 @@ fn a_picture_previews_responsively_in_the_inspector() {
         .find(|e| e.key.as_deref() == Some("preview-image"))
         .expect("preview image exists");
     assert!(image_el.rect[2] > 0.0 && image_el.rect[3] > 0.0);
-    // Aspect ratio of 200/100 = 2.0
     let ratio = image_el.rect[2] / image_el.rect[3];
     assert!((ratio - 2.0).abs() < 0.05, "aspect ratio is kept: {ratio}");
 
     let initial_w = image_el.rect[2];
 
-    // Widen inspector pane:
     rt.state.inspector.set_width(400.0);
     rt.frame(1.0);
     let widened_el = rt
@@ -1153,16 +1312,20 @@ fn a_picture_shows_a_decoding_state_and_handles_decoding_errors() {
     // A valid PNG signature with no chunks behind it: sniffed as PNG, then fails to decode.
     fs::write(dir.path().join("broken.png"), b"\x89PNG\r\n\x1a\n").unwrap();
     let mut app = app(&dir);
-    let (wake_tx, _) = std::sync::mpsc::channel();
-    app.use_images(rune::ImageCache::new(std::sync::Arc::new(move || {
-        let _ = wake_tx.send(());
-    })));
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.select_id("f:broken.png");
+    assert!(
+        matches!(app.preview, Some(crate::app::Preview::Image)),
+        "the picture starts in its decoding state"
+    );
+    assert!(
+        app.preview_image.is_none() && app.preview_error.is_none(),
+        "nothing has decoded or failed yet"
+    );
 
     let mut rt = runtime(app);
     rt.frame(0.0);
 
-    // After worker processes the broken image, an error message is shown:
     rt.state.settle_preview();
     assert!(
         rt.state.preview_error.is_some(),
@@ -1254,8 +1417,76 @@ fn the_other_common_picture_formats_decode_in_the_preview() {
         .expect("the large picture decoded");
     let [width, height] = image.size().expect("the large picture has a size");
     assert!(
-        width <= 840 && height <= 840,
-        "a big picture is decoded at the preview size, not {width}×{height}"
+        width <= 420 && height <= 420,
+        "a big picture is decoded at the 1x preview size, not {width}×{height}"
+    );
+}
+
+#[test]
+fn a_large_picture_previews_at_the_device_scale() {
+    use image::codecs::bmp::BmpEncoder;
+    use image::{ExtendedColorType, Rgba, RgbaImage};
+
+    let dir = fixture();
+    let large = RgbaImage::from_pixel(1000, 500, Rgba([30, 160, 200, 255]));
+    let mut file = std::fs::File::create(dir.path().join("large.bmp")).unwrap();
+    BmpEncoder::new(&mut file)
+        .encode(large.as_raw(), 1000, 500, ExtendedColorType::Rgba8)
+        .unwrap();
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.scale.set(1.0);
+    app.select_id("f:large.bmp");
+    app.settle_preview();
+    assert_eq!(
+        app.preview_image
+            .as_ref()
+            .expect("the 1x preview decoded")
+            .size(),
+        Some([420, 210]),
+        "a 1x display decodes the preview at 420 px"
+    );
+
+    app.scale.set(2.0);
+    let mut tx = rune::Tx::default();
+    let redraw = crate::app::poll(&mut app, 0.0, &mut tx);
+    assert!(redraw, "a scale change asks for a redraw");
+    app.frame_built();
+    app.settle_preview();
+    assert_eq!(
+        app.preview_image
+            .as_ref()
+            .expect("the 2x preview decoded")
+            .size(),
+        Some([840, 420]),
+        "a scale change re-decodes the preview at 840 px"
+    );
+}
+
+#[test]
+fn a_stale_scale_answer_does_not_land() {
+    use image::codecs::bmp::BmpEncoder;
+    use image::{ExtendedColorType, Rgba, RgbaImage};
+
+    let dir = fixture();
+    let large = RgbaImage::from_pixel(1000, 500, Rgba([30, 160, 200, 255]));
+    let mut file = std::fs::File::create(dir.path().join("large.bmp")).unwrap();
+    BmpEncoder::new(&mut file)
+        .encode(large.as_raw(), 1000, 500, ExtendedColorType::Rgba8)
+        .unwrap();
+    let mut app = app(&dir);
+    app.use_images(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.scale.set(1.0);
+    app.select_id("f:large.bmp");
+    app.scale.set(2.0);
+    app.wait_preview();
+    assert!(
+        !app.land_preview(),
+        "an answer decoded at the old scale does not land"
+    );
+    assert!(
+        app.preview_image.is_none(),
+        "the stale-resolution picture is not shown"
     );
 }
 
@@ -1312,7 +1543,7 @@ fn making_an_alias_points_a_new_name_at_the_row() {
     assert!(alias.symlink_metadata().unwrap().file_type().is_symlink());
     assert_eq!(fs::read_to_string(&alias).unwrap(), "two");
     assert_eq!(
-        app.listing.focused().as_deref(),
+        app.listing.focused(),
         Some("f:file2 alias.txt"),
         "the alias is chosen"
     );
@@ -1369,9 +1600,13 @@ fn a_copy_batch_of_folded_twins_numbers_the_second_arrival() {
         "from the root",
         "the first source keeps the name"
     );
+    let landed: Vec<String> = fs::read_dir(dir.path().join("beta"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
     assert!(
-        !dir.path().join("beta").join("notes.txt").exists(),
-        "the second arrival did not land under the folded twin's name to overwrite it"
+        !landed.iter().any(|name| name == "notes.txt"),
+        "the second arrival did not land under the folded twin's name to overwrite it: {landed:?}"
     );
     assert_eq!(
         fs::read_to_string(dir.path().join("beta").join("notes copy.txt")).unwrap(),

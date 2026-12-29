@@ -1,7 +1,7 @@
 use crate::app::App;
 use crate::vfs as fs;
 use rune::{ClipboardOffer, Tx};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -28,7 +28,7 @@ fn free_name_with(dir: &Path, name: &str, suffix: &str, is_dir: bool) -> String 
 }
 
 /// A file's stem and extension split at its last dot; a folder's dots are part of its name.
-fn stem_and_extension<'a>(name: &'a str, is_dir: bool) -> (&'a str, &'a str) {
+fn stem_and_extension(name: &str, is_dir: bool) -> (&str, &str) {
     if is_dir {
         (name, "")
     } else {
@@ -37,6 +37,17 @@ fn stem_and_extension<'a>(name: &'a str, is_dir: bool) -> (&'a str, &'a str) {
             Some(at) => name.split_at(at),
         }
     }
+}
+
+/// The candidate names a numbered copy tries in order: `stem suffix extension`, then
+/// `stem suffix 2 extension`, `stem suffix 3 extension`, and so on.
+fn numbered_candidates<'a>(
+    stem: &'a str,
+    suffix: &'a str,
+    extension: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    std::iter::once(format!("{stem} {suffix}{extension}"))
+        .chain((2u64..).map(move |n| format!("{stem} {suffix} {n}{extension}")))
 }
 
 /// As `free_name_with`, with the names a batch has already claimed in `dir` counted as taken
@@ -54,17 +65,11 @@ fn free_name_claimed_with(
     // A folder's dots are part of its name, not an extension: `photos.2024` duplicates to
     // `photos.2024 copy`, where a file splits at its last dot and keeps the extension last.
     let (stem, extension) = stem_and_extension(name, is_dir);
-    let mut candidate = format!("{stem} {suffix}{extension}");
-    let mut n = 2;
-    while claimed.contains(&folded_name(&candidate)) || fs::lexists(&dir.join(&candidate)) {
-        candidate = format!("{stem} {suffix} {n}{extension}");
-        n += 1;
-    }
-    candidate
-}
-
-fn free_name(dir: &Path, name: &str, is_dir: bool) -> String {
-    free_name_with(dir, name, "copy", is_dir)
+    numbered_candidates(stem, suffix, extension)
+        .find(|candidate| {
+            !claimed.contains(&folded_name(candidate)) && !fs::lexists(&dir.join(candidate))
+        })
+        .expect("numbered candidates never run out")
 }
 
 /// A name folded for collision planning: lowercased, ß expanded, and combining marks
@@ -166,15 +171,11 @@ pub(super) fn paste_name_claimed_snapshot(
         };
     }
     let (stem, extension) = stem_and_extension(name, is_dir);
-    let mut candidate = format!("{stem} copy{extension}");
-    let mut n = 2;
-    loop {
-        if !claimed.contains(&folded_name(&candidate)) && !existing.contains(candidate.as_str()) {
-            break;
-        }
-        candidate = format!("{stem} copy {n}{extension}");
-        n += 1;
-    }
+    let candidate = numbered_candidates(stem, "copy", extension)
+        .find(|candidate| {
+            !claimed.contains(&folded_name(candidate)) && !existing.contains(candidate.as_str())
+        })
+        .expect("numbered candidates never run out");
     if fs::lexists(&dir.join(&candidate)) {
         paste_name_claimed(dir, name, is_dir, claimed)
     } else {
@@ -211,7 +212,7 @@ where
     let folders: HashSet<PathBuf> = items
         .iter()
         .filter(|item| is_dir(item))
-        .map(|item| path(item))
+        .map(&path)
         .filter(|path| !path.as_os_str().is_empty())
         .map(normalized)
         .collect();
@@ -236,13 +237,7 @@ where
 /// answers, lexical otherwise. Identical spellings are the same folder however the disk would
 /// answer, so they never pay for either canonicalize.
 pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
+    same_folder_canon(a, b, fs::canonicalize(b).ok().as_deref())
 }
 
 /// [`same_folder`] with `b`'s canonical form already computed (`None` when the disk did not
@@ -254,7 +249,7 @@ pub(crate) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> b
     }
     match (fs::canonicalize(a), canon_b) {
         (Ok(a), Some(b)) => a == b,
-        _ => a == b,
+        _ => false,
     }
 }
 
@@ -262,13 +257,14 @@ pub(crate) fn same_folder_canon(a: &Path, b: &Path, canon_b: Option<&Path>) -> b
 /// itself. A link is a leaf whoever copies it, so only a folder that is not a link can swallow
 /// its own destination.
 pub(crate) fn into_itself(source: &Path, destination: &Path) -> bool {
-    if fs::is_symlink(source) || !fs::is_dir(source) {
+    let Ok(meta) = fs::symlink_metadata(source) else {
         return false;
-    }
-    into_itself_canon_dest(
+    };
+    into_itself_canon(
         source,
         destination,
         fs::canonicalize(destination).ok().as_deref(),
+        &meta,
     )
 }
 
@@ -335,16 +331,24 @@ fn gnome_files(data: &[u8]) -> Vec<PathBuf> {
     files
 }
 
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] == b'%'
             && at + 3 <= bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[at + 1..at + 3])
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
+            && let (Some(high), Some(low)) = (hex_digit(bytes[at + 1]), hex_digit(bytes[at + 2]))
         {
-            out.push(byte);
+            out.push(high << 4 | low);
             at += 3;
         } else {
             out.push(bytes[at]);
@@ -376,7 +380,7 @@ fn uri_rest_to_path(rest: &[u8]) -> Option<PathBuf> {
     }
     let at = rest.iter().position(|&b| b == b'/')?;
     let host = &rest[..at];
-    if host.is_empty() || host == b"localhost" {
+    if host == b"localhost" {
         Some(path_from_bytes(percent_decode(&rest[at..])))
     } else {
         None
@@ -403,12 +407,6 @@ fn uri_rest_to_path(rest: &[u8]) -> Option<PathBuf> {
     }
     let at = rest.iter().position(|&b| b == b'/')?;
     let host = &rest[..at];
-    if host.is_empty() {
-        let decoded = percent_decode(&rest[at..]);
-        return Some(PathBuf::from(
-            String::from_utf8_lossy(&decoded).replace('/', "\\"),
-        ));
-    }
     let tail = String::from_utf8_lossy(&percent_decode(&rest[at + 1..])).replace('/', "\\");
     Some(PathBuf::from(format!(
         "\\\\{}\\{}",
@@ -447,48 +445,51 @@ fn write_uri_list(out: &mut String, paths: &[PathBuf]) {
     }
 }
 
-/// Appends a `file://` URI built from raw path bytes, percent-encoding everything the
-/// text form keeps only as characters — byte for byte, so invalid UTF-8 survives intact.
-#[cfg(unix)]
-fn write_file_uri_bytes(out: &mut String, bytes: &[u8]) {
-    // A UNC path (`//host/...`) makes the server the URI's authority.
-    let (prefix, bytes) = if bytes.starts_with(b"//") {
-        (
-            "file://",
-            &bytes[bytes.iter().take_while(|&&b| b == b'/').count()..],
-        )
-    } else if bytes.first() == Some(&b'/') {
-        ("file://", bytes)
+/// The URI prefix and the path bytes after it: a UNC path (`//host/...`) makes the server the
+/// URI's authority, an absolute path keeps one slash after `file://`, and a relative path gets
+/// `file:///`. Three or more leading slashes are an absolute path, not an empty-host UNC.
+fn uri_prefix_and_rest(bytes: &[u8]) -> (&'static str, &[u8]) {
+    let slashes = bytes.iter().take_while(|&&b| b == b'/').count();
+    if slashes == 2 && bytes.get(2).is_some_and(|&b| b != b'/') {
+        ("file://", &bytes[2..])
+    } else if slashes > 0 {
+        ("file:///", &bytes[slashes..])
     } else {
         ("file:///", bytes)
-    };
-    out.push_str(prefix);
-    for &b in bytes {
-        let keep = b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b':' | b'/'
-                    | b'-'
-                    | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b'@'
-            );
-        if keep {
-            out.push(b as char);
+    }
+}
+
+/// Whether a URI path byte is kept as itself rather than percent-encoded.
+fn uri_keep(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b':' | b'/'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b'@'
+        )
+}
+
+fn write_uri_escaped(out: &mut String, bytes: &[u8]) {
+    for &byte in bytes {
+        if uri_keep(byte) {
+            out.push(byte as char);
         } else {
-            push_percent(out, b);
+            push_percent(out, byte);
         }
     }
 }
@@ -500,52 +501,17 @@ fn write_file_uri(out: &mut String, path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        write_file_uri_bytes(out, path.as_os_str().as_bytes());
+        let (prefix, rest) = uri_prefix_and_rest(path.as_os_str().as_bytes());
+        out.push_str(prefix);
+        write_uri_escaped(out, rest);
     }
     #[cfg(not(unix))]
     {
         // Backslashes are separators on Windows: only there are they turned into `/`.
         let text = path.display().to_string().replace('\\', "/");
-        // A UNC path: the server becomes the URI's authority.
-        let (prefix, text) = if text.starts_with("//") {
-            ("file://", text.trim_start_matches('/'))
-        } else if text.starts_with('/') {
-            ("file://", text.as_str())
-        } else {
-            ("file:///", text.as_str())
-        };
+        let (prefix, rest) = uri_prefix_and_rest(text.as_bytes());
         out.push_str(prefix);
-        for ch in text.chars() {
-            let keep = ch.is_ascii_alphanumeric()
-                || matches!(
-                    ch,
-                    ':' | '/'
-                        | '-'
-                        | '.'
-                        | '_'
-                        | '~'
-                        | '!'
-                        | '$'
-                        | '&'
-                        | '\''
-                        | '('
-                        | ')'
-                        | '*'
-                        | '+'
-                        | ','
-                        | ';'
-                        | '='
-                        | '@'
-                );
-            if keep {
-                out.push(ch);
-            } else {
-                let mut buf = [0u8; 4];
-                for &byte in ch.encode_utf8(&mut buf).as_bytes() {
-                    push_percent(out, byte);
-                }
-            }
-        }
+        write_uri_escaped(out, rest);
     }
 }
 
@@ -558,14 +524,18 @@ fn file_uri(path: &Path) -> String {
 
 /// The offer a Copy or Cut writes to the system clipboard: the files as a URI list, the
 /// cut/copy markers other file managers read, and the paths as text for a terminal paste.
-fn clipboard_offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
-    // Resolve home once for the whole batch: `home_dir` stats the folder, and tilde
-    // shortening every path would otherwise pay that stat per path.
-    let home = crate::app::home_dir().map(|home| {
+fn home_text() -> Option<String> {
+    crate::app::home_dir().map(|home| {
         home.to_string_lossy()
             .trim_end_matches(['/', '\\'])
             .to_owned()
-    });
+    })
+}
+
+fn clipboard_offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
+    // Resolve home once for the whole batch: `home_dir` stats the folder, and tilde
+    // shortening every path would otherwise pay that stat per path.
+    let home = home_text();
     let text_paths: Vec<String> = paths
         .iter()
         .map(|path| copy_path_with_home(path, home.as_deref()))
@@ -641,6 +611,27 @@ pub(super) fn copy_path_with_home(path: &Path, home: Option<&str>) -> String {
 #[cfg(target_os = "windows")]
 pub(super) fn copy_path_with_home(path: &Path, _home: Option<&str>) -> String {
     path.display().to_string()
+}
+
+/// Appends `copy_path_with_home`'s text without allocating a String per path.
+#[cfg(not(target_os = "windows"))]
+fn push_copy_path_with_home(out: &mut String, path: &Path, home: Option<&str>) {
+    let text = path.to_string_lossy();
+    if let Some(home) = home
+        && let Some(rest) = text.strip_prefix(home)
+        && (rest.is_empty() || rest.starts_with(['/', '\\']))
+    {
+        out.push('~');
+        out.push_str(rest);
+        return;
+    }
+    out.push_str(&text);
+}
+
+#[cfg(target_os = "windows")]
+fn push_copy_path_with_home(out: &mut String, path: &Path, _home: Option<&str>) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "{}", path.display());
 }
 
 /// A link at `to` storing `target` exactly as given. `target_is_dir` is the one thing a
@@ -735,10 +726,23 @@ pub(super) fn remove_copied_entry(path: &Path) -> io::Result<()> {
 }
 
 pub(super) fn remove_entry(path: &Path) -> io::Result<()> {
-    if fs::is_symlink(path) || !fs::is_dir(path) {
-        fs::remove_file(path)
-    } else {
+    if fs::is_symlink(path) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            let is_dir_link = fs::symlink_metadata(path)
+                .map(|meta| meta.file_type().is_symlink_dir())
+                .unwrap_or(false);
+            if is_dir_link {
+                return fs::remove_dir(path);
+            }
+        }
+        return fs::remove_file(path);
+    }
+    if fs::is_dir(path) {
         fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
     }
 }
 
@@ -950,7 +954,7 @@ fn preserve_entry_metadata(to: &Path, meta: &fs::Metadata) -> io::Result<()> {
 /// Stamps `modified` as a folder's mtime. A read-open is asked for first — folders never
 /// open for writing, so a write-open would only fail first — and a write-only entry
 /// falls back to a write-open, which still stamps a time the owner sets.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(windows)))]
 fn set_modified_time(to: &Path, modified: SystemTime) -> io::Result<()> {
     let times = fs::FileTimes::new().set_modified(modified);
     match fs::File::open(to) {
@@ -960,6 +964,44 @@ fn set_modified_time(to: &Path, modified: SystemTime) -> io::Result<()> {
             .open(to)?
             .set_times(times),
     }
+}
+
+/// Windows opens a folder only with `FILE_FLAG_BACKUP_SEMANTICS`, and stamping a time needs
+/// `FILE_WRITE_ATTRIBUTES` on the handle: files and folders take the same open.
+#[cfg(windows)]
+fn set_modified_time(to: &Path, modified: SystemTime) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let times = fs::FileTimes::new().set_modified(modified);
+    fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(to)?
+        .set_times(times)
+}
+
+/// Creates an empty file exclusively at `path`: a name another process took first fails with
+/// `AlreadyExists` instead of being truncated or written through a link.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_new_file(path: &Path) -> io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map(|_| ())
+}
+
+/// The web build's tree has no `create_new`: the name is checked, then written.
+#[cfg(target_arch = "wasm32")]
+fn create_new_file(path: &Path) -> io::Result<()> {
+    if fs::lexists(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the destination already exists",
+        ));
+    }
+    fs::write(path, "")
 }
 
 impl App {
@@ -985,11 +1027,17 @@ impl App {
         }
         let mut name = "New File.txt".to_owned();
         let mut n = 2;
-        while fs::lexists(&self.cwd.join(&name)) {
-            name = format!("New File {n}.txt");
-            n += 1;
-        }
-        match fs::write(self.cwd.join(&name), "") {
+        let created = loop {
+            match create_new_file(&self.cwd.join(&name)) {
+                Ok(()) => break Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    name = format!("New File {n}.txt");
+                    n += 1;
+                }
+                Err(err) => break Err(err),
+            }
+        };
+        match created {
             Ok(()) => {
                 self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
                 self.reload();
@@ -999,27 +1047,9 @@ impl App {
         }
     }
 
-    pub fn copy_names(&mut self, tx: &mut Tx) {
-        let mut text = String::new();
-        let mut first = true;
-        for entry in self.listing.selected_rows() {
-            if !first {
-                text.push('\n');
-            }
-            first = false;
-            text.push_str(&entry.name);
-        }
-        if first {
-            return;
-        }
-        tx.copy(text);
-        self.clear_error();
-    }
-
     /// The path Copy Path carries for a row. Inside an archive a row's path runs through
     /// the archive file (`…/a.zip/inner`) and names nothing on disk, so the archive itself
-    /// stands in for every entry: the one real path an entry lives at. Copy Name is
-    /// untouched — an entry's name is its own whether or not it lives in an archive.
+    /// stands in for every entry: the one real path an entry lives at.
     pub(crate) fn copied_path(&self, path: &Path) -> PathBuf {
         #[cfg(not(target_arch = "wasm32"))]
         if self.in_archive()
@@ -1032,15 +1062,32 @@ impl App {
     }
 
     pub fn copy_paths(&mut self, tx: &mut Tx) {
-        let mut text = String::new();
+        // Resolve home once for the whole batch: `home_dir` stats the folder, and tilde
+        // shortening every selected path would otherwise pay that stat per row.
+        #[cfg(not(target_os = "windows"))]
+        let home = home_text();
+        #[cfg(target_os = "windows")]
+        let home: Option<String> = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let archive_file = if self.in_archive() {
+            self.archive.as_ref().map(|archive| archive.file.as_path())
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let archive_file: Option<&Path> = None;
+        let mut text = String::with_capacity(self.listing.selection_len().saturating_mul(48));
         let mut first = true;
         for entry in self.listing.selected_rows() {
             if !first {
                 text.push('\n');
             }
             first = false;
-            let path = self.copied_path(&entry.path);
-            text.push_str(&copy_path(&path));
+            let path = match archive_file {
+                Some(archive) if entry.path.strip_prefix(archive).is_ok() => archive,
+                _ => entry.path.as_path(),
+            };
+            push_copy_path_with_home(&mut text, path, home.as_deref());
         }
         if first {
             return;
@@ -1274,15 +1321,23 @@ impl App {
         let mut plan: Vec<(PathBuf, String)> = Vec::new();
         if clipboard.cut {
             let mut claimed: HashSet<String> = HashSet::new();
+            let mut same_as_destination: HashMap<PathBuf, bool> = HashMap::new();
             let mut existing: Vec<String> = Vec::new();
+            let mut existing_seen: HashSet<String> = HashSet::new();
             let mut duplicates: Vec<String> = Vec::new();
+            let mut duplicates_seen: HashSet<String> = HashSet::new();
             for (path, index) in &kept {
                 let Some(meta) = metas[*index].as_ref() else {
                     missing.push(label(path));
                     continue;
                 };
                 if path.parent().is_some_and(|dir| {
-                    same_folder_canon(dir, &destination, canon_destination.as_deref())
+                    if let Some(&same) = same_as_destination.get(dir) {
+                        return same;
+                    }
+                    let same = same_folder_canon(dir, &destination, canon_destination.as_deref());
+                    same_as_destination.insert(dir.to_path_buf(), same);
+                    same
                 }) {
                     already_here.push(label(path));
                     continue;
@@ -1296,14 +1351,15 @@ impl App {
                         Some("A folder can’t move into itself or one of its folders.".to_owned());
                     continue;
                 }
+                let folded = folded_name(&name);
                 if fs::lexists(&destination.join(&name)) {
-                    if !existing.contains(&name) {
+                    if existing_seen.insert(name.clone()) {
                         existing.push(name.clone());
                     }
-                } else if claimed.contains(&folded_name(&name)) && !duplicates.contains(&name) {
+                } else if claimed.contains(&folded) && duplicates_seen.insert(name.clone()) {
                     duplicates.push(name.clone());
                 }
-                claimed.insert(folded_name(&name));
+                claimed.insert(folded);
                 plan.push((path.clone(), name));
             }
             if error.is_none() && (!existing.is_empty() || !duplicates.is_empty()) {
@@ -1489,7 +1545,7 @@ impl App {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.cwd.clone());
-            let new_name = free_name(&dir, &name, is_dir);
+            let new_name = free_name_with(&dir, &name, "copy", is_dir);
             match copy_entry(&path, &dir.join(&new_name)) {
                 Ok(()) => made.push((dir, new_name)),
                 Err(err) => {
@@ -1566,6 +1622,25 @@ mod tests {
         assert_eq!(
             uri_list(&paths),
             "file:///home/you/a%20b.txt\r\nfile:///home/you/caf%C3%A9.txt\r\n"
+        );
+    }
+
+    #[test]
+    fn a_triple_slash_path_stays_a_local_file_uri() {
+        assert_eq!(file_uri(Path::new("///tmp/a.txt")), "file:///tmp/a.txt");
+        assert_eq!(
+            file_uri(Path::new("//server/share/a.txt")),
+            "file://server/share/a.txt"
+        );
+    }
+
+    #[test]
+    fn a_percent_escape_takes_only_hex_digits() {
+        assert_eq!(percent_decode(b"%41%2B"), b"A+");
+        assert_eq!(
+            percent_decode(b"%+1%2"),
+            b"%+1%2",
+            "a leading plus is not a hex digit"
         );
     }
 
@@ -1943,6 +2018,23 @@ mod tests {
         assert_eq!(fs::read_to_string(src.join("inner.txt")).unwrap(), "inside");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_directory_link_removes_only_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("inside.txt"), b"keep").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        remove_entry(&link).unwrap();
+        assert!(!fs::lexists(&link));
+        assert_eq!(
+            fs::read_to_string(target.join("inside.txt")).unwrap(),
+            "keep"
+        );
+    }
+
     /// Manual benchmark: copying a tree with `copy_entry`. Times only the copy
     /// of three fixtures built once outside the timed region (a flat folder of
     /// 2000 empty files, a nested folder of ~1100 folders, and a 60-deep
@@ -2051,5 +2143,26 @@ mod tests {
             std::hint::black_box(&offer);
             paths.len()
         });
+    }
+
+    #[test]
+    fn push_copy_path_with_home_matches_copy_path_with_home() {
+        let home = Some("/home/you");
+        for path in [
+            Path::new("/home/you"),
+            Path::new("/home/you/notes.txt"),
+            Path::new("/home/you/folder/a b.txt"),
+            Path::new("/home/your/notes.txt"),
+            Path::new("/tmp/notes.txt"),
+        ] {
+            let mut text = String::from("before ");
+            push_copy_path_with_home(&mut text, path, home);
+            assert_eq!(
+                text,
+                format!("before {}", copy_path_with_home(path, home)),
+                "path {}",
+                path.display()
+            );
+        }
     }
 }

@@ -18,6 +18,11 @@ pub trait KeybindHost<A: Action>: Sized {
     /// Where the bindings are saved, for the line under the list.
     fn keybinds_saved_in(&self) -> Option<String>;
     fn keybinds_error(&self) -> Option<String>;
+    /// Wraps one shortcut row, so a host can mark it as a search target or style it after
+    /// a jump. Hosts without a settings search keep the plain row.
+    fn decorate_keybind_row(&self, _action: A, row: El, _k: &Kit) -> El {
+        row
+    }
 }
 
 /// The Shortcuts card: one row per action, each with a recorder field.
@@ -32,23 +37,16 @@ pub fn page<A: Action, H: KeybindHost<A> + 'static>(
         if s.recorder(action).is_none() {
             continue;
         }
-        rows.push(settings_row(
+        let row = settings_row(
             k,
             icon_of(action, k),
             action.label(),
             None,
             binding_control(s, k, action, recorder_field(s, k, action), undo),
-        ));
+        );
+        rows.push(s.decorate_keybind_row(action, row, k));
     }
-    let saved = match s.keybinds_saved_in() {
-        Some(path) => format!(
-            "Click a shortcut and press the keys to use instead. Backspace on its own \
-             clears it, Escape on its own cancels while recording. Saved in {path}."
-        ),
-        None => "Click a shortcut and press the keys to use instead. Backspace on its own \
-                 clears it, Escape on its own cancels while recording."
-            .to_owned(),
-    };
+    let saved = saved_note(s.keybinds_saved_in());
     let mut page = col()
         .key("settings-keybinds")
         .w_full()
@@ -164,4 +162,32 @@ fn binding_control<A: Action, H: KeybindHost<A> + 'static>(
         );
     }
     row.child(field)
+}
+
+fn saved_note(path: Option<String>) -> String {
+    format!(
+        "Click a shortcut and press the keys to use instead. Backspace on its own \
+         clears it, Escape on its own cancels while recording.{}",
+        path.map(|path| format!(" Saved in {path}."))
+            .unwrap_or_default()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_saved_note_names_the_file_when_there_is_one() {
+        let note = saved_note(Some("/tmp/keybinds.kdl".to_owned()));
+        assert!(note.ends_with(" Saved in /tmp/keybinds.kdl."), "{note}");
+        assert!(note.starts_with("Click a shortcut"), "{note}");
+    }
+
+    #[test]
+    fn the_saved_note_omits_the_file_when_there_is_none() {
+        let note = saved_note(None);
+        assert!(note.ends_with("while recording."), "{note}");
+        assert!(!note.contains("Saved in"), "{note}");
+    }
 }

@@ -65,6 +65,13 @@ impl Section {
             Section::Locations => &mut places.locations,
         }
     }
+
+    fn index(self) -> usize {
+        match self {
+            Section::Favourites => 0,
+            Section::Locations => 1,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -77,13 +84,6 @@ pub struct Place {
 }
 
 impl Place {
-    // The volume-aware [`is_available_on`](Place::is_available_on) is what the sidebar,
-    // `reorder` and `insert` read; this plainer form remains for callers with no drive list.
-    #[allow(dead_code)]
-    pub fn is_available(&self) -> bool {
-        !self.hidden && crate::vfs::exists(&self.path)
-    }
-
     /// A volume place, remembered by its drive's id (`volume:…`) rather than a folder path.
     pub fn is_volume(&self) -> bool {
         self.id.starts_with("volume:")
@@ -113,16 +113,6 @@ impl Place {
         }
         self.path.clone()
     }
-
-    pub fn folder(&self) -> PathBuf {
-        if crate::vfs::is_dir(&self.path) {
-            return self.path.clone();
-        }
-        self.path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.path.clone())
-    }
 }
 
 fn label_for(path: &Path) -> String {
@@ -148,6 +138,7 @@ pub struct Places {
     favourites: Vec<Place>,
     locations: Vec<Place>,
     extra: Vec<KdlNode>,
+    section_extra: [Vec<KdlNode>; 2],
 }
 
 impl Places {
@@ -209,37 +200,29 @@ impl Places {
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
+        let mut changed = false;
         for section in Section::ALL {
-            if let Some(place) = section
-                .list_mut(self)
-                .iter_mut()
-                .find(|place| place.id == id)
-            {
-                if place.hidden {
-                    return false;
+            for place in section.list_mut(self) {
+                if place.id == id && !place.hidden {
+                    place.hidden = true;
+                    changed = true;
                 }
-                place.hidden = true;
-                return true;
             }
         }
-        false
+        changed
     }
 
     pub fn rename(&mut self, id: &str, name: &str) -> bool {
+        let mut changed = false;
         for section in Section::ALL {
-            if let Some(place) = section
-                .list_mut(self)
-                .iter_mut()
-                .find(|place| place.id == id)
-            {
-                if place.name == name {
-                    return false;
+            for place in section.list_mut(self) {
+                if place.id == id && place.name != name {
+                    place.name = name.to_owned();
+                    changed = true;
                 }
-                place.name = name.to_owned();
-                return true;
             }
         }
-        false
+        changed
     }
 
     pub fn move_path(&mut self, old: &Path, new: &Path) -> bool {
@@ -324,13 +307,22 @@ impl Places {
     }
 
     fn take(&mut self, id: &str) -> Option<Place> {
+        let mut taken = None;
         for section in Section::ALL {
             let list = section.list_mut(self);
-            if let Some(at) = list.iter().position(|place| place.id == id) {
-                return Some(list.remove(at));
+            let mut at = 0;
+            while at < list.len() {
+                if list[at].id == id {
+                    let place = list.remove(at);
+                    if taken.is_none() {
+                        taken = Some(place);
+                    }
+                } else {
+                    at += 1;
+                }
             }
         }
-        None
+        taken
     }
 
     pub fn reorder(&mut self, section: Section, from: usize, to: usize, drives: &Drives) -> bool {
@@ -362,39 +354,36 @@ impl Places {
 
     fn adopt(&mut self, parsed: Parsed) {
         let Parsed {
-            mut favourites,
-            mut locations,
+            entries,
             extra,
+            section_extra,
             skipped: _,
         } = parsed;
         // Resolved once for the whole load: every home-anchored builtin, adopted or
         // stored without a path, asks for the same home, and resolving it stats it.
         let home = crate::app::home_dir();
         self.extra = extra;
-        for section in Section::ALL {
-            let stored = match section {
-                Section::Favourites => &mut favourites,
-                Section::Locations => &mut locations,
-            };
-            let mut seen = BTreeSet::new();
-            let mut list: Vec<Place> = Vec::new();
-            for entry in stored.drain(..) {
-                if let Some(place) = entry.resolve(home.as_deref()) {
-                    // A later block wins over an earlier one with the same id, as views
-                    // keep-last does: the hand edit closest to the end is the intent.
-                    seen.insert(place.id.clone());
-                    list.retain(|existing| existing.id != place.id);
-                    list.push(place);
+        self.section_extra = section_extra;
+        let mut seen = BTreeSet::new();
+        for (section, entry) in entries {
+            if let Some(place) = entry.resolve(home.as_deref()) {
+                // A later block wins over an earlier one with the same id, as views
+                // keep-last does: the hand edit closest to the end is the intent.
+                seen.insert(place.id.clone());
+                for other in Section::ALL {
+                    other
+                        .list_mut(self)
+                        .retain(|existing| existing.id != place.id);
                 }
+                section.list_mut(self).push(place);
             }
-            for builtin in BUILTINS.iter().filter(|builtin| builtin.section == section) {
-                if !seen.contains(builtin.id)
-                    && let Some(place) = builtin.place_with(home.as_deref())
-                {
-                    list.push(place);
-                }
+        }
+        for builtin in BUILTINS.iter() {
+            if !seen.contains(builtin.id)
+                && let Some(place) = builtin.place_with(home.as_deref())
+            {
+                builtin.section.list_mut(self).push(place);
             }
-            *section.list_mut(self) = list;
         }
     }
 }
@@ -431,9 +420,9 @@ impl Stored {
 
 #[derive(Default)]
 struct Parsed {
-    favourites: Vec<Stored>,
-    locations: Vec<Stored>,
+    entries: Vec<(Section, Stored)>,
     extra: Vec<KdlNode>,
+    section_extra: [Vec<KdlNode>; 2],
     /// `place` entries dropped for a value of the wrong type, counted for `open` to report.
     skipped: usize,
 }
@@ -447,13 +436,21 @@ fn parse(text: &str) -> Result<Parsed, String> {
             // it: hand-edits and merges duplicate blocks, and only the last block's places
             // showing is corruption wearing a plan.
             "favourites" => {
-                let (stored_places, skipped) = stored(node);
-                parsed.favourites.extend(stored_places);
+                let section = Section::Favourites;
+                let (stored_places, extra, skipped) = stored(node);
+                parsed
+                    .entries
+                    .extend(stored_places.into_iter().map(|entry| (section, entry)));
+                parsed.section_extra[section.index()].extend(extra);
                 parsed.skipped += skipped;
             }
             "locations" => {
-                let (stored_places, skipped) = stored(node);
-                parsed.locations.extend(stored_places);
+                let section = Section::Locations;
+                let (stored_places, extra, skipped) = stored(node);
+                parsed
+                    .entries
+                    .extend(stored_places.into_iter().map(|entry| (section, entry)));
+                parsed.section_extra[section.index()].extend(extra);
                 parsed.skipped += skipped;
             }
             _ => parsed.extra.push(node.clone()),
@@ -462,19 +459,19 @@ fn parse(text: &str) -> Result<Parsed, String> {
     Ok(parsed)
 }
 
-/// The places a `favourites`/`locations` block names, with how many `place` entries were
-/// dropped instead: an entry whose id, path or name is not text, or whose `hidden` is not a
-/// boolean, is skipped whole rather than read as absent/`false` (which would show a place
-/// the file hid, under a name the file never gave).
-fn stored(node: &KdlNode) -> (Vec<Stored>, usize) {
+/// The places a `favourites`/`locations` block names, its unknown child nodes, and how many
+/// `place` entries were dropped instead: an entry whose id, path or name is not text, or
+/// whose `hidden` is not a boolean, is skipped whole rather than read as absent/`false`
+/// (which would show a place the file hid, under a name the file never gave).
+fn stored(node: &KdlNode) -> (Vec<Stored>, Vec<KdlNode>, usize) {
     let mut places = Vec::new();
+    let mut extra = Vec::new();
     let mut skipped = 0;
-    for child in node
-        .children()
-        .into_iter()
-        .flat_map(|kids| kids.nodes())
-        .filter(|child| child.name().value() == "place")
-    {
+    for child in node.children().into_iter().flat_map(|kids| kids.nodes()) {
+        if child.name().value() != "place" {
+            extra.push(child.clone());
+            continue;
+        }
         let Some(id) = child.get(0).and_then(|entry| entry.as_string()) else {
             skipped += 1;
             continue;
@@ -514,10 +511,55 @@ fn stored(node: &KdlNode) -> (Vec<Stored>, usize) {
             hidden,
         });
     }
-    (places, skipped)
+    (places, extra, skipped)
 }
 
+const HEADER: &str = "// The sidebar's places, in the order they are shown. Sheath owns this file:\n\
+                      // a place is its id, and `path` and `name` override what the app derives.\n";
+
 fn render(places: &Places) -> String {
+    // Unknown nodes, at the root or inside a section, keep their original formatting through
+    // the KDL formatter; files the app owns (the common case) are written directly without
+    // building or formatting a document.
+    if !places.extra.is_empty() || places.section_extra.iter().any(|extra| !extra.is_empty()) {
+        return render_document(places);
+    }
+    let mut out = String::with_capacity(
+        HEADER.len()
+            + places.favourites.len().saturating_mul(64)
+            + places.locations.len().saturating_mul(64)
+            + 64,
+    );
+    out.push_str(HEADER);
+    for section in Section::ALL {
+        out.push_str(section.key());
+        out.push_str(" {\n");
+        for place in section.list(places) {
+            out.push_str("    place ");
+            write_kdl_string(&mut out, &place.id);
+            let builtin = builtin(&place.id);
+            let derived_path = builtin.and_then(|builtin| builtin.path());
+            if derived_path.as_deref() != Some(place.path.as_path()) {
+                out.push_str(" path=");
+                write_kdl_string(&mut out, &place.path.to_string_lossy());
+            }
+            if builtin.is_none_or(|builtin| builtin.name != place.name.as_str()) {
+                out.push_str(" name=");
+                write_kdl_string(&mut out, &place.name);
+            }
+            if place.hidden {
+                out.push_str(" hidden=#true");
+            }
+            out.push('\n');
+        }
+        out.push_str("}\n");
+    }
+    out
+}
+
+/// The original KDL-document formatter, kept for `extra` nodes (whose formatting must stay
+/// untouched) and as the parity reference in tests.
+fn render_document(places: &Places) -> String {
     let mut doc = KdlDocument::new();
     for node in &places.extra {
         doc.nodes_mut().push(node.clone());
@@ -528,14 +570,99 @@ fn render(places: &Places) -> String {
         for place in section.list(places) {
             children.nodes_mut().push(place_node(place));
         }
+        for extra in &places.section_extra[section.index()] {
+            children.nodes_mut().push(extra.clone());
+        }
         node.set_children(children);
         doc.nodes_mut().push(node);
     }
     doc.autoformat();
-    format!(
-        "// The sidebar's places, in the order they are shown. Sheath owns this file:\n\
-         // a place is its id, and `path` and `name` override what the app derives.\n\
-         {doc}"
+    format!("{HEADER}{doc}")
+}
+
+/// Writes a KDL string value exactly as `KdlValue`'s display does: a plain identifier stays
+/// bare, and anything else is quoted with KDL's single-line escapes.
+fn write_kdl_string(out: &mut String, value: &str) {
+    if !value.is_empty() && is_plain_ident(value) {
+        out.push_str(value);
+        return;
+    }
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            other
+                if is_disallowed_unicode(other)
+                    || matches!(other, '\u{000B}' | '\u{0085}' | '\u{2028}' | '\u{2029}') =>
+            {
+                out.push_str(&format!("\\u{{{:04X}}}", other as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+/// Mirrors kdl's identifier test so plain values match the formatter's bare output.
+fn is_plain_ident(ident: &str) -> bool {
+    if ident.is_empty()
+        || ident.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        || req_prefix_digit(ident)
+        || matches!(ident, "inf" | "-inf" | "nan" | "true" | "false" | "null")
+    {
+        return false;
+    }
+    !ident.chars().any(is_disallowed_ident_char)
+}
+
+fn req_prefix_digit(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    if !matches!(chars.next(), Some('.' | '-' | '+')) {
+        return false;
+    }
+    let mut next = chars.next();
+    if next == Some('.') {
+        next = chars.next();
+    }
+    next.is_some_and(|ch| ch.is_ascii_digit())
+}
+
+fn is_disallowed_ident_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\\' | '/' | '(' | ')' | '{' | '}' | '[' | ']' | ';' | '"' | '#' | '='
+    ) || matches!(
+        ch,
+        '\u{000D}' | '\u{000A}' | '\u{0085}' | '\u{000B}' | '\u{000C}' | '\u{2028}' | '\u{2029}'
+    ) || is_unicode_space(ch)
+        || is_disallowed_unicode(ch)
+}
+
+fn is_unicode_space(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}' | '\u{0020}' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+fn is_disallowed_unicode(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -575,6 +702,184 @@ fn place_node(place: &Place) -> KdlNode {
 mod tests {
     use super::*;
 
+    fn place(id: &str, name: &str, path: &str, hidden: bool) -> Place {
+        Place {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            icon: icon_for(id),
+            path: PathBuf::from(path),
+            hidden,
+        }
+    }
+
+    #[test]
+    fn direct_render_matches_the_kdl_formatter_and_round_trips() {
+        let places = Places {
+            favourites: vec![
+                place(
+                    "folder:/tmp/quote\\\"slash",
+                    "line\nbreak\t\"quoted\" \\ slash café [x] = y #; 1",
+                    "/tmp/a b/\"q\"/back\\slash\nline\t–café",
+                    false,
+                ),
+                place("folder:/tmp/plain", "true", "/tmp/plain", true),
+                place("folder:/tmp/numeric", "123", "/tmp/numeric", false),
+                place("folder:/tmp/signed", "-1", "/tmp/signed", false),
+                place("folder:/tmp/home", "home", "/tmp/home", false),
+            ],
+            locations: vec![place(
+                "volume:1A2B-3C4D",
+                "Backup \u{00A0} drive",
+                "/run/media/backup",
+                false,
+            )],
+            ..Places::default()
+        };
+        let rendered = render(&places);
+        assert_eq!(
+            rendered,
+            render_document(&places),
+            "the direct writer matches the KDL formatter byte for byte"
+        );
+        let parsed = parse(&rendered).expect("rendered places parse back");
+        assert_eq!(parsed.skipped, 0);
+        let mut favourites = Vec::new();
+        let mut locations = Vec::new();
+        for (section, entry) in &parsed.entries {
+            match section {
+                Section::Favourites => favourites.push(entry),
+                Section::Locations => locations.push(entry),
+            }
+        }
+        assert_eq!(favourites.len(), places.favourites.len());
+        assert_eq!(locations.len(), places.locations.len());
+        for (stored, original) in favourites.iter().zip(places.favourites.iter()) {
+            assert_eq!(stored.id, original.id);
+            assert_eq!(stored.path.as_deref(), Some(original.path.as_path()));
+            assert_eq!(stored.name.as_deref(), Some(original.name.as_str()));
+            assert_eq!(stored.hidden, original.hidden);
+        }
+        for (stored, original) in locations.iter().zip(places.locations.iter()) {
+            assert_eq!(stored.id, original.id);
+            assert_eq!(stored.path.as_deref(), Some(original.path.as_path()));
+            assert_eq!(stored.name.as_deref(), Some(original.name.as_str()));
+            assert_eq!(stored.hidden, original.hidden);
+        }
+    }
+
+    #[test]
+    fn builtin_place_omits_derived_fields_like_before() {
+        let Some(root) = builtin("root") else {
+            return;
+        };
+        let Some(path) = root.path() else {
+            return;
+        };
+        let mut places = Places::default();
+        places.favourites.push(Place {
+            id: "root".to_owned(),
+            name: root.name.to_owned(),
+            icon: root.icon,
+            path,
+            hidden: false,
+        });
+        let rendered = render(&places);
+        assert_eq!(rendered, render_document(&places));
+        let parsed = parse(&rendered).expect("builtin place parses back");
+        let stored = parsed
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.id == "root")
+            .map(|(_, entry)| entry)
+            .expect("the root place parses back");
+        assert!(stored.path.is_none());
+        assert!(stored.name.is_none());
+    }
+
+    #[test]
+    fn direct_render_escapes_line_separators_and_unusual_identifiers() {
+        let mut places = Places::default();
+        places.favourites.push(place(
+            "folder:/tmp/controls",
+            "vt\u{000B}nel\u{0085}ls\u{2028}ps\u{2029}ctl\u{0001}zw\u{200B}",
+            "/tmp/controls",
+            false,
+        ));
+        places
+            .favourites
+            .push(place("folder:/tmp/dot", "-.5", "/tmp/dot", false));
+        let rendered = render(&places);
+        let parsed = parse(&rendered).expect("the rendered places parse back");
+        assert_eq!(parsed.skipped, 0);
+        assert_eq!(parsed.entries.len(), places.favourites.len());
+        let names: Vec<String> = parsed
+            .entries
+            .iter()
+            .filter_map(|(_, entry)| entry.name.clone())
+            .collect();
+        assert!(names.iter().any(|name| name == "-.5"));
+        assert!(
+            names
+                .iter()
+                .any(|name| name.contains('\u{000B}') && name.contains('\u{2029}'))
+        );
+    }
+
+    #[test]
+    fn extra_nodes_keep_the_original_formatter() {
+        let mut places = Places {
+            favourites: vec![place("folder:/tmp/alpha", "alpha", "/tmp/alpha", false)],
+            ..Places::default()
+        };
+        let extra: KdlDocument = "custom \"node\" {\n    nested 1\n}\n".parse().unwrap();
+        places.extra = extra.nodes().to_vec();
+        assert_eq!(render(&places), render_document(&places));
+        let rendered = render(&places);
+        assert!(rendered.contains("custom"));
+        assert!(rendered.contains("nested 1"));
+    }
+
+    #[test]
+    #[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+    fn perf_places_render() {
+        for count in [1_000usize, 5_000, 10_000] {
+            let mut places = Places::default();
+            for index in 0..count {
+                let place = place(
+                    &format!("folder:/home/you/projects/project-{index}/subfolder"),
+                    &format!("Project {index}"),
+                    &format!("/home/you/projects/project-{index}/subfolder"),
+                    index % 7 == 0,
+                );
+                if index % 2 == 0 {
+                    places.favourites.push(place);
+                } else {
+                    places.locations.push(place);
+                }
+            }
+            let median = |mut samples: Vec<f64>| {
+                samples.sort_by(f64::total_cmp);
+                samples[samples.len() / 2]
+            };
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for _ in 0..5 {
+                let at = std::time::Instant::now();
+                std::hint::black_box(render_document(&places));
+                old.push(at.elapsed().as_secs_f64() * 1e3);
+                let at = std::time::Instant::now();
+                std::hint::black_box(render(&places));
+                new.push(at.elapsed().as_secs_f64() * 1e3);
+            }
+            let old = median(old);
+            let new = median(new);
+            println!(
+                "perf_places_render {count} places: old {old:.4} ms, direct {new:.4} ms ({:.1}x)",
+                old / new
+            );
+        }
+    }
+
     #[test]
     fn duplicate_blocks_merge_and_wrong_typed_entries_are_reported_skipped() {
         let dir = tempfile::tempdir().unwrap();
@@ -611,6 +916,77 @@ mod tests {
         assert!(
             error.contains("2 skipped place entries"),
             "the report counts and names the skipped entries: {error}"
+        );
+    }
+
+    #[test]
+    fn unknown_child_nodes_inside_sections_survive_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            "favourites {\n    place \"folder:/tmp/alpha\" path=\"/tmp/alpha\"\n    future \"keep\"\n}\n\
+             locations {\n    future-location 42\n}\n",
+        )
+        .unwrap();
+        let mut places = Places::at(path.clone());
+        places.save();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("future keep"), "{text}");
+        assert!(text.contains("future-location 42"), "{text}");
+    }
+
+    #[test]
+    fn a_duplicate_id_across_sections_is_deduped_and_operations_reach_every_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            "favourites {\n    place \"folder:/tmp/dup\" name=\"One\" path=\"/tmp/dup\"\n}\n\
+             locations {\n    place \"folder:/tmp/dup\" name=\"Two\" path=\"/tmp/dup\"\n}\n",
+        )
+        .unwrap();
+        let mut places = Places::at(path);
+        let copies = Section::ALL
+            .iter()
+            .flat_map(|section| places.places(*section))
+            .filter(|place| place.id == "folder:/tmp/dup")
+            .count();
+        assert_eq!(copies, 1, "a duplicate id across sections is deduped");
+        assert_eq!(
+            places
+                .get("folder:/tmp/dup")
+                .map(|place| place.name.as_str()),
+            Some("Two"),
+            "the later section wins"
+        );
+
+        // Duplicates constructed directly still have every copy renamed, hidden and taken.
+        let place = places.get("folder:/tmp/dup").unwrap().clone();
+        places.favourites.push(place.clone());
+        places.locations.push(place);
+        assert!(places.rename("folder:/tmp/dup", "Renamed"));
+        assert!(
+            Section::ALL
+                .iter()
+                .flat_map(|section| places.places(*section))
+                .filter(|place| place.id == "folder:/tmp/dup")
+                .all(|place| place.name == "Renamed")
+        );
+        assert!(places.remove("folder:/tmp/dup"));
+        assert!(
+            Section::ALL
+                .iter()
+                .flat_map(|section| places.places(*section))
+                .filter(|place| place.id == "folder:/tmp/dup")
+                .all(|place| place.hidden)
+        );
+        assert!(places.take("folder:/tmp/dup").is_some());
+        assert!(
+            Section::ALL
+                .iter()
+                .flat_map(|section| places.places(*section))
+                .all(|place| place.id != "folder:/tmp/dup")
         );
     }
 }

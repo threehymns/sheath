@@ -1,6 +1,3 @@
-//! The private report a picker leaves behind: the filter the dialog settled on and the
-//! value every choice was left holding.
-
 use super::args::decode_field;
 
 /// The picks a finished picker reported over the private report file: the filter index it
@@ -14,8 +11,7 @@ pub struct Report {
 }
 
 /// Reads the report a picker wrote: one `filter` line carrying the index it settled on, then a
-/// `choice` line per choice carrying its id and value as `%XX`-encoded fields. A report that is
-/// just an index, as a picker that only answered filters writes, is that index.
+/// `choice` line per choice carrying its id and value as `%XX`-encoded fields.
 pub fn report(text: &str) -> Report {
     let mut report = Report::default();
     for line in text.lines() {
@@ -26,8 +22,6 @@ pub fn report(text: &str) -> Report {
                 continue;
             };
             report.choices.push((decode_field(id), decode_field(value)));
-        } else if let Ok(index) = line.trim().parse() {
-            report.filter = Some(index);
         }
     }
     report

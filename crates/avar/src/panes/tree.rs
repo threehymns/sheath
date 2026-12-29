@@ -24,21 +24,18 @@ pub(crate) enum Node {
 }
 
 /// Swaps the block `id` for `divided`, keeping everything around it.
-pub(crate) fn place(node: &mut Node, id: u64, divided: Node) -> bool {
+pub(crate) fn place(node: &mut Node, id: u64, divided: Node) {
     match node {
         Node::Block(block) => {
             if *block == id {
                 *node = divided;
-                true
-            } else {
-                false
             }
         }
         Node::Split { first, second, .. } => {
             if contains(first, id) {
-                place(first, id, divided)
+                place(first, id, divided);
             } else {
-                place(second, id, divided)
+                place(second, id, divided);
             }
         }
     }

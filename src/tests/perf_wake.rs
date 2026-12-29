@@ -116,8 +116,10 @@ fn perf_wake_keys() {
         "bench".to_owned(),
         "bench".to_owned(),
     ));
-    let mut frame = rune_tty::grid::Frame::default();
-    frame.cursor_blink = true;
+    let frame = rune_tty::grid::Frame {
+        cursor_blink: true,
+        ..rune_tty::grid::Frame::default()
+    };
     app.term.show_for_test(frame);
 
     let mut pending = Pending::default();
