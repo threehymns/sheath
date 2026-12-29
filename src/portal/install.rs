@@ -217,16 +217,23 @@ fn uninstall_in(paths: &Paths) -> Result<(), String> {
         removals.push(legacy.clone());
     }
     removals.push(paths.service.clone());
+    let mut failures = Vec::new();
     for path in removals {
         match std::fs::remove_file(&path) {
             Ok(()) => println!("removed {}", path.display()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 println!("{} was not installed", path.display())
             }
-            Err(error) => return Err(format!("couldn’t remove {}: {error}", path.display())),
+            // Keep removing the other files: one path that cannot be removed must not leave
+            // the rest of the installation behind.
+            Err(error) => failures.push(format!("couldn’t remove {}: {error}", path.display())),
         }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
 }
 
 fn portal_file(data: &Path) -> PathBuf {

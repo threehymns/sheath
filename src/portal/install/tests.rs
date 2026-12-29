@@ -93,6 +93,28 @@ fn install_writes_both_files_and_uninstall_removes_them() {
 }
 
 #[test]
+fn uninstall_keeps_removing_after_one_path_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths_with(dir.path(), None);
+    let portal = paths.portal.clone();
+    let service = paths.service.clone();
+    std::fs::create_dir_all(&portal).unwrap();
+    std::fs::write(portal.join("keep"), b"x").unwrap();
+    std::fs::create_dir_all(service.parent().unwrap()).unwrap();
+    std::fs::write(&service, "installed").unwrap();
+    let error = uninstall_in(&paths).unwrap_err();
+    assert!(error.contains("couldn’t remove"), "{error}");
+    assert!(
+        portal.is_dir(),
+        "the folder at the portal path is left alone"
+    );
+    assert!(
+        !service.exists(),
+        "the other installed file is removed despite the failure"
+    );
+}
+
+#[test]
 fn uninstall_removes_files_without_a_config_folder() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
