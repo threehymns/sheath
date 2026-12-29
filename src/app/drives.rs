@@ -60,9 +60,12 @@ impl App {
             self.error = Some(error);
             return;
         }
-        let path = finished
-            .path
-            .expect("a finished drive command without an error names its folder");
+        // A command without an error normally names its folder; a malformed or older answer
+        // that does not has nothing to open or leave, so it only clears any stale error.
+        let Some(path) = finished.path else {
+            self.clear_error();
+            return;
+        };
         self.clear_error();
         match finished.action {
             DriveAction::Mount => {
@@ -113,5 +116,27 @@ impl App {
         if self.cwd.starts_with(mounted) {
             self.navigate(home_dir().unwrap_or_else(root_dir));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::App;
+    use crate::drives::{DriveAction, Finished};
+    use crate::settings::Settings;
+
+    #[test]
+    fn a_finished_drive_without_a_folder_is_ignored_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::open_with(dir.path().to_path_buf(), Settings::default());
+        app.error = Some("an earlier error".into());
+        app.finish_drive(Finished {
+            id: "drive-1".into(),
+            action: DriveAction::Mount,
+            path: None,
+            error: None,
+            open_from: None,
+        });
+        assert_eq!(app.error, None);
     }
 }
