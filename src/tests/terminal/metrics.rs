@@ -37,8 +37,9 @@ fn the_cell_is_the_font_cell() {
         );
     }
     assert!(
-        (advance - rt.state.term.cell).abs() > 0.0001 || rt.state.term.cell == advance,
-        "the cell comes from the font's advance: {advance}"
+        (rt.state.term.cell * scale - (advance * scale).round()).abs() < 0.01,
+        "the cell comes from the font's advance: {} vs {advance}",
+        rt.state.term.cell
     );
     let (_, box_height) = rune::text::measure("M", &[], natural, None);
     assert!(
