@@ -288,12 +288,18 @@ fn search_field(s: &App, k: &'static Kit) -> El {
     let mut bar = row().key("terminal-search").gap(4.0).center_y().child(
         rune_kit::TextInput::new(s.term.search_text())
             .placeholder("Search the scrollback")
+            // Accessibility-only: the field keeps its contents, so the placeholder alone
+            // cannot name it once a query is typed.
+            .label("Search the scrollback")
             .width(Some(180.0))
             .text_style(SEARCH_TYPE.lh(18.0))
             .plain()
             .on_edit(|s: &mut App| s.term.search_text_mut())
-            .on_change(|s: &mut App, _: &mut Tx| {
+            .on_change(|s: &mut App, tx: &mut Tx| {
                 s.term.apply_search();
+                // The field's edit lands after this frame's poll, so the pane's rows wait
+                // for the shell's next echo unless the loop is asked for another frame.
+                s.terminal_frame(tx);
             })
             // The focused field sees its keys before the app does, so Escape and Return are
             // handled here: Escape closes the find section, Return walks the matches.
@@ -334,8 +340,9 @@ fn search_field(s: &App, k: &'static Kit) -> El {
             .control_size(ControlSize::Small)
             .label("Previous match")
             .help("Previous match")
-            .on_press(|s: &mut App| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 s.term.search_prev();
+                s.terminal_frame(tx);
             })
             .build(k)
             .key("terminal-search-prev")
@@ -347,8 +354,9 @@ fn search_field(s: &App, k: &'static Kit) -> El {
             .control_size(ControlSize::Small)
             .label("Next match")
             .help("Next match")
-            .on_press(|s: &mut App| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 s.term.search_next();
+                s.terminal_frame(tx);
             })
             .build(k)
             .key("terminal-search-next")
@@ -360,7 +368,10 @@ fn search_field(s: &App, k: &'static Kit) -> El {
             .control_size(ControlSize::Small)
             .label("Close search")
             .help("Close the search")
-            .on_press(|s: &mut App| s.term.close_search())
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                s.term.close_search();
+                s.terminal_frame(tx);
+            })
             .build(k)
             .key("terminal-search-close")
             .transition(Transition::none()),
