@@ -59,6 +59,8 @@ pub struct Window {
     tabs: Tabs,
     /// The tab rail's own width, which hides like the app's sidebar.
     rail: PaneState,
+    /// Whether the rail was open when its grip drag started, so a cancel restores it.
+    rail_drag_open: bool,
     /// The appearance the last frame drew in, so the shell starts in the colours on screen.
     dark: Cell<bool>,
     /// The device scale: a terminal's cell is a whole number of its pixels.
@@ -100,6 +102,9 @@ pub struct Window {
     readback: Duration,
     built: Cell<Duration>,
     logged: Instant,
+    /// The tab and block the stats baselines were read from, so a focus change starts a fresh
+    /// interval instead of subtracting another terminal's totals.
+    stats_term: Option<(u64, u64)>,
 }
 
 impl Window {
@@ -139,6 +144,7 @@ impl Window {
         Window {
             tabs: Tabs::new(start_dir()),
             rail: PaneState::new(tabs::RAIL).range(tabs::RAIL_MIN, tabs::RAIL_MAX),
+            rail_drag_open: true,
             dark: Cell::new(true),
             scale: Cell::new(1.0),
             wake: None,
@@ -162,6 +168,7 @@ impl Window {
             readback: Duration::ZERO,
             built: Cell::new(Duration::ZERO),
             logged: Instant::now(),
+            stats_term: None,
         }
     }
 
@@ -221,9 +228,10 @@ impl Window {
     }
 
     fn record_key(&mut self, action: Action, event: &PhysicalInput) -> bool {
-        let Some(recorder) = self.recorders.get_mut(&action) else {
-            return false;
-        };
+        let recorder = self
+            .recorders
+            .get_mut(&action)
+            .expect("every action has a recorder");
         match recorder.input(event) {
             Outcome::Pass => false,
             Outcome::Consumed => true,
@@ -253,7 +261,10 @@ impl Window {
             self.store
                 .edit(|doc| actions_kdl::keybinds::set(doc, &self.keybinds, action));
         }
-        let recorder = self.recorders.entry(action).or_default();
+        let recorder = self
+            .recorders
+            .get_mut(&action)
+            .expect("every action has a recorder");
         *recorder = Recorder::default();
         if refused {
             recorder.finish(default_shortcut(action), Err(ShortcutError::Conflict));
@@ -291,33 +302,54 @@ pub fn poll(s: &mut Window, _t: f64, tx: &mut Tx) -> bool {
     if s.stats_on {
         s.frames += 1;
         let elapsed = s.logged.elapsed();
-        if elapsed >= Duration::from_secs(1)
-            && let Some(stats) = s.tabs.focused().and_then(|term| term.stats())
-        {
-            let frames = std::mem::take(&mut s.frames).max(1);
-            let per_frame = |time: Duration| time.as_secs_f64() * 1000.0 / frames as f64;
-            let frame = elapsed.as_secs_f64() * 1000.0 / frames as f64;
-            let parse = per_frame(stats.parse - s.parse);
-            let readback = per_frame(stats.readback - s.readback);
-            let built = per_frame(s.built.take());
-            // What is left of the frame once parsing, readback and the view build are taken
-            // out: Rune's layout, paint encoding, the GPU pass and any idle wait.
-            let rest = (frame - parse - readback - built).max(0.0);
-            let parsed = (stats.parsed - s.parsed) as f64;
-            let rate = parsed / elapsed.as_secs_f64() / (1024.0 * 1024.0);
-            eprintln!(
-                "term: {frames} fps ({frame:.0} ms): parse {parse:.1}, readback {readback:.1}, \
-                 view {built:.1}, rest {rest:.1} ms | {rate:.1} MiB/s, queue {} KiB, lag {} ms",
-                stats.queued / 1024,
-                stats.lag.as_millis()
-            );
-            s.parsed = stats.parsed;
-            s.parse = stats.parse;
-            s.readback = stats.readback;
-            s.logged = Instant::now();
+        if elapsed >= Duration::from_secs(1) {
+            let stats = s.tabs.focused().and_then(|term| term.stats());
+            if let Some(stats) = stats {
+                s.report_stats(stats, elapsed);
+            }
         }
     }
     redraw
+}
+
+impl Window {
+    /// Prints the frame-rate report when a second has passed. The baselines belong to the
+    /// terminal they were read from: a focus change starts a fresh interval from the new
+    /// terminal's totals instead of subtracting one shell's counters from another's.
+    fn report_stats(&mut self, stats: rune_tty::engine::Stats, elapsed: Duration) {
+        let identity = self.tabs.focused_identity();
+        if identity != self.stats_term {
+            self.stats_term = identity;
+            self.parsed = stats.parsed;
+            self.parse = stats.parse;
+            self.readback = stats.readback;
+            self.frames = 0;
+            self.built.set(Duration::ZERO);
+            self.logged = Instant::now();
+            return;
+        }
+        let frames = std::mem::take(&mut self.frames);
+        let per_frame = |time: Duration| time.as_secs_f64() * 1000.0 / frames as f64;
+        let frame = elapsed.as_secs_f64() * 1000.0 / frames as f64;
+        let parse = per_frame(stats.parse - self.parse);
+        let readback = per_frame(stats.readback - self.readback);
+        let built = per_frame(self.built.take());
+        // What is left of the frame once parsing, readback and the view build are taken
+        // out: Rune's layout, paint encoding, the GPU pass and any idle wait.
+        let rest = (frame - parse - readback - built).max(0.0);
+        let parsed = (stats.parsed - self.parsed) as f64;
+        let rate = parsed / elapsed.as_secs_f64() / (1024.0 * 1024.0);
+        eprintln!(
+            "term: {frames} fps ({frame:.0} ms): parse {parse:.1}, readback {readback:.1}, \
+             view {built:.1}, rest {rest:.1} ms | {rate:.1} MiB/s, queue {} KiB, lag {} ms",
+            stats.queued / 1024,
+            stats.lag.as_millis()
+        );
+        self.parsed = stats.parsed;
+        self.parse = stats.parse;
+        self.readback = stats.readback;
+        self.logged = Instant::now();
+    }
 }
 
 pub fn on_key(s: &mut Window, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -395,7 +427,10 @@ impl KeybindHost<Action> for Window {
     }
 
     fn begin_recording(&mut self, action: Action) {
-        self.recorders.entry(action).or_default().begin();
+        self.recorders
+            .get_mut(&action)
+            .expect("every action has a recorder")
+            .begin();
     }
 
     fn keybinds(&self) -> &Keybinds<Action> {
@@ -433,7 +468,7 @@ fn main() {
             println!("avar {}", env!("CARGO_PKG_VERSION"));
             return;
         }
-        eprintln!("usage: avar [FOLDER|FILE]");
+        eprintln!("usage: avar [FOLDER]");
         std::process::exit(2);
     }
     rune::set_app_id("dev.sheath.Avar");
@@ -447,4 +482,45 @@ fn main() {
         setup: Some(setup),
         ..rune::AppSpec::new("Avar", (1180.0, 760.0), Window::start, frame::view)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune_tty::engine::Stats;
+
+    fn stats(parsed: u64, parse: Duration) -> Stats {
+        Stats {
+            queued: 0,
+            lag: Duration::ZERO,
+            parsed,
+            parse,
+            readback: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn a_focus_change_restarts_the_stats_baselines_instead_of_underflowing() {
+        let mut window = Window::start();
+        window.tabs = Tabs::new(std::env::temp_dir());
+        window.tabs.split(crate::panes::Side::Right);
+        window.stats_on = true;
+
+        window.frames += 1;
+        window.report_stats(stats(100, Duration::from_millis(5)), Duration::from_secs(1));
+        assert_eq!(window.parsed, 100);
+
+        window.frames += 1;
+        window.report_stats(stats(200, Duration::from_millis(8)), Duration::from_secs(1));
+        assert_eq!(window.parsed, 200);
+        assert_eq!(window.parse, Duration::from_millis(8));
+
+        // Focus the older, less busy block: its totals are smaller than the baselines left by
+        // the newer one, which used to underflow the subtraction.
+        window.tabs.focus_block(1, 1);
+        window.frames += 1;
+        window.report_stats(stats(10, Duration::from_millis(1)), Duration::from_secs(1));
+        assert_eq!(window.parsed, 10);
+        assert_eq!(window.parse, Duration::from_millis(1));
+    }
 }
