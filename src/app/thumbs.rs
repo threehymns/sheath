@@ -219,16 +219,25 @@ impl Thumbs {
                 decoded.max,
                 decoded.scale,
             );
-            let image = match (&decoded.error, self.cache.as_ref()) {
-                (None, Some(cache)) => Some(super::preview::settle(cache.rgba(
-                    decoded.width,
-                    decoded.height,
-                    decoded.pixels,
-                ))),
-                _ => None,
-            };
-            self.store(key, image);
-            landed = true;
+            let cache = self.cache.clone();
+            match (&decoded.error, cache.as_ref()) {
+                (None, Some(cache)) => {
+                    let image = Some(super::preview::settle(cache.rgba(
+                        decoded.width,
+                        decoded.height,
+                        decoded.pixels,
+                    )));
+                    self.store(key, image);
+                    landed = true;
+                }
+                // No cache is attached yet: ask again once there is somewhere to put the
+                // pixels, instead of remembering a good picture as failed.
+                (None, None) => self.retry = true,
+                (Some(_), _) => {
+                    self.store(key, None);
+                    landed = true;
+                }
+            }
         }
         landed
     }
@@ -317,20 +326,27 @@ impl App {
             } else {
                 (
                     ((offset / GRID_ROW_HEIGHT).floor() as usize).saturating_sub(OVERSCAN),
-                    ((offset + height) / GRID_ROW_HEIGHT).ceil() as usize + OVERSCAN,
+                    ((offset + height) / GRID_ROW_HEIGHT)
+                        .ceil()
+                        .min(usize::MAX as f32) as usize,
                 )
             };
-            (first * columns, last * columns)
+            (
+                first.saturating_mul(columns),
+                last.saturating_add(OVERSCAN).saturating_mul(columns),
+            )
         } else {
             let (first, last) = if height <= 0.0 {
                 (0, self.listing.len().min(FIRST_PAGE))
             } else {
                 (
                     ((offset / ROW_HEIGHT).floor() as usize).saturating_sub(OVERSCAN),
-                    ((offset + height) / ROW_HEIGHT).ceil() as usize + OVERSCAN,
+                    ((offset + height) / ROW_HEIGHT)
+                        .ceil()
+                        .min(usize::MAX as f32) as usize,
                 )
             };
-            (first, last.min(self.listing.len()))
+            (first, last.saturating_add(OVERSCAN).min(self.listing.len()))
         }
     }
 
