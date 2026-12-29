@@ -68,7 +68,15 @@ pub(super) fn parse(bytes: &[u8]) -> Option<Document> {
         let kind = u16_at(bytes, at)?;
         let header = u16_at(bytes, at + 2)? as usize;
         let size = u32_at(bytes, at + 4)? as usize;
-        if size < 8 || at + size > end {
+        // Every chunk has an 8-byte header inside its declared size; a smaller one cannot
+        // describe where its fields or attributes lie.
+        if header < 8 || size < header {
+            break;
+        }
+        let Some(next) = at.checked_add(size) else {
+            break;
+        };
+        if next > end {
             break;
         }
         match kind {
@@ -86,7 +94,7 @@ pub(super) fn parse(bytes: &[u8]) -> Option<Document> {
             }
             _ => {}
         }
-        at += size;
+        at = next;
     }
     // A truncated document still has its elements; keep what was read.
     if root.is_none() && !stack.is_empty() {
@@ -124,11 +132,13 @@ fn element(bytes: &[u8], at: usize, header: usize, pool: &Pool) -> Option<Node> 
 }
 
 pub(super) fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(bytes.get(at..end)?.try_into().ok()?))
 }
 
 pub(super) fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    let end = at.checked_add(4)?;
+    Some(u32::from_le_bytes(bytes.get(at..end)?.try_into().ok()?))
 }
 
 /// Expand an Android color value to ARGB8. `kind` is the resource value type byte: ARGB8
@@ -169,15 +179,22 @@ impl Pool {
         let count = u32_at(bytes, at + 8)? as usize;
         let flags = u32_at(bytes, at + 16)?;
         let start = u32_at(bytes, at + 20)? as usize;
+        // The fixed header is 28 bytes and the strings start after the offset table; a string
+        // may read only inside this chunk, never into the chunk that follows it.
+        if header < 28 || size < header || (count > 0 && start < header) {
+            return None;
+        }
+        let end = at.checked_add(size)?;
+        let chunk = bytes.get(..end)?;
         let header_at = at.checked_add(header)?;
         // The count is untrusted: never reserve more slots than the offset table can hold.
-        let capacity = count.min(bytes.len().saturating_sub(header_at) / 4);
+        let capacity = count.min(chunk.len().saturating_sub(header_at) / 4);
         let mut strings = Vec::with_capacity(capacity);
         for index in 0..count {
             let offset_at = header_at.checked_add(index.checked_mul(4)?)?;
-            let offset = u32_at(bytes, offset_at)? as usize;
+            let offset = u32_at(chunk, offset_at)? as usize;
             let text_at = at.checked_add(start)?.checked_add(offset)?;
-            strings.push(text(bytes, text_at, flags & UTF8_FLAG != 0)?);
+            strings.push(text(chunk, text_at, flags & UTF8_FLAG != 0)?);
         }
         Some(Pool { strings, size })
     }
@@ -257,5 +274,60 @@ mod tests {
         bytes[4..8].copy_from_slice(&40u32.to_le_bytes());
         bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Pool::parse(&bytes, 0).is_none());
+    }
+
+    #[test]
+    fn a_pool_string_offset_may_not_read_past_its_chunk() {
+        let mut bytes = vec![0u8; 200];
+        bytes[0..2].copy_from_slice(&STRING_POOL.to_le_bytes());
+        bytes[2..4].copy_from_slice(&28u16.to_le_bytes());
+        bytes[4..8].copy_from_slice(&40u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&32u32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&100u32.to_le_bytes());
+        assert!(
+            Pool::parse(&bytes, 0).is_none(),
+            "the string data lies past the pool's declared size"
+        );
+    }
+
+    #[test]
+    fn reads_at_the_end_of_the_address_space_report_no_value() {
+        let bytes = [0u8; 8];
+        assert_eq!(u16_at(&bytes, usize::MAX), None);
+        assert_eq!(u16_at(&bytes, usize::MAX - 1), None);
+        assert_eq!(u32_at(&bytes, usize::MAX), None);
+        assert_eq!(u32_at(&bytes, usize::MAX - 2), None);
+    }
+
+    #[test]
+    fn a_chunk_with_a_header_smaller_than_its_own_is_ignored() {
+        let mut bytes = Vec::new();
+        let mut pool = Vec::new();
+        pool.extend_from_slice(&STRING_POOL.to_le_bytes());
+        pool.extend_from_slice(&28u16.to_le_bytes());
+        pool.extend_from_slice(&36u32.to_le_bytes());
+        pool.extend_from_slice(&1u32.to_le_bytes());
+        pool.extend_from_slice(&0u32.to_le_bytes());
+        pool.extend_from_slice(&0u32.to_le_bytes());
+        pool.extend_from_slice(&32u32.to_le_bytes());
+        pool.extend_from_slice(&0u32.to_le_bytes());
+        pool.extend_from_slice(&1u16.to_le_bytes());
+        pool.extend_from_slice(&u16::from(b'x').to_le_bytes());
+        let mut element = Vec::new();
+        element.extend_from_slice(&START_ELEMENT.to_le_bytes());
+        element.extend_from_slice(&0u16.to_le_bytes());
+        element.extend_from_slice(&32u32.to_le_bytes());
+        element.extend_from_slice(&[0u8; 24]);
+        bytes.extend_from_slice(&XML.to_le_bytes());
+        bytes.extend_from_slice(&8u16.to_le_bytes());
+        let total = 8 + pool.len() + element.len();
+        bytes.extend_from_slice(&(total as u32).to_le_bytes());
+        bytes.extend_from_slice(&pool);
+        bytes.extend_from_slice(&element);
+        assert!(
+            parse(&bytes).is_none(),
+            "a chunk header of zero does not describe an element"
+        );
     }
 }
