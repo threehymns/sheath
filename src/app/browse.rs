@@ -566,6 +566,11 @@ impl App {
     }
 
     pub fn resize_column(&mut self, column: &str, width: f32) {
+        // A drag that reports no finite width leaves the columns as they were; a NaN would
+        // otherwise pass through `clamp` and be stored as the column's width.
+        if !width.is_finite() {
+            return;
+        }
         // Snap to a 4pt grid: a drag's sub-pixel wobble then stores the same
         // width the header and every row already read, so RowVersion's
         // `to_bits` widths keep memoizing instead of rebuilding each row.
@@ -700,6 +705,21 @@ mod tests {
         app.reload();
         app.settle_scan();
         app
+    }
+
+    #[test]
+    fn a_column_drag_with_a_non_finite_width_keeps_the_columns() {
+        let dir = fixture();
+        let mut app = open_app(&dir);
+        let before = (app.kind_width, app.size_width, app.date_width);
+        for width in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            app.resize_column("kind", width);
+            app.resize_column("size", width);
+            app.resize_column("modified", width);
+        }
+        assert_eq!((app.kind_width, app.size_width, app.date_width), before);
+        app.resize_column("kind", 160.0);
+        assert_eq!(app.kind_width, 160.0, "a real width still resizes");
     }
 
     #[test]
