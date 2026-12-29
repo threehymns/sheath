@@ -36,7 +36,8 @@ impl SettingsGroup {
             | Setting::GridLayout
             | Setting::ZebraStripes
             | Setting::ShowThumbnails
-            | Setting::SystemIcons => SettingsGroup::Browser,
+            | Setting::SystemIcons
+            | Setting::Nautilus => SettingsGroup::Browser,
             Setting::FoldersFirst | Setting::ConfirmTrash | Setting::ConfirmDelete => {
                 SettingsGroup::Behavior
             }
@@ -69,6 +70,7 @@ pub fn setting_label(setting: Setting) -> &'static str {
         Setting::ZebraStripes => "Zebra stripes",
         Setting::ShowThumbnails => "Show thumbnails",
         Setting::SystemIcons => "System icons",
+        Setting::Nautilus => "Nautilus extensions and Scripts",
         Setting::FoldersFirst => "Folders first",
         Setting::ConfirmTrash => "Confirm before trashing",
         Setting::ConfirmDelete => "Confirm before deleting",
@@ -92,6 +94,9 @@ pub fn setting_help(setting: Setting) -> Option<&'static str> {
             Some("Show a small picture for each image, in the list and the grid.")
         }
         Setting::SystemIcons => Some("Use your desktop’s icons for folders and files."),
+        Setting::Nautilus => {
+            Some("Offer the menu items of your GNOME Files extensions, and run your Scripts.")
+        }
         Setting::FoldersFirst => Some("Keep folders above files in the list and the grid."),
         Setting::ConfirmTrash => Some("Ask before moving items to the Trash."),
         Setting::ConfirmDelete => {
@@ -111,6 +116,7 @@ fn setting_keywords(setting: Setting) -> &'static str {
         Setting::ZebraStripes => "zebra stripes alternating shading rows list",
         Setting::ShowThumbnails => "thumbnails previews pictures images photos",
         Setting::SystemIcons => "system desktop theme folder file",
+        Setting::Nautilus => "nautilus gnome files extensions scripts python plugins menu context",
         Setting::FoldersFirst => "folders first sort order directories",
         Setting::ConfirmTrash => "confirm trash bin recycle ask confirmation",
         Setting::ConfirmDelete => "confirm delete permanent destroy ask confirmation",
@@ -120,12 +126,16 @@ fn setting_keywords(setting: Setting) -> &'static str {
     }
 }
 
-/// A browser tab has no desktop icon theme, so that switch stays out of the web build.
+/// A browser tab has no desktop icon theme, and only Linux has Nautilus, so those switches stay
+/// out of the builds that cannot honour them.
 pub fn available(setting: Setting) -> bool {
     available_on(setting, cfg!(target_arch = "wasm32"))
 }
 
 pub fn available_on(setting: Setting, web: bool) -> bool {
+    if setting == Setting::Nautilus {
+        return !web && crate::nautilus::supported();
+    }
     !(web && setting == Setting::SystemIcons)
 }
 

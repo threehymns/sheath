@@ -146,6 +146,10 @@ mod tests {
             ("toast", super::super::scrolling::TOAST_WAKE),
             ("drag edge", super::super::scrolling::DRAG_EDGE_WAKE),
             ("session settle", super::super::scrolling::SETTLE_WAKE),
+            (
+                "nautilus retry",
+                super::super::scrolling::NAUTILUS_RETRY_WAKE,
+            ),
         ] {
             assert!(BLINK_WAKE != key, "the blink wake shares the {name} key");
         }

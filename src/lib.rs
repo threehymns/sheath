@@ -7,6 +7,7 @@ mod drives;
 mod format;
 mod icons;
 mod keybinds;
+mod nautilus;
 mod notice;
 mod places;
 #[cfg(not(target_arch = "wasm32"))]
