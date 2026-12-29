@@ -105,11 +105,13 @@ fn element(bytes: &[u8], at: usize, header: usize, pool: &Pool) -> Option<Node> 
         let attr = at + header + start + index * step;
         let name = pool.get(u32_at(bytes, attr + 4)? as usize)?.to_owned();
         let data = u32_at(bytes, attr + 16)?;
-        let value = match *bytes.get(attr + 15)? {
+        let kind = *bytes.get(attr + 15)?;
+        let value = match kind {
             0x01 | 0x02 => Value::Ref(data),
             0x03 => Value::Str(pool.get(data as usize)?.to_owned()),
             0x04 => Value::Float(f32::from_bits(data)),
-            0x10..=0x12 | 0x1c..=0x1f => Value::Int(data as i32),
+            0x10..=0x12 => Value::Int(data as i32),
+            0x1c..=0x1f => Value::Int(color(kind, data)? as i32),
             _ => Value::Other,
         };
         attrs.push(Attr { name, value });
@@ -129,6 +131,28 @@ pub(super) fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// Expand an Android color value to ARGB8. `kind` is the resource value type byte: ARGB8
+/// (0x1c), RGB8 (0x1d), ARGB4 (0x1e) or RGB4 (0x1f).
+pub(super) fn color(kind: u8, data: u32) -> Option<u32> {
+    fn nibble(value: u32) -> u32 {
+        (value & 0xf) * 0x11
+    }
+    match kind {
+        0x1c => Some(data),
+        0x1d => Some(0xff00_0000 | (data & 0x00ff_ffff)),
+        0x1e => Some(
+            (nibble(data >> 12) << 24)
+                | (nibble(data >> 8) << 16)
+                | (nibble(data >> 4) << 8)
+                | nibble(data),
+        ),
+        0x1f => {
+            Some(0xff00_0000 | (nibble(data >> 8) << 16) | (nibble(data >> 4) << 8) | nibble(data))
+        }
+        _ => None,
+    }
+}
+
 /// The string pool shared by AXML chunks and the resource table's global names.
 pub(super) struct Pool {
     strings: Vec<String>,
@@ -145,10 +169,15 @@ impl Pool {
         let count = u32_at(bytes, at + 8)? as usize;
         let flags = u32_at(bytes, at + 16)?;
         let start = u32_at(bytes, at + 20)? as usize;
-        let mut strings = Vec::with_capacity(count);
+        let header_at = at.checked_add(header)?;
+        // The count is untrusted: never reserve more slots than the offset table can hold.
+        let capacity = count.min(bytes.len().saturating_sub(header_at) / 4);
+        let mut strings = Vec::with_capacity(capacity);
         for index in 0..count {
-            let offset = u32_at(bytes, at + header + index * 4)? as usize;
-            strings.push(text(bytes, at + start + offset, flags & UTF8_FLAG != 0)?);
+            let offset_at = header_at.checked_add(index.checked_mul(4)?)?;
+            let offset = u32_at(bytes, offset_at)? as usize;
+            let text_at = at.checked_add(start)?.checked_add(offset)?;
+            strings.push(text(bytes, text_at, flags & UTF8_FLAG != 0)?);
         }
         Some(Pool { strings, size })
     }
@@ -204,5 +233,29 @@ fn length16(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
             ((first & 0x7fff) as usize) << 16 | u16_at(bytes, at + 2)? as usize,
             at + 4,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_types_expand_to_argb8() {
+        assert_eq!(color(0x1c, 0x80ff_0000), Some(0x80ff_0000));
+        assert_eq!(color(0x1d, 0x00ff_0000), Some(0xffff_0000));
+        assert_eq!(color(0x1e, 0x8f0a), Some(0x88ff_00aa));
+        assert_eq!(color(0x1f, 0x0f0a), Some(0xffff_00aa));
+        assert_eq!(color(0x03, 0), None);
+    }
+
+    #[test]
+    fn a_pool_with_an_untrusted_count_does_not_preallocate() {
+        let mut bytes = vec![0u8; 40];
+        bytes[0..2].copy_from_slice(&STRING_POOL.to_le_bytes());
+        bytes[2..4].copy_from_slice(&28u16.to_le_bytes());
+        bytes[4..8].copy_from_slice(&40u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Pool::parse(&bytes, 0).is_none());
     }
 }
