@@ -184,14 +184,7 @@ impl CompiledGlob {
                             current[at] = crossed || (separator == b'/' && after[at]);
                         }
                     }
-                    // Unreachable by construction — a whole-component `**` is only compiled
-                    // before a separator or the pattern's end — but a crossing star is the
-                    // sound reading if it ever happens.
-                    Some(_) => {
-                        for at in (0..=len).rev() {
-                            current[at] = next[at] || (at < len && current[at + 1]);
-                        }
-                    }
+                    Some(_) => unreachable!(),
                 },
             }
             std::mem::swap(&mut next, &mut after);
@@ -267,6 +260,9 @@ pub fn expand_home(pattern: &str) -> String {
     let Some(rest) = pattern.strip_prefix('~') else {
         return pattern.to_owned();
     };
+    if !rest.is_empty() && !rest.starts_with(['/', '\\']) {
+        return pattern.to_owned();
+    }
     let Some(home) = crate::app::home_dir() else {
         return pattern.to_owned();
     };
@@ -274,4 +270,24 @@ pub fn expand_home(pattern: &str) -> String {
         "{}{rest}",
         home.to_string_lossy().trim_end_matches(['/', '\\'])
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tilde_only_expands_for_the_home_folder() {
+        assert_eq!(expand_home("~bob/work"), "~bob/work");
+        assert_eq!(expand_home("/plain"), "/plain");
+        let Some(home) = crate::app::home_dir() else {
+            return;
+        };
+        let home = home
+            .to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .to_owned();
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home("~/work"), format!("{home}/work"));
+    }
 }
