@@ -30,6 +30,11 @@ case $theme in
     *) echo "shell-shot: --theme is dark or light" >&2; exit 2 ;;
 esac
 
+if [[ ! $size =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]]; then
+    echo "shell-shot: --size is WxH with positive whole numbers" >&2
+    exit 2
+fi
+
 chrome=${CHROME:-$(command -v google-chrome-stable || command -v google-chrome || command -v chromium || command -v chromium-browser || true)}
 if [[ -z $chrome ]]; then
     echo "shell-shot: no Chrome or Chromium on PATH; set CHROME=/path/to/chrome" >&2
@@ -74,7 +79,8 @@ if [[ $theme == dark ]]; then
     flags+=(--force-dark-mode --blink-settings=preferredColorScheme=0)
 fi
 
-"$chrome" "${flags[@]}" "file://$root/target/shell.html" >/dev/null 2>&1 || {
+url=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_uri())' "$root/target/shell.html")
+"$chrome" "${flags[@]}" "$url" >/dev/null 2>&1 || {
     echo "shell-shot: $chrome failed; run it by hand with: ${flags[*]}" >&2
     exit 1
 }

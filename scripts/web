@@ -81,6 +81,11 @@ if [[ -f $root/web/index.html ]]; then
   if ((watch)); then
     awk '{ print } !done && /<\/title>/ { print "<meta name=\"sheath-watch\" content=\"\">"; done = 1 }' \
       "$out/index.html" > "$out/index.html.watch"
+    if ! grep -q 'name="sheath-watch"' "$out/index.html.watch"; then
+      rm -f "$out/index.html.watch"
+      echo "web: web/index.html has no </title> to carry the watch marker" >&2
+      exit 1
+    fi
     mv "$out/index.html.watch" "$out/index.html"
   fi
 fi
