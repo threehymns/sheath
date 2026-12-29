@@ -115,7 +115,7 @@ impl Session {
     /// write is owed rather than made: it lands once the changes settle, on [`flush`] at
     /// a navigation or close, or on the settled write a frame makes.
     pub fn remember_pane(&mut self, height: f32) {
-        if self.pane == Some(height) {
+        if !height.is_finite() || self.pane == Some(height) {
             return;
         }
         self.pane = Some(height);
@@ -137,7 +137,7 @@ impl Session {
     /// [`remember_pane`](Session::remember_pane), the write is owed until the changes
     /// settle, a navigation or a close.
     pub fn remember_columns(&mut self, columns: [f32; 3]) {
-        if self.columns == Some(columns) {
+        if !columns.iter().all(|width| width.is_finite()) || self.columns == Some(columns) {
             return;
         }
         self.columns = Some(columns);
@@ -147,6 +147,9 @@ impl Session {
     /// Remembers the side panes' widths and whether the sidebar shows, once a resize or
     /// toggle has settled, not on every frame of one.
     pub fn remember_panes(&mut self, sidebar_width: f32, inspector_width: f32, sidebar_open: bool) {
+        if !sidebar_width.is_finite() || !inspector_width.is_finite() {
+            return;
+        }
         let panes = (
             Some(sidebar_width),
             Some(inspector_width),
@@ -261,6 +264,16 @@ struct Parsed {
     sidebar_open: Option<bool>,
 }
 
+/// A size or width read from a KDL number: integers count too, while NaN, infinity and
+/// values too large for an `f32` are ignored rather than poisoning a layout with a width it
+/// can never settle.
+fn dimension(value: &kdl::KdlValue) -> Option<f32> {
+    let value = value
+        .as_float()
+        .or_else(|| value.as_integer().map(|number| number as f64))? as f32;
+    value.is_finite().then_some(value)
+}
+
 fn parse(text: &str) -> Result<Parsed, String> {
     let doc: KdlDocument = text.parse().map_err(|err: kdl::KdlError| err.to_string())?;
     // The first node of each kind that is typed as the kind expects: a duplicate written
@@ -270,11 +283,7 @@ fn parse(text: &str) -> Result<Parsed, String> {
         doc.nodes()
             .iter()
             .filter(|node| node.name().value() == name)
-            .find_map(|node| {
-                node.get(0)
-                    .and_then(|entry| entry.as_float())
-                    .map(|value| value as f32)
-            })
+            .find_map(|node| node.get(0).and_then(dimension))
     };
     let folder = doc
         .nodes()
@@ -287,12 +296,8 @@ fn parse(text: &str) -> Result<Parsed, String> {
         .iter()
         .filter(|node| node.name().value() == "columns")
         .find_map(|node| {
-            let read = |name: &str| node.get(name).and_then(|entry| entry.as_float());
-            Some([
-                read("kind")? as f32,
-                read("size")? as f32,
-                read("date")? as f32,
-            ])
+            let read = |name: &str| node.get(name).and_then(dimension);
+            Some([read("kind")?, read("size")?, read("date")?])
         });
     let sidebar_open = doc
         .nodes()
@@ -433,6 +438,44 @@ mod tests {
         assert_eq!(loaded.sidebar_width(), Some(300.0));
         assert_eq!(loaded.inspector_width(), Some(240.0));
         assert_eq!(loaded.sidebar_open(), Some(true));
+    }
+
+    #[test]
+    fn widths_accept_integers_and_skip_non_finite_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            format!(
+                "folder \"{}\"\n\
+                 columns kind=#nan size=92.0 date=158.0\n\
+                 columns kind=150 size=92 date=158\n\
+                 pane #inf\npane 200\n\
+                 sidebar-width #-inf\nsidebar-width 300\n\
+                 inspector-width 1e39\ninspector-width 240\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+
+        let loaded = Session::at(path);
+        assert_eq!(loaded.columns(), Some([150.0, 92.0, 158.0]));
+        assert_eq!(loaded.pane(), Some(200.0));
+        assert_eq!(loaded.sidebar_width(), Some(300.0));
+        assert_eq!(loaded.inspector_width(), Some(240.0));
+    }
+
+    #[test]
+    fn non_finite_widths_are_never_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut session = Session::at(path.clone());
+
+        session.remember_pane(f32::NAN);
+        session.remember_columns([150.0, f32::INFINITY, 158.0]);
+        session.remember_panes(f32::NAN, 300.0, true);
+        assert!(!session.flush(), "a non-finite width owes no write");
+        assert_eq!(Session::at(path).pane(), None);
     }
 
     #[test]
