@@ -5,22 +5,26 @@ use std::time::SystemTime;
 use chrono::{DateTime, Datelike, Local};
 
 pub fn size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    let n = bytes as f64;
-    let (value, unit) = if bytes < 1024 {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
         return format!("{bytes} B");
-    } else if n < KB * KB {
-        (n / KB, "KB")
-    } else if n < KB * KB * KB {
-        (n / (KB * KB), "MB")
-    } else if n < KB * KB * KB * KB {
-        (n / (KB * KB * KB), "GB")
-    } else {
-        (n / (KB * KB * KB * KB), "TB")
-    };
-    let text = format!("{value:.1}");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let mut text = format!("{value:.1}");
+    // A value just below the next unit rounds up to 1024.0 of this one; show it in the larger
+    // unit instead of "1024 KB".
+    if text == "1024.0" && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+        text = format!("{value:.1}");
+    }
     let text = text.trim_end_matches(".0");
-    format!("{text} {unit}")
+    format!("{text} {}", UNITS[unit])
 }
 
 // `now` is read once per frame by the caller: a row's label must not cost a timezone lookup.
@@ -162,7 +166,7 @@ pub fn kind(name: &str, is_dir: bool, is_symlink: bool) -> String {
 
 #[cfg(unix)]
 pub(crate) fn unix_permissions(mode: u32, kind: char) -> String {
-    let mut out = String::with_capacity(10);
+    let mut out = String::with_capacity(20);
     out.push(kind);
     for shift in [6, 3, 0] {
         let bits = (mode >> shift) & 0o7;
@@ -170,7 +174,20 @@ pub(crate) fn unix_permissions(mode: u32, kind: char) -> String {
         out.push(if bits & 0o2 != 0 { 'w' } else { '-' });
         out.push(if bits & 0o1 != 0 { 'x' } else { '-' });
     }
-    format!("{out} · {:03o}", mode & 0o777)
+    let mut chars: Vec<char> = out.chars().collect();
+    // Setuid, setgid and sticky replace the execute mark they ride on: lowercase when execute
+    // is allowed, uppercase when it is not, as `ls -l` writes them.
+    for (bit, index, set, unset) in [
+        (0o4000, 3, 's', 'S'),
+        (0o2000, 6, 's', 'S'),
+        (0o1000, 9, 't', 'T'),
+    ] {
+        if mode & bit != 0 {
+            chars[index] = if chars[index] == 'x' { set } else { unset };
+        }
+    }
+    let perms: String = chars.into_iter().collect();
+    format!("{perms} · {:03o}", mode & 0o7777)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -210,6 +227,25 @@ mod tests {
         assert_eq!(size(1536), "1.5 KB");
         assert_eq!(size(5 * 1024 * 1024), "5 MB");
         assert_eq!(size(3 * 1024 * 1024 * 1024), "3 GB");
+    }
+
+    #[test]
+    fn sizes_round_up_into_the_next_unit() {
+        assert_eq!(size(1024 * 1024 - 1), "1 MB");
+        assert_eq!(size(3 * 1024 * 1024 * 1024 - 1), "3 GB");
+        assert_eq!(size(1023), "1023 B");
+        assert_eq!(size(1024 * 1023), "1023 KB");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_permission_bits_change_the_execute_marks_and_mode_digits() {
+        assert_eq!(unix_permissions(0o4755, '-'), "-rwsr-xr-x · 4755");
+        assert_eq!(unix_permissions(0o4644, '-'), "-rwSr--r-- · 4644");
+        assert_eq!(unix_permissions(0o2750, 'd'), "drwxr-s--- · 2750");
+        assert_eq!(unix_permissions(0o1777, 'd'), "drwxrwxrwt · 1777");
+        assert_eq!(unix_permissions(0o1755, 'd'), "drwxr-xr-t · 1755");
+        assert_eq!(unix_permissions(0o1754, 'd'), "drwxr-xr-T · 1754");
     }
 
     #[test]
