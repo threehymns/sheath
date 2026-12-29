@@ -4,6 +4,14 @@ use rune::{Key, KeyEvent, Mods, PointerButton};
 use rune_kit::SortDir;
 use std::fs;
 
+fn matching_notes(app: &crate::app::App) -> Vec<Option<String>> {
+    (0..app.listing.len())
+        .filter_map(|i| app.listing.row(i))
+        .filter(|entry| entry.name == "notes.txt")
+        .map(|entry| entry.relative.as_ref().map(|relative| relative.to_owned()))
+        .collect()
+}
+
 #[test]
 fn folders_sort_first_and_names_sort_naturally() {
     let dir = fixture();
@@ -932,38 +940,23 @@ fn an_ignored_file_that_arrives_late_waits_for_the_reload_that_rebuilds_the_supp
 
 #[test]
 fn an_archive_search_skips_matches_under_hidden_folders_when_hidden_rows_are_off() {
-    use std::io::Write as _;
-
     let dir = fixture();
-    let archive = dir.path().join("bundle.zip");
-    {
-        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        for (inner, body) in [
-            (".config/notes.txt", &b"hidden\n"[..]),
-            ("visible/notes.txt", &b"seen\n"[..]),
-            ("notes.txt", &b"root\n"[..]),
-        ] {
-            writer
-                .start_file(inner, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            writer.write_all(body).unwrap();
-        }
-        writer.finish().unwrap();
-    }
+    let archive = super::archive::zip_with(
+        &dir,
+        "bundle.zip",
+        &[
+            (".config/notes.txt", b"hidden\n"),
+            ("visible/notes.txt", b"seen\n"),
+            ("notes.txt", b"root\n"),
+        ],
+    );
     let mut app = app(&dir);
     app.open_archive(archive);
     assert!(!app.show_hidden, "hidden rows start off");
 
-    let matching = |app: &crate::app::App| {
-        (0..app.listing.len())
-            .filter_map(|i| app.listing.row(i))
-            .filter(|entry| entry.name == "notes.txt")
-            .map(|entry| entry.relative.as_ref().map(|relative| relative.to_owned()))
-            .collect::<Vec<_>>()
-    };
     app.search = rune::TextEdit::new("notes");
     app.apply_filter();
-    let found = matching(&app);
+    let found = matching_notes(&app);
     assert_eq!(
         found.len(),
         2,
@@ -977,7 +970,7 @@ fn an_archive_search_skips_matches_under_hidden_folders_when_hidden_rows_are_off
     );
 
     app.toggle_hidden();
-    let found = matching(&app);
+    let found = matching_notes(&app);
     assert!(
         found
             .iter()
@@ -996,17 +989,10 @@ fn a_disk_search_hit_under_a_hidden_folder_stays_out_until_hidden_rows_are_shown
     let mut app = app(&dir);
     assert!(!app.show_hidden, "hidden rows start off");
 
-    let matching = |app: &crate::app::App| {
-        (0..app.listing.len())
-            .filter_map(|i| app.listing.row(i))
-            .filter(|entry| entry.name == "notes.txt")
-            .map(|entry| entry.relative.as_ref().map(|relative| relative.to_owned()))
-            .collect::<Vec<_>>()
-    };
     app.search = rune::TextEdit::new("notes");
     app.apply_filter();
     app.settle_find();
-    let found = matching(&app);
+    let found = matching_notes(&app);
     assert!(
         found
             .iter()
@@ -1021,7 +1007,7 @@ fn a_disk_search_hit_under_a_hidden_folder_stays_out_until_hidden_rows_are_shown
     );
 
     app.toggle_hidden();
-    let found = matching(&app);
+    let found = matching_notes(&app);
     assert!(
         found
             .iter()
@@ -1048,18 +1034,8 @@ fn navigation_clears_the_error_banner_of_the_folder_left_behind() {
 
 #[test]
 fn up_is_available_from_an_archive_root_even_at_the_filesystem_root() {
-    use std::io::Write as _;
-
     let dir = fixture();
-    let archive = dir.path().join("bundle.zip");
-    {
-        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        writer
-            .start_file("notes.txt", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(b"root\n").unwrap();
-        writer.finish().unwrap();
-    }
+    let archive = super::archive::zip_with(&dir, "bundle.zip", &[("notes.txt", b"root\n")]);
     let mut app = app(&dir);
     app.cwd = std::path::PathBuf::from("/");
     assert!(!app.can_up(), "no Up above the filesystem root");
