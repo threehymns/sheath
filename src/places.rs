@@ -114,15 +114,6 @@ impl Place {
         self.path.clone()
     }
 
-    pub fn folder(&self) -> PathBuf {
-        if self.is_volume() || crate::vfs::is_dir(&self.path) {
-            return self.path.clone();
-        }
-        self.path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.path.clone())
-    }
 }
 
 fn label_for(path: &Path) -> String {
@@ -528,9 +519,10 @@ const HEADER: &str = "// The sidebar's places, in the order they are shown. Shea
                       // a place is its id, and `path` and `name` override what the app derives.\n";
 
 fn render(places: &Places) -> String {
-    // Unknown nodes keep their original formatting through the KDL formatter; files the app
-    // owns (the common case) are written directly without building or formatting a document.
-    if !places.extra.is_empty() {
+    // Unknown nodes, at the root or inside a section, keep their original formatting through
+    // the KDL formatter; files the app owns (the common case) are written directly without
+    // building or formatting a document.
+    if !places.extra.is_empty() || places.section_extra.iter().any(|extra| !extra.is_empty()) {
         return render_document(places);
     }
     let mut out = String::with_capacity(
@@ -608,6 +600,12 @@ fn write_kdl_string(out: &mut String, value: &str) {
             '\t' => out.push_str("\\t"),
             '\u{08}' => out.push_str("\\b"),
             '\u{0C}' => out.push_str("\\f"),
+            other
+                if is_disallowed_unicode(other)
+                    || matches!(other, '\u{000B}' | '\u{0085}' | '\u{2028}' | '\u{2029}') =>
+            {
+                out.push_str(&format!("\\u{{{:04X}}}", other as u32));
+            }
             other => out.push(other),
         }
     }
@@ -628,8 +626,14 @@ fn is_plain_ident(ident: &str) -> bool {
 
 fn req_prefix_digit(ident: &str) -> bool {
     let mut chars = ident.chars();
-    matches!(chars.next(), Some('.' | '-' | '+'))
-        && chars.next().is_some_and(|ch| ch.is_ascii_digit())
+    if !matches!(chars.next(), Some('.' | '-' | '+')) {
+        return false;
+    }
+    let mut next = chars.next();
+    if next == Some('.') {
+        next = chars.next();
+    }
+    next.is_some_and(|ch| ch.is_ascii_digit())
 }
 
 fn is_disallowed_ident_char(ch: char) -> bool {
@@ -740,15 +744,23 @@ mod tests {
         );
         let parsed = parse(&rendered).expect("rendered places parse back");
         assert_eq!(parsed.skipped, 0);
-        assert_eq!(parsed.favourites.len(), places.favourites.len());
-        assert_eq!(parsed.locations.len(), places.locations.len());
-        for (stored, original) in parsed.favourites.iter().zip(places.favourites.iter()) {
+        let mut favourites = Vec::new();
+        let mut locations = Vec::new();
+        for (section, entry) in &parsed.entries {
+            match section {
+                Section::Favourites => favourites.push(entry),
+                Section::Locations => locations.push(entry),
+            }
+        }
+        assert_eq!(favourites.len(), places.favourites.len());
+        assert_eq!(locations.len(), places.locations.len());
+        for (stored, original) in favourites.iter().zip(places.favourites.iter()) {
             assert_eq!(stored.id, original.id);
             assert_eq!(stored.path.as_deref(), Some(original.path.as_path()));
             assert_eq!(stored.name.as_deref(), Some(original.name.as_str()));
             assert_eq!(stored.hidden, original.hidden);
         }
-        for (stored, original) in parsed.locations.iter().zip(places.locations.iter()) {
+        for (stored, original) in locations.iter().zip(places.locations.iter()) {
             assert_eq!(stored.id, original.id);
             assert_eq!(stored.path.as_deref(), Some(original.path.as_path()));
             assert_eq!(stored.name.as_deref(), Some(original.name.as_str()));
@@ -775,8 +787,39 @@ mod tests {
         let rendered = render(&places);
         assert_eq!(rendered, render_document(&places));
         let parsed = parse(&rendered).expect("builtin place parses back");
-        assert!(parsed.favourites[0].path.is_none());
-        assert!(parsed.favourites[0].name.is_none());
+        let stored = parsed
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.id == "root")
+            .map(|(_, entry)| entry)
+            .expect("the root place parses back");
+        assert!(stored.path.is_none());
+        assert!(stored.name.is_none());
+    }
+
+    #[test]
+    fn direct_render_escapes_line_separators_and_unusual_identifiers() {
+        let mut places = Places::default();
+        places.favourites.push(place(
+            "folder:/tmp/controls",
+            "vt\u{000B}nel\u{0085}ls\u{2028}ps\u{2029}ctl\u{0001}zw\u{200B}",
+            "/tmp/controls",
+            false,
+        ));
+        places
+            .favourites
+            .push(place("folder:/tmp/dot", "-.5", "/tmp/dot", false));
+        let rendered = render(&places);
+        let parsed = parse(&rendered).expect("the rendered places parse back");
+        assert_eq!(parsed.skipped, 0);
+        assert_eq!(parsed.entries.len(), places.favourites.len());
+        let names: Vec<String> = parsed
+            .entries
+            .iter()
+            .filter_map(|(_, entry)| entry.name.clone())
+            .collect();
+        assert!(names.iter().any(|name| name == "-.5"));
+        assert!(names.iter().any(|name| name.contains('\u{000B}') && name.contains('\u{2029}')));
     }
 
     #[test]
