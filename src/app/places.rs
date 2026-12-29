@@ -1,6 +1,6 @@
-use super::sheets::validate_name;
+use super::sheets::{rename_target_free, validate_name};
 use super::{App, Location, Sheet, SheetKind};
-use crate::places::{Place, Section};
+use crate::places::Section;
 use rune::{PointerPress, TextEdit};
 use std::path::{Path, PathBuf};
 
@@ -92,11 +92,6 @@ impl App {
         } else if crate::vfs::exists(&path) {
             self.reveal_in_folder(path);
         }
-    }
-
-    /// The folder a place opens right now: a volume follows its drive's mountpoint.
-    pub fn place_live_path(&self, place: &Place) -> PathBuf {
-        place.live_path(&self.drives)
     }
 
     /// The place's live folder, syncing a volume's stored path to its drive's mountpoint
@@ -300,15 +295,9 @@ impl App {
         let new_path = folder.join(&new_name);
         // `lexists`, not `exists`: a dangling link already holds the name, and renaming
         // onto it would replace the link rather than fail. The canonical-same allowance
-        // below still passes the place's own folder spelled another way.
-        if crate::vfs::lexists(&new_path) {
-            let same = crate::vfs::canonicalize(&new_path)
-                .ok()
-                .zip(crate::vfs::canonicalize(&old_path).ok())
-                .is_some_and(|(a, b)| a == b);
-            if !same {
-                return Err(format!("An item named “{new_name}” already exists here."));
-            }
+        // still passes the place's own folder spelled another way.
+        if !rename_target_free(&old_path, &new_path) {
+            return Err(format!("An item named “{new_name}” already exists here."));
         }
         crate::vfs::rename(&old_path, &new_path)
             .map_err(|err| format!("Couldn’t rename “{old_name}”: {err}"))?;
@@ -320,22 +309,51 @@ impl App {
         self.report_state(crate::views::FILE, error);
         self.places_at.remove(&old_id);
         let under_old = self.cwd.strip_prefix(&old_path).map(Path::to_path_buf);
-        match under_old {
-            Ok(rest) => self.navigate(new_path.join(rest)),
-            Err(_) if folder == self.cwd => {
-                self.pending_select = Some((vec![super::entry::row_id(None, &new_name)], true));
-                if !self.is_scanning() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let archive_moved = self.archive.as_ref().and_then(|archive| {
+            archive
+                .file
+                .strip_prefix(&old_path)
+                .ok()
+                .map(|rest| new_path.join(rest))
+        });
+        #[cfg(target_arch = "wasm32")]
+        let archive_moved: Option<PathBuf> = None;
+        if archive_moved.is_some() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(file) = archive_moved {
+                if let Some(archive) = self.archive.as_mut() {
+                    archive.file = file.clone();
+                }
+                let inner = self
+                    .archive
+                    .as_ref()
+                    .map(|archive| archive.inner.clone())
+                    .unwrap_or_default();
+                self.show(Location::Archive { file, inner }, None);
+            }
+        } else {
+            match under_old {
+                Ok(rest) => self.navigate(new_path.join(rest)),
+                Err(_) if folder == self.cwd => {
+                    self.pending_select = Some((vec![super::entry::row_id(None, &new_name)], true));
                     self.reload();
                 }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
         for step in &mut self.history {
-            let Location::Folder(path) = step else {
-                continue;
-            };
-            if let Ok(rest) = path.strip_prefix(&old_path) {
-                *path = new_path.join(rest);
+            match step {
+                Location::Folder(path) => {
+                    if let Ok(rest) = path.strip_prefix(&old_path) {
+                        *path = new_path.join(rest);
+                    }
+                }
+                Location::Archive { file, .. } => {
+                    if let Ok(rest) = file.strip_prefix(&old_path) {
+                        *file = new_path.join(rest);
+                    }
+                }
             }
         }
         self.clear_error();
@@ -399,8 +417,5 @@ impl App {
         };
         self.navigate(parent);
         self.pending_select = Some((vec![super::entry::row_id(None, &name)], true));
-        if !self.is_scanning() {
-            self.reload();
-        }
     }
 }
