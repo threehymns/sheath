@@ -946,8 +946,7 @@ mod tests {
         assert!(app.pending_select.is_none());
     }
 
-    #[test]
-    fn an_explicit_selection_retires_a_pending_selection() {
+    fn app_with_pending_selection() -> (TempDir, App) {
         let dir = fixture();
         let mut app = open_app(&dir);
         app.search = rune::TextEdit::new("file");
@@ -960,6 +959,12 @@ mod tests {
             app.pending_select.is_some(),
             "the plain selection waits while the search shows"
         );
+        (dir, app)
+    }
+
+    #[test]
+    fn an_explicit_selection_retires_a_pending_selection() {
+        let (_dir, mut app) = app_with_pending_selection();
         let index = (0..app.listing.len())
             .find(|&i| app.listing.row_id(i) == Some("f:file2.txt"))
             .expect("the search result is listed");
@@ -975,5 +980,46 @@ mod tests {
             Some("f:file2.txt"),
             "clearing the search keeps the row the user chose"
         );
+    }
+
+    #[test]
+    fn explicit_selection_actions_retire_a_pending_selection() {
+        for action in [
+            "deselect all",
+            "typeahead",
+            "select all",
+            "invert",
+            "row menu",
+        ] {
+            let (_dir, mut app) = app_with_pending_selection();
+            match action {
+                "deselect all" => app.deselect_all(),
+                "typeahead" => {
+                    assert!(
+                        app.typeahead_select("f", &mut rune::Tx::default()),
+                        "typeahead finds a shown row"
+                    );
+                }
+                "select all" => app.select_all(),
+                "invert" => app.invert_selection(),
+                "row menu" => {
+                    let index = (0..app.listing.len())
+                        .find(|&i| app.listing.row_id(i) == Some("f:file2.txt"))
+                        .expect("the search result is listed");
+                    app.open_row_menu(index, rune::PointerPress { x: 0.0, y: 0.0 });
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                app.pending_select.is_none(),
+                "{action} retires the pending selection"
+            );
+            app.search = rune::TextEdit::new("");
+            app.apply_filter();
+            assert!(
+                !app.is_selected("f:notes.md"),
+                "{action}: clearing the search does not apply the old pending selection"
+            );
+        }
     }
 }

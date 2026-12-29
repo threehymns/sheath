@@ -13,12 +13,14 @@ use super::*;
 
 impl App {
     pub fn select_id(&mut self, id: &str) {
+        self.pending_select = None;
         self.listing.select_only(id);
         self.previewed = None;
         self.sync_focus();
     }
 
     pub fn clear_selection(&mut self) {
+        self.pending_select = None;
         self.listing.clear_selection();
         self.previewed = None;
         self.preview = None;
@@ -418,6 +420,7 @@ impl App {
     }
 
     pub fn select_all(&mut self) {
+        self.pending_select = None;
         self.listing.select_all();
         self.sync_focus();
     }
@@ -427,6 +430,7 @@ impl App {
     }
 
     pub fn invert_selection(&mut self) {
+        self.pending_select = None;
         self.listing.invert();
         self.sync_focus();
     }
@@ -596,6 +600,7 @@ impl App {
             self.menu = None;
             return;
         };
+        self.pending_select = None;
         if !(self.listing.selection_len() > 1 && self.listing.is_selected(&id)) {
             self.listing.select_only(&id);
         } else {
