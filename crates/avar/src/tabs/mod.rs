@@ -172,8 +172,9 @@ impl Tabs {
             self.active -= 1;
             self.forward = false;
         } else if index == self.active {
-            // The tab that slid into the closed one's place came from further along the rail.
-            self.forward = true;
+            // The tab that slid into the closed one's place came from further along the rail,
+            // unless the closed tab was the last one, in which case the one before it slides in.
+            self.forward = index < self.rows.len();
         }
         self.active = self.active.min(self.rows.len() - 1);
         self.sync_focus();
@@ -454,6 +455,30 @@ mod tests {
         assert!(tabs.switched_forward(), "the next tab is further along");
         tabs.cycle(-1);
         assert!(!tabs.switched_forward(), "the previous one is back up");
+    }
+
+    /// Closing the last tab shows the tab before it, so a slide must come in from that side just
+    /// as closing a middle tab brings the next one in from the far side.
+    #[test]
+    fn closing_the_last_tab_switches_backward_and_a_middle_one_forward() {
+        let dir = std::env::temp_dir();
+        let mut tabs = Tabs::new(dir.clone());
+        tabs.open(dir.clone());
+        tabs.open(dir);
+        let last = tabs.active_id().expect("the last tab is active");
+        tabs.close(last);
+        assert!(
+            !tabs.switched_forward(),
+            "the tab before the closed last one slides in from the near side"
+        );
+        tabs.open(std::env::temp_dir());
+        let middle = tabs.rows[1].id;
+        tabs.select(middle);
+        tabs.close(middle);
+        assert!(
+            tabs.switched_forward(),
+            "closing a middle tab brings the next one in from the far side"
+        );
     }
 
     #[test]

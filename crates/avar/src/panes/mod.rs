@@ -23,7 +23,7 @@ pub use drag::DropTarget;
 #[cfg(test)]
 pub use drag::Edge;
 
-use tree::{Node, balance_node, path_to, place, remove, split_parts, split_side};
+use tree::{Node, balance_node, leaves, path_to, place, remove, split_parts, split_side};
 
 /// Which way a split puts its new block beside the focused one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,15 +224,17 @@ impl Panes {
     }
 
     /// Closes a block and its shell, and the last one closes the tab: its owner does that when
-    /// [`Panes::is_empty`] says so.
+    /// [`Panes::is_empty`] says so. A stale id — a click whose block already closed — is
+    /// ignored even when one block remains, instead of closing that last shell.
     pub fn close(&mut self, id: u64) {
+        let Some(index) = self.blocks.iter().position(|block| block.id == id) else {
+            return;
+        };
         if self.blocks.len() <= 1 {
             self.close_all();
             return;
         }
-        let Some(index) = self.blocks.iter().position(|block| block.id == id) else {
-            return;
-        };
+        let layout = leaves(&self.root);
         self.blocks.remove(index).term.close();
         // The tree changed under any gesture in flight: a preview built from the old tree would
         // still draw the closed block, and a resize may have lost its split.
@@ -249,13 +251,15 @@ impl Panes {
         self.clear_drag();
         self.zoomed = false;
         // The keyboard goes to the block that took the closed one's place: the one after it in
-        // the layout, or the last one when it was the end.
-        self.focus = self
-            .blocks
-            .get(index)
-            .or_else(|| self.blocks.last())
-            .expect("a block remains after closing one")
-            .id;
+        // the layout, or the last remaining block when it was the end. The layout order is the
+        // tree's, not the creation order `blocks` keeps, since a header drag can move or swap
+        // blocks without changing when they were opened.
+        let position = layout.iter().position(|&block| block == id);
+        let remaining: Vec<u64> = layout.into_iter().filter(|&block| block != id).collect();
+        self.focus = position
+            .and_then(|at| remaining.get(at).copied())
+            .or_else(|| remaining.last().copied())
+            .expect("a block remains after closing one");
     }
 
     /// Drops any header drag in flight: the preview and the drop it was aiming at.
