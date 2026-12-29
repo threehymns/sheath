@@ -82,20 +82,31 @@ pub(super) fn push_to_grant(tree: &Tree, from: &Path, to: &Path) -> io::Result<G
 }
 
 pub(super) fn request_listing(path: PathBuf, id: u32, rel: String) {
-    if !with(|tree| tree.pending.insert(path.clone())) {
+    let Some(token) = with(|tree| tree.begin_request(path.clone())) else {
         return;
-    }
+    };
     browser::list(id, &rel, move |listing| {
+        if !with(|tree| tree.finish_request(&path, token)) {
+            return;
+        }
         let error = match listing {
             Listing::Entries(entries) => {
-                with(|tree| {
+                let landed = with(|tree| {
+                    if !tree.find(&path).is_some_and(|item| item.is_dir) {
+                        return false;
+                    }
                     let seen: Vec<PathBuf> =
                         entries.iter().map(|entry| path.join(&entry.name)).collect();
                     for entry in entries {
                         tree.land(&path, entry);
                     }
                     tree.prune_absent(&path, &seen);
+                    tree.listed.insert(path.clone());
+                    true
                 });
+                if !landed {
+                    return;
+                }
                 None
             }
             Listing::Failed(error) => Some(error),
@@ -103,13 +114,6 @@ pub(super) fn request_listing(path: PathBuf, id: u32, rel: String) {
         // Only a listing that landed marks the folder listed: a failed one leaves the folder
         // unlisted, so the next read asks the browser again instead of trusting an empty
         // answer forever.
-        let landed = error.is_none();
-        with(|tree| {
-            tree.pending.remove(&path);
-            if landed {
-                tree.listed.insert(path);
-            }
-        });
         if let Some(error) = error {
             state::fail(error);
         }
@@ -118,13 +122,15 @@ pub(super) fn request_listing(path: PathBuf, id: u32, rel: String) {
 }
 
 pub(super) fn request_file(path: PathBuf, id: u32, rel: String) {
-    if !with(|tree| tree.pending.insert(path.clone())) {
+    let Some(token) = with(|tree| tree.begin_request(path.clone())) else {
         return;
-    }
+    };
     browser::read(id, &rel, move |bytes| {
+        if !with(|tree| tree.finish_request(&path, token)) {
+            return;
+        }
         let failed = bytes.is_none();
         with(|tree| {
-            tree.pending.remove(&path);
             if let Some(item) = tree.find_mut(&path)
                 && let Some(bytes) = bytes
             {
