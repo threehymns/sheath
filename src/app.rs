@@ -417,6 +417,8 @@ impl App {
     #[cfg(test)]
     pub fn open_with(path: PathBuf, config: Settings) -> App {
         let mut app = App::blank(config, Store::none(), Keybinds::defaults());
+        // This constructor loads no session file, so saving one has no folder to report.
+        app.session = Session::unbacked();
         app.history.push(Location::Folder(path.clone()));
         app.at = 0;
         app.enter(path);

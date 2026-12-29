@@ -126,13 +126,22 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
 /// A machine-owned file in the state directory: where it is, and the last problem reading or
 /// writing it. Losing a state file is never fatal, so a missing one reads as `None` and the
 /// caller's default stands in.
-#[derive(Default)]
 pub struct State {
     path: Option<PathBuf>,
     error: Option<String>,
-    // A state made without `load` or `at` has no file and never had one to miss: writing it
-    // is a silent no-op. A loaded state with no state folder reports that write failure.
+    // A state with no file to miss (an app opened without one) saves silently; the default
+    // and loaded states report the missing state folder.
     report_missing: bool,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State {
+            path: None,
+            error: None,
+            report_missing: true,
+        }
+    }
 }
 
 impl State {
@@ -150,6 +159,15 @@ impl State {
             path: Some(path),
             error: None,
             report_missing: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn none() -> State {
+        State {
+            path: None,
+            error: None,
+            report_missing: false,
         }
     }
 
