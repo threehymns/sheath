@@ -1,4 +1,5 @@
 use super::helpers::*;
+use super::rules::many_rules_config;
 use crate::rules::Kind;
 use std::fs;
 
@@ -79,13 +80,7 @@ fn dragging_a_rule_rewrites_the_file_order() {
 #[test]
 fn dragging_a_rule_at_the_settings_edge_scrolls_and_carries_its_slot() {
     let dir = fixture();
-    let mut config = String::new();
-    for i in 0..30 {
-        config.push_str(&format!(
-            "folder-rule \"r{i:02}\" {{\n    match path=\"/p{i:02}\"\n    layout list\n}}\n"
-        ));
-    }
-    fs::write(dir.path().join("config.kdl"), config).unwrap();
+    fs::write(dir.path().join("config.kdl"), many_rules_config()).unwrap();
 
     let (app, _path) = app_in_config_dir(&dir);
     let mut rt = runtime(app);
@@ -168,13 +163,7 @@ fn dragging_a_rule_at_the_settings_edge_scrolls_and_carries_its_slot() {
 #[test]
 fn a_small_move_at_the_edge_does_not_start_a_rule_drag() {
     let dir = fixture();
-    let mut config = String::new();
-    for i in 0..30 {
-        config.push_str(&format!(
-            "folder-rule \"r{i:02}\" {{\n    match path=\"/p{i:02}\"\n    layout list\n}}\n"
-        ));
-    }
-    fs::write(dir.path().join("config.kdl"), config).unwrap();
+    fs::write(dir.path().join("config.kdl"), many_rules_config()).unwrap();
 
     let (app, _path) = app_in_config_dir(&dir);
     let mut rt = runtime(app);

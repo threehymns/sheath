@@ -1,9 +1,0 @@
-[
-  { "t": 0.0, "type": "mark", "name": "start" },
-  { "t": 0.05, "type": "wheel", "dy": -240 },
-  { "t": 0.1, "type": "wheel", "dy": -240 },
-  { "t": 0.15, "type": "wheel", "dy": -240 },
-  { "t": 0.25, "type": "tap", "x": 590, "y": 380 },
-  { "t": 0.3, "type": "type", "text": "notes" },
-  { "t": 0.45, "type": "mark", "name": "end" }
-]

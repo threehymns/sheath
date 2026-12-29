@@ -12,6 +12,17 @@ fn rules(text: &str) -> Rules {
     Rules::parse(&doc).expect("the test's rules parse")
 }
 
+/// Thirty folder rules, enough to overflow the settings page and the rule picker.
+pub(super) fn many_rules_config() -> String {
+    let mut config = String::new();
+    for i in 0..30 {
+        config.push_str(&format!(
+            "folder-rule \"r{i:02}\" {{\n    match path=\"/p{i:02}\"\n    layout list\n}}\n"
+        ));
+    }
+    config
+}
+
 #[test]
 fn a_rule_covers_the_folder_and_everything_under_it() {
     let rules = rules("folder-rule \"tree\" {\n    match path=\"/work/**\"\n    layout grid\n}\n");
@@ -333,8 +344,8 @@ fn a_rule_file_that_breaks_on_reload_leaves_no_rules() {
     fs::write(
         dir.path().join("config.kdl"),
         format!(
-            "folder-rule \"here\" {{\n    match path=\"{}\"\n    layout grid\n}}\n",
-            dir.path().display()
+            "folder-rule \"here\" {{\n    match path={}\n    layout grid\n}}\n",
+            quote(&dir.path().display().to_string())
         ),
     )
     .unwrap();
@@ -366,8 +377,8 @@ fn a_folder_rule_decides_the_layout_a_folder_opens_in() {
     fs::write(
         dir.path().join("config.kdl"),
         format!(
-            "folder-rule \"here\" {{\n    match path=\"{}\"\n    layout grid\n}}\n",
-            dir.path().display()
+            "folder-rule \"here\" {{\n    match path={}\n    layout grid\n}}\n",
+            quote(&dir.path().display().to_string())
         ),
     )
     .unwrap();
@@ -382,8 +393,8 @@ fn an_entry_rule_reveals_a_hidden_folder() {
     fs::write(
         dir.path().join("config.kdl"),
         format!(
-            "entry-rule \"secret\" {{\n    match path=\"{}\"\n    hidden #false\n}}\n",
-            dir.path().join(".secret").display()
+            "entry-rule \"secret\" {{\n    match path={}\n    hidden #false\n}}\n",
+            quote(&dir.path().join(".secret").display().to_string())
         ),
     )
     .unwrap();
@@ -498,8 +509,8 @@ fn a_failed_rule_edit_is_the_stores_error_too() {
     fs::write(
         dir.path().join("config.kdl"),
         format!(
-            "folder-rule \"here\" {{\n    match path=\"{}\"\n    layout grid\n}}\n",
-            dir.path().display()
+            "folder-rule \"here\" {{\n    match path={}\n    layout grid\n}}\n",
+            quote(&dir.path().display().to_string())
         ),
     )
     .unwrap();
@@ -645,8 +656,8 @@ fn a_toolbar_change_in_a_ruled_folder_lasts_for_the_visit() {
     fs::write(
         dir.path().join("config.kdl"),
         format!(
-            "folder-rule \"here\" {{\n    match path=\"{}\"\n    layout grid\n}}\n",
-            dir.path().display()
+            "folder-rule \"here\" {{\n    match path={}\n    layout grid\n}}\n",
+            quote(&dir.path().display().to_string())
         ),
     )
     .unwrap();
@@ -670,8 +681,8 @@ fn resetting_a_setting_leaves_a_ruled_folder_alone() {
     fs::write(
         dir.path().join("config.kdl"),
         format!(
-            "folder-rule \"here\" {{\n    match path=\"{}\"\n    layout grid\n}}\n",
-            dir.path().display()
+            "folder-rule \"here\" {{\n    match path={}\n    layout grid\n}}\n",
+            quote(&dir.path().display().to_string())
         ),
     )
     .unwrap();
@@ -720,8 +731,8 @@ fn sorting_in_a_layout_ruled_folder_does_not_freeze_the_ruled_layout_into_the_vi
     fs::write(
         dir.path().join("config.kdl"),
         format!(
-            "folder-rule \"here\" {{\n    match path=\"{}\"\n    layout grid\n}}\n",
-            dir.path().display()
+            "folder-rule \"here\" {{\n    match path={}\n    layout grid\n}}\n",
+            quote(&dir.path().display().to_string())
         ),
     )
     .unwrap();
@@ -753,8 +764,8 @@ fn toggling_layout_in_a_sort_ruled_folder_does_not_freeze_the_ruled_sort() {
     fs::write(
         dir.path().join("config.kdl"),
         format!(
-            "folder-rule \"here\" {{\n    match path=\"{}\"\n    sort size\n    direction descending\n}}\n",
-            dir.path().display()
+            "folder-rule \"here\" {{\n    match path={}\n    sort size\n    direction descending\n}}\n",
+            quote(&dir.path().display().to_string())
         ),
     )
     .unwrap();
