@@ -404,10 +404,7 @@ impl Terminal {
         #[cfg(has_engine)]
         {
             let Some(engine) = self.engine.as_mut() else {
-                // An open, focused pane without an engine (a shell that has not spawned or
-                // failed to start) still owns the keyboard its caller offered it: declining
-                // here would let Backspace fall through to the file list behind the pane.
-                return self.open && self.focus;
+                return false;
             };
             let consumed = engine.send_key(event);
             if consumed {
