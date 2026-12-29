@@ -113,7 +113,6 @@ impl Place {
         }
         self.path.clone()
     }
-
 }
 
 fn label_for(path: &Path) -> String {
@@ -819,7 +818,11 @@ mod tests {
             .filter_map(|(_, entry)| entry.name.clone())
             .collect();
         assert!(names.iter().any(|name| name == "-.5"));
-        assert!(names.iter().any(|name| name.contains('\u{000B}') && name.contains('\u{2029}')));
+        assert!(
+            names
+                .iter()
+                .any(|name| name.contains('\u{000B}') && name.contains('\u{2029}'))
+        );
     }
 
     #[test]

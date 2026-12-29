@@ -358,7 +358,9 @@ impl App {
                     }
                 } else if let Some(id) = drag.place_id.clone() {
                     let valid = self.places_at.get(&id).is_some_and(|at| {
-                        drag.place.as_deref().is_some_and(|place| at.path.as_deref() == Some(place))
+                        drag.place
+                            .as_deref()
+                            .is_some_and(|place| at.path.as_deref() == Some(place))
                             && drag.pointer.0 >= at.rect[0]
                             && drag.pointer.0 <= at.rect[0] + at.rect[2]
                             && drag.pointer.1 >= at.rect[1]
