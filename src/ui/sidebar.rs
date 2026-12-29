@@ -20,6 +20,15 @@ struct PlaceProbe {
     folder: Option<PathBuf>,
 }
 
+/// The folder a non-directory place lands in: its parent, unless that parent is empty. A bare
+/// relative name such as `notes.md` has `""` as its parent, which would otherwise read as an
+/// ancestor of every path and as a drop destination with no folder.
+fn holding_folder(live: &Path) -> Option<PathBuf> {
+    live.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
 /// Probes one place once: the one `metadata` of its live path answers both questions the
 /// build asks of every row — [`Place::is_available_on`]'s stored-path existence (the live
 /// path is the stored path whenever that fallback applies: a listed volume is visible
@@ -53,10 +62,7 @@ fn probe_place(s: &App, place: &Place) -> PlaceProbe {
         }
         None => match &meta {
             Ok(meta) if meta.is_dir() => Some(live.clone()),
-            _ => live
-                .parent()
-                .map(Path::to_path_buf)
-                .or_else(|| Some(live.clone())),
+            _ => holding_folder(&live),
         },
     };
     let visible = drive.is_some() || meta.is_ok();
@@ -81,14 +87,7 @@ pub(super) fn sidebar(s: &App, k: &'static Kit) -> El {
     // Every shown place competes, across both sections: a place is current when the folder on
     // screen is inside it and no other place is a closer ancestor of that folder. A volume
     // competes at its drive's mountpoint, not its stored path (the probe's folder).
-    let current = closest_ancestor(
-        &s.cwd,
-        probed
-            .iter()
-            .flat_map(|section| section.iter())
-            .filter(|probe| probe.visible)
-            .filter_map(|probe| probe.folder.as_deref()),
-    );
+    let current = current_place(s, &probed);
     let mut sidebar = Sidebar::new()
         .label("Places")
         .inset(10.0)
@@ -135,12 +134,59 @@ fn closest_ancestor<'a>(
         .max_by_key(|folder| folder.components().count())
 }
 
+/// The id of the one place marked current: the closest ancestor of the folder on screen, with
+/// a place whose own path is that folder preferred over a file place that opens it, and the
+/// earlier row kept when two places still tie. Only one row highlights, even when a file place
+/// and the folder holding it both name the same folder.
+fn current_place<'a>(s: &'a App, probed: &[Vec<PlaceProbe>; 2]) -> Option<&'a str> {
+    let candidates = Section::ALL
+        .iter()
+        .enumerate()
+        .flat_map(move |(index, section)| {
+            s.places
+                .places(*section)
+                .iter()
+                .zip(&probed[index])
+                .filter(|(_, probe)| probe.visible)
+                .filter_map(|(place, probe)| {
+                    let folder = probe.folder.as_deref()?;
+                    Some((folder, folder == probe.live.as_path(), place.id.as_str()))
+                })
+        });
+    pick_current(&s.cwd, candidates)
+}
+
+/// Picks the current place from `(folder, own_folder, id)` candidates: deepest ancestor wins,
+/// then a place that is its own folder over a file place, then the first in order.
+fn pick_current<'f, 'id>(
+    cwd: &Path,
+    candidates: impl IntoIterator<Item = (&'f Path, bool, &'id str)>,
+) -> Option<&'id str> {
+    let mut best: Option<(usize, bool, &'id str)> = None;
+    for (folder, own_folder, id) in candidates {
+        if !cwd.starts_with(folder) {
+            continue;
+        }
+        let depth = folder.components().count();
+        let better = match best {
+            Some((best_depth, best_own, _)) => {
+                depth > best_depth || (depth == best_depth && own_folder && !best_own)
+            }
+            None => true,
+        };
+        if better {
+            best = Some((depth, own_folder, id));
+        }
+    }
+    best.map(|(_, _, id)| id)
+}
+
 fn place_section(
     s: &App,
     k: &'static Kit,
     section: Section,
     probed: &[PlaceProbe],
-    current: Option<&Path>,
+    current: Option<&str>,
 ) -> El {
     let places = s.places.places(section);
     let count = probed.iter().filter(|probe| probe.visible).count();
@@ -151,7 +197,7 @@ fn place_section(
         .filter(|(_, probe)| probe.visible)
         .enumerate()
     {
-        let is_current = current.is_some_and(|folder| probe.folder.as_deref() == Some(folder));
+        let is_current = current == Some(place.id.as_str());
         rows = rows.row(place_row(
             s,
             k,
@@ -421,4 +467,53 @@ fn favourites_drag(s: &mut App) -> &mut Reorder {
 
 fn locations_drag(s: &mut App) -> &mut Reorder {
     &mut s.locations_drag
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_relative_file_has_no_holding_folder() {
+        assert_eq!(holding_folder(Path::new("notes.md")), None);
+        assert_eq!(
+            holding_folder(Path::new("books/notes.md")),
+            Some(PathBuf::from("books"))
+        );
+        assert_eq!(
+            holding_folder(Path::new("/home/me/notes.md")),
+            Some(PathBuf::from("/home/me"))
+        );
+        assert_eq!(holding_folder(Path::new("/")), None);
+    }
+
+    #[test]
+    fn one_place_stays_current_when_several_share_a_folder() {
+        let chosen = pick_current(
+            Path::new("/home/me/projects"),
+            [
+                (Path::new("/home/me/projects"), false, "file-place"),
+                (Path::new("/home/me/projects"), true, "folder-place"),
+                (Path::new("/home/me"), true, "parent-place"),
+            ],
+        );
+        assert_eq!(
+            chosen,
+            Some("folder-place"),
+            "the folder place wins over a file place and a shallower ancestor"
+        );
+        let chosen = pick_current(
+            Path::new("/home/me/projects"),
+            [
+                (Path::new("/home/me/projects"), false, "first"),
+                (Path::new("/home/me/projects"), false, "second"),
+            ],
+        );
+        assert_eq!(chosen, Some("first"), "equal places keep the first");
+        let chosen = pick_current(
+            Path::new("/home/me/projects-old"),
+            [(Path::new("/home/me/projects"), true, "sibling-prefix")],
+        );
+        assert_eq!(chosen, None, "a shared path prefix is not an ancestor");
+    }
 }
