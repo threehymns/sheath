@@ -85,11 +85,13 @@ fn windows_name_problem(name: &str) -> Option<&'static str> {
     }
     let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
     let upper = stem.to_ascii_uppercase();
-    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (upper.len() == 4
-            && (upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.as_bytes()[3].is_ascii_digit()
-            && upper.as_bytes()[3] != b'0');
+    let reserved = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.as_bytes()[3].is_ascii_digit()
+        && upper.as_bytes()[3] != b'0');
     if reserved {
         return Some("That name is reserved.");
     }
@@ -141,7 +143,14 @@ fn destination_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
     let home = || home_dir().ok_or_else(|| "Your home folder isn’t available.".to_owned());
     let expanded = if raw == "~" {
         home()?
-    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| {
+        // A backslash is a literal name character on Unix, so only Windows expands `~\`.
+        if cfg!(windows) {
+            raw.strip_prefix("~\\")
+        } else {
+            None
+        }
+    }) {
         home()?.join(rest)
     } else {
         PathBuf::from(raw)
@@ -531,9 +540,9 @@ impl App {
         let items: Vec<(PathBuf, String, bool)> = items
             .into_iter()
             .filter(|(path, _, _)| {
-                !path
-                    .parent()
-                    .is_some_and(|dir| super::files::same_folder(dir, &destination))
+                !path.parent().is_some_and(|dir| {
+                    super::files::same_folder_canon(dir, &destination, Some(destination.as_path()))
+                })
             })
             .collect();
         let mut planned: Vec<String> = Vec::new();
@@ -779,6 +788,17 @@ mod tests {
         assert_eq!(normalize_path(Path::new("/../..")), PathBuf::from("/"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_tilde_with_a_backslash_is_a_literal_name_on_unix() {
+        let cwd = Path::new("/home/me/project");
+        assert_eq!(
+            destination_path("~\\notes", cwd).unwrap(),
+            PathBuf::from("/home/me/project/~\\notes"),
+            "on Unix a backslash is a character a folder name can carry"
+        );
+    }
+
     #[test]
     fn a_batch_failure_with_nothing_done_keeps_the_single_error() {
         assert_eq!(
@@ -834,7 +854,16 @@ mod tests {
     #[test]
     fn windows_only_name_rules_refuse_device_names_and_punctuation() {
         for name in [
-            "CON", "con.txt", "Prn", "aux.md", "NUL", "COM1", "com9.txt", "LPT3",
+            "CON",
+            "con.txt",
+            "Prn",
+            "aux.md",
+            "NUL",
+            "COM1",
+            "com9.txt",
+            "LPT3",
+            "CONIN$",
+            "conout$.txt",
         ] {
             assert!(
                 windows_name_problem(name).is_some(),
