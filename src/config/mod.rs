@@ -130,6 +130,9 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
 pub struct State {
     path: Option<PathBuf>,
     error: Option<String>,
+    // A state made without `load` or `at` has no file and never had one to miss: writing it
+    // is a silent no-op. A loaded state with no state folder reports that write failure.
+    report_missing: bool,
 }
 
 impl State {
@@ -137,6 +140,7 @@ impl State {
         State {
             path: state_dir().map(|dir| dir.join(name)),
             error: None,
+            report_missing: true,
         }
     }
 
@@ -145,6 +149,7 @@ impl State {
         State {
             path: Some(path),
             error: None,
+            report_missing: true,
         }
     }
 
@@ -164,7 +169,9 @@ impl State {
 
     pub fn write(&mut self, text: &str) {
         let Some(path) = self.path.clone() else {
-            self.error = Some("Couldn’t find a folder to save state in.".to_owned());
+            self.error = self
+                .report_missing
+                .then(|| "Couldn’t find a folder to save state in.".to_owned());
             return;
         };
         self.error = write_atomic(&path, text).err();
