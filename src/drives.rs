@@ -1,9 +1,13 @@
-//! External drives, and the sidebar's "Drives" section.
+//! External devices, and the sidebar's "Devices" section.
 //!
-//! A mounted drive opens like any other place. Its row carries an unmount button on the left.
-//! A drive that is plugged in but not mounted is listed too: pressing it mounts it, then opens
+//! A mounted device opens like any other place. Its row carries an unmount button on the left.
+//! A device that is plugged in but not mounted is listed too: pressing it mounts it, then opens
 //! its folder. The platform modules do the probing and the mounting; this module owns the list
 //! the sidebar reads and the rules the buttons follow.
+//!
+//! Besides storage volumes (flash drives, external disks, SD cards), the list covers optical
+//! discs and, where the platform can mount them, phones (MTP/iPhone), cameras (PTP) and media
+//! players. The row's icon says which kind it is.
 //!
 //! Both probing and mounting run on worker threads: `diskutil` can take a while on a sleeping
 //! drive, and a macOS refresh makes several calls, so the window must keep painting its spinner
@@ -84,7 +88,21 @@ impl DriveAction {
     }
 }
 
-/// One external drive.
+/// What kind of external device a row is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DriveKind {
+    /// A block-storage volume: a flash drive, external disk, memory card or card reader.
+    #[default]
+    Storage,
+    /// An optical disc: CD, DVD or Blu-ray.
+    Optical,
+    /// A phone, tablet, media player or e-reader that exposes MTP or an iPhone's AFC.
+    Phone,
+    /// A camera that exposes its photos over PTP or MTP.
+    Camera,
+}
+
+/// One external device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Drive {
     /// Stable across a remount where the platform has a filesystem UUID for it.
@@ -94,6 +112,7 @@ pub struct Drive {
     pub device: String,
     /// Where it is mounted, or `None` while it is not.
     pub mountpoint: Option<PathBuf>,
+    pub kind: DriveKind,
 }
 
 impl Drive {
@@ -103,6 +122,16 @@ impl Drive {
 
     pub fn path(&self) -> Option<&Path> {
         self.mountpoint.as_deref()
+    }
+
+    /// The icon the sidebar shows for this kind of device.
+    pub fn icon(&self) -> &'static rune::Icon {
+        match self.kind {
+            DriveKind::Storage => &crate::icons::DRIVE,
+            DriveKind::Optical => &crate::icons::DISC,
+            DriveKind::Phone => &crate::icons::PHONE,
+            DriveKind::Camera => &crate::icons::CAMERA,
+        }
     }
 }
 
@@ -604,6 +633,7 @@ mod worker_tests {
             name: "Stick".to_owned(),
             device: "/dev/stick".to_owned(),
             mountpoint: None,
+            kind: DriveKind::Storage,
         };
         let mut drives = Drives {
             drives: vec![drive.clone()],

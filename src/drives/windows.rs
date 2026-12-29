@@ -1,10 +1,16 @@
-//! Windows removable drives through PowerShell.
+//! Windows removable drives and optical discs through PowerShell.
 //!
 //! Windows gives a removable volume its drive letter when it is plugged in, so the list is the
 //! mounted volumes themselves; unmounting is the shell's Eject verb. The verb returns before the
-//! device is gone, so the worker waits for `Get-Volume` to stop reporting the letter.
+//! device is gone, so the worker waits for `Get-Volume` to stop reporting the letter (or, for a
+//! disc, for the drive to stop reporting media).
+//!
+//! Optical drives are not disks in `Get-Disk`, so they come from `Win32_CDROMDrive`; a drive is
+//! listed only while it holds a disc. Phones and cameras connect as Windows Portable Devices:
+//! they have no drive letter and no filesystem path, which this app's path-based browser cannot
+//! open, so they are not listed.
 
-use super::{Drive, detail};
+use super::{Drive, DriveKind, detail};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -12,9 +18,10 @@ use std::process::Command;
 /// volume's own `DriveType` says `Fixed` for an external enclosure's disk, so the bus is what
 /// tells it from the internal one; a USB stick and a card reader land in the same query. iSCSI
 /// and Fibre Channel are left out: they are another machine's disks, not drives to eject.
-const PROBE: &str = "Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem -and $_.BusType -in 'USB','SD','MMC','1394' } | Get-Partition | Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { 'sheath-drive|{0}|{1}|{2}' -f $_.DriveLetter, $_.FileSystemLabel, $_.UniqueId }";
+const PROBE: &str = "Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem -and $_.BusType -in 'USB','SD','MMC','1394' } | Get-Partition | Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { 'sheath-drive|{0}|{1}|{2}' -f $_.DriveLetter, $_.FileSystemLabel, $_.UniqueId }; Get-CimInstance Win32_CDROMDrive | Where-Object { $_.Drive -and $_.MediaLoaded } | ForEach-Object { 'sheath-optical|{0}|{1}|{2}' -f $_.Drive.Substring(0, 1), $_.VolumeName, $_.DeviceID }";
 
-const LINE_PREFIX: &str = "sheath-drive|";
+const DRIVE_PREFIX: &str = "sheath-drive|";
+const OPTICAL_PREFIX: &str = "sheath-optical|";
 
 /// How long an Eject may take to remove the volume before the worker reports a failure.
 const EJECT_TIMEOUT_SECONDS: u64 = 30;
@@ -25,6 +32,12 @@ pub(super) fn probe() -> Result<Vec<Drive>, String> {
 }
 
 pub(super) fn mount(drive: &Drive) -> Result<Option<PathBuf>, String> {
+    if drive.kind == DriveKind::Optical {
+        return Err(format!(
+            "“{}” is mounted by Windows when a disc is inserted.",
+            drive.name
+        ));
+    }
     Err(format!(
         "“{}” is mounted by Windows when it is plugged in.",
         drive.name
@@ -41,8 +54,19 @@ pub(super) fn unmount(drive: &Drive) -> Result<(), String> {
         return Err(format!("“{}” is not mounted.", drive.name));
     }
     // Eject is asynchronous: the verb starts the removal and returns. Keep the worker (and
-    // therefore the row's spinner) alive until Windows stops listing the drive letter. The
-    // timeout turns a stuck eject into an error instead of a spinner that never ends.
+    // therefore the row's spinner) alive until Windows stops listing the drive letter. An
+    // optical drive keeps its letter when the disc comes out, so there the wait is for the
+    // drive to stop reporting media. The timeout turns a stuck eject into an error instead of a
+    // spinner that never ends.
+    let gone = if drive.kind == DriveKind::Optical {
+        format!(
+            "if (-not (Get-CimInstance Win32_CDROMDrive -ErrorAction SilentlyContinue | Where-Object {{ $_.Drive -eq '{letter}:' -and $_.MediaLoaded }})) {{ exit 0 }}"
+        )
+    } else {
+        format!(
+            "if (-not (Get-Volume -DriveLetter '{letter}' -ErrorAction SilentlyContinue)) {{ exit 0 }}"
+        )
+    };
     let script = format!(
         "$shell = New-Object -ComObject Shell.Application; \
          $item = $shell.Namespace(17).ParseName('{root}'); \
@@ -51,7 +75,7 @@ pub(super) fn unmount(drive: &Drive) -> Result<(), String> {
          $deadline = (Get-Date).AddSeconds({EJECT_TIMEOUT_SECONDS}); \
          while ((Get-Date) -lt $deadline) {{ \
              Start-Sleep -Milliseconds 200; \
-             if (-not (Get-Volume -DriveLetter '{letter}' -ErrorAction SilentlyContinue)) {{ exit 0 }} \
+             {gone} \
          }}; \
          Write-Error 'The drive did not disappear after ejecting.'; \
          exit 1"
@@ -113,7 +137,11 @@ fn parse(text: &str) -> Vec<Drive> {
     let mut drives = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        let Some(rest) = line.strip_prefix(LINE_PREFIX) else {
+        let (rest, kind) = if let Some(rest) = line.strip_prefix(DRIVE_PREFIX) {
+            (rest, DriveKind::Storage)
+        } else if let Some(rest) = line.strip_prefix(OPTICAL_PREFIX) {
+            (rest, DriveKind::Optical)
+        } else {
             continue;
         };
         let Some((letter, rest)) = rest.split_once('|') else {
@@ -136,12 +164,17 @@ fn parse(text: &str) -> Vec<Drive> {
         drives.push(Drive {
             id,
             name: if label.is_empty() {
-                format!("{letter}: Drive")
+                if kind == DriveKind::Optical {
+                    format!("{letter}: Disc")
+                } else {
+                    format!("{letter}: Drive")
+                }
             } else {
                 label.to_owned()
             },
             device: format!("{letter}:"),
             mountpoint: Some(PathBuf::from(format!("{letter}:\\"))),
+            kind,
         });
     }
     drives
@@ -168,6 +201,26 @@ mod tests {
         assert_eq!(
             drives[1].name, "F: Drive",
             "an unlabelled volume is named by its letter"
+        );
+    }
+
+    #[test]
+    fn an_optical_line_becomes_a_disc() {
+        let text = concat!(
+            "sheath-drive|E|Backup|\\\\?\\Volume{1111-2222}\\\n",
+            "sheath-optical|D|DVD-VIDEO|SCSI\\CDROM&VEN_HL-DT-ST&PROD_DVD-ROM\\5&1\n",
+            "sheath-optical|F||SCSI\\CDROM&VEN_EMPTY\n",
+        );
+        let drives = parse(text);
+        assert_eq!(drives.len(), 3, "{drives:?}");
+        assert_eq!(drives[0].kind, DriveKind::Storage);
+        assert_eq!(drives[1].kind, DriveKind::Optical);
+        assert_eq!(drives[1].name, "DVD-VIDEO");
+        assert_eq!(drives[1].device, "D:");
+        assert_eq!(drives[1].path(), Some(std::path::Path::new("D:\\")));
+        assert_eq!(
+            drives[2].name, "F: Disc",
+            "an unnamed disc is named by its letter"
         );
     }
 

@@ -1,6 +1,6 @@
 use super::helpers::*;
 use crate::app::{App, Layout, Sheet, SheetKind};
-use crate::drives::{Drive, Drives};
+use crate::drives::{Drive, DriveKind, Drives};
 use crate::places::Places;
 use crate::rules::Resolved;
 use crate::views::Views;
@@ -14,6 +14,7 @@ fn mounted_drive(name: &str, mountpoint: PathBuf) -> Drive {
         name: name.to_owned(),
         device: format!("/dev/{name}"),
         mountpoint: Some(mountpoint),
+        kind: DriveKind::Storage,
     }
 }
 
@@ -23,6 +24,7 @@ fn unmounted_drive(name: &str) -> Drive {
         name: name.to_owned(),
         device: format!("/dev/{name}"),
         mountpoint: None,
+        kind: DriveKind::Storage,
     }
 }
 

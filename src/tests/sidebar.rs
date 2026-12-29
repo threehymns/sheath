@@ -1,5 +1,5 @@
 use super::helpers::*;
-use crate::drives::{Drive, Drives};
+use crate::drives::{Drive, DriveKind, Drives};
 use crate::places::{Places, Section};
 use std::fs;
 
@@ -521,6 +521,7 @@ fn a_volume_place_with_a_stale_stored_path_shows_and_opens_at_its_drives_mountpo
         name: "stick".to_owned(),
         device: "/dev/stick".to_owned(),
         mountpoint: Some(alpha.clone()),
+        kind: DriveKind::Storage,
     }]);
     let mut rt = runtime(app);
     rt.frame(0.0);
@@ -567,6 +568,7 @@ fn an_unmounted_volume_place_stays_shown_and_its_row_mounts_it() {
         name: "stick".to_owned(),
         device: "/dev/stick".to_owned(),
         mountpoint: None,
+        kind: DriveKind::Storage,
     }]);
     let mut rt = runtime(app);
     rt.frame(0.0);
@@ -596,6 +598,7 @@ fn a_focused_drive_row_opens_its_menu_from_the_keyboard() {
         name: "stick".to_owned(),
         device: "/dev/stick".to_owned(),
         mountpoint: Some(dir.path().join("alpha")),
+        kind: DriveKind::Storage,
     }]);
     let mut rt = runtime(app);
     rt.frame(0.0);
@@ -643,6 +646,7 @@ fn tab_reaches_a_mounted_drives_eject_button() {
         name: "stick".to_owned(),
         device: "/dev/stick".to_owned(),
         mountpoint: Some(dir.path().join("alpha")),
+        kind: DriveKind::Storage,
     }]);
     let mut rt = runtime(app);
     rt.frame(0.0);
@@ -740,6 +744,7 @@ fn inserting_at_a_visible_index_counts_a_listed_volume() {
         name: "stick".to_owned(),
         device: "/dev/stick".to_owned(),
         mountpoint: None,
+        kind: DriveKind::Storage,
     }]);
 
     assert!(app.places.insert(
@@ -796,12 +801,14 @@ fn a_picker_never_mounts_or_unmounts_a_drive() {
             name: "stick".to_owned(),
             device: "/dev/stick".to_owned(),
             mountpoint: None,
+            kind: DriveKind::Storage,
         },
         Drive {
             id: "volume:mounted".to_owned(),
             name: "mounted".to_owned(),
             device: "/dev/mounted".to_owned(),
             mountpoint: Some(alpha.clone()),
+            kind: DriveKind::Storage,
         },
     ]);
     app.pick = Some(Pick::new(&Request {

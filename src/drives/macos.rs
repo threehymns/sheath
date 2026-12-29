@@ -1,21 +1,24 @@
 //! macOS drives through `/Volumes` and `diskutil`.
 //!
 //! A mounted volume is only a drive when `diskutil info` says it is a local, non-virtual
-//! external disk. That keeps internal partitions, mounted disk images and network shares out of
-//! the sidebar, and gives the row the disk identifier the unmount command wants.
+//! external disk, or an optical disc (CD, DVD or Blu-ray), which is removable media even in a
+//! drive built into the Mac. That keeps internal partitions, mounted disk images and network
+//! shares out of the sidebar, and gives the row the disk identifier the unmount command wants.
 //!
 //! An external disk the user has unmounted no longer has an entry under `/Volumes`, so
 //! `diskutil list external` finds it and `diskutil info` says which entries are volumes rather
 //! than EFI partitions or APFS snapshots.
+//!
+//! Phones and PTP cameras do not mount as volumes on macOS, so they cannot be listed here.
 
-use super::{Drive, detail};
+use super::{Drive, DriveKind, detail};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(super) fn probe() -> Result<Vec<Drive>, String> {
     let mut drives = mounted();
-    for (device, name) in unmounted()? {
+    for (device, name, kind) in unmounted()? {
         if drives.iter().any(|drive| drive.device == device) {
             continue;
         }
@@ -24,6 +27,7 @@ pub(super) fn probe() -> Result<Vec<Drive>, String> {
             name,
             device,
             mountpoint: None,
+            kind,
         });
     }
     Ok(drives)
@@ -64,8 +68,15 @@ pub(super) fn unmount(drive: &Drive) -> Result<(), String> {
         .path()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(&drive.device));
+    // `Eject` unmounts a disc and opens the drive; `unmount` leaves the disc in place, which
+    // is right for a drive whose volume is the mounted thing.
+    let verb = if drive.kind == DriveKind::Optical {
+        "eject"
+    } else {
+        "unmount"
+    };
     let output = Command::new("diskutil")
-        .arg("unmount")
+        .arg(verb)
         .arg(&target)
         .output()
         .map_err(|err| format!("Could not unmount “{}”: {err}", drive.name))?;
@@ -111,17 +122,19 @@ fn mounted() -> Vec<Drive> {
             // Network shares do not answer `diskutil info`; they are not local drives.
             continue;
         };
+        let optical = is_optical(&info);
         // Older `diskutil` prints `Internal: Yes`; newer versions name the connection instead.
         let internal = field(&info, "Internal")
             .is_some_and(|internal| internal.eq_ignore_ascii_case("yes"))
             || field(&info, "Device Location")
                 .is_some_and(|location| location.eq_ignore_ascii_case("internal"));
-        if internal {
+        if internal && !optical {
             continue;
         }
-        // A mounted disk image is ejectable, but it is not an external disk.
-        if field(&info, "Virtual")
-            .is_some_and(|virtual_disk| virtual_disk.eq_ignore_ascii_case("yes"))
+        // A mounted disk image is ejectable, but it is not an external disk or a disc.
+        if !optical
+            && field(&info, "Virtual")
+                .is_some_and(|virtual_disk| virtual_disk.eq_ignore_ascii_case("yes"))
         {
             continue;
         }
@@ -140,6 +153,11 @@ fn mounted() -> Vec<Drive> {
             name,
             device,
             mountpoint: Some(path),
+            kind: if optical {
+                DriveKind::Optical
+            } else {
+                DriveKind::Storage
+            },
         });
     }
     drives
@@ -148,7 +166,7 @@ fn mounted() -> Vec<Drive> {
 /// External volumes that are not mounted. They have no entry in `/Volumes`, so their names
 /// come from `diskutil info`. A `diskutil` that will not run or exits badly is a probe failure
 /// the app reports, not an empty list that looks like a machine with no drives.
-fn unmounted() -> Result<Vec<(String, String)>, String> {
+fn unmounted() -> Result<Vec<(String, String, DriveKind)>, String> {
     let output = Command::new("diskutil")
         .args(["list", "external"])
         .output()
@@ -183,9 +201,26 @@ fn unmounted() -> Result<Vec<(String, String)>, String> {
         if field(&info, "File System Personality").is_none_or(|kind| kind.is_empty()) {
             continue;
         }
-        found.push((identifier, name));
+        let kind = if is_optical(&info) {
+            DriveKind::Optical
+        } else {
+            DriveKind::Storage
+        };
+        found.push((identifier, name, kind));
     }
     Ok(found)
+}
+
+/// Whether `diskutil info` describes an optical disc or drive. Those fields are printed only
+/// for CDs, DVDs and Blu-rays.
+fn is_optical(info: &str) -> bool {
+    ["Optical Media Type", "Optical Drive Type"]
+        .iter()
+        .any(|key| {
+            field(info, key).is_some_and(|kind| {
+                !kind.is_empty() && !kind.eq_ignore_ascii_case("not applicable")
+            })
+        })
 }
 
 /// The volume identifiers in `diskutil list external`: a volume is `diskN sM`, with one `s`.
@@ -240,6 +275,20 @@ fn field(info: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optical_media_is_found_by_its_drive_or_media_type() {
+        let disc = concat!(
+            "   Device Identifier:        disk4\n",
+            "   Internal:                  Yes\n",
+            "   Optical Drive Type:       CD-ROM, CD-R, CD-RW, DVD-ROM\n",
+            "   Optical Media Type:       DVD-R\n",
+        );
+        assert!(is_optical(disc), "a built-in DVD drive is removable media");
+        assert!(!is_optical(
+            "   Device Identifier:        disk3s1\n   Internal:                  No\n"
+        ));
+    }
 
     #[test]
     fn a_listing_names_volumes_but_not_whole_disks_or_snapshots() {
