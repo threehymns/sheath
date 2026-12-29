@@ -5,7 +5,7 @@ pub fn mime_globs(mime: &str) -> &'static [&'static str] {
     let mime = mime
         .split(';')
         .next()
-        .unwrap_or(mime)
+        .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
     match mime.as_str() {

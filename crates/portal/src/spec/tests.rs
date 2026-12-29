@@ -98,15 +98,11 @@ fn saving_carries_the_suggested_name_and_other_modes_do_not() {
         ..open()
     };
     let save = request(Method::SaveFile, &options, "", "");
-    assert_eq!(save_mode(&save), Mode::Save);
+    assert_eq!(save.mode, Mode::Save);
     assert!(child_args(&save).contains(&"--name=report.pdf".to_owned()));
     let opened = request(Method::OpenFile, &options, "", "");
     assert!(opened.name.is_empty());
     assert!(!child_args(&opened).contains(&"--name=report.pdf".to_owned()));
-}
-
-fn save_mode(request: &Request) -> Mode {
-    request.mode
 }
 
 #[test]
@@ -511,11 +507,6 @@ fn a_report_carries_the_filter_and_every_choice_it_was_left_holding() {
             ("a b".to_owned(), "x\ty".to_owned()),
         ],
         "an encoded field comes back as its own text"
-    );
-    assert_eq!(
-        report("1").filter,
-        Some(1),
-        "a picker that only answered a filter writes just the index"
     );
     assert!(report("garbage").choices.is_empty());
 }

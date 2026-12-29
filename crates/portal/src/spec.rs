@@ -307,10 +307,7 @@ pub fn validate_names(names: &[PathBuf]) -> Result<(), String> {
 fn is_plain_file_name(name: &Path) -> bool {
     let single = name.file_name() == Some(name.as_os_str());
     let bytes = name.as_os_str().as_encoded_bytes();
-    let trailing_separator = bytes
-        .last()
-        .is_some_and(|byte| std::path::is_separator(*byte as char));
-    single && !trailing_separator && !bytes.contains(&0)
+    single && !bytes.contains(&0)
 }
 
 /// The answer to a `SaveFiles` request: each requested name joined onto the folder the picker
