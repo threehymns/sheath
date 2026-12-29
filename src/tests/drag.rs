@@ -1709,9 +1709,7 @@ fn an_own_drag_from_another_window_dropped_on_an_unmounted_volumes_edge_adds_the
     .unwrap();
     let mut source_window = app(&dir);
     source_window.select_id("f:file2.txt");
-    source_window.own_drag_out = true;
-    source_window.own_drag_pressed = Some("f:file2.txt".to_owned());
-    source_window.clear_own_drop_left();
+    source_window.begin_external_drag("f:file2.txt");
 
     let mut app = app(&dir);
     app.places = crate::places::Places::at(file);
