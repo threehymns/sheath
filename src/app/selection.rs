@@ -448,6 +448,7 @@ impl App {
     }
 
     fn select_at(&mut self, index: usize, mods: Mods) {
+        self.pending_select = None;
         let toggle = mods.cmd || mods.ctrl;
         let mode = if mods.shift {
             if toggle {

@@ -225,6 +225,7 @@ impl App {
         // now rather than as it was when the search began.
         let placeholder = scan.placeholder;
         let failed = scan.error.is_some();
+        let partial = scan.partial;
         self.listing.adopt(scan.entries);
         self.error = scan.error;
         if self
@@ -235,7 +236,7 @@ impl App {
         {
             self.error = Some(error);
         }
-        self.visit_snapshot = !placeholder && !failed;
+        self.visit_snapshot = !placeholder && !failed && !partial;
         if self.visit_snapshot {
             self.visit_count = Some(self.listing.folder_len());
             self.prune_visit();
@@ -728,8 +729,8 @@ mod tests {
         fs::write(
             dir.path().join("config.kdl"),
             format!(
-                "folder-rule \"here\" {{\n    match path=\"{}\" min-items=4\n    layout grid\n}}\n",
-                dir.path().display()
+                "folder-rule \"here\" {{\n    match path={} min-items=4\n    layout grid\n}}\n",
+                crate::rules::quote(&dir.path().display().to_string())
             ),
         )
         .unwrap();
@@ -762,6 +763,7 @@ mod tests {
         entries: Vec<Entry>,
         error: Option<String>,
         placeholder: bool,
+        partial: bool,
     ) -> crate::app::scan::Scan {
         crate::app::scan::Scan {
             path: app.cwd.clone(),
@@ -773,6 +775,7 @@ mod tests {
             folders_first: app.config.folders_first,
             sorted: true,
             placeholder,
+            partial,
         }
     }
 
@@ -785,8 +788,8 @@ mod tests {
         fs::write(
             dir.path().join("config.kdl"),
             format!(
-                "folder-rule \"here\" {{\n    match path=\"{}\" min-items=4\n    layout grid\n}}\n",
-                dir.path().display()
+                "folder-rule \"here\" {{\n    match path={} min-items=4\n    layout grid\n}}\n",
+                crate::rules::quote(&dir.path().display().to_string())
             ),
         )
         .unwrap();
@@ -796,7 +799,7 @@ mod tests {
         assert!(!app.is_grid());
         assert!(app.visit.layout.is_some());
 
-        let placeholder = scan_for(&app, Vec::new(), None, true);
+        let placeholder = scan_for(&app, Vec::new(), None, true, false);
         assert!(app.apply_scan(placeholder));
         assert!(
             app.visit.layout.is_some(),
@@ -822,8 +825,8 @@ mod tests {
         fs::write(
             dir.path().join("config.kdl"),
             format!(
-                "folder-rule \"here\" {{\n    match path=\"{}\" min-items=4\n    layout grid\n}}\n",
-                dir.path().display()
+                "folder-rule \"here\" {{\n    match path={} min-items=4\n    layout grid\n}}\n",
+                crate::rules::quote(&dir.path().display().to_string())
             ),
         )
         .unwrap();
@@ -838,6 +841,7 @@ mod tests {
             Vec::new(),
             Some("Couldn’t open the folder".to_owned()),
             false,
+            false,
         );
         assert!(app.apply_scan(failed));
         assert!(
@@ -850,6 +854,47 @@ mod tests {
         assert!(
             app.visit.layout.is_some(),
             "a setting action does not prune against the failed snapshot"
+        );
+        app.toggle_layout();
+        assert!(
+            app.is_grid(),
+            "the toggle applies against the last valid count"
+        );
+        assert!(app.visit.layout.is_some());
+    }
+
+    #[test]
+    fn a_partial_scan_does_not_prune_the_visit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        fs::write(
+            dir.path().join("config.kdl"),
+            format!(
+                "folder-rule \"here\" {{\n    match path={} min-items=4\n    layout grid\n}}\n",
+                crate::rules::quote(&dir.path().display().to_string())
+            ),
+        )
+        .unwrap();
+        let mut app = open_app_in_config_dir(&dir);
+        assert!(app.is_grid());
+        app.toggle_layout();
+        assert!(!app.is_grid());
+        assert!(app.visit.layout.is_some());
+
+        let partial = scan_for(&app, Vec::new(), None, false, true);
+        assert!(app.apply_scan(partial));
+        assert!(
+            app.visit.layout.is_some(),
+            "the partial read does not prune the override"
+        );
+        assert!(!app.is_grid(), "the visit override still wins");
+
+        app.toggle_hidden();
+        assert!(
+            app.visit.layout.is_some(),
+            "a setting action does not prune against the partial snapshot"
         );
         app.toggle_layout();
         assert!(
@@ -899,5 +944,36 @@ mod tests {
             "clearing the search spends the selection it kept"
         );
         assert!(app.pending_select.is_none());
+    }
+
+    #[test]
+    fn an_explicit_selection_retires_a_pending_selection() {
+        let dir = fixture();
+        let mut app = open_app(&dir);
+        app.search = rune::TextEdit::new("file");
+        app.apply_filter();
+        app.settle_find();
+        app.pending_select = Some((vec![super::super::entry::row_id(None, "notes.md")], true));
+        app.reload();
+        app.settle_scan();
+        assert!(
+            app.pending_select.is_some(),
+            "the plain selection waits while the search shows"
+        );
+        let index = (0..app.listing.len())
+            .find(|&i| app.listing.row_id(i) == Some("f:file2.txt"))
+            .expect("the search result is listed");
+        app.click_row(index, rune::Mods::default(), &mut rune::Tx::default());
+        assert!(
+            app.pending_select.is_none(),
+            "clicking a row retires the pending selection"
+        );
+        app.search = rune::TextEdit::new("");
+        app.apply_filter();
+        assert_eq!(
+            app.selected(),
+            Some("f:file2.txt"),
+            "clearing the search keeps the row the user chose"
+        );
     }
 }

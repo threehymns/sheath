@@ -290,6 +290,7 @@ impl App {
             folders_first,
             sorted: false,
             placeholder: false,
+            partial: false,
         })
     }
 }
