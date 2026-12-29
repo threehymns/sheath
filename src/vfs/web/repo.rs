@@ -33,11 +33,24 @@ pub(super) fn repo_for(path: &Path) -> Option<(&'static str, &'static str, &'sta
 /// reads do not retry it in a loop — explicit Refresh clears the mark and retries.
 pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'static str) {
     let root = PathBuf::from(dir);
-    if !with(|tree| tree.repo.pending.insert(root.clone())) {
+    let Some(token) = with(|tree| {
+        if !tree.repo.pending.insert(root.clone()) {
+            return None;
+        }
+        tree.repo.next_token += 1;
+        let token = tree.repo.next_token;
+        tree.repo.tokens.insert(root.clone(), token);
+        Some(token)
+    }) else {
         return;
-    }
+    };
     let listed = root.clone();
     browser::tree(repo, branch, move |result| {
+        // A callback whose token is no longer live is stale: a refresh dropped it, or a newer
+        // fetch replaced it, and its rows or failure must not land over the newer state.
+        if !with(|tree| tree.repo.tokens.get(&listed) == Some(&token)) {
+            return;
+        }
         let error = match result {
             Ok(entries) => {
                 with(|tree| {
@@ -87,6 +100,7 @@ pub(super) fn request_repo(dir: &'static str, repo: &'static str, branch: &'stat
         // when invalidate dropped the pending mark mid-flight) must not fail or unlist it.
         let already_listed = with(|tree| {
             tree.repo.pending.remove(&listed);
+            tree.repo.tokens.remove(&listed);
             if error.is_some() && !tree.repo.listed.contains(&listed) {
                 tree.repo.failed.insert(listed.clone());
             }

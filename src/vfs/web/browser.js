@@ -47,13 +47,24 @@ export async function loadFiles(names) {
     return out;
 }
 
+// Writes a file handle's contents and aborts the stream when a write fails, so the temporary
+// file is dropped instead of left open behind the error.
+async function writeFile(handle, data) {
+    const writable = await handle.createWritable();
+    try {
+        await writable.write(data);
+        await writable.close();
+    } catch (error) {
+        await writable.abort().catch(() => {});
+        throw error;
+    }
+}
+
 export function saveFile(name, text, cb) {
     enqueueOpfs(async () => {
         const root = await opfs();
         const handle = await root.getFileHandle(name, { create: true });
-        const writable = await handle.createWritable();
-        await writable.write(text);
-        await writable.close();
+        await writeFile(handle, text);
     })
         .then(() => cb?.(""))
         .catch((error) => {
@@ -104,12 +115,21 @@ export function listFolder(id, path, cb) {
         for await (const entry of dir.values()) {
             if (entry.kind === "directory") {
                 out.push({ name: entry.name, dir: true, size: 0, modified: 0, text: null });
-            } else {
-                const file = await entry.getFile();
-                const text =
-                    file.size <= PREVIEW_LIMIT && TEXT.test(entry.name) ? await file.text() : null;
-                out.push({ name: entry.name, dir: false, size: file.size, modified: file.lastModified, text });
+                continue;
             }
+            let file;
+            try {
+                file = await entry.getFile();
+            } catch {
+                // A file removed or locked while the folder is listed is left out instead of
+                // failing the whole listing.
+                continue;
+            }
+            let text = null;
+            if (file.size <= PREVIEW_LIMIT && TEXT.test(entry.name)) {
+                text = await file.text().catch(() => null);
+            }
+            out.push({ name: entry.name, dir: false, size: file.size, modified: file.lastModified, text });
         }
         return JSON.stringify(out);
     }).then(
@@ -146,9 +166,7 @@ async function copyHandle(source, destDir, name) {
         for await (const child of source.values()) await copyHandle(child, dest, child.name);
     } else {
         const dest = await destDir.getFileHandle(name, { create: true });
-        const writable = await dest.createWritable();
-        await writable.write(await (await source.getFile()).arrayBuffer());
-        await writable.close();
+        await writeFile(dest, await (await source.getFile()).arrayBuffer());
     }
 }
 
@@ -156,9 +174,7 @@ export function writeFolderFile(id, path, contents, cb) {
     enqueue(async () => {
         const { dir, name } = await locate(id, path);
         const handle = await dir.getFileHandle(name, { create: true });
-        const writable = await handle.createWritable();
-        await writable.write(contents);
-        await writable.close();
+        await writeFile(handle, contents);
     }).then(
         () => cb(""),
         (error) => cb(String(error)),

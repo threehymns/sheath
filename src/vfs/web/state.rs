@@ -141,34 +141,7 @@ pub fn request_preview(
     }
     let path = path.to_path_buf();
     browser::preview(id, &rel, max, move |result| {
-        let decoded = match result {
-            browser::Previewed::Rgba {
-                width,
-                height,
-                pixels,
-            } => Decoded {
-                path,
-                modified,
-                size,
-                max,
-                scale,
-                width,
-                height,
-                pixels,
-                error: None,
-            },
-            browser::Previewed::Failed(error) => Decoded {
-                path,
-                modified,
-                size,
-                max,
-                scale,
-                width: 0,
-                height: 0,
-                pixels: Vec::new(),
-                error: Some(error),
-            },
-        };
+        let decoded = decoded(result, path, modified, size, max, scale);
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             state
@@ -209,7 +182,7 @@ pub fn request_thumbnail(
     }
     let path = path.to_path_buf();
     browser::preview(id, &rel, max, move |result| {
-        let decoded = thumbnail_of(result, path, modified, size, max, scale);
+        let decoded = decoded(result, path, modified, size, max, scale);
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             state
@@ -227,7 +200,9 @@ pub fn take_thumbnail() -> Option<Decoded> {
     STATE.with(|state| state.borrow_mut().thumbnails.pop_front())
 }
 
-fn thumbnail_of(
+/// One browser decode answer as the queue entry the next frame drains, for a preview and a
+/// thumbnail alike.
+fn decoded(
     result: browser::Previewed,
     path: PathBuf,
     modified: Option<SystemTime>,
