@@ -1571,20 +1571,20 @@ fn stream_tar_entry(
         let reader = open_reader(file, gz)?;
         let mut archive = tar::Archive::new(reader);
         let entries = archive.entries().map_err(|err| err.to_string())?;
-        stream_tar_entry_from(entries, name, to, exclusive)
+        stream_tar_entry_from(entries, name, out, to)
     } else {
         let handle = File::open(file).map_err(|err| err.to_string())?;
         let mut archive = tar::Archive::new(handle);
         let entries = archive.entries_with_seek().map_err(|err| err.to_string())?;
-        stream_tar_entry_from(entries, name, to, exclusive)
+        stream_tar_entry_from(entries, name, out, to)
     }
 }
 
 fn stream_tar_entry_from<'a, R: Read + 'a>(
     entries: impl Iterator<Item = std::io::Result<tar::Entry<'a, R>>>,
     name: &str,
+    out: &mut File,
     to: &Path,
-    exclusive: bool,
 ) -> Result<(), String> {
     for entry in entries {
         let mut entry = entry.map_err(|err| err.to_string())?;
