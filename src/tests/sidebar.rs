@@ -380,39 +380,24 @@ fn the_sidebar_takes_the_folder_on_screen_as_a_place() {
 #[test]
 fn a_builtin_missing_at_open_appears_when_its_folder_is_created() {
     let home = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let file = state.path().join("places.kdl");
-    // The builtin anchors under the real home folder, so point HOME at an empty one and
-    // XDG_CONFIG_HOME at an empty folder for the load alone, then put both back at once.
-    // SAFETY: the test process owns its environment; the window where they differ covers
-    // only this `Places::at` call.
-    let previous_home = std::env::var_os("HOME");
-    let previous_config = std::env::var_os("XDG_CONFIG_HOME");
-    unsafe {
-        std::env::set_var("HOME", home.path());
-        std::env::set_var("XDG_CONFIG_HOME", config.path());
-    }
-    let places = Places::at(file);
-    unsafe {
-        match &previous_home {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
-        match &previous_config {
-            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-    }
+    let downloads = home.path().join("Downloads");
+    write_places(
+        &file,
+        &[("downloads".to_owned(), downloads.display().to_string())],
+        "",
+    );
 
-    let downloads = places
+    let places = Places::at(file);
+    let place = places
         .get("downloads")
         .expect("the builtin is kept even though its folder was missing at open");
     assert!(
-        !downloads.is_available_on(&Drives::default()),
+        !place.is_available_on(&Drives::default()),
         "and reads as unavailable while the folder is missing"
     );
-    fs::create_dir(home.path().join("Downloads")).unwrap();
+    fs::create_dir(&downloads).unwrap();
     assert!(
         places
             .get("downloads")
