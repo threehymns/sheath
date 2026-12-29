@@ -1,5 +1,9 @@
 use crate::app::App;
-use rune::Tx;
+use rune::{Tx, WakeKey};
+
+/// The blink timer's replaceable wake token (see `scrolling.rs` for the poll's other
+/// keys): re-asking each poll replaces the one pending entry.
+const BLINK_WAKE: WakeKey = WakeKey::new(5);
 
 impl App {
     /// Shows the pane, or collapses it. Opening starts a shell in the folder on screen the first
@@ -93,7 +97,9 @@ impl App {
             // A blinking cursor asks for the frame that shows its next half, and nothing else:
             // a solid cursor leaves the loop idle.
             if let Some(wait) = drain.blink {
-                tx.wake_after(wait);
+                tx.wake_after_key(BLINK_WAKE, wait);
+            } else {
+                tx.cancel_wake(BLINK_WAKE);
             }
             redraw
         }
@@ -122,5 +128,26 @@ impl App {
     pub fn remember_terminal_height(&mut self) {
         let height = self.term.height();
         self.save_session(|session| session.remember_pane(height));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A keyed wake replaces, and a cancel removes, the deadline stored under its key. The
+    /// blink key must not share a key with the poll's other timers, or the terminal's cancel
+    /// would drop another timer's wake and that timer's ask would replace the cursor blink.
+    #[test]
+    fn the_blink_wake_shares_no_key_with_the_polls_other_timers() {
+        for (name, key) in [
+            ("drives", super::super::scrolling::DRIVES_WAKE),
+            ("watch", super::super::scrolling::WATCH_WAKE),
+            ("toast", super::super::scrolling::TOAST_WAKE),
+            ("drag edge", super::super::scrolling::DRAG_EDGE_WAKE),
+            ("session settle", super::super::scrolling::SETTLE_WAKE),
+        ] {
+            assert!(BLINK_WAKE != key, "the blink wake shares the {name} key");
+        }
     }
 }

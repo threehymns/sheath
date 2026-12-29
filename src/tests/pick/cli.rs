@@ -1,6 +1,6 @@
 //! The command line, its globs, and the name a Save answers with.
 
-use super::support::{documents, markdown, request};
+use super::support::{documents, markdown, request, words};
 use crate::app::pick::{self, Filter, Mode};
 use std::path::PathBuf;
 
@@ -171,15 +171,10 @@ fn picker_options_without_pick_are_refused_not_stripped() {
     assert!(request.start.is_some());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_trailer_command_takes_exactly_its_words() {
     use crate::cli::{Trailer, classify_trailer};
-    let words = |words: &[&str]| {
-        words
-            .iter()
-            .map(|word| (*word).to_owned())
-            .collect::<Vec<_>>()
-    };
     assert_eq!(
         classify_trailer(&words(&["portal", "install"])),
         Some(Ok(Trailer::Install))
@@ -336,27 +331,19 @@ fn the_picker_arguments_are_kept_apart_from_runes_own() {
         !rune.contains(&"--help".to_owned()),
         "Rune is never handed the picker's value"
     );
-    if !rune::tooling::Args::flags().is_empty() {
-        assert_eq!(
-            rune,
-            ["--snap", "out.png"],
-            "Rune keeps the word its flag reads"
-        );
-        assert_eq!(
-            picker,
-            ["--pick", "--title", "--help", "--in", start.as_str()]
-        );
-    }
+    assert_eq!(
+        rune,
+        ["--snap", "out.png"],
+        "Rune keeps the word its flag reads"
+    );
+    assert_eq!(
+        picker,
+        ["--pick", "--title", "--help", "--in", start.as_str()]
+    );
 }
 
 #[test]
 fn a_flag_no_one_reads_is_named() {
-    let words = |words: &[&str]| {
-        words
-            .iter()
-            .map(|word| (*word).to_owned())
-            .collect::<Vec<String>>()
-    };
     assert_eq!(
         pick::unknown(&words(&["--bogus"])).as_deref(),
         Some("--bogus"),

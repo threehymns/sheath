@@ -1,4 +1,4 @@
-use rune::{El, Icon, col, el, icon, row, text};
+use rune::{Color, El, Icon, col, el, icon, row, text};
 use rune_kit::Kit;
 
 pub const ROW_HEIGHT: f32 = 48.0;
@@ -6,9 +6,11 @@ pub const ROW_HEIGHT: f32 = 48.0;
 pub const ROW_INSET: f32 = 16.0;
 
 pub fn settings_section(k: &Kit, key: &str, title: &str, rows: Vec<El>) -> El {
-    settings_section_action(k, key, title, None, rows, true)
+    settings_section_action(k, key, title, None, rows, true, None)
 }
 
+/// A titled card of rows. `highlight` overrides the card's fill and border while a search
+/// result has just landed on the section.
 pub fn settings_section_action(
     k: &Kit,
     key: &str,
@@ -16,6 +18,7 @@ pub fn settings_section_action(
     action: Option<El>,
     rows: Vec<El>,
     clip: bool,
+    highlight: Option<(Color, Color)>,
 ) -> El {
     let mut body = col().key(format!("{key}-rows")).w_full();
     for (index, row) in rows.into_iter().enumerate() {
@@ -29,15 +32,16 @@ pub fn settings_section_action(
     } else {
         body
     };
-    let card = k.elevate(
-        col()
-            .key(format!("{key}-card"))
-            .w_full()
-            .radius(k.radius.lg)
-            .fill(k.c.bg_base)
-            .child(body),
-        &k.elevation.raised,
-    );
+    let mut card_body = col()
+        .key(format!("{key}-card"))
+        .w_full()
+        .radius(k.radius.lg)
+        .fill(k.c.bg_base)
+        .child(body);
+    if let Some((fill, border)) = highlight {
+        card_body = card_body.fill(fill).border(1.0, border);
+    }
+    let card = k.elevate(card_body, &k.elevation.raised);
     let mut label = row().w_full().min_h(20.0).gap(8.0).center_y().child(
         text(title)
             .key(format!("{key}-label"))

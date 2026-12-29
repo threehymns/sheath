@@ -38,6 +38,7 @@ mod cli;
 mod glob;
 mod keys;
 mod name;
+mod selection_cache;
 mod suggest;
 
 pub use args::{command_line, rune_args, unknown_flag};
@@ -177,18 +178,7 @@ impl Filter {
             return self.globs.iter().any(|glob| glob_matches(glob, name));
         }
         if name.is_ascii() {
-            // An ASCII-compiled glob matches byte-wise with no allocation. A non-ASCII glob
-            // against an ASCII name goes through the string matcher, which lowers by char.
-            self.compiled
-                .iter()
-                .zip(&self.globs)
-                .any(|(glob, pattern)| {
-                    if glob.is_ascii() {
-                        glob.matches(name)
-                    } else {
-                        glob_matches(pattern, name)
-                    }
-                })
+            self.compiled.iter().any(|glob| glob.matches(name))
         } else {
             // Lower the name once for every glob, not once per glob: lowering can expand a
             // char, and a non-ASCII char can lower to ASCII, so no glob is skipped here.
@@ -338,6 +328,8 @@ pub struct Pick {
     pub(super) suggested_hidden: bool,
     /// The folder listing the names are filtered from, read once per folder version.
     pub(super) cached_listing: ListingCache,
+    /// The selected paths and mirror names, built once per listing/selection/filter state.
+    selection_cache: selection_cache::PickSelectionCache,
     /// Whether typing has asked for completion. A row's name or a finished file turns it off.
     pub(super) suggesting: bool,
     /// Whether Up or Down moved through the list, so Return takes the row rather than answering
@@ -434,6 +426,7 @@ impl Pick {
                 mtime: None,
                 names: Vec::new(),
             },
+            selection_cache: selection_cache::PickSelectionCache::default(),
             suggesting: false,
             suggestion_moved: false,
             titled: false,

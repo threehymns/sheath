@@ -256,8 +256,10 @@ impl App {
         let last = pick
             .choices
             .get(index)
-            .map(|choice| choice.choice.values.len())
-            .unwrap_or(0)
+            .expect("an open choice menu names a choice")
+            .choice
+            .values
+            .len()
             .saturating_sub(1);
         match event.key {
             Key::Escape => pick.choice_menu = None,
@@ -344,6 +346,9 @@ impl App {
     /// The window closed without a decision: that is a cancellation, and a choice or failure
     /// already recorded stands.
     pub(crate) fn pick_closed(&mut self) {
+        // `on_close` routes every window close here: a browser window closing owes its
+        // debounced session write before Rune's fast exit, and a picker keeps none.
+        self.flush_session();
         if self.pick.is_some() {
             let _ = STATUS.compare_exchange(-1, CANCELLED, Ordering::Relaxed, Ordering::Relaxed);
         }

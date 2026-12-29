@@ -4,13 +4,13 @@
 use crate::grid::{Frame, Line, Pen};
 use crate::raster::Raster;
 
-use super::{palette, pixel, run};
+use super::{emoji_font_present, palette, pixel, run};
 
 /// An emoji the mono cannot draw comes from the system's colour emoji font, the way Rune draws
 /// one in its text: in its own colours, centred across the two cells it covers.
 #[test]
 fn a_colour_emoji_is_drawn_in_colour_across_its_two_cells() {
-    if crate::fonts::emoji_face().is_none() {
+    if !emoji_font_present() {
         eprintln!("skipping: no colour emoji font installed");
         return;
     }
@@ -53,7 +53,7 @@ fn a_colour_emoji_is_drawn_in_colour_across_its_two_cells() {
 /// column of its own, so the cell after the pair starts two columns along.
 #[test]
 fn a_combining_emoji_is_one_cell_wide() {
-    if crate::fonts::emoji_face().is_none() {
+    if !emoji_font_present() {
         eprintln!("skipping: no colour emoji font installed");
         return;
     }

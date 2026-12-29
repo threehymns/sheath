@@ -101,7 +101,7 @@ fn a_changed_image_repaints_only_the_bands_it_covers() {
         images: vec![placement(Arc::clone(&green), 0.0, ImageLayer::BelowText)],
         ..Frame::default()
     };
-    let mut streamed_is_whole = |frame: &Frame| {
+    let streamed_is_whole = |frame: &Frame| {
         picture(frame, 8.0, 16.0, 1.0, palette()).expect("an image");
         let (_, _, whole) = Raster::new()
             .compose(frame, 8.0, 16.0, 1.0, palette())

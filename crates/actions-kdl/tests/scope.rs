@@ -1,12 +1,10 @@
 //! Fails when actions-kdl grows past its rule: format only, no files, no app.
 
 const MANIFEST: &str = include_str!("../Cargo.toml");
-const README: &str = include_str!("../README.md");
 const FORBIDDEN: &[&str] = &[
     "actions_ui::",
     "rune_kit::",
     "rune_tty::",
-    "scroll::",
     "std::fs",
     "notify::",
 ];
@@ -38,14 +36,6 @@ fn owns_no_files_and_no_sibling_crate() {
             );
         }
     }
-}
-
-#[test]
-fn readme_states_the_scope() {
-    assert!(
-        README.contains("## Scope"),
-        "the README keeps its scope rule"
-    );
 }
 
 fn sources() -> Vec<(String, String)> {

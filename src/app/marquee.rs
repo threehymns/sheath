@@ -1,4 +1,4 @@
-use super::{App, FILES};
+use super::App;
 use std::collections::BTreeSet;
 
 pub struct Marquee {
@@ -56,7 +56,7 @@ impl App {
             return BTreeSet::new();
         }
         let view = self.rows_view;
-        let offset = self.list_scroll() - self.overshoot(FILES);
+        let offset = self.list_scroll();
         let height = self.content_height();
         let top = (a.1.min(b.1) - view[1] + offset).clamp(0.0, height);
         let bottom = (a.1.max(b.1) - view[1] + offset).clamp(0.0, height);
@@ -88,7 +88,7 @@ impl App {
     }
 
     pub(super) fn rows_at(&self) -> f32 {
-        self.list_scroll() - self.overshoot(FILES)
+        self.list_scroll()
     }
 
     pub fn marquee_rect(&self) -> Option<[f32; 4]> {

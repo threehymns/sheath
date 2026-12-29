@@ -26,17 +26,20 @@ struct WebState {
     dirty: bool,
     wake: Option<Waker>,
     previews: VecDeque<Decoded>,
-    previewing: BTreeSet<PathBuf>,
+    previewing: BTreeSet<(PathBuf, u32, u32)>,
     thumbnails: VecDeque<Decoded>,
-    thumbing: BTreeSet<PathBuf>,
+    thumbing: BTreeSet<(PathBuf, u32, u32)>,
 }
 
-/// A picture from a shared folder, decoded by the browser at preview size. `size` is the
-/// file's size as the asking row listed it, so the answer keys as that row's preview does.
+/// A picture from a shared folder, decoded by the browser at the requested pixel size and
+/// scale. `size` is the file's size as the asking row listed it, so the answer keys as that
+/// row's preview does.
 pub struct Decoded {
     pub path: PathBuf,
     pub modified: Option<SystemTime>,
     pub size: u64,
+    pub max: u32,
+    pub scale: f32,
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
@@ -117,18 +120,26 @@ pub fn take_dirty() -> bool {
 }
 
 /// Asks the browser to decode one shared picture at preview size. The pixels land in
-/// `take_preview`; a second request for the same file while the first is in flight is ignored.
-pub fn request_preview(path: &Path, modified: Option<SystemTime>, size: u64, max: u32) -> bool {
+/// `take_preview`; a second request for the same file at the same size and scale while the
+/// first is in flight is ignored, while a scale change asks again.
+pub fn request_preview(
+    path: &Path,
+    modified: Option<SystemTime>,
+    size: u64,
+    max: u32,
+    scale: f32,
+) -> bool {
     let Some((id, rel)) = grant_for(path) else {
         return false;
     };
     if rel.is_empty() {
         return false;
     }
-    let path = path.to_path_buf();
-    if !STATE.with(|state| state.borrow_mut().previewing.insert(path.clone())) {
+    let slot = (path.to_path_buf(), max, scale.to_bits());
+    if !STATE.with(|state| state.borrow_mut().previewing.insert(slot.clone())) {
         return true;
     }
+    let path = path.to_path_buf();
     browser::preview(id, &rel, max, move |result| {
         let decoded = match result {
             browser::Previewed::Rgba {
@@ -139,6 +150,8 @@ pub fn request_preview(path: &Path, modified: Option<SystemTime>, size: u64, max
                 path,
                 modified,
                 size,
+                max,
+                scale,
                 width,
                 height,
                 pixels,
@@ -148,6 +161,8 @@ pub fn request_preview(path: &Path, modified: Option<SystemTime>, size: u64, max
                 path,
                 modified,
                 size,
+                max,
+                scale,
                 width: 0,
                 height: 0,
                 pixels: Vec::new(),
@@ -156,7 +171,9 @@ pub fn request_preview(path: &Path, modified: Option<SystemTime>, size: u64, max
         };
         STATE.with(|state| {
             let mut state = state.borrow_mut();
-            state.previewing.remove(&decoded.path);
+            state
+                .previewing
+                .remove(&(decoded.path.clone(), decoded.max, decoded.scale.to_bits()));
             state.previews.push_back(decoded);
         });
         wake();
@@ -171,23 +188,33 @@ pub fn take_preview() -> Option<Decoded> {
 
 /// Asks the browser to decode one shared picture at thumbnail size. The pixels land in
 /// `take_thumbnail`, a queue of its own, so thumbnails and the inspector never steal each
-/// other's answers; a second request for the same file while the first is in flight is ignored.
-pub fn request_thumbnail(path: &Path, modified: Option<SystemTime>, size: u64, max: u32) -> bool {
+/// other's answers; a second request for the same file at the same size and scale while the
+/// first is in flight is ignored, while a scale change asks again.
+pub fn request_thumbnail(
+    path: &Path,
+    modified: Option<SystemTime>,
+    size: u64,
+    max: u32,
+    scale: f32,
+) -> bool {
     let Some((id, rel)) = grant_for(path) else {
         return false;
     };
     if rel.is_empty() {
         return false;
     }
-    let path = path.to_path_buf();
-    if !STATE.with(|state| state.borrow_mut().thumbing.insert(path.clone())) {
+    let slot = (path.to_path_buf(), max, scale.to_bits());
+    if !STATE.with(|state| state.borrow_mut().thumbing.insert(slot.clone())) {
         return true;
     }
+    let path = path.to_path_buf();
     browser::preview(id, &rel, max, move |result| {
-        let decoded = thumbnail_of(result, path, modified, size);
+        let decoded = thumbnail_of(result, path, modified, size, max, scale);
         STATE.with(|state| {
             let mut state = state.borrow_mut();
-            state.thumbing.remove(&decoded.path);
+            state
+                .thumbing
+                .remove(&(decoded.path.clone(), decoded.max, decoded.scale.to_bits()));
             state.thumbnails.push_back(decoded);
         });
         wake();
@@ -205,6 +232,8 @@ fn thumbnail_of(
     path: PathBuf,
     modified: Option<SystemTime>,
     size: u64,
+    max: u32,
+    scale: f32,
 ) -> Decoded {
     match result {
         browser::Previewed::Rgba {
@@ -215,6 +244,8 @@ fn thumbnail_of(
             path,
             modified,
             size,
+            max,
+            scale,
             width,
             height,
             pixels,
@@ -224,6 +255,8 @@ fn thumbnail_of(
             path,
             modified,
             size,
+            max,
+            scale,
             width: 0,
             height: 0,
             pixels: Vec::new(),

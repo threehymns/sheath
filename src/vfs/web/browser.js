@@ -4,6 +4,26 @@
 let roots = new Map();
 let nextId = 1;
 
+// Grant operations run one at a time in the order the app asked for them, so a listing
+// requested after a write sees the write's result instead of racing it.
+let queue = Promise.resolve();
+
+function enqueue(task) {
+    const run = queue.then(task);
+    queue = run.catch(() => {});
+    return run;
+}
+
+// OPFS saves and removals run in order too, so a rename's forget-then-save never lets the
+// removal land after the save it was meant to precede.
+let opfsQueue = Promise.resolve();
+
+function enqueueOpfs(task) {
+    const run = opfsQueue.then(task);
+    opfsQueue = run.catch(() => {});
+    return run;
+}
+
 async function opfs() {
     return navigator.storage.getDirectory();
 }
@@ -28,13 +48,13 @@ export async function loadFiles(names) {
 }
 
 export function saveFile(name, text, cb) {
-    opfs()
-        .then(async (root) => {
-            const handle = await root.getFileHandle(name, { create: true });
-            const writable = await handle.createWritable();
-            await writable.write(text);
-            await writable.close();
-        })
+    enqueueOpfs(async () => {
+        const root = await opfs();
+        const handle = await root.getFileHandle(name, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(text);
+        await writable.close();
+    })
         .then(() => cb?.(""))
         .catch((error) => {
             console.warn("sheath: could not save", name, error);
@@ -43,8 +63,7 @@ export function saveFile(name, text, cb) {
 }
 
 export function removeFile(name, cb) {
-    opfs()
-        .then((root) => root.removeEntry(name))
+    enqueueOpfs(() => opfs().then((root) => root.removeEntry(name)))
         .then(() => cb?.(""))
         .catch((error) => {
             // Forgetting a file OPFS never kept is not a failure worth showing.
@@ -69,11 +88,15 @@ export function pickFolder(cb) {
             roots.set(id, handle);
             cb(JSON.stringify({ id, name: handle.name }));
         })
-        .catch((error) => cb(JSON.stringify({ error: String(error) })));
+        .catch((error) => {
+            // Closing the picker is not a failure; stay quiet so no error toast shows.
+            if (error?.name === "AbortError") return;
+            cb(JSON.stringify({ error: String(error) }));
+        });
 }
 
 export function listFolder(id, path, cb) {
-    (async () => {
+    enqueue(async () => {
         let dir = roots.get(id);
         if (!dir) throw new Error("that folder is not open in this tab any more");
         for (const part of path.split("/").filter(Boolean)) dir = await dir.getDirectoryHandle(part);
@@ -88,8 +111,11 @@ export function listFolder(id, path, cb) {
                 out.push({ name: entry.name, dir: false, size: file.size, modified: file.lastModified, text });
             }
         }
-        cb(JSON.stringify(out));
-    })().catch((error) => cb(JSON.stringify({ error: String(error) })));
+        return JSON.stringify(out);
+    }).then(
+        (out) => cb(out),
+        (error) => cb(JSON.stringify({ error: String(error) })),
+    );
 }
 
 async function resolveDir(id, path) {
@@ -127,56 +153,74 @@ async function copyHandle(source, destDir, name) {
 }
 
 export function writeFolderFile(id, path, contents, cb) {
-    (async () => {
+    enqueue(async () => {
         const { dir, name } = await locate(id, path);
         const handle = await dir.getFileHandle(name, { create: true });
         const writable = await handle.createWritable();
         await writable.write(contents);
         await writable.close();
-        cb("");
-    })().catch((error) => cb(String(error)));
+    }).then(
+        () => cb(""),
+        (error) => cb(String(error)),
+    );
 }
 
 export function createFolder(id, path, cb) {
-    (async () => {
+    enqueue(async () => {
         const { dir, name } = await locate(id, path);
         await dir.createDirectory(name);
-        cb("");
-    })().catch((error) => cb(String(error)));
+    }).then(
+        () => cb(""),
+        (error) => cb(String(error)),
+    );
 }
 
 export function removeEntry(id, path, recursive, cb) {
-    (async () => {
+    enqueue(async () => {
         const { dir, name } = await locate(id, path);
         await dir.removeEntry(name, { recursive });
-        cb("");
-    })().catch((error) => cb(String(error)));
+    }).then(
+        () => cb(""),
+        (error) => cb(String(error)),
+    );
 }
 
 export function moveEntry(id, from, to, cb) {
-    (async () => {
+    enqueue(async () => {
         const source = await locate(id, from);
         const handle = await handleAt(source.dir, source.name);
         const target = await locate(id, to);
         const sameDir = from.split("/").slice(0, -1).join("/") === to.split("/").slice(0, -1).join("/");
+        let moved = false;
         if (sameDir && typeof handle.move === "function") {
-            await handle.move(target.name);
-        } else {
+            try {
+                await handle.move(target.name);
+                moved = true;
+            } catch {
+                // Chromium exposes move() on File System Access handles but rejects it
+                // outside OPFS; fall through to the copy-and-remove path.
+            }
+        }
+        if (!moved) {
             await copyHandle(handle, target.dir, target.name);
             await source.dir.removeEntry(source.name, { recursive: true });
         }
-        cb("");
-    })().catch((error) => cb(String(error)));
+    }).then(
+        () => cb(""),
+        (error) => cb(String(error)),
+    );
 }
 
 export function copyEntry(id, from, to, cb) {
-    (async () => {
+    enqueue(async () => {
         const source = await locate(id, from);
         const handle = await handleAt(source.dir, source.name);
         const target = await locate(id, to);
         await copyHandle(handle, target.dir, target.name);
-        cb("");
-    })().catch((error) => cb(String(error)));
+    }).then(
+        () => cb(""),
+        (error) => cb(String(error)),
+    );
 }
 
 // The browser's own decoders handle WebP, AVIF and whatever else it reads, and `from-image`
@@ -286,16 +330,19 @@ export function repoFile(repo, branch, path, cb) {
 }
 
 export function readFolderFile(id, path, cb) {
-    (async () => {
+    enqueue(async () => {
         const parts = path.split("/").filter(Boolean);
         const name = parts.pop();
         let dir = roots.get(id);
         if (!dir) throw new Error("that folder is not open in this tab any more");
         for (const part of parts) dir = await dir.getDirectoryHandle(part);
         const file = await (await dir.getFileHandle(name)).getFile();
-        cb(await file.arrayBuffer());
-    })().catch((error) => {
-        console.warn("sheath: could not read", path, error);
-        cb(null);
-    });
+        return file.arrayBuffer();
+    }).then(
+        (bytes) => cb(bytes),
+        (error) => {
+            console.warn("sheath: could not read", path, error);
+            cb(null);
+        },
+    );
 }

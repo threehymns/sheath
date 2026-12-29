@@ -6,7 +6,7 @@ use crate::vfs as fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Stamp {
     pub modified: Option<SystemTime>,
     pub len: u64,

@@ -12,7 +12,9 @@ use std::process::Command;
 /// volume's own `DriveType` says `Fixed` for an external enclosure's disk, so the bus is what
 /// tells it from the internal one; a USB stick and a card reader land in the same query. iSCSI
 /// and Fibre Channel are left out: they are another machine's disks, not drives to eject.
-const PROBE: &str = "Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem -and $_.BusType -in 'USB','SD','MMC','IEEE1394' } | Get-Partition | Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { '{0}|{1}|{2}' -f $_.DriveLetter, $_.FileSystemLabel, $_.UniqueId }";
+const PROBE: &str = "Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem -and $_.BusType -in 'USB','SD','MMC','1394' } | Get-Partition | Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { 'sheath-drive|{0}|{1}|{2}' -f $_.DriveLetter, $_.FileSystemLabel, $_.UniqueId }";
+
+const LINE_PREFIX: &str = "sheath-drive|";
 
 /// How long an Eject may take to remove the volume before the worker reports a failure.
 const EJECT_TIMEOUT_SECONDS: u64 = 30;
@@ -67,22 +69,62 @@ fn powershell(script: &str) -> Result<String, String> {
     if !output.status.success() {
         return Err(detail(&output));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(decode(&output.stdout))
+}
+
+/// Windows PowerShell 5.1 writes redirected output in the system OEM code page.
+pub(super) fn decode(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+    let needed = unsafe {
+        windows_sys::Win32::Globalization::MultiByteToWideChar(
+            windows_sys::Win32::Globalization::CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        windows_sys::Win32::Globalization::MultiByteToWideChar(
+            windows_sys::Win32::Globalization::CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    wide.truncate(written as usize);
+    String::from_utf16_lossy(&wide)
 }
 
 fn parse(text: &str) -> Vec<Drive> {
     let mut drives = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.splitn(3, '|');
-        let Some(letter) = parts.next().filter(|letter| !letter.is_empty()) else {
+        let Some(rest) = line.strip_prefix(LINE_PREFIX) else {
             continue;
         };
-        let label = parts.next().unwrap_or("");
-        let unique = parts.next().unwrap_or("");
+        let Some((letter, rest)) = rest.split_once('|') else {
+            continue;
+        };
+        if letter.len() != 1 || !letter.as_bytes()[0].is_ascii_alphabetic() {
+            continue;
+        }
+        let Some((label, unique)) = rest.rsplit_once('|') else {
+            continue;
+        };
         let id = if unique.is_empty() {
             format!("volume:{letter}")
         } else {
@@ -114,8 +156,8 @@ mod tests {
         // What the probe prints: the letter, the label, then the volume's unique id, which
         // ends in a backslash of its own.
         let text = concat!(
-            "E|Backup|\\\\?\\Volume{1111-2222}\\\n",
-            "F||\\\\?\\Volume{3333-4444}\\\n",
+            "sheath-drive|E|Backup|\\\\?\\Volume{1111-2222}\\\n",
+            "sheath-drive|F||\\\\?\\Volume{3333-4444}\\\n",
         );
         let drives = parse(text);
         assert_eq!(drives.len(), 2, "{drives:?}");
@@ -127,5 +169,20 @@ mod tests {
             drives[1].name, "F: Drive",
             "an unlabelled volume is named by its letter"
         );
+    }
+
+    #[test]
+    fn a_label_with_a_bar_and_stray_lines_parse_cleanly() {
+        let text = concat!(
+            "Get-Disk : some warning\n",
+            "sheath-drive|E|My | Backup|\\\\?\\Volume{1111-2222}\\\n",
+            "stray|line|here\n",
+            "sheath-drive|F|Photos|\\\\?\\Volume{3333-4444}\\\n",
+        );
+        let drives = parse(text);
+        assert_eq!(drives.len(), 2, "{drives:?}");
+        assert_eq!(drives[0].name, "My | Backup");
+        assert_eq!(drives[0].id, "volume:\\\\?\\Volume{1111-2222}\\");
+        assert_eq!(drives[1].name, "Photos");
     }
 }

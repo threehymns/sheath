@@ -7,13 +7,7 @@ use crate::tests::helpers::{app, fixture, long_folder, runtime};
 use rune_tty::engine::Engine;
 use rune_tty::grid::{Frame, Line, Pen, Run};
 
-fn stats(mut samples: Vec<f64>) -> (f64, f64) {
-    samples.sort_by(f64::total_cmp);
-    (
-        samples[samples.len() / 2],
-        samples[(samples.len() as f64 * 0.95) as usize],
-    )
-}
+use super::perf_search::stats;
 
 /// A screen of mixed weight and colour: what `cargo build` output looks like.
 fn vt_screen(rows: usize, cols: usize) -> String {
@@ -65,6 +59,61 @@ fn styled_frame(rows: usize, cols: usize) -> Frame {
     }
     frame.cursor = Some((6, rows as u16 - 1));
     frame
+}
+
+/// Restores `SHELL` when a benchmark that set it ends, panic included.
+struct ShellGuard {
+    prior: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ShellGuard {
+    fn set(script: &std::path::Path) -> Self {
+        static SHELL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = SHELL.lock().unwrap_or_else(|err| err.into_inner());
+        let prior = std::env::var_os("SHELL");
+        // SAFETY: the lock serializes the benchmarks that change `SHELL`, and the guard
+        // restores the previous value on drop.
+        unsafe { std::env::set_var("SHELL", script) };
+        Self { prior, _lock: lock }
+    }
+}
+
+impl Drop for ShellGuard {
+    fn drop(&mut self) {
+        match &self.prior {
+            // SAFETY: the guard holds the lock that serializes `SHELL` changes.
+            Some(value) => unsafe { std::env::set_var("SHELL", value) },
+            // SAFETY: the guard holds the lock that serializes `SHELL` changes.
+            None => unsafe { std::env::remove_var("SHELL") },
+        }
+    }
+}
+
+/// Times the pane's own frames on `rt` with a prepared screen: idle frames, and frames with
+/// one row changing (a keystroke echo). `label` names the window in the printed lines.
+fn terminal_frame_bench(label: &str, rt: &mut Runtime<App>) {
+    rt.state.term.show_for_test(styled_frame(14, 140));
+    rt.frame(0.0);
+    let mut idle = Vec::new();
+    for _ in 0..120 {
+        let at = Instant::now();
+        rt.frame(1.0 / 60.0);
+        idle.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let mut typing = Vec::new();
+    for i in 0..120 {
+        let last = rt.state.term.frame.lines.len() - 1;
+        rt.state.term.frame.lines[last].text = format!("{i:>4} compiled sheath in 1.2s");
+        rt.invalidate();
+        let at = Instant::now();
+        rt.frame(1.0 / 60.0);
+        typing.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    let (im, ip) = stats(idle);
+    let (tm, tp) = stats(typing);
+    println!("{label} idle frame: median {im:.3} ms, p95 {ip:.3} ms");
+    println!("{label} one-row frame: median {tm:.3} ms, p95 {tp:.3} ms");
 }
 
 /// The grid rebuild on its own: a real parser, a real screen, and the read back into lines.
@@ -137,30 +186,19 @@ fn perf_terminal_grid() {
 fn perf_terminal_commit() {
     let dir = fixture();
     let mut rt: Runtime<App> = runtime(app(&dir));
-    rt.state.term.show_for_test(styled_frame(14, 140));
-    rt.frame(0.0);
-
-    let mut idle = Vec::new();
-    for _ in 0..120 {
-        let at = Instant::now();
-        rt.frame(1.0 / 60.0);
-        idle.push(at.elapsed().as_secs_f64() * 1e3);
-    }
-    let mut typing = Vec::new();
-    for i in 0..120 {
-        let last = rt.state.term.frame.lines.len() - 1;
-        rt.state.term.frame.lines[last].text = format!("{i:>4} compiled sheath in 1.2s");
-        rt.invalidate();
-        let at = Instant::now();
-        rt.frame(1.0 / 60.0);
-        typing.push(at.elapsed().as_secs_f64() * 1e3);
-    }
-    let (im, ip) = stats(idle);
-    let (tm, tp) = stats(typing);
-    println!("terminal idle frame: median {im:.3} ms, p95 {ip:.3} ms");
-    println!("terminal one-row frame: median {tm:.3} ms, p95 {tp:.3} ms");
+    terminal_frame_bench("terminal", &mut rt);
 
     // A key that reaches the shell: the encode path alone, without the PTY round trip.
+    // `show_for_test` leaves the pane without an engine, so start a real shell first: the
+    // key only reaches the terminal's encoder when there is one behind the pane.
+    crate::app::setup(&mut rt.state, std::sync::Arc::new(|| {}) as rune::Waker);
+    rt.state.term.close();
+    rt.state.term.open(dir.path().to_path_buf());
+    rt.frame(0.0);
+    assert!(
+        rt.state.term.has_session(),
+        "the key loop needs a shell behind the pane"
+    );
     let at = Instant::now();
     for _ in 0..1_000 {
         rt.key(KeyEvent {
@@ -169,9 +207,10 @@ fn perf_terminal_commit() {
         });
     }
     println!(
-        "key routed with no shell: {:.4} ms each",
+        "key routed to the shell (encode only): {:.4} ms each",
         at.elapsed().as_secs_f64() * 1e3 / 1_000.0
     );
+    rt.state.term.close();
 }
 
 /// A frame the pane draws with nothing new from the shell: the fractional step of a smooth
@@ -237,8 +276,6 @@ fn perf_video_stream() {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     // The pane starts `$SHELL` with no arguments, so the demo script is the shell for this run.
-    // SAFETY: this is a manual benchmark, and the process was started by the test harness.
-    unsafe { std::env::set_var("SHELL", &script) };
     let wake: rune::Waker = std::sync::Arc::new(|| {});
     // The pane's own size, so the same demo can be measured at a few grid sizes: PERF_COLS and
     // PERF_ROWS override it for a run that asks how throughput scales.
@@ -249,17 +286,19 @@ fn perf_video_stream() {
             .unwrap_or(default)
     };
     let (cols, rows) = (dim("PERF_COLS", 180), dim("PERF_ROWS", 48));
-    let mut engine = Engine::spawn(
-        root.path(),
-        cols,
-        rows,
-        (8.0, 16.0),
-        2.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("an engine");
-    unsafe { std::env::remove_var("SHELL") };
+    let mut engine = {
+        let _shell = ShellGuard::set(&script);
+        Engine::spawn(
+            root.path(),
+            cols,
+            rows,
+            (8.0, 16.0),
+            2.0,
+            rune_tty::theme(true),
+            wake,
+        )
+        .expect("an engine")
+    };
 
     let palette = Palette {
         bg: rune_tty::raster::rgb(rune_theme_opencode::kit(true).c.bg_base),
@@ -360,6 +399,14 @@ fn perf_video_stream() {
     }
     let elapsed = start.elapsed().as_secs_f64();
     let stats = engine.stats();
+    if drawn == 0 {
+        println!(
+            "a full-screen video player {cols}x{rows}: no frames drawn in {elapsed:.2}s ({} MiB parsed, {} KiB still queued)",
+            stats.parsed >> 20,
+            stats.queued >> 10
+        );
+        return;
+    }
     spans.sort_by(f64::total_cmp);
     let pct = |f: f64| spans[((spans.len() - 1) as f64 * f) as usize];
     println!(
@@ -392,27 +439,7 @@ fn perf_video_stream() {
 fn perf_terminal_beside_a_long_list() {
     let dir = long_folder(2_000);
     let mut rt: Runtime<App> = runtime(app(&dir));
-    rt.state.term.show_for_test(styled_frame(14, 140));
-    rt.frame(0.0);
-    let mut idle = Vec::new();
-    for _ in 0..120 {
-        let at = Instant::now();
-        rt.frame(1.0 / 60.0);
-        idle.push(at.elapsed().as_secs_f64() * 1e3);
-    }
-    let mut typing = Vec::new();
-    for i in 0..120 {
-        let last = rt.state.term.frame.lines.len() - 1;
-        rt.state.term.frame.lines[last].text = format!("{i:>4} compiled sheath in 1.2s");
-        rt.invalidate();
-        let at = Instant::now();
-        rt.frame(1.0 / 60.0);
-        typing.push(at.elapsed().as_secs_f64() * 1e3);
-    }
-    let (im, ip) = stats(idle);
-    let (tm, tp) = stats(typing);
-    println!("list+terminal idle frame: median {im:.3} ms, p95 {ip:.3} ms");
-    println!("list+terminal one-row frame: median {tm:.3} ms, p95 {tp:.3} ms");
+    terminal_frame_bench("list+terminal", &mut rt);
 }
 
 /// How fast the pane takes plain bytes off the pty: the ceiling any program that streams a lot
@@ -433,20 +460,20 @@ fn perf_pty_throughput() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    // SAFETY: this is a manual benchmark, and the process was started by the test harness.
-    unsafe { std::env::set_var("SHELL", &script) };
     let wake: rune::Waker = std::sync::Arc::new(|| {});
-    let mut engine = Engine::spawn(
-        root.path(),
-        80,
-        24,
-        (8.0, 16.0),
-        1.0,
-        rune_tty::theme(true),
-        wake,
-    )
-    .expect("an engine");
-    unsafe { std::env::remove_var("SHELL") };
+    let mut engine = {
+        let _shell = ShellGuard::set(&script);
+        Engine::spawn(
+            root.path(),
+            80,
+            24,
+            (8.0, 16.0),
+            1.0,
+            rune_tty::theme(true),
+            wake,
+        )
+        .expect("an engine")
+    };
     let start = Instant::now();
     let mut settled = 0;
     while start.elapsed() < std::time::Duration::from_secs(60) {

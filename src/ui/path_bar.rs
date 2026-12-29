@@ -51,53 +51,25 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
             s.drop_crumb() == Some(path.as_path())
                 || s.ext_drop_crumb.as_deref() == Some(path.as_path())
         });
-        if index == last {
+        let mut crumb = if index == last {
             // The current folder's crumb is not a link — pressing it would go nowhere —
             // but it still says, in its full unshortened name, that it is the folder on
             // screen, as the bar's own "Current folder: …" label does for the whole.
-            let mut crumb = text(label)
+            text(label)
                 .label(format!("{name} (current folder)"))
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .px(5.0)
                 .py(3.0)
                 .radius(k.radius.sm)
-                .truncate();
-            if targeted {
-                crumb = crumb.fill(k.alpha(k.c.text_accent, 0.3));
-            }
-            if let Some(path) = &folder {
-                let dest = path.clone();
-                let feedback_dest = dest.clone();
-                let dest_name = name.clone();
-                let hover_path = path.clone();
-                crumb = crumb
-                    .on_drop_files(move |s: &mut App, files, tx| {
-                        s.external_drop_into(files, &dest, tx)
-                    })
-                    .accepts_drag(|s: &App, _| s.ext_drag_ok())
-                    .drop_feedback(move |s: &App, info| {
-                        s.ext_drop_feedback(info, &feedback_dest, &dest_name, false)
-                    })
-                    .on_drop_hover(move |s: &mut App, over, _| {
-                        s.ext_crumb_hover(&hover_path, over)
-                    });
-            }
-            if let Some(path) = folder {
-                crumb = crumb.on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
-                    if !s.set_crumb_at(path.clone(), rect) {
-                        tx.live_only();
-                    }
-                });
-            }
-            bar = bar.child(crumb);
+                .truncate()
         } else {
             let help = target.label();
             let target = target.clone();
             // A link in name as well as in look: its accessible name is the crumb's full
             // name, not the shortened text on screen, and it is a Tab stop whose Return
             // press goes there as a click does. The full path stays the tooltip's job.
-            let mut crumb = text(label)
+            text(label)
                 .role("link")
                 .label(name.clone())
                 .focusable(true)
@@ -111,36 +83,30 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
                 .hover(k.c.hover)
                 .cursor(Cursor::Pointer)
                 .help(help)
-                .on_press(move |s: &mut App| s.go_location(target.clone()));
-            if targeted {
-                crumb = crumb.fill(k.alpha(k.c.text_accent, 0.3));
-            }
-            if let Some(path) = &folder {
-                let dest = path.clone();
-                let feedback_dest = dest.clone();
-                let dest_name = name.clone();
-                let hover_path = path.clone();
-                crumb = crumb
-                    .on_drop_files(move |s: &mut App, files, tx| {
-                        s.external_drop_into(files, &dest, tx)
-                    })
-                    .accepts_drag(|s: &App, _| s.ext_drag_ok())
-                    .drop_feedback(move |s: &App, info| {
-                        s.ext_drop_feedback(info, &feedback_dest, &dest_name, false)
-                    })
-                    .on_drop_hover(move |s: &mut App, over, _| {
-                        s.ext_crumb_hover(&hover_path, over)
-                    });
-            }
-            if let Some(path) = folder {
-                crumb = crumb.on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
+                .on_press(move |s: &mut App| s.go_location(target.clone()))
+        };
+        if targeted {
+            crumb = crumb.fill(k.alpha(k.c.text_accent, 0.3));
+        }
+        if let Some(path) = folder {
+            let dest = path.clone();
+            let feedback_dest = dest.clone();
+            let dest_name = name.clone();
+            let hover_path = path.clone();
+            crumb = crumb
+                .on_drop_files(move |s: &mut App, files, tx| s.external_drop_into(files, &dest, tx))
+                .accepts_drag(|s: &App, _| s.ext_drag_ok())
+                .drop_feedback(move |s: &App, info| {
+                    s.ext_drop_feedback(info, &feedback_dest, &dest_name, false)
+                })
+                .on_drop_hover(move |s: &mut App, over, _| s.ext_crumb_hover(&hover_path, over))
+                .on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
                     if !s.set_crumb_at(path.clone(), rect) {
                         tx.live_only();
                     }
                 });
-            }
-            bar = bar.child(crumb);
         }
+        bar = bar.child(crumb);
         previous = Some(index);
         first = false;
     }

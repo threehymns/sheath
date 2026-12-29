@@ -71,6 +71,7 @@ pub struct Terminal {
     /// When the engine last took a new grid size, and the size and cell metrics it took:
     /// the throttle's state, and the record of what a poll can skip re-asking for.
     last_resize: Option<Instant>,
+    #[cfg_attr(not(has_engine), allow(dead_code))]
     applied: Option<(u16, u16, f32, f32, f32)>,
     /// The screen's rect from its layout, which the grid size comes from.
     pub rect: [f32; 4],
@@ -100,6 +101,15 @@ pub struct Terminal {
     /// a clipboard read that began in an earlier session must not paste into the new one.
     session: u64,
     copies: Vec<String>,
+    /// Notifications the shell sent, kept when a collapsed shell exits so the final ones reach
+    /// the next drain after the engine is gone.
+    notes: Vec<(String, String)>,
+    /// Whether a collapsed shell exited since the last drain, so the exit is still reported
+    /// after the engine is dropped.
+    ended: bool,
+    /// Bounds the final drain after the shell exits when a background child keeps writing.
+    #[cfg(has_engine)]
+    exit_drain: layout::ExitDrain,
     /// The search field, while the pane is searching its scrollback.
     search: Option<TextEdit>,
     /// The press that opened an OSC 8 link: the rest of its gesture is the link's, not a
@@ -151,6 +161,10 @@ impl Default for Terminal {
             fresh: false,
             session: 0,
             copies: Vec::new(),
+            notes: Vec::new(),
+            ended: false,
+            #[cfg(has_engine)]
+            exit_drain: layout::ExitDrain::default(),
             search: None,
             link_press: false,
             hover: None,
@@ -188,8 +202,11 @@ impl Terminal {
     /// Advances the blink: flips the phase once a half is up and says so, which is the one thing
     /// a view build needs. The frame is not rebuilt, since only the cursor's own wash changes.
     pub fn tick_blink(&mut self, now: Instant) -> bool {
-        if !self.blinking() || now.saturating_duration_since(self.blink_at) < BLINK {
+        if !self.blinking() {
             self.blink_on = true;
+            return false;
+        }
+        if now.saturating_duration_since(self.blink_at) < BLINK {
             return false;
         }
         self.blink_at = now;
@@ -224,38 +241,61 @@ impl Terminal {
         {
             if !self.open {
                 // A collapsed pane still notices its shell ending, so opening it again starts a
-                // fresh shell instead of showing one that already exited.
+                // fresh shell instead of showing one that already exited. Its final clipboard
+                // and notifications are kept for the drain that reports the exit.
+                let mut changed = false;
                 if let Some(engine) = self.engine.as_mut() {
                     engine.drain();
-                    if engine.shell_exited() {
+                    if self.exit_drain.ready(
+                        engine.shell_exited(),
+                        engine.stats().queued,
+                        Instant::now(),
+                    ) {
+                        self.exit_drain.reset();
+                        self.copies.extend(engine.take_clipboard());
+                        self.notes.extend(engine.take_notifications());
                         self.engine = None;
                         self.session = self.session.wrapping_add(1);
+                        self.frame = Frame::default();
+                        self.scroll = 0.0;
                         self.fresh = true;
+                        self.search = None;
+                        self.applied = None;
+                        self.ended = true;
+                        changed = true;
                     }
                 }
-                return false;
+                return changed;
             }
-            if let Some(dir) = self.pending.take() {
-                self.start(dir, wake, theme);
+            let error_before = self.error.clone();
+            if let Some(dir) = self.pending.take()
+                && let Err(dir) = self.start(dir, wake, theme)
+            {
+                self.pending = Some(dir);
             }
+            let error_changed = self.error != error_before;
             // The cursor's half flips before the engine is borrowed: the view draws the cursor,
             // so the frame is built again but the grid is not read for it.
             let blinked = self.tick_blink(Instant::now());
             let (cols, rows) = self.grid_size();
             let Some(engine) = self.engine.as_mut() else {
-                return blinked;
+                return blinked || error_changed;
             };
             // A switch between light and dark while the shell runs belongs on the screen too,
             // not just on the next shell that starts.
             engine.set_theme(theme);
             let mut redraw = engine.drain();
             // A search scrolls the viewport from the engine's side; the pane's fractional
-            // scroll follows it so the rows drawn are the rows the match is on.
-            if engine.searching() {
+            // scroll follows it so the rows drawn are the rows the match is on. Only a moved
+            // viewport asks for a frame here: a search step that ran already set `redraw`
+            // through the drain, and an idle poll while the field is open has nothing new to
+            // draw, so it must not rebuild the frame (and read the screen back) every frame.
+            if engine.searching() && split(self.scroll).0 != engine.scroll_position() {
                 self.scroll = engine.scroll_position() as f32;
                 redraw = true;
             }
             redraw |= blinked;
+            redraw |= error_changed;
             // A resize drag applies its size at most once per interval (see `resize.rs`);
             // the want is recomputed from the rect each poll, so a deferred size needs
             // no storing — the latest one applies when the interval passes or it ends.
@@ -302,11 +342,23 @@ impl Terminal {
     /// `poll`, `take_copies`, `take_notifications`, `shell_exited` and `blink_wait`.
     pub fn drain(&mut self, wake: Option<&Waker>, theme: Theme) -> Drain {
         let redraw = self.poll(wake, theme);
+        let exited = self.shell_exited();
+        self.ended = false;
+        #[cfg(has_engine)]
+        let notifications = {
+            let mut out = std::mem::take(&mut self.notes);
+            if let Some(engine) = self.engine.as_mut() {
+                out.extend(engine.take_notifications());
+            }
+            out
+        };
+        #[cfg(not(has_engine))]
+        let notifications = std::mem::take(&mut self.notes);
         Drain {
             redraw,
             copies: self.take_copies(),
-            notifications: self.take_notifications(),
-            exited: self.shell_exited(),
+            notifications,
+            exited,
             blink: self.blink_wait(),
         }
     }
@@ -327,23 +379,27 @@ impl Terminal {
         self.fresh = false;
     }
 
-    /// Sends the key to the shell. Keys a terminal can't use are still consumed, so nothing
-    /// behind the pane acts on them.
+    /// Sends the key to the shell. Says whether the shell took it: a key the terminal cannot
+    /// encode is declined, so the caller can let it fall through.
     pub fn key(&mut self, event: &KeyEvent) -> bool {
         // The cursor is solid while the user types: chasing a blink in the middle of a keystroke
         // is what makes a blinking cursor feel like it lags the keyboard.
         self.blink_at = Instant::now();
         self.blink_on = true;
-        // Escape ends a selection before the shell sees it: the wash is the pane's own state, so
-        // the key dismisses it the way it dismisses a dialog, and a shell that got it would read
-        // a cancel nobody typed at it. Modifiers keep their meaning and go straight to the shell.
+        // Escape dismisses a link-open error or ends a selection before the shell sees it: both
+        // are the pane's own state, so the key dismisses them the way it dismisses a dialog, and
+        // a shell that got it would read a cancel nobody typed at it. Modifiers keep their
+        // meaning and go straight to the shell.
         let m = event.mods;
-        if matches!(event.key, Key::Escape)
-            && !(m.shift || m.cmd || m.ctrl || m.alt)
-            && self.has_selection()
-        {
-            self.clear_selection();
-            return true;
+        if matches!(event.key, Key::Escape) && !(m.shift || m.cmd || m.ctrl || m.alt) {
+            if self.error.is_some() && !self.frame.lines.is_empty() {
+                self.error = None;
+                return true;
+            }
+            if self.has_selection() {
+                self.clear_selection();
+                return true;
+            }
         }
         #[cfg(has_engine)]
         {
@@ -427,10 +483,10 @@ impl Terminal {
     }
 
     #[cfg(has_engine)]
-    fn start(&mut self, dir: PathBuf, wake: Option<&Waker>, theme: Theme) {
+    fn start(&mut self, dir: PathBuf, wake: Option<&Waker>, theme: Theme) -> Result<(), PathBuf> {
         let Some(wake) = wake else {
             self.error = Some("The window is not ready for a terminal yet.".to_owned());
-            return;
+            return Err(dir);
         };
         let (cols, rows) = self.grid_size();
         match Engine::spawn(
@@ -444,12 +500,40 @@ impl Terminal {
         ) {
             Ok(engine) => {
                 self.engine = Some(engine);
+                self.exit_drain.reset();
                 self.session = self.session.wrapping_add(1);
                 self.error = None;
                 self.notice = None;
                 self.fresh = true;
+                self.ended = false;
+                Ok(())
             }
-            Err(err) => self.error = Some(err),
+            Err(err) => {
+                self.error = Some(err);
+                Err(dir)
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blink_off_half_stays_off_until_the_next_half() {
+        let mut term = Terminal::new();
+        term.open = true;
+        term.focus = true;
+        term.frame.cursor_blink = true;
+        let start = Instant::now();
+        term.blink_at = start;
+        term.blink_on = true;
+        assert!(term.tick_blink(start + BLINK));
+        assert!(!term.cursor_on());
+        assert!(!term.tick_blink(start + BLINK + BLINK / 2));
+        assert!(!term.cursor_on(), "the off half stays off");
+        assert!(term.tick_blink(start + BLINK * 2));
+        assert!(term.cursor_on());
     }
 }

@@ -123,18 +123,29 @@ pub fn cell(c: char, m: Metrics) -> Option<Shapes> {
     let cross_y = if horizontal_pair { 1.5 * y_unit } else { 0.0 };
     let cross_x = if vertical_pair { 1.5 * x_unit } else { 0.0 };
     // A rule leaving the cell both ways at the same weight is one band across the whole cell:
-    // drawing it as two halves is the same pixels and one element more per cell.
-    let full_v = up == down && matches!(up, Stroke::Light | Stroke::Heavy);
-    let full_h = left == right && matches!(left, Stroke::Light | Stroke::Heavy);
+    // drawing it as two halves is the same pixels and one element more per cell. A dashed rule
+    // leaving both ways is the same dashes on both sides, so it is drawn once as well.
+    let full_v = up == down && matches!(up, Stroke::Light | Stroke::Heavy | Stroke::Dash(..));
+    let full_h = left == right && matches!(left, Stroke::Light | Stroke::Heavy | Stroke::Dash(..));
 
     let mut out = Shapes::new();
     if full_v {
         let width = m.across(weight(up));
-        out.push([0.5 - width / 2.0, 0.0, 0.5 + width / 2.0, 1.0]);
+        match up {
+            Stroke::Dash(count, _) => dash(count, |y0, y1| {
+                out.push([0.5 - width / 2.0, y0, 0.5 + width / 2.0, y1]);
+            }),
+            _ => out.push([0.5 - width / 2.0, 0.0, 0.5 + width / 2.0, 1.0]),
+        }
     }
     if full_h {
         let height = m.down(weight(left));
-        out.push([0.0, 0.5 - height / 2.0, 1.0, 0.5 + height / 2.0]);
+        match left {
+            Stroke::Dash(count, _) => dash(count, |x0, x1| {
+                out.push([x0, 0.5 - height / 2.0, x1, 0.5 + height / 2.0]);
+            }),
+            _ => out.push([0.0, 0.5 - height / 2.0, 1.0, 0.5 + height / 2.0]),
+        }
     }
     let (up, down) = if full_v {
         (Stroke::Blank, Stroke::Blank)
@@ -264,5 +275,50 @@ fn dash(count: u8, mut emit: impl FnMut(f32, f32)) {
     for index in 0..count {
         let start = f32::from(index) * step;
         emit(start, start + 0.5 * step);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rects(c: char) -> Vec<[f32; 4]> {
+        let shapes = cell(c, Metrics::default()).expect("a shape");
+        (0..shapes.len()).map(|index| shapes.get(index)).collect()
+    }
+
+    #[test]
+    fn down_ts_leave_no_upward_stroke() {
+        for c in ['\u{252F}', '\u{2530}', '\u{2531}', '\u{2532}', '\u{2533}'] {
+            let [up, down, left, right] = table::strokes(c).expect("a box character");
+            assert_eq!(up, Stroke::Blank, "{c} has no upward arm");
+            assert_ne!(down, Stroke::Blank, "{c} has a downward arm");
+            assert_ne!(left, Stroke::Blank, "{c} has a left arm");
+            assert_ne!(right, Stroke::Blank, "{c} has a right arm");
+            assert!(
+                rects(c).iter().all(|rect| rect[1] > 0.4),
+                "{c} draws no upward arm"
+            );
+        }
+    }
+
+    #[test]
+    fn dashed_rules_emit_each_dash_once() {
+        for (c, count) in [
+            ('\u{2504}', 3),
+            ('\u{2505}', 3),
+            ('\u{2506}', 3),
+            ('\u{2507}', 3),
+            ('\u{2508}', 4),
+            ('\u{2509}', 4),
+            ('\u{250A}', 4),
+            ('\u{250B}', 4),
+            ('\u{254C}', 2),
+            ('\u{254D}', 2),
+            ('\u{254E}', 2),
+            ('\u{254F}', 2),
+        ] {
+            assert_eq!(rects(c).len(), count, "{c} draws each dash once");
+        }
     }
 }

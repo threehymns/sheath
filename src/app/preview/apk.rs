@@ -16,6 +16,10 @@ use super::decode::shrink;
 use std::io::{Cursor, Read};
 use table::Value as Resource;
 
+/// The largest decompressed entry the icon reader will hold. A launcher icon, manifest and
+/// resource table are far smaller; a crafted package must not expand without bound.
+const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
 enum Icon {
     Rgba {
         width: u32,
@@ -139,11 +143,9 @@ fn listed(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, max: u32) -> Result<Icon
         }
     }
     let (_, index) = best.ok_or("the APK carries no launcher icon")?;
-    let mut entry = archive.by_index(index).map_err(|err| err.to_string())?;
-    let mut picture = Vec::new();
-    entry
-        .read_to_end(&mut picture)
-        .map_err(|err| err.to_string())?;
+    let entry = archive.by_index(index).map_err(|err| err.to_string())?;
+    let declared = entry.size();
+    let picture = read_entry(entry, declared).ok_or("the APK's icon is too large")?;
     raster(&picture, max)
 }
 
@@ -161,10 +163,24 @@ fn raster(bytes: &[u8], max: u32) -> Result<Icon, String> {
 }
 
 fn read(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<Vec<u8>> {
-    let mut entry = archive.by_name(name).ok()?;
+    let entry = archive.by_name(name).ok()?;
+    let declared = entry.size();
+    read_entry(entry, declared)
+}
+
+/// Read a ZIP entry up to the decompressed-size cap, refusing a declared size over it before
+/// reading and a stream that grows past it despite its header.
+fn read_entry<R: Read>(mut entry: R, declared: u64) -> Option<Vec<u8>> {
+    if declared > MAX_ENTRY_BYTES {
+        return None;
+    }
     let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    entry
+        .by_ref()
+        .take(MAX_ENTRY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_ENTRY_BYTES).then_some(bytes)
 }
 
 /// How good a named package entry is as the app's icon: a name that says it is the launcher
@@ -231,6 +247,15 @@ fn density(name: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_entry_declaring_more_than_the_cap_is_refused() {
+        assert!(read_entry(std::io::empty(), MAX_ENTRY_BYTES + 1).is_none());
+        assert_eq!(
+            read_entry(Cursor::new(b"icon"), 4).as_deref(),
+            Some(&b"icon"[..])
+        );
+    }
 
     #[test]
     fn the_densest_launcher_icon_wins_and_other_resources_do_not() {

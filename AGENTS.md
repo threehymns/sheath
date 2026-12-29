@@ -6,6 +6,6 @@ End the commit description with the public model name and harness that made the 
 
 Never include a "Co-authored-by" section in a commit without explicit user instruction.
 
-Have autonomy. Persist to completing a task. Fix problems over surfacing them. Accomplish user intent over literals Given a task, be comprehensive Requesting input from user is a blocking action. Use this sparsely. User response summary should be under 5 lines
+Have autonomy. Persist to completing a task. Fix problems over surfacing them. Accomplish user intent over literals. Given a task, be comprehensive. Requesting input from the user is a blocking action; use this sparingly. Keep user response summaries under 5 lines.
 
 `.githooks/pre-commit` blocks a staged file over its token limit; `docs/splitting-files.md` is the remedy.

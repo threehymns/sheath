@@ -190,3 +190,37 @@ fn perf_atlas_many_sizes() {
         pixel_bytes
     );
 }
+
+/// The first emoji lookup a fresh process makes after `start()`, timed while the font
+/// generation is still zero: the blocking call `Atlas::new` made during the first picture.
+/// The face `OnceLock` is one-shot, so only the first call in a fresh test process measures
+/// the walk — run alone by exact name with `--test-threads=1`, as the CI bench step does;
+/// any later call reads the cache. The atlas time after it is warm (the emoji face is
+/// settled by then on the blocking path) and is context only. Run with
+/// `cargo test --release -p rune-tty perf_emoji_face_first -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_emoji_face_first() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use crate::raster::atlas::Atlas;
+
+    crate::fonts::start();
+    let generation_before = crate::fonts::generation();
+    let at = Instant::now();
+    let face = black_box(crate::fonts::emoji_face());
+    let emoji_ms = at.elapsed().as_secs_f64() * 1e3;
+    let generation_after_emoji = crate::fonts::generation();
+    let at = Instant::now();
+    let atlas = Atlas::new();
+    black_box(&atlas);
+    let atlas_ms = at.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "perf_emoji_face_first emoji_face_first_ms={emoji_ms:.3} present={} \
+         generation_before={generation_before} generation_after_emoji={generation_after_emoji} \
+         atlas_new_after_ms={atlas_ms:.3} generation_after_atlas={}",
+        face.is_some(),
+        crate::fonts::generation()
+    );
+}

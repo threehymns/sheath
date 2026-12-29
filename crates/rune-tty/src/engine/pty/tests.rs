@@ -316,12 +316,17 @@ fn pty_pending_push_during_drain_does_not_lose_next_wake() {
                 std::thread::yield_now();
             }
             // Still holding the lock the parse loop waits on, so extend in place (push
-            // would re-lock): the reader's order, bytes first, then the swap.
+            // would re-lock): the reader's order, bytes first, then the swap. The swap
+            // stays under the lock too: dropping it first would let the drain take and
+            // reach its end-of-drain clear between the extend and the swap, leaving
+            // `pending` set when the push finally swaps — harmless in the engine (the
+            // counted wake still asks for a frame and that frame's entry clear resets
+            // it) but a coin flip for the assertions below.
             queue.extend(b"second");
-            drop(queue);
             if !pending.swap(true, Ordering::AcqRel) {
                 wakes.fetch_add(1, Ordering::SeqCst);
             }
+            drop(queue);
         }
     });
     while !locked.load(Ordering::Acquire) {

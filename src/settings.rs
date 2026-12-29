@@ -73,6 +73,10 @@ macro_rules! settings {
     };
 }
 
+/// Settings older builds wrote that the app no longer has. The semantic check accepts
+/// them so an existing config file raises no unknown-setting notice after the upgrade.
+pub const OBSOLETE: &[&str] = &["scroll-inertia", "overscroll"];
+
 settings! {
     pub struct Settings {
         ShowHidden => show_hidden: "show-hidden", "hidden", false;
@@ -85,8 +89,6 @@ settings! {
         ShowKind => show_kind: "show-kind", "kind-column", true;
         ShowSize => show_size: "show-size", "size-column", true;
         ShowModified => show_modified: "show-modified", "modified-column", true;
-        ScrollInertia => scroll_inertia: "scroll-inertia", "inertia", true;
-        Overscroll => overscroll: "overscroll", "overscroll", true;
         ShowThumbnails => show_thumbnails: "show-thumbnails", "thumbnails", true;
         SystemIcons => system_icons: "system-icons", "system-icons", false;
     }

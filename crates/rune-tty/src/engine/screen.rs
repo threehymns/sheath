@@ -166,7 +166,7 @@ impl Engine {
             return;
         };
         let mut scratch = std::mem::take(&mut self.scratch);
-        for index in 0..rows as usize {
+        for line in out.lines.iter_mut().take(rows as usize) {
             let Some(row) = iter.next() else {
                 break;
             };
@@ -182,7 +182,6 @@ impl Engine {
                 self.force_full = true;
                 break;
             };
-            let line = &mut out.lines[index];
             line.text.clear();
             line.runs.clear();
             line.wide.clear();

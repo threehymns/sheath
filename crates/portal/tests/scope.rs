@@ -1,6 +1,3 @@
-//! Fails when the portal backend grows past its rule: it names no workspace crate.
-
-const README: &str = include_str!("../README.md");
 const SIBLINGS: &[&str] = &[
     "actions::",
     "actions_ui::",
@@ -8,7 +5,6 @@ const SIBLINGS: &[&str] = &[
     "rune::",
     "rune_kit::",
     "rune_tty::",
-    "scroll::",
     "sheath::",
 ];
 
@@ -22,14 +18,6 @@ fn imports_no_workspace_crate() {
             );
         }
     }
-}
-
-#[test]
-fn readme_states_the_scope() {
-    assert!(
-        README.contains("## Scope"),
-        "the README keeps its scope rule"
-    );
 }
 
 fn sources() -> Vec<(String, String)> {

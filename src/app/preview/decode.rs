@@ -14,8 +14,11 @@ use std::path::Path;
 
 const MAX_SIDE: u32 = 8_192;
 const MAX_ALLOC: u64 = 256 * 1024 * 1024;
+/// The largest image the decoders accept, in pixels: the allocation budget at four bytes a
+/// pixel, matching the image crate's limits.
+const MAX_PIXELS: u64 = MAX_ALLOC / 4;
 
-pub(super) fn decode(key: &Key) -> Decoded {
+pub(crate) fn decode(key: &Key) -> Decoded {
     let extension = key
         .path
         .extension()
@@ -214,32 +217,37 @@ fn embedded(bytes: &[u8], extension: &str, key: &Key) -> Decoded {
 /// AVIF also has no scaled decode: decode whole, then shrink. The decoder applies the
 /// container's own transforms, so no EXIF orientation is read here.
 fn avif(bytes: &[u8], key: &Key) -> Decoded {
+    if let Err(err) = check_container_size(bytes) {
+        return Decoded::Failed(err);
+    }
     let image = avif_decode::Decoder::from_avif(bytes)
         .and_then(|decoder| decoder.to_image())
         .map_err(|err| err.to_string());
     match image {
-        Ok(image) => {
-            let (width, height, pixels) = avif_rgba(image);
-            match shrink(width, height, pixels, key.pixels) {
+        Ok(image) => match avif_rgba(image) {
+            Ok((width, height, pixels)) => match shrink(width, height, pixels, key.pixels) {
                 Ok((width, height, pixels)) => Decoded::Rgba {
                     width,
                     height,
                     pixels,
                 },
                 Err(err) => Decoded::Failed(err),
-            }
-        }
+            },
+            Err(err) => Decoded::Failed(err),
+        },
         Err(err) => Decoded::Failed(err),
     }
 }
 
 /// AVIF hands back whatever layout the file carries; a preview is always RGBA.
-fn avif_rgba(image: avif_decode::Image) -> (u32, u32, Vec<u8>) {
+fn avif_rgba(image: avif_decode::Image) -> Result<(u32, u32, Vec<u8>), String> {
     use avif_decode::Image;
-    match image {
+    let (width, height) = avif_size(&image);
+    check_dimensions(width, height)?;
+    Ok(match image {
         Image::Rgba8(image) => (
-            image.width() as u32,
-            image.height() as u32,
+            width,
+            height,
             image
                 .buf()
                 .iter()
@@ -247,8 +255,8 @@ fn avif_rgba(image: avif_decode::Image) -> (u32, u32, Vec<u8>) {
                 .collect(),
         ),
         Image::Rgb8(image) => (
-            image.width() as u32,
-            image.height() as u32,
+            width,
+            height,
             image
                 .buf()
                 .iter()
@@ -256,8 +264,8 @@ fn avif_rgba(image: avif_decode::Image) -> (u32, u32, Vec<u8>) {
                 .collect(),
         ),
         Image::Rgba16(image) => (
-            image.width() as u32,
-            image.height() as u32,
+            width,
+            height,
             image
                 .buf()
                 .iter()
@@ -272,8 +280,8 @@ fn avif_rgba(image: avif_decode::Image) -> (u32, u32, Vec<u8>) {
                 .collect(),
         ),
         Image::Rgb16(image) => (
-            image.width() as u32,
-            image.height() as u32,
+            width,
+            height,
             image
                 .buf()
                 .iter()
@@ -281,8 +289,8 @@ fn avif_rgba(image: avif_decode::Image) -> (u32, u32, Vec<u8>) {
                 .collect(),
         ),
         Image::Gray8(image) => (
-            image.width() as u32,
-            image.height() as u32,
+            width,
+            height,
             image
                 .buf()
                 .iter()
@@ -290,8 +298,8 @@ fn avif_rgba(image: avif_decode::Image) -> (u32, u32, Vec<u8>) {
                 .collect(),
         ),
         Image::Gray16(image) => (
-            image.width() as u32,
-            image.height() as u32,
+            width,
+            height,
             image
                 .buf()
                 .iter()
@@ -301,15 +309,33 @@ fn avif_rgba(image: avif_decode::Image) -> (u32, u32, Vec<u8>) {
                 })
                 .collect(),
         ),
+    })
+}
+
+fn avif_size(image: &avif_decode::Image) -> (u32, u32) {
+    use avif_decode::Image;
+    match image {
+        Image::Rgba8(image) => (image.width() as u32, image.height() as u32),
+        Image::Rgb8(image) => (image.width() as u32, image.height() as u32),
+        Image::Rgba16(image) => (image.width() as u32, image.height() as u32),
+        Image::Rgb16(image) => (image.width() as u32, image.height() as u32),
+        Image::Gray8(image) => (image.width() as u32, image.height() as u32),
+        Image::Gray16(image) => (image.width() as u32, image.height() as u32),
     }
 }
 
 /// HEIC/HEIF, decoded whole too. The decoder applies the container's orientation and converts
 /// Display P3 to sRGB, so the result is drawn as it arrives.
 fn heic(bytes: &[u8], key: &Key) -> Decoded {
+    if let Err(err) = check_container_size(bytes) {
+        return Decoded::Failed(err);
+    }
     match heif_oxide::decode_bytes(bytes) {
         Ok(image) => {
             let (width, height) = (image.width, image.height);
+            if let Err(err) = check_dimensions(width, height) {
+                return Decoded::Failed(err);
+            }
             match shrink(width, height, image.to_rgba8(), key.pixels) {
                 Ok((width, height, pixels)) => Decoded::Rgba {
                     width,
@@ -321,6 +347,103 @@ fn heic(bytes: &[u8], key: &Key) -> Decoded {
         }
         Err(err) => Decoded::Failed(err.to_string()),
     }
+}
+
+/// Refuse an image whose dimensions exceed the decoders' side or allocation limits.
+fn check_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("the picture has no size".into());
+    }
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err("That picture is too large to preview.".into());
+    }
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err("That picture is too large to preview.".into());
+    }
+    Ok(())
+}
+
+/// AVIF and HEIC are ISOBMFF containers whose `ispe` boxes declare each image's dimensions.
+/// Neither decoder takes limits, so the declared dimensions are checked before decoding; a
+/// file that declares none is refused rather than handed over unchecked.
+fn check_container_size(bytes: &[u8]) -> Result<(), String> {
+    let (width, height) =
+        ispe_dimensions(bytes).ok_or("the picture does not declare its dimensions")?;
+    check_dimensions(width, height)
+}
+
+fn ispe_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut largest = None;
+    scan_boxes(bytes, &mut largest);
+    largest
+}
+
+fn scan_boxes(bytes: &[u8], largest: &mut Option<(u32, u32)>) {
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let size =
+            u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as u64;
+        let kind = &bytes[at + 4..at + 8];
+        let (header, size) = match size {
+            0 => (8usize, (bytes.len() - at) as u64),
+            1 => {
+                if at + 16 > bytes.len() {
+                    break;
+                }
+                let large = u64::from_be_bytes([
+                    bytes[at + 8],
+                    bytes[at + 9],
+                    bytes[at + 10],
+                    bytes[at + 11],
+                    bytes[at + 12],
+                    bytes[at + 13],
+                    bytes[at + 14],
+                    bytes[at + 15],
+                ]);
+                (16usize, large)
+            }
+            size => (8usize, size),
+        };
+        if size < header as u64 {
+            break;
+        }
+        let Ok(size) = usize::try_from(size) else {
+            break;
+        };
+        let Some(end) = at.checked_add(size) else {
+            break;
+        };
+        if end > bytes.len() {
+            break;
+        }
+        let body = &bytes[at + header..end];
+        if kind == b"ispe"
+            && let Some((width, height)) = ispe(body)
+        {
+            *largest = Some(match *largest {
+                Some((w, h)) => (w.max(width), h.max(height)),
+                None => (width, height),
+            });
+        }
+        let skip = match kind {
+            b"meta" => Some(4),
+            b"stsd" => Some(8),
+            b"iprp" | b"ipco" | b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => Some(0),
+            _ => None,
+        };
+        if let Some(skip) = skip
+            && let Some(children) = body.get(skip..)
+        {
+            scan_boxes(children, largest);
+        }
+        at = end;
+    }
+}
+
+fn ispe(body: &[u8]) -> Option<(u32, u32)> {
+    let width = u32::from_be_bytes(body.get(4..8)?.try_into().ok()?);
+    let height = u32::from_be_bytes(body.get(8..12)?.try_into().ok()?);
+    Some((width, height))
 }
 
 /// The common rasters this app decodes for itself because Rune's cache cannot read them.
@@ -513,4 +636,43 @@ where
         .and_then(|reader| reader.into_decoder().ok())
         .and_then(|mut decoder| decoder.orientation().ok())
         .unwrap_or(Orientation::NoTransforms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn ispe_box(width: u32, height: u32) -> Vec<u8> {
+        let mut body = vec![0u8; 4];
+        body.extend_from_slice(&width.to_be_bytes());
+        body.extend_from_slice(&height.to_be_bytes());
+        boxed(b"ispe", &body)
+    }
+
+    fn container(width: u32, height: u32) -> Vec<u8> {
+        let ipco = boxed(b"ipco", &ispe_box(width, height));
+        let iprp = boxed(b"iprp", &ipco);
+        let mut meta_body = vec![0u8; 4];
+        meta_body.extend_from_slice(&iprp);
+        boxed(b"meta", &meta_body)
+    }
+
+    #[test]
+    fn ispe_dimensions_are_read_from_nested_meta_boxes() {
+        assert_eq!(ispe_dimensions(&container(64, 48)), Some((64, 48)));
+    }
+
+    #[test]
+    fn oversized_declared_dimensions_are_refused_before_decode() {
+        assert!(check_container_size(&container(MAX_SIDE + 1, 1)).is_err());
+        assert!(check_container_size(&container(1, MAX_SIDE + 1)).is_err());
+        assert!(check_container_size(&boxed(b"ftyp", b"avif")).is_err());
+    }
 }

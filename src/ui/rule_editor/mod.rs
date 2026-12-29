@@ -11,9 +11,10 @@ use rune_kit::{
 };
 use rune_theme_opencode as theme;
 
-use super::settings::{SETTINGS_CARD_WIDTH, SETTINGS_ROW_INSET};
+use super::settings::SETTINGS_ROW_INSET;
 
 const PROP_WIDTH: f32 = 150.0;
+const PROP_MIN: f32 = 110.0;
 const KIND_WIDTH: f32 = 110.0;
 
 const CANCEL_WIDTH: f32 = 66.0;
@@ -28,11 +29,10 @@ const WELL_MARGIN: f32 = 4.0;
 // Fixed height of the refusal line, so a message arriving or leaving moves nothing below it.
 const PROBLEM_HEIGHT: f32 = 16.0;
 
-const WELL_WIDTH: f32 = SETTINGS_CARD_WIDTH - 2.0 * WELL_MARGIN;
-
 const KINDS: &[&str] = &["any", "file", "folder"];
 
-pub(super) fn rule_editor(k: &Kit, edit: &RuleEdit) -> El {
+pub(super) fn rule_editor(k: &Kit, edit: &RuleEdit, card_width: f32) -> El {
+    let well_width = (card_width - 2.0 * WELL_MARGIN).max(0.0);
     let head = row()
         .w_full()
         .gap(8.0)
@@ -40,7 +40,7 @@ pub(super) fn rule_editor(k: &Kit, edit: &RuleEdit) -> El {
         .child(rule_name_field(k, &edit.fields));
     let mut form = col()
         .key(format!("rule-editor-{}", edit.index))
-        .w(WELL_WIDTH)
+        .w(well_width)
         .mx(WELL_MARGIN)
         .my(WELL_MARGIN)
         .px(SETTINGS_ROW_INSET - WELL_MARGIN)
@@ -114,13 +114,13 @@ pub(super) fn rule_editor(k: &Kit, edit: &RuleEdit) -> El {
         }
     }
     let mut form = form.child(properties(k, edit));
-    for corner in actions(k, edit) {
+    for corner in actions(k, edit, well_width) {
         form = form.child(corner);
     }
     form
 }
 
-fn actions(k: &Kit, edit: &RuleEdit) -> Vec<El> {
+fn actions(k: &Kit, edit: &RuleEdit, well_width: f32) -> Vec<El> {
     let mut buttons = row()
         .key("rule-editor-actions")
         .justify_end()
@@ -164,10 +164,10 @@ fn actions(k: &Kit, edit: &RuleEdit) -> Vec<El> {
     );
     vec![
         cut.build(k.c.bg_base, k.c.border_muted)
-            .absolute(WELL_WIDTH - cut.bounds().0, 0.0)
+            .absolute(well_width - cut.bounds().0, 0.0)
             .key("rule-editor-corner"),
         buttons
-            .absolute(WELL_WIDTH - ACTIONS_GAP - width, ACTIONS_GAP)
+            .absolute(well_width - ACTIONS_GAP - width, ACTIONS_GAP)
             .w(width)
             .h(ACTIONS_HEIGHT)
             .radius(actions_radius),
@@ -181,15 +181,24 @@ fn well_radius(k: &Kit) -> f32 {
 fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index: usize) -> El {
     let list = if exclude { "x" } else { "m" };
     let prefix = format!("{list}{index}");
+    // The spoken name of each field in the row: which matcher it belongs to, then its
+    // purpose. The placeholders paint the shorter forms beside the field.
+    let who = if exclude {
+        format!("Exclude matcher {}", index + 1)
+    } else {
+        format!("Matcher {}", index + 1)
+    };
     let mut line = row()
         .w_full()
         .gap(6.0)
         .center_y()
+        .flex_wrap()
         .hover_group()
         .child(rule_field(
             k,
             &edit.fields,
             &format!("{prefix}.path"),
+            &format!("{who} path glob"),
             "path glob",
             190.0,
         ));
@@ -200,6 +209,7 @@ fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index
                     k,
                     &edit.fields,
                     &format!("{prefix}.min-items"),
+                    &format!("{who} minimum items"),
                     "min items",
                     80.0,
                 ))
@@ -207,6 +217,7 @@ fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index
                     k,
                     &edit.fields,
                     &format!("{prefix}.max-items"),
+                    &format!("{who} maximum items"),
                     "max items",
                     80.0,
                 ));
@@ -217,6 +228,7 @@ fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index
                     k,
                     &edit.fields,
                     &format!("{prefix}.name"),
+                    &format!("{who} name glob"),
                     "name glob",
                     130.0,
                 ))
@@ -224,6 +236,7 @@ fn matcher_row(k: &Kit, edit: &RuleEdit, matcher: &Matcher, exclude: bool, index
                     k,
                     &edit.fields,
                     &format!("{prefix}.extension"),
+                    &format!("{who} extension"),
                     "extension",
                     90.0,
                 ))
@@ -288,12 +301,9 @@ fn kind_label(kind: Option<EntryKind>) -> &'static str {
 }
 
 fn properties(k: &Kit, edit: &RuleEdit) -> El {
-    let unset: Vec<&str> = RuleProp::all(edit.draft.kind)
+    let has_unset = RuleProp::all(edit.draft.kind)
         .iter()
-        .copied()
-        .filter(|prop| !prop.is_set(&edit.draft.props))
-        .map(RuleProp::name)
-        .collect();
+        .any(|prop| !prop.is_set(&edit.draft.props));
     let mut section = col().key("rule-editor-properties").w_full().gap(6.0).child(
         row()
             .w_full()
@@ -309,7 +319,7 @@ fn properties(k: &Kit, edit: &RuleEdit) -> El {
                 Button::new("Add Property")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .disabled(unset.is_empty())
+                    .disabled(!has_unset)
                     .on_press(|s: &mut App| s.toggle_rule_menu(RuleMenu::AddProperty))
                     .build(k)
                     .key("add-property-trigger"),
@@ -336,8 +346,15 @@ fn property_line(k: &Kit, edit: &RuleEdit, prop: RuleProp) -> El {
         .w_full()
         .center_y()
         .gap(6.0)
+        .flex_wrap()
         .hover_group()
-        .child(text(name).font(k.ty.ui).color(k.c.text_base).w(96.0))
+        .child(
+            text(name)
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .w(96.0)
+                .truncate(),
+        )
         .child(
             Select::new(format!("prop-select-{name}"), prop.options())
                 .current(prop.label(&edit.draft.props))
@@ -345,7 +362,9 @@ fn property_line(k: &Kit, edit: &RuleEdit, prop: RuleProp) -> El {
                 .width(PROP_WIDTH)
                 .open(edit.menu == Some(RuleMenu::Prop(prop)))
                 .on_toggle(move |s: &mut App| s.toggle_rule_menu(RuleMenu::Prop(prop)))
-                .trigger(k),
+                .trigger(k)
+                .shrink()
+                .min_w(PROP_MIN),
         )
         .child(
             IconButton::new(&theme::icons::TRASH)

@@ -1,17 +1,17 @@
-//! The portal's contract over a real session bus: a picker script stands in for the dialog, and
-//! every answer the frontend reads is the one the protocol promises.
-
-use super::super::{INTERFACE, PATH};
+use super::super::{INTERFACE, NAME, PATH};
 use super::{TestBus, call, connect, filter_value, handle, script, serve};
 use crate::spec;
 use std::collections::HashMap;
 use std::time::Duration;
-use zbus::zvariant::{Array, OwnedValue, Structure, Value};
+use zbus::Connection;
+use zbus::zvariant::{Array, OwnedObjectPath, OwnedValue, Structure, Value};
 
-/// The `choices` option as a frontend sends it: each row is an id, a label, a combo's values
-/// and the value selected first. No values is the protocol's boolean check button.
-fn choices_value(rows: &[(&str, &str, &[(&str, &str)], &str)]) -> OwnedValue {
-    let rows: Vec<(String, String, Vec<(String, String)>, String)> = rows
+type ChoiceRow<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
+
+type OwnedChoiceRow = (String, String, Vec<(String, String)>, String);
+
+fn choices_value(rows: &[ChoiceRow<'_>]) -> OwnedValue {
+    let rows: Vec<OwnedChoiceRow> = rows
         .iter()
         .map(|(id, label, values, selected)| {
             (
@@ -28,9 +28,6 @@ fn choices_value(rows: &[(&str, &str, &[(&str, &str)], &str)]) -> OwnedValue {
     OwnedValue::try_from(Value::Array(Array::from(rows))).unwrap()
 }
 
-/// A picker script that writes `report` to the private report file and prints `path`. `%b`
-/// reads a `\n` or `\t` escape too and leaves real characters alone; a report holding a
-/// single quote would need a script of its own.
 fn reporting_script(report: &str, path: &str) -> String {
     format!(
         "#!/bin/sh\n\
@@ -43,6 +40,22 @@ fn reporting_script(report: &str, path: &str) -> String {
     )
 }
 
+async fn wait_for_request(connection: &Connection, handle: &OwnedObjectPath) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while connection
+        .object_server()
+        .interface::<_, super::super::RequestObject>(handle)
+        .await
+        .is_err()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "request object exported"
+        );
+        async_io::Timer::after(Duration::from_millis(10)).await;
+    }
+}
+
 #[test]
 fn the_portal_contract_round_trips_over_a_session_bus() {
     let Some(bus) = TestBus::start() else {
@@ -51,7 +64,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
     };
     let dir = tempfile::tempdir().unwrap();
 
-    // An ordinary OpenFile answers the picker's chosen path.
     {
         let picker = script(
             dir.path(),
@@ -66,7 +78,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert_eq!(uris, ["file:///tmp/chosen.txt"]);
     }
 
-    // Close cancels the pending dialog and leaves no results behind.
     {
         let picker = script(dir.path(), "close.sh", "#!/bin/sh\nexec sleep 30\n");
         let connection = connect(&bus);
@@ -88,7 +99,7 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
             &body,
         );
         let close = async {
-            async_io::Timer::after(Duration::from_millis(250)).await;
+            wait_for_request(&connection, &handle).await;
             connection
                 .call_method(
                     Some(destination.as_str()),
@@ -108,13 +119,68 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert!(results.is_empty());
     }
 
-    // The filter the picker settled on comes back as the filter the app sent, not the
-    // picker's widened copy of it.
+    {
+        let picker = script(dir.path(), "duplicate.sh", "#!/bin/sh\nexec sleep 5\n");
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let handle = handle("duplicate");
+        let destination = connection.unique_name().unwrap().to_string();
+        let body = (
+            handle.clone(),
+            "test.app",
+            "",
+            "A test dialog",
+            HashMap::<String, OwnedValue>::new(),
+        );
+        let first = connection.call_method(
+            Some(destination.as_str()),
+            PATH,
+            Some(INTERFACE),
+            "OpenFile",
+            &body,
+        );
+        let second = async {
+            wait_for_request(&connection, &handle).await;
+            connection
+                .call_method(
+                    Some(destination.as_str()),
+                    PATH,
+                    Some(INTERFACE),
+                    "OpenFile",
+                    &body,
+                )
+                .await
+        };
+        let close = async {
+            let second = second.await.unwrap();
+            let (response, results): (u32, HashMap<String, OwnedValue>) =
+                second.body().deserialize().unwrap();
+            assert_eq!(response, spec::FAILED, "a duplicate handle is refused");
+            assert!(results.is_empty());
+            connection
+                .call_method(
+                    Some(destination.as_str()),
+                    handle.clone(),
+                    Some("org.freedesktop.impl.portal.Request"),
+                    "Close",
+                    &(),
+                )
+                .await
+        };
+        let (reply, closed) = async_io::block_on(futures_util::future::join(first, close));
+        let reply = reply.unwrap();
+        closed.unwrap();
+        let (response, results): (u32, HashMap<String, OwnedValue>) =
+            reply.body().deserialize().unwrap();
+        assert_eq!(response, spec::CANCELLED);
+        assert!(results.is_empty());
+    }
+
     {
         let picker = script(
             dir.path(),
             "filter.sh",
-            &reporting_script("1", "/tmp/chosen.png"),
+            &reporting_script("filter 1\n", "/tmp/chosen.png"),
         );
         let connection = connect(&bus);
         serve(&connection, &picker);
@@ -143,13 +209,11 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert_eq!(chosen.1, vec![(0, "*.pdf".to_owned())]);
     }
 
-    // A `current_filter` sent without a `filters` list is the one filter the request offers,
-    // and the answer names that filter as the frontend sent it.
     {
         let picker = script(
             dir.path(),
             "lone-filter.sh",
-            &reporting_script("0", "/tmp/chosen.txt"),
+            &reporting_script("filter 0\n", "/tmp/chosen.txt"),
         );
         let connection = connect(&bus);
         serve(&connection, &picker);
@@ -173,8 +237,44 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         );
     }
 
-    // A request's choices come back as the protocol's pairs: one id and one selected value
-    // for every control the frontend offered.
+    {
+        let picker = script(
+            dir.path(),
+            "malformed-filters.sh",
+            &reporting_script("filter 0\n", "/tmp/chosen.txt"),
+        );
+        let connection = connect(&bus);
+        serve(&connection, &picker);
+        let mut options = HashMap::new();
+        options.insert(
+            "filters".to_owned(),
+            OwnedValue::try_from(Value::Array(Array::from(vec!["not a filter".to_owned()])))
+                .unwrap(),
+        );
+        options.insert(
+            "current_filter".to_owned(),
+            OwnedValue::try_from(Value::Structure(Structure::from(filter_value(
+                "Docs",
+                &[(1, "application/pdf")],
+            ))))
+            .unwrap(),
+        );
+        let (response, results) = call(
+            &connection,
+            &handle("malformed_filters"),
+            "SaveFile",
+            options,
+        );
+        assert_eq!(response, spec::CHOSE);
+        let chosen: (String, Vec<(u32, String)>) =
+            <(String, Vec<(u32, String)>)>::try_from(results["current_filter"].clone()).unwrap();
+        assert_eq!(
+            chosen,
+            filter_value("Docs", &[(1, "application/pdf")]),
+            "malformed filters fall back to current_filter"
+        );
+    }
+
     {
         let picker = script(
             dir.path(),
@@ -213,8 +313,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         );
     }
 
-    // A request that asked for choices cannot succeed without them: a picker that answers a
-    // path and leaves the report empty is a failure, not a choice with its values missing.
     {
         let picker = script(
             dir.path(),
@@ -246,7 +344,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         );
     }
 
-    // A report that lost one of the request's controls is the same omission.
     {
         let picker = script(
             dir.path(),
@@ -274,7 +371,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert!(results.is_empty());
     }
 
-    // A report that names a control the request did not ask about is no answer either.
     {
         let picker = script(
             dir.path(),
@@ -303,7 +399,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert!(results.is_empty());
     }
 
-    // SaveFiles answers its choices the same way, beside the joined names.
     {
         let folder = tempfile::tempdir().unwrap();
         let picker = script(
@@ -344,7 +439,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert_eq!(choices, [("encoding".to_owned(), "utf8".to_owned())]);
     }
 
-    // A report file the picker removed is the same as one it never wrote.
     {
         let picker = script(
             dir.path(),
@@ -375,8 +469,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert!(results.is_empty());
     }
 
-    // A request without choices keeps its old answer: a report the picker did not write only
-    // leaves out the filter, never the paths.
     {
         let picker = script(
             dir.path(),
@@ -409,8 +501,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         );
     }
 
-    // A SaveFiles request the user cancels answers cancelled, not failed for the folder it
-    // never chose.
     {
         let picker = script(dir.path(), "savefiles-cancel.sh", "#!/bin/sh\nexit 1\n");
         let connection = connect(&bus);
@@ -430,8 +520,6 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
         assert!(results.is_empty());
     }
 
-    // SaveFiles joins each NUL-terminated name onto the chosen folder and numbers a name
-    // that is already there rather than overwriting it.
     {
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("a.txt"), b"already here").unwrap();
@@ -463,4 +551,47 @@ fn the_portal_contract_round_trips_over_a_session_bus() {
             "the existing name is numbered, not overwritten"
         );
     }
+}
+
+#[test]
+fn a_second_backend_refuses_the_name_and_the_first_exits_when_the_bus_closes() {
+    let Some(bus) = TestBus::start() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let picker = script(
+        dir.path(),
+        "open.sh",
+        "#!/bin/sh\nprintf '/tmp/chosen.txt\\0'\n",
+    );
+    let first = connect(&bus);
+    let serving = {
+        let connection = first.clone();
+        let picker = picker.clone();
+        std::thread::spawn(move || async_io::block_on(super::super::serve_on(connection, picker)))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let owned = async_io::block_on(async {
+            zbus::fdo::DBusProxy::new(&first)
+                .await
+                .unwrap()
+                .name_has_owner(NAME.try_into().unwrap())
+                .await
+                .unwrap()
+        });
+        if owned {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first backend owns the name"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let second = connect(&bus);
+    let result = async_io::block_on(super::super::serve_on(second, picker));
+    assert!(result.is_err(), "second backend refused");
+    async_io::block_on(first.close()).unwrap();
+    serving.join().unwrap().unwrap();
 }

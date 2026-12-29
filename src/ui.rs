@@ -44,8 +44,13 @@ pub(super) fn entry_icon(
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = theme::kit(cx.system_dark());
     s.dark.set(cx.system_dark());
-    s.scale.set(cx.env().scale.max(1.0));
-    s.begin_view();
+    let scale = cx.env().scale.max(1.0);
+    if s.scale.get() != scale {
+        s.scale.set(scale);
+        // A display scale change lands in the view after this frame's poll; ask for one
+        // more frame so poll can re-decode previews and thumbnails at the new scale.
+        cx.wake_at_wall_time(cx.wall_time());
+    }
     // The picker's filter sheet is a layer, so the list starts before the body.
     let mut layers = Vec::new();
     let slot = col()
@@ -184,7 +189,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         sheet_layer(s, sheet, k, &mut layers);
     }
     if s.settings.is_some() {
-        settings_layer(s, k, &mut layers);
+        let (window_width, _) = cx.window_size();
+        settings_layer(s, k, &mut layers, window_width);
     }
     if !s.notices.entries().is_empty() {
         let mut region = rune_kit::ToastRegion::new();
