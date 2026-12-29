@@ -125,8 +125,9 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    // Backspace alone goes to the enclosing folder, a habit the bindings don't cover.
-    if matches!(event.key, Key::Backspace) && !mods.cmd && !mods.ctrl && !mods.alt {
+    // Backspace alone goes to the enclosing folder, a habit the bindings don't cover — except
+    // while a text field has the keyboard, where it belongs to the field.
+    if matches!(event.key, Key::Backspace) && !typing && !mods.cmd && !mods.ctrl && !mods.alt {
         s.up();
         return true;
     }
