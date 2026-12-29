@@ -37,8 +37,18 @@ impl CornerCut {
 
     pub fn at(corner: Corner, size: (f32, f32), radius: f32, cup: f32) -> CornerCut {
         let (width, height) = (size.0.max(0.0), size.1.max(0.0));
-        let radius = radius.clamp(0.0, width.min(height));
-        let cup = cup.clamp(0.0, width.min(height) - radius);
+        // A non-finite radius or cup must not turn the clamp bounds into NaN and panic.
+        let limit = width.min(height);
+        let radius = if radius.is_finite() {
+            radius.clamp(0.0, limit)
+        } else {
+            0.0
+        };
+        let cup = if cup.is_finite() {
+            cup.clamp(0.0, limit - radius)
+        } else {
+            0.0
+        };
         CornerCut {
             width,
             height,
@@ -203,6 +213,22 @@ mod tests {
         assert_eq!(control.left(width) + width, 880.0 - 8.0);
         assert_eq!(control.left(control.size.0) + control.size.0, 880.0 - 8.0);
         assert_eq!(control.top(), 8.0);
+    }
+
+    #[test]
+    fn a_non_finite_radius_or_cup_does_not_panic() {
+        for (radius, cup) in [(f32::NAN, 4.0), (4.0, f32::NAN), (f32::INFINITY, 4.0)] {
+            let cut = CornerCut::at(Corner::TopRight, (40.0, 20.0), radius, cup);
+            assert!(cut.radius.is_finite() && cut.cup.is_finite());
+            assert!(cut.radius >= 0.0 && cut.cup >= 0.0);
+            let points = cut.edge();
+            assert!(
+                points
+                    .iter()
+                    .flatten()
+                    .all(|coordinate| coordinate.is_finite())
+            );
+        }
     }
 
     #[test]
