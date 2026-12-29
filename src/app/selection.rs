@@ -485,7 +485,7 @@ impl App {
         }
         let last = self.listing.len() - 1;
         let index = match self.selected_index() {
-            Some(i) => (i as isize + delta).clamp(0, last as isize) as usize,
+            Some(i) => (i as isize).saturating_add(delta).clamp(0, last as isize) as usize,
             None if delta > 0 => 0,
             None => last,
         };
@@ -523,8 +523,8 @@ impl App {
         };
         let index = index as isize;
         let last_row = (len - 1) / columns;
-        let row = (index / columns + drow).clamp(0, last_row);
-        let start = row * columns;
+        let row = (index / columns).saturating_add(drow).clamp(0, last_row);
+        let start = row.saturating_mul(columns);
         let in_row = columns.min(len - start);
         let col = (index % columns).min(in_row - 1);
         self.select_visible((start + col) as usize, mods, tx);
