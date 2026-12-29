@@ -221,10 +221,14 @@ fn rule_row(
 ) -> El {
     let rule = &s.rules.rules[index];
     let key = rule_key(&s.rules.rules, index).expect("a rule index names a rule");
+    // The summary is formatted once for the row's label, text and delete button instead of
+    // once per use: every settings frame rebuilds every row.
+    let summary = rule.summary();
+    let details = rule.details();
     let mut line = row()
         .key(key)
         .role("listitem")
-        .label(rule.summary())
+        .label(summary.clone())
         .w((card_width - 2.0 * ROW_MARGIN).max(0.0))
         .mx(ROW_MARGIN)
         .my(ROW_PAD)
@@ -243,13 +247,13 @@ fn rule_row(
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text(rule.summary())
+                    text(summary.clone())
                         .font(k.ty.ui)
                         .color(k.c.text_base)
                         .truncate(),
                 )
                 .child(
-                    text(rule.details())
+                    text(details)
                         .font(k.ty.caption())
                         .color(k.c.text_muted)
                         .truncate(),
@@ -372,7 +376,7 @@ fn rule_row(
                 IconButton::new(&theme::icons::TRASH)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
-                    .label(format!("Delete {}", rule.summary()))
+                    .label(format!("Delete {summary}"))
                     .on_press(move |s: &mut App| s.ask_delete_rule(index))
                     .build(k)
                     .key(format!("delete-rule-{index}"))
