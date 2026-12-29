@@ -1558,11 +1558,7 @@ impl App {
                 self.record_drop_left(&sources[index..]);
                 break;
             }
-            if op == Transfer::Move
-                && source
-                    .parent()
-                    .is_some_and(|dir| super::files::same_folder(dir, destination))
-            {
+            if op == Transfer::Move && own_folders.holds(source) {
                 self.record_drop_left(std::slice::from_ref(source));
                 continue;
             }
