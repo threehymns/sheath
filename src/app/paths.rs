@@ -1,4 +1,6 @@
 use super::App;
+#[cfg(target_os = "windows")]
+use super::Location;
 use crate::vfs;
 use std::path::{Path, PathBuf};
 #[cfg(all(not(target_arch = "wasm32"), unix))]
@@ -186,7 +188,7 @@ pub fn root_dir() -> PathBuf {
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 pub(super) struct ExternalOpen {
-    errors: std::sync::Arc<std::sync::Mutex<Vec<(PathBuf, String)>>>,
+    errors: std::sync::Arc<std::sync::Mutex<Vec<(Location, String)>>>,
     wake: Option<rune::Waker>,
 }
 
@@ -196,11 +198,11 @@ impl ExternalOpen {
         self.wake = Some(wake);
     }
 
-    pub(super) fn take_error(&self, cwd: &Path) -> Option<String> {
+    pub(super) fn take_error(&self, at: &Location) -> Option<String> {
         let mut errors = self.errors.lock().ok()?;
         errors
             .drain(..)
-            .filter(|(folder, _)| folder.as_path() == cwd)
+            .filter(|(location, _)| location == at)
             .last()
             .map(|(_, error)| error)
     }
@@ -227,7 +229,7 @@ impl App {
     pub(super) fn open_external(&mut self, path: &Path) -> Result<(), String> {
         let label = path.display().to_string();
         let path = path.to_path_buf();
-        let folder = self.cwd.clone();
+        let location = self.location();
         let errors = self.external_open.errors.clone();
         let wake = self.external_open.wake.clone();
         std::thread::Builder::new()
@@ -235,7 +237,7 @@ impl App {
             .spawn(move || {
                 if let Err(error) = shell_open(&path) {
                     if let Ok(mut errors) = errors.lock() {
-                        errors.push((folder, error));
+                        errors.push((location, error));
                     }
                     if let Some(wake) = wake {
                         wake();
