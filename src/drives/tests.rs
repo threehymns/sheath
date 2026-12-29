@@ -23,6 +23,7 @@ fn stick() -> Drive {
         name: "Stick".to_owned(),
         device: "/dev/sdb1".to_owned(),
         mountpoint: None,
+        kind: DriveKind::Storage,
     }
 }
 
@@ -253,6 +254,7 @@ fn mounted_drive(name: &str, mountpoint: PathBuf) -> Drive {
         name: name.to_owned(),
         device: format!("/dev/{name}"),
         mountpoint: Some(mountpoint),
+        kind: DriveKind::Storage,
     }
 }
 

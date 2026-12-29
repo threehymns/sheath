@@ -36,6 +36,24 @@ pub static DRIVE: Icon = Icon {
     body: r#"<rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor"/><path d="M2 9.5h12" stroke="currentColor"/><circle cx="11.25" cy="6.25" r=".75" fill="currentColor"/>"#,
 };
 
+pub static DISC: Icon = Icon {
+    name: "sheath-disc",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor"/><circle cx="8" cy="8" r="1.75" stroke="currentColor"/><path d="M8 2.5v2M8 11.5v2" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+pub static PHONE: Icon = Icon {
+    name: "sheath-phone",
+    view: 16.0,
+    body: r#"<rect x="4.25" y="1.75" width="7.5" height="12.5" rx="1.5" stroke="currentColor"/><path d="M7 4h2M7.25 12h1.5" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+pub static CAMERA: Icon = Icon {
+    name: "sheath-camera",
+    view: 16.0,
+    body: r#"<path d="M2 5.5h2.25L5.5 3.75h5L11.75 5.5H14v7.5H2V5.5Z" stroke="currentColor" stroke-linejoin="round"/><circle cx="8" cy="9.25" r="2.25" stroke="currentColor"/>"#,
+};
+
 pub static EJECT: Icon = Icon {
     name: "sheath-eject",
     view: 16.0,

@@ -183,7 +183,7 @@ fn drives_section(s: &App, k: &'static Kit) -> El {
         &s.cwd,
         s.drives.drives().iter().filter_map(|drive| drive.path()),
     );
-    let mut rows = SidebarSection::new("Drives");
+    let mut rows = SidebarSection::new("Devices");
     for drive in s.drives.drives() {
         let is_current = current.is_some_and(|mount| drive.path() == Some(mount));
         rows = rows.row(drive_row(s, k, drive, is_current));
@@ -205,7 +205,7 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive, is_current: bool) -> El {
     } else if drive.is_mounted() {
         // The unmount button sits in the row's trailing slot, at its end: the kit holds that
         // slot outside its hidden leading slot, so the button is a Tab stop of its own.
-        let row = row.icon(&crate::icons::DRIVE);
+        let row = row.icon(drive.icon());
         // A picker changes nothing: it offers no drive menu, and the row button
         // (guarded to a no-op under pick) is not offered as a Tab stop either.
         if s.pick.is_some() {
@@ -214,7 +214,7 @@ fn drive_row(s: &App, k: &'static Kit, drive: &Drive, is_current: bool) -> El {
             row.trailing(unmount_button(k, id.clone(), drive.name.clone()))
         }
     } else {
-        row.icon(&crate::icons::DRIVE)
+        row.icon(drive.icon())
     };
     let highlight = s.drop_drive() == Some(drive.id.as_str())
         || s.ext_drop_drive.as_deref() == Some(drive.id.as_str());

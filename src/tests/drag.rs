@@ -9,6 +9,7 @@ fn drive(name: &str, mountpoint: Option<PathBuf>) -> crate::drives::Drive {
         name: name.to_owned(),
         device: format!("/dev/{name}"),
         mountpoint,
+        kind: crate::drives::DriveKind::Storage,
     }
 }
 
@@ -984,6 +985,7 @@ fn a_copy_drop_on_an_unmounted_volume_place_lands_nothing() {
         name: "Stick".to_owned(),
         device: "/dev/stick".to_owned(),
         mountpoint: None,
+        kind: crate::drives::DriveKind::Storage,
     }]);
     let mut rt = runtime(app);
     rt.frame(0.0);
@@ -1718,6 +1720,7 @@ fn an_own_drag_from_another_window_dropped_on_an_unmounted_volumes_edge_adds_the
         name: "Stick".to_owned(),
         device: "/dev/stick".to_owned(),
         mountpoint: None,
+        kind: crate::drives::DriveKind::Storage,
     }]);
     app.navigate(dir.path().join("alpha"));
     app.settle_scan();

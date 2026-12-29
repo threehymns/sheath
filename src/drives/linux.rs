@@ -1,10 +1,17 @@
-//! Linux drives through `lsblk` and `udisksctl`.
+//! Linux drives through `lsblk` and `udisksctl`, plus phones and cameras through gvfs.
 //!
-//! A drive counts as external when the kernel marks it removable or when it arrived over USB.
-//! That keeps the boot disk, internal SATA disks and the loop devices out of the sidebar while
-//! showing USB sticks, card readers and external enclosures, mounted or not.
+//! A block drive counts as external when the kernel marks it removable or when it arrived over
+//! USB. That keeps the boot disk, internal SATA disks and the loop devices out of the sidebar
+//! while showing USB sticks, card readers and external enclosures, mounted or not. Optical
+//! drives (`TYPE=rom`) are removable media even when the drive is built into the case, so they
+//! are listed whenever a disc is in them.
+//!
+//! Phones, cameras and media players are not block devices; `gvfs` finds them and exposes their
+//! files under its FUSE mount. See `gvfs` in the child module.
 
-use super::{Drive, detail};
+mod gvfs;
+
+use super::{Drive, DriveKind, detail};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -24,10 +31,15 @@ pub(super) fn probe() -> Result<Vec<Drive>, String> {
     if !output.status.success() {
         return Err(format!("Could not list drives: {}", detail(&output)));
     }
-    Ok(parse(&String::from_utf8_lossy(&output.stdout)))
+    let mut drives = parse(&String::from_utf8_lossy(&output.stdout));
+    drives.extend(gvfs::probe());
+    Ok(drives)
 }
 
 pub(super) fn mount(drive: &Drive) -> Result<Option<PathBuf>, String> {
+    if gvfs::handles(drive) {
+        return gvfs::mount(drive);
+    }
     let output = Command::new("udisksctl")
         .args(["mount", "-b", &drive.device])
         .output()
@@ -56,6 +68,9 @@ pub(super) fn mount(drive: &Drive) -> Result<Option<PathBuf>, String> {
 }
 
 pub(super) fn unmount(drive: &Drive) -> Result<(), String> {
+    if gvfs::handles(drive) {
+        return gvfs::unmount(drive);
+    }
     let output = Command::new("udisksctl")
         .args(["unmount", "-b", &drive.device])
         .output()
@@ -108,10 +123,15 @@ fn parse(text: &str) -> Vec<Drive> {
     let mut drives: Vec<Drive> = Vec::new();
     for row in &rows {
         let kind = value(row, "TYPE");
-        if !matches!(kind, "part" | "disk") || value(row, "FSTYPE").is_empty() {
+        let optical = kind == "rom";
+        if !matches!(kind, "part" | "disk" | "rom") || value(row, "FSTYPE").is_empty() {
             continue;
         }
-        let on_a_bus = if kind == "disk" {
+        let on_a_bus = if optical {
+            // A built-in optical drive is still removable media; a disc is listed whenever it
+            // is in the drive.
+            true
+        } else if kind == "disk" {
             external(value(row, "RM"), value(row, "TRAN"))
         } else {
             external_disks
@@ -151,6 +171,11 @@ fn parse(text: &str) -> Vec<Drive> {
             },
             device: format!("/dev/{name}"),
             mountpoint: (!mountpoint.is_empty()).then(|| PathBuf::from(mountpoint)),
+            kind: if optical {
+                DriveKind::Optical
+            } else {
+                DriveKind::Storage
+            },
         });
     }
     drives
@@ -302,6 +327,38 @@ mod tests {
         assert_eq!(drives.len(), 1, "{drives:?}");
         assert_eq!(drives[0].device, "/dev/sdb");
         assert_eq!(drives[0].name, "Stick");
+    }
+
+    #[test]
+    fn an_optical_disc_is_listed_even_on_a_built_in_drive() {
+        let text = concat!(
+            "NAME=\"sr0\" PKNAME=\"\" LABEL=\"DVD-ROM\" UUID=\"2024-01-01-12-00-00-00\" MOUNTPOINT=\"/run/media/me/DVD-ROM\" RM=\"0\" TRAN=\"sata\" TYPE=\"rom\" FSTYPE=\"iso9660\"\n",
+            "NAME=\"sr1\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"\" RM=\"1\" TRAN=\"usb\" TYPE=\"rom\" FSTYPE=\"\"\n",
+        );
+        let drives = parse(text);
+        assert_eq!(
+            drives.len(),
+            1,
+            "only the drive with a disc in it: {drives:?}"
+        );
+        assert_eq!(drives[0].name, "DVD-ROM");
+        assert_eq!(drives[0].device, "/dev/sr0");
+        assert_eq!(drives[0].kind, DriveKind::Optical);
+        assert_eq!(
+            drives[0].path(),
+            Some(std::path::Path::new("/run/media/me/DVD-ROM"))
+        );
+    }
+
+    #[test]
+    fn a_usb_stick_is_storage_not_optical() {
+        let text = concat!(
+            "NAME=\"sdb\" PKNAME=\"\" LABEL=\"\" UUID=\"\" MOUNTPOINT=\"\" RM=\"1\" TRAN=\"usb\" TYPE=\"disk\" FSTYPE=\"\"\n",
+            "NAME=\"sdb1\" PKNAME=\"sdb\" LABEL=\"Stick\" UUID=\"\" MOUNTPOINT=\"/run/media/me/Stick\" RM=\"1\" TRAN=\"\" TYPE=\"part\" FSTYPE=\"exfat\"\n",
+        );
+        let drives = parse(text);
+        assert_eq!(drives.len(), 1, "{drives:?}");
+        assert_eq!(drives[0].kind, DriveKind::Storage);
     }
 
     #[test]
