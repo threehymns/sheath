@@ -344,6 +344,12 @@ fn the_entry_plan_agrees_on_exact_names_extensions_and_simple_suffixes() {
                 Vec::new(),
                 Prop::Set(true),
             ),
+            rule(
+                Kind::Entry,
+                vec![matcher(None, Some("*.env"), None, None)],
+                Vec::new(),
+                Prop::Set(true),
+            ),
         ],
     };
     let entries = [
@@ -360,6 +366,10 @@ fn the_entry_plan_agrees_on_exact_names_extensions_and_simple_suffixes() {
         entry("/w/.log", ".log", false),
         entry("/w/trailing.", "trailing.", false),
         entry("/w/x.txt", "x.txt", false),
+        entry("/w/.env", ".env", false),
+        entry("/w/a.env", "a.env", false),
+        entry("/w/env", "env", false),
+        entry("/w/.env.local", ".env.local", false),
     ];
     assert_plan_agrees(&rules, &entries);
     let plan = rules.entry_plan();
@@ -382,6 +392,16 @@ fn the_entry_plan_agrees_on_exact_names_extensions_and_simple_suffixes() {
         plan.hidden(&rules, &entry("/w/skip.md", "skip.md", false)),
         None,
         "an excluded indexed rule does not hide its excluded name"
+    );
+    assert_eq!(
+        plan.hidden(&rules, &entry("/w/.env", ".env", false)),
+        Some(true),
+        "a `*.env` name pattern hides the dotfile `.env`"
+    );
+    assert_eq!(
+        plan.hidden(&rules, &entry("/w/env", "env", false)),
+        None,
+        "a `*.env` name pattern does not hide a name with no dot"
     );
 }
 
@@ -445,8 +465,8 @@ fn the_entry_plan_agrees_with_the_linear_loop_on_random_rules() {
         "/w/a", "/w/b", "/w/a/c", "/w\\a", "/w/a/", "/w/dir", "/root/x", "/w/a.log", "/w/x.txt",
     ];
     let wild_paths = ["/w/**", "**/a", "/root/*", "/w/a?", "/w/**/c"];
-    let names = ["*.log", "a", "file?.txt", "*"];
-    let extensions = ["log", "txt", "?"];
+    let names = ["*.log", "*.env", "a", "file?.txt", "*"];
+    let extensions = ["log", "env", "txt", "?"];
     let entries = [
         entry("/w/a", "a", false),
         entry("/w/a/", "a", false),
@@ -456,6 +476,9 @@ fn the_entry_plan_agrees_with_the_linear_loop_on_random_rules() {
         entry("/w/dir", "dir", true),
         entry("/root/x", "x", false),
         entry("/w/a.log", "a.log", false),
+        entry("/w/.log", ".log", false),
+        entry("/w/.env", ".env", false),
+        entry("/w/a.env", "a.env", false),
         entry("/w/x.txt", "x.txt", false),
         entry("/", "", true),
         entry("", "", true),

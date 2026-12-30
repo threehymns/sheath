@@ -7,7 +7,7 @@ use std::path::Path;
 mod pattern;
 mod prop;
 
-pub(crate) use pattern::{CompiledGlob, CompiledPathGlob, normalized_path};
+pub(crate) use pattern::{CompiledGlob, CompiledPathGlob, expand_home_in, normalized_path};
 pub use pattern::{glob, path_match, quote};
 pub use prop::{Prop, PropId, Props};
 
@@ -385,6 +385,9 @@ pub(crate) struct EntryPlan {
     paths: HashMap<String, Vec<usize>>,
     names: HashMap<String, Vec<usize>>,
     extensions: HashMap<String, Vec<usize>>,
+    // `*.ext` name patterns are keyed apart from exact extensions: `.env` has no extension,
+    // so an `extension="env"` matcher must not see it, while `name="*.env"` matches it.
+    suffixes: HashMap<String, Vec<usize>>,
     fallback: Vec<usize>,
     has_entries: bool,
     needs_path: bool,
@@ -409,15 +412,37 @@ impl EntryPlan {
             .and_then(|key| self.paths.get(key))
             .map_or(&[][..], Vec::as_slice);
         let name_list = self.names.get(entry.name).map_or(&[][..], Vec::as_slice);
+        let extension = entry.extension();
         let extension_list = if self.extensions.is_empty() {
             &[][..]
         } else {
             self.extensions
-                .get(entry.extension())
+                .get(extension)
                 .map_or(&[][..], Vec::as_slice)
         };
-        let lists = [path_list, name_list, extension_list, &self.fallback[..]];
-        let mut at = [0usize; 4];
+        // A `*.ext` name pattern looks up the entry's extension, and also the whole name
+        // after a leading dot: the dotfile `.env` has no extension, yet `*.env` matches it.
+        let suffix_lists: [&[usize]; 2] = if self.suffixes.is_empty() {
+            [&[], &[]]
+        } else {
+            [
+                self.suffixes.get(extension).map_or(&[][..], Vec::as_slice),
+                entry
+                    .name
+                    .strip_prefix('.')
+                    .and_then(|name| self.suffixes.get(name))
+                    .map_or(&[][..], Vec::as_slice),
+            ]
+        };
+        let lists = [
+            path_list,
+            name_list,
+            extension_list,
+            suffix_lists[0],
+            suffix_lists[1],
+            &self.fallback[..],
+        ];
+        let mut at = [0usize; 6];
         let mut hidden = None;
         // Candidate lists are disjoint or may share a rule index, and every list is in rule
         // order. Repeatedly pick the smallest next index, consume it from every list, and run
@@ -451,6 +476,7 @@ enum EntryKey {
     Path(String),
     Name(String),
     Extension(String),
+    Suffix(String),
 }
 
 fn exact_name(pattern: &str) -> Option<&str> {
@@ -462,7 +488,8 @@ fn exact_extension(pattern: &str) -> Option<&str> {
 }
 
 /// The extension of a simple `*.ext` name pattern. More unusual suffix globs stay in the
-/// linear fallback rather than risking a wrong bucket.
+/// linear fallback rather than risking a wrong bucket. Its own bucket keeps the dotfile case:
+/// `*.env` matches `.env`, which `extension="env"` must not match.
 fn name_suffix_extension(pattern: &str) -> Option<&str> {
     let extension = pattern.strip_prefix("*.")?;
     if extension.is_empty()
@@ -494,7 +521,7 @@ fn matcher_key(matcher: &Matcher) -> Option<EntryKey> {
             return Some(EntryKey::Extension(key.to_owned()));
         }
         if let Some(extension) = name_suffix_extension(name) {
-            return Some(EntryKey::Extension(extension.to_owned()));
+            return Some(EntryKey::Suffix(extension.to_owned()));
         }
         return None;
     }
@@ -588,6 +615,7 @@ impl Rules {
                             EntryKey::Path(key) => plan.paths.entry(key).or_default(),
                             EntryKey::Name(key) => plan.names.entry(key).or_default(),
                             EntryKey::Extension(key) => plan.extensions.entry(key).or_default(),
+                            EntryKey::Suffix(key) => plan.suffixes.entry(key).or_default(),
                         };
                         if indices.last() != Some(&index) {
                             indices.push(index);

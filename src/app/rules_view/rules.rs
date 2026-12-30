@@ -1,6 +1,6 @@
 use crate::app::{App, SettingsTab};
 use crate::config;
-use crate::rules::{EntryRef, Kind, Rule};
+use crate::rules::{EntryRef, Kind, Rule, expand_home_in, normalized_path};
 use kdl::KdlNode;
 use std::path::Path;
 
@@ -26,14 +26,28 @@ impl App {
     /// is by whole path components, so a folder whose name merely starts with the home's (or
     /// that carries the other platform's separator) is not shortened, a root home shortens
     /// every path below it, and the shortened spelling always uses the platform separator.
+    /// `strip_prefix` compares components, so a home written with repeated separators
+    /// (`/tmp//reader`) also strips a path spelled without them (`/tmp/reader/notes.md`); the
+    /// shortcut is used only when `~` expands back to the path as the rules compare them,
+    /// and the absolute spelling is kept otherwise so rules still match the path.
     pub fn short_path_with_home(path: &Path, home: Option<&str>) -> String {
         let Some(home) = home.filter(|home| !home.is_empty()) else {
             return path.to_string_lossy().into_owned();
         };
-        match path.strip_prefix(Path::new(home)) {
-            Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
-            Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.to_string_lossy()),
-            Err(_) => path.to_string_lossy().into_owned(),
+        let text = path.to_string_lossy();
+        let Ok(rest) = path.strip_prefix(Path::new(home)) else {
+            return text.into_owned();
+        };
+        let shortened = if rest.as_os_str().is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~{}{}", std::path::MAIN_SEPARATOR, rest.to_string_lossy())
+        };
+        let expanded = expand_home_in(&shortened, Some(Path::new(home)));
+        if normalized_path(&expanded) == normalized_path(&text) {
+            shortened
+        } else {
+            text.into_owned()
         }
     }
 
@@ -304,6 +318,26 @@ mod tests {
             App::short_path_with_home(Path::new("/etc/hosts"), Some("/")),
             "~/etc/hosts",
             "a root home shortens the paths below it"
+        );
+    }
+
+    #[test]
+    fn a_component_normalized_home_does_not_shorten_a_differently_spelled_path() {
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            App::short_path_with_home(Path::new("/tmp//reader/notes.md"), Some("/tmp//reader")),
+            format!("~{sep}notes.md"),
+            "a path spelled like the home keeps the shortcut"
+        );
+        assert_eq!(
+            App::short_path_with_home(Path::new("/tmp/reader/notes.md"), Some("/tmp//reader")),
+            "/tmp/reader/notes.md",
+            "a path whose components match a repeated-separator home stays absolute"
+        );
+        assert_eq!(
+            App::short_path_with_home(Path::new("/tmp/reader/"), Some("/tmp//reader")),
+            "/tmp/reader/",
+            "even a home folder spelled without the repeated separator is not shortened"
         );
     }
 }

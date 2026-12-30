@@ -285,7 +285,7 @@ pub fn expand_home(pattern: &str) -> String {
     expand_home_in(pattern, crate::app::home_dir().as_deref())
 }
 
-fn expand_home_in(pattern: &str, home: Option<&std::path::Path>) -> String {
+pub(crate) fn expand_home_in(pattern: &str, home: Option<&std::path::Path>) -> String {
     let Some(rest) = pattern.strip_prefix('~') else {
         return pattern.to_owned();
     };
@@ -329,11 +329,15 @@ mod tests {
         let Some(home) = crate::app::home_dir() else {
             return;
         };
-        let home = home
-            .to_string_lossy()
-            .trim_end_matches(['/', '\\'])
-            .to_owned();
-        assert_eq!(expand_home("~"), home);
-        assert_eq!(expand_home("~/work"), format!("{home}/work"));
+        let home = home.to_string_lossy();
+        let trimmed = home.trim_end_matches(['/', '\\']);
+        // A root home is all separators: `~` keeps the root rather than expanding to nothing.
+        let tilde = if trimmed.is_empty() && !home.is_empty() {
+            home.as_ref()
+        } else {
+            trimmed
+        };
+        assert_eq!(expand_home("~"), tilde);
+        assert_eq!(expand_home("~/work"), format!("{trimmed}/work"));
     }
 }
