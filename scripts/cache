@@ -35,10 +35,14 @@ def digest(root: Path) -> str:
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in (".js", ".wasm"):
             continue
-        sha.update(path.relative_to(root).as_posix().encode())
-        sha.update(b"\0")
-        sha.update(path.read_bytes())
-        sha.update(b"\0")
+        name = path.relative_to(root).as_posix().encode()
+        data = path.read_bytes()
+        # Length-prefix both parts so file boundaries stay unambiguous even when a file
+        # contains NUL bytes.
+        sha.update(len(name).to_bytes(8, "big"))
+        sha.update(name)
+        sha.update(len(data).to_bytes(8, "big"))
+        sha.update(data)
     return sha.hexdigest()[:16]
 
 

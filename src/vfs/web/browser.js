@@ -120,10 +120,12 @@ export function listFolder(id, path, cb) {
             let file;
             try {
                 file = await entry.getFile();
-            } catch {
-                // A file removed or locked while the folder is listed is left out instead of
-                // failing the whole listing.
-                continue;
+            } catch (error) {
+                // Only a file that disappeared from the folder during the walk is skipped, so
+                // the listing stays complete without it. Any other read failure fails the whole
+                // listing instead of hiding an existing file from it.
+                if (error?.name === "NotFoundError") continue;
+                throw error;
             }
             let text = null;
             if (file.size <= PREVIEW_LIMIT && TEXT.test(entry.name)) {
