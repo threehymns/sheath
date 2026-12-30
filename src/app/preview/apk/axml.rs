@@ -300,8 +300,9 @@ mod tests {
         assert_eq!(u32_at(&bytes, usize::MAX - 2), None);
     }
 
-    #[test]
-    fn a_chunk_with_a_header_smaller_than_its_own_is_ignored() {
+    /// A document whose string pool holds the single string `x` and whose root element is a
+    /// `x` element with no attributes and the given header size.
+    fn document_with_element_header(header: u16) -> Vec<u8> {
         let mut bytes = Vec::new();
         let mut pool = Vec::new();
         pool.extend_from_slice(&STRING_POOL.to_le_bytes());
@@ -312,11 +313,13 @@ mod tests {
         pool.extend_from_slice(&0u32.to_le_bytes());
         pool.extend_from_slice(&32u32.to_le_bytes());
         pool.extend_from_slice(&0u32.to_le_bytes());
+        // The string offset table: one entry, offset 0 from the string data start.
+        pool.extend_from_slice(&0u32.to_le_bytes());
         pool.extend_from_slice(&1u16.to_le_bytes());
         pool.extend_from_slice(&u16::from(b'x').to_le_bytes());
         let mut element = Vec::new();
         element.extend_from_slice(&START_ELEMENT.to_le_bytes());
-        element.extend_from_slice(&0u16.to_le_bytes());
+        element.extend_from_slice(&header.to_le_bytes());
         element.extend_from_slice(&32u32.to_le_bytes());
         element.extend_from_slice(&[0u8; 24]);
         bytes.extend_from_slice(&XML.to_le_bytes());
@@ -325,8 +328,16 @@ mod tests {
         bytes.extend_from_slice(&(total as u32).to_le_bytes());
         bytes.extend_from_slice(&pool);
         bytes.extend_from_slice(&element);
+        bytes
+    }
+
+    #[test]
+    fn a_chunk_with_a_header_smaller_than_its_own_is_ignored() {
+        let control = document_with_element_header(16);
+        let parsed = parse(&control).expect("the control document with a 16-byte header parses");
+        assert_eq!(parsed.root.name, "x");
         assert!(
-            parse(&bytes).is_none(),
+            parse(&document_with_element_header(0)).is_none(),
             "a chunk header of zero does not describe an element"
         );
     }
