@@ -154,8 +154,8 @@ impl Engine {
     }
 
     /// Scrolls the viewport so the selected match is on its first row, placing it at the top of
-    /// the viewport the way Ghostty's search does. A match already inside the viewport stays
-    /// where it is on screen rather than moving up: the scroll stops at the bottom.
+    /// the viewport the way Ghostty's search does. A match already inside the visible rows keeps
+    /// the viewport where it is, rather than moving the rows under the reader.
     fn scroll_to_match(&mut self) -> bool {
         let back = {
             let Some(find) = self.find.as_ref() else {
@@ -169,9 +169,14 @@ impl Engine {
                 return false;
             };
             let total = self.vt.total_rows().unwrap_or(0);
-            total
-                .saturating_sub(usize::from(self.rows))
-                .saturating_sub(point.y as usize)
+            let rows = usize::from(self.rows);
+            let top = total.saturating_sub(rows).saturating_sub(self.applied);
+            let row = point.y as usize;
+            if row >= top && row < top.saturating_add(rows) {
+                self.applied
+            } else {
+                total.saturating_sub(rows).saturating_sub(row)
+            }
         };
         self.set_scroll(back)
     }

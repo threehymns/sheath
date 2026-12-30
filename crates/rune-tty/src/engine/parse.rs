@@ -122,8 +122,9 @@ pub fn scheme(theme: Theme) -> ColorScheme {
 
 /// The directory an OSC 7 report names: a `file://` URI whose path may be percent-encoded, a
 /// `kitty-shell-cwd://` one (the scheme Ghostty's integration scripts report with), or a bare
-/// path from one of the protocols that reports one. Anything that does not decode to a path is
-/// dropped, so the header keeps showing the last directory that did.
+/// path from one of the protocols that reports one. Only a URI path is percent-decoded; a bare
+/// path is kept as written, `%` included. Anything that does not decode to a path is dropped,
+/// so the header keeps showing the last directory that did.
 pub fn directory(report: &str) -> Option<PathBuf> {
     let path = match report
         .strip_prefix("file://")
@@ -131,10 +132,9 @@ pub fn directory(report: &str) -> Option<PathBuf> {
     {
         // `scheme://host/path`: the host is the local machine when it is empty, and the first
         // slash after it starts the path either way.
-        Some(rest) => &rest[rest.find('/')?..],
-        None => report,
+        Some(rest) => decode(&rest[rest.find('/')?..])?,
+        None => report.to_owned(),
     };
-    let path = decode(path)?;
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 

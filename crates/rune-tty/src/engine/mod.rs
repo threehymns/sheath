@@ -681,6 +681,47 @@ mod tests {
         engine.kill();
     }
 
+    /// A match already inside the visible rows keeps the viewport where it is: a walk to a
+    /// match on screen does not move the rows under the reader. A match outside the viewport
+    /// still moves the viewport so the match is on its first row.
+    #[test]
+    fn searching_keeps_the_offset_when_the_match_is_already_visible() {
+        let dir = std::env::temp_dir();
+        let mut engine = spawned(&dir);
+        let mut screen = String::from("\x1b[2J\x1b[H");
+        for row in 0..25 {
+            if row > 0 {
+                screen.push_str("\r\n");
+            }
+            if row == 14 {
+                screen.push_str("line-14 needle");
+            } else {
+                screen.push_str(&format!("line-{row:02}"));
+            }
+        }
+        engine.feed(screen.as_bytes());
+        assert!(engine.set_scroll(5), "the viewport sits off the tail");
+        assert!(engine.search("needle"));
+        assert_eq!(
+            engine.scroll_position(),
+            5,
+            "a match already inside the viewport keeps the offset"
+        );
+        let frame = engine.frame();
+        assert_eq!(frame.lines[0].text.trim_end(), "line-10");
+        assert_eq!(frame.lines[4].text.trim_end(), "line-14 needle");
+
+        // A match above the visible rows still scrolls so it sits on the first row.
+        assert!(engine.search("line-02"));
+        assert_eq!(
+            engine.scroll_position(),
+            13,
+            "the match above the viewport is brought to the top"
+        );
+        assert_eq!(engine.frame().lines[0].text.trim_end(), "line-02");
+        engine.kill();
+    }
+
     /// A search over an open field learns about output only from a feed: new matches must be
     /// found and drawn without applying the query again.
     #[test]
@@ -729,6 +770,21 @@ mod tests {
             directory("file:///tmp/%FF"),
             None,
             "bytes that are not UTF-8 name no path"
+        );
+        assert_eq!(
+            directory("kitty-shell-cwd:///tmp/%FF"),
+            None,
+            "an encoded kitty URI path that is not UTF-8 names no path either"
+        );
+        assert_eq!(
+            directory("/tmp/%FF"),
+            Some(PathBuf::from("/tmp/%FF")),
+            "a bare path is kept as written, literal percent sequences included"
+        );
+        assert_eq!(
+            directory("/tmp/a%20b"),
+            Some(PathBuf::from("/tmp/a%20b")),
+            "a bare path is not percent-decoded"
         );
     }
 
