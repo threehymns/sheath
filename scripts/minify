@@ -88,12 +88,18 @@ def main(argv: list[str]) -> None:
     if len(argv) != 2:
         sys.exit("usage: scripts/minify DIR")
     root = Path(argv[1])
+    if not root.is_dir():
+        sys.exit(f"minify: {root}: not a folder")
     saved = 0
     for path in sorted(root.rglob("*")):
         suffix = path.suffix.lower()
         if suffix not in (".html", ".json") or not path.is_file():
             continue
-        text = path.read_text(encoding="utf-8")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            print(f"minify: {path}: cannot read ({error}); left as it is", file=sys.stderr)
+            continue
         try:
             out = minify_json(text) if suffix == ".json" else minify_html(text)
         except json.JSONDecodeError as error:

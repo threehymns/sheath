@@ -131,11 +131,21 @@ pub(crate) fn open_url(_url: &str) -> Result<(), String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+const LINK_SCHEMES: &[&str] = &["http://", "https://", "mailto:", "file://"];
+
+/// Whether `url` names a scheme this app opens. URI schemes are case-insensitive, so `HTTPS://`
+/// is the same scheme as `https://` and must be accepted the same way.
+#[cfg(not(target_arch = "wasm32"))]
+fn link_scheme_allowed(url: &str) -> bool {
+    LINK_SCHEMES.iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_url(url: &str) -> Result<(), String> {
-    if !["http://", "https://", "mailto:", "file://"]
-        .iter()
-        .any(|scheme| url.starts_with(scheme))
-    {
+    if !link_scheme_allowed(url) {
         return Err(format!("Not a link this app opens: {url}"));
     }
     #[cfg(target_os = "macos")]
@@ -172,5 +182,20 @@ pub fn spawn_detached(mut command: Command, label: &str) -> Result<(), String> {
             Ok(())
         }
         Err(err) => Err(format!("Couldn’t open {label}: {err}")),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::link_scheme_allowed;
+
+    #[test]
+    fn link_schemes_are_matched_ignoring_case() {
+        assert!(link_scheme_allowed("https://example.com"));
+        assert!(link_scheme_allowed("HTTPS://example.com/path"));
+        assert!(link_scheme_allowed("Mailto:reader@example.com"));
+        assert!(!link_scheme_allowed("javascript:alert(1)"));
+        assert!(!link_scheme_allowed("http:/missing"));
+        assert!(!link_scheme_allowed("“https://quoted.example”"));
     }
 }

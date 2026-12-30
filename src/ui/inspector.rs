@@ -269,19 +269,23 @@ fn size_label(s: &App, entry: &crate::app::Entry) -> String {
         return format::size(entry.size);
     }
     match s.folder_size {
-        Some((bytes, items)) => {
-            // A walk that skipped something unreadable counted a floor, not the folder.
-            let size = format::size(bytes);
-            let size = if s.folder_size_incomplete() {
-                format!("at least {size}")
-            } else {
-                size
-            };
-            format!("{size} · {items} items")
-        }
+        Some((bytes, items)) => folder_size_label(bytes, items, s.folder_size_incomplete()),
         None if s.folder_size_pending() => "Calculating…".into(),
         None => "—".into(),
     }
+}
+
+/// The Size row for a measured folder. A walk that skipped something unreadable counted a
+/// floor, not the folder, so it says so; one item is singular, as the folder preview says.
+fn folder_size_label(bytes: u64, items: usize, incomplete: bool) -> String {
+    let size = format::size(bytes);
+    let size = if incomplete {
+        format!("at least {size}")
+    } else {
+        size
+    };
+    let unit = if items == 1 { "item" } else { "items" };
+    format!("{size} · {items} {unit}")
 }
 
 fn actions(s: &App, k: &Kit, entry: &crate::app::Entry) -> El {
@@ -314,8 +318,9 @@ fn actions(s: &App, k: &Kit, entry: &crate::app::Entry) -> El {
 /// The slice of a text preview the pane draws: its first 6,000 characters, with a "…"
 /// on its own line when the text runs past them, so the cut reads as a cut.
 fn preview_text(body: &str) -> String {
-    let mut shown: String = body.chars().take(6_000).collect();
-    if body.chars().nth(6_000).is_some() {
+    let mut chars = body.chars();
+    let mut shown: String = chars.by_ref().take(6_000).collect();
+    if chars.next().is_some() {
         shown.push_str("\n…");
     }
     shown
@@ -447,6 +452,17 @@ mod tests {
     #[test]
     fn a_selection_of_files_shows_their_size() {
         assert_eq!(selection_size_label(0, 2, 24), "24 B");
+    }
+
+    #[test]
+    fn a_folder_size_reads_one_item_in_the_singular() {
+        assert_eq!(folder_size_label(1024, 1, false), "1 KB · 1 item");
+        assert_eq!(folder_size_label(2048, 2, false), "2 KB · 2 items");
+    }
+
+    #[test]
+    fn an_incomplete_folder_size_names_its_floor() {
+        assert_eq!(folder_size_label(1024, 3, true), "at least 1 KB · 3 items");
     }
 
     #[test]

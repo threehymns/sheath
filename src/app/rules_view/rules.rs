@@ -1,6 +1,6 @@
 use crate::app::{App, SettingsTab};
 use crate::config;
-use crate::rules::{EntryRef, Kind, Rule};
+use crate::rules::{EntryRef, Kind, Rule, expand_home_in, normalized_path};
 use kdl::KdlNode;
 use std::path::Path;
 
@@ -15,24 +15,39 @@ impl App {
 
     pub fn short_path(path: &Path) -> String {
         let home = crate::app::home_dir();
-        let home = home.as_ref().map(|home| {
-            home.to_string_lossy()
-                .trim_end_matches(['/', '\\'])
-                .to_owned()
-        });
+        let home = home
+            .as_ref()
+            .map(|home| home.to_string_lossy().into_owned());
         Self::short_path_with_home(path, home.as_deref())
     }
 
     /// `short_path` against a home folder the caller resolved once (trailing separators
-    /// trimmed), so a batch of paths stats the home folder once, not once per path.
+    /// trimmed), so a batch of paths stats the home folder once, not once per path. The match
+    /// is by whole path components, so a folder whose name merely starts with the home's (or
+    /// that carries the other platform's separator) is not shortened, a root home shortens
+    /// every path below it, and the shortened spelling always uses the platform separator.
+    /// `strip_prefix` compares components, so a home written with repeated separators
+    /// (`/tmp//reader`) also strips a path spelled without them (`/tmp/reader/notes.md`); the
+    /// shortcut is used only when `~` expands back to the path as the rules compare them,
+    /// and the absolute spelling is kept otherwise so rules still match the path.
     pub fn short_path_with_home(path: &Path, home: Option<&str>) -> String {
+        let Some(home) = home.filter(|home| !home.is_empty()) else {
+            return path.to_string_lossy().into_owned();
+        };
         let text = path.to_string_lossy();
-        let Some(home) = home else {
+        let Ok(rest) = path.strip_prefix(Path::new(home)) else {
             return text.into_owned();
         };
-        match text.strip_prefix(home) {
-            Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("~{rest}"),
-            _ => text.into_owned(),
+        let shortened = if rest.as_os_str().is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~{}{}", std::path::MAIN_SEPARATOR, rest.to_string_lossy())
+        };
+        let expanded = expand_home_in(&shortened, Some(Path::new(home)));
+        if normalized_path(&expanded) == normalized_path(&text) {
+            shortened
+        } else {
+            text.into_owned()
         }
     }
 
@@ -264,5 +279,65 @@ impl App {
             }
         }
         self.settings = Some(SettingsTab::Rules);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::App;
+    use std::path::Path;
+
+    #[test]
+    fn a_home_shortcut_matches_whole_path_components() {
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            App::short_path_with_home(Path::new("/home/reader/notes.md"), Some("/home/reader")),
+            format!("~{sep}notes.md")
+        );
+        assert_eq!(
+            App::short_path_with_home(Path::new("/home/reader/"), Some("/home/reader/")),
+            "~",
+            "the home folder itself is the whole shortcut"
+        );
+        assert_eq!(
+            App::short_path_with_home(Path::new("/home/reader2/notes.md"), Some("/home/reader")),
+            "/home/reader2/notes.md",
+            "a sibling whose name starts with the home's is not below it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_backslash_is_not_a_home_boundary_and_a_root_home_shortens() {
+        assert_eq!(
+            App::short_path_with_home(Path::new("/home/reader\\notes.md"), Some("/home/reader")),
+            "/home/reader\\notes.md",
+            "a backslash is part of the name on Unix"
+        );
+        assert_eq!(
+            App::short_path_with_home(Path::new("/etc/hosts"), Some("/")),
+            "~/etc/hosts",
+            "a root home shortens the paths below it"
+        );
+    }
+
+    #[test]
+    fn a_component_normalized_home_does_not_shorten_a_differently_spelled_path() {
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            App::short_path_with_home(Path::new("/tmp//reader/notes.md"), Some("/tmp//reader")),
+            format!("~{sep}notes.md"),
+            "a path spelled like the home keeps the shortcut"
+        );
+        assert_eq!(
+            App::short_path_with_home(Path::new("/tmp/reader/notes.md"), Some("/tmp//reader")),
+            "/tmp/reader/notes.md",
+            "a path whose components match a repeated-separator home stays absolute"
+        );
+        assert_eq!(
+            App::short_path_with_home(Path::new("/tmp/reader/"), Some("/tmp//reader")),
+            "/tmp/reader/",
+            "even a home folder spelled without the repeated separator is not shortened"
+        );
     }
 }

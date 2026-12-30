@@ -392,7 +392,7 @@ pub(super) fn entry_a11y_label(
     if cut {
         label.push_str(", cut");
     }
-    if with_details && thumbnail_loaded {
+    if thumbnail_loaded {
         label.push_str(", thumbnail loaded");
     }
     label
@@ -592,6 +592,8 @@ fn name_cell(
     } else {
         k.c.icon_muted
     };
+    let thumbnail_loaded =
+        s.config.show_thumbnails && (entry.is_image || entry.is_apk) && s.has_thumbnail(entry);
     let id = entry.id.clone();
     let name = text(entry.name.clone())
         .key(entry.name_key.clone())
@@ -605,7 +607,10 @@ fn name_cell(
         .min_w(0.0)
         .truncate()
         .on_layout_tx(move |s: &mut App, rect, tx: &mut Tx| {
-            s.name_at.insert(id.clone(), rect[0] + rect[2]);
+            let right = rect[0] + rect[2];
+            if s.name_at.get(&id).is_none_or(|&old| old != right) {
+                s.name_at.insert(id.clone(), right);
+            }
             // The press and rename maths read this, not the view.
             tx.live_only();
         });
@@ -638,7 +643,7 @@ fn name_cell(
             entry,
             now,
             s.is_cut(&entry.path),
-            false,
+            thumbnail_loaded,
             false,
         ))
         .row_index(i + 2)
@@ -819,4 +824,27 @@ pub(super) fn empty_state(s: &App, k: &'static Kit) -> El {
         );
     }
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Entry;
+
+    #[test]
+    fn a_list_name_cell_announces_a_loaded_thumbnail() {
+        let mut photo = Entry::fixture("photo.png", false);
+        photo.is_image = true;
+        let now = crate::clock::now();
+        assert_eq!(
+            entry_a11y_label(&photo, now, false, true, false),
+            "photo.png, thumbnail loaded",
+            "the list says a thumbnail is showing, as the grid does"
+        );
+        assert_eq!(
+            entry_a11y_label(&photo, now, false, false, false),
+            "photo.png",
+            "no thumbnail means no marker"
+        );
+    }
 }

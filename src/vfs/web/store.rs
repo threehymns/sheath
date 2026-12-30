@@ -37,14 +37,16 @@ pub async fn hydrate() {
     }
 }
 
-/// The OPFS name a path saves under, when it is one of Sheath's own files.
-fn opfs_name(path: &Path) -> Option<String> {
+/// The OPFS name a path saves under, when it is one of Sheath's own files in the folder that
+/// file belongs to. Any other name in those folders (a lock file, a log, a temporary file) is
+/// not persisted, and `config.kdl` in the state folder is not the config OPFS keeps.
+fn opfs_name(path: &Path) -> Option<&'static str> {
     let parent = path.parent()?;
-    if parent != Path::new(CONFIG_DIR) && parent != Path::new(STATE_DIR) {
-        return None;
-    }
     let name = path.file_name()?.to_str()?;
-    (!name.starts_with('.')).then(|| name.to_owned())
+    PERSISTED
+        .iter()
+        .copied()
+        .find(|persisted| *persisted == name && Path::new(persisted_dir(persisted)) == parent)
 }
 
 /// Saves a copy of one of Sheath's own files, so the next visit starts where this one left off.
@@ -53,13 +55,13 @@ pub(super) fn persist(path: &Path, content: &[u8]) {
         return;
     };
     if let Ok(text) = std::str::from_utf8(content) {
-        browser::save(&name, text, state::opfs_done);
+        browser::save(name, text, state::opfs_done);
     }
 }
 
 /// Drops the saved copy of a file the tree no longer holds.
 pub(super) fn forget(path: &Path) {
     if let Some(name) = opfs_name(path) {
-        browser::remove(&name, state::opfs_done);
+        browser::remove(name, state::opfs_done);
     }
 }

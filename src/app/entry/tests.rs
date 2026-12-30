@@ -85,6 +85,10 @@ fn a_colon_in_a_root_name_never_collides_with_a_hit_below() {
 fn plain_text_and_binary_are_unchanged() {
     assert!(matches!(preview_bytes(b"hello\n"), Preview::Text(text) if text == "hello\n"));
     assert!(matches!(preview_bytes(b"a\0b"), Preview::Binary));
+    assert!(
+        matches!(preview_bytes(b"plain \xff\xfe bytes"), Preview::Binary),
+        "invalid UTF-8 without a NUL byte is still binary"
+    );
     assert!(matches!(
         preview_bytes(&[0xFF, 0xFE, 0, 0, b'a', 0, 0, 0]),
         Preview::Binary

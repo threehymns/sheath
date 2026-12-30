@@ -282,9 +282,11 @@ impl Terminal {
                 return blinked || error_changed;
             };
             // A switch between light and dark while the shell runs belongs on the screen too,
-            // not just on the next shell that starts.
-            engine.set_theme(theme);
+            // not just on the next shell that starts; the switch returns whether it moved, so
+            // an otherwise idle pane still redraws in the new colours.
+            let themed = engine.set_theme(theme);
             let mut redraw = engine.drain();
+            redraw |= themed;
             // A search scrolls the viewport from the engine's side; the pane's fractional
             // scroll follows it so the rows drawn are the rows the match is on. Only a moved
             // viewport asks for a frame here: a search step that ran already set `redraw`

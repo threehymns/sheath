@@ -659,3 +659,11 @@ mod atlas;
 mod bench;
 mod emoji;
 mod scroll;
+
+/// An image whose pixel count or byte length overflows refuses the geometry instead of
+/// wrapping to a short buffer.
+#[test]
+fn image_byte_lengths_refuse_overflowing_geometry() {
+    assert_eq!(image_bytes(4, 5), Some(80));
+    assert_eq!(image_bytes(u32::MAX, u32::MAX), None);
+}

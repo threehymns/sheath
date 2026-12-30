@@ -378,7 +378,18 @@ fn ispe_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     largest
 }
 
+/// How deep container boxes are followed. A real file nests a handful of levels (meta, iprp,
+/// ipco); a crafted one with thousands of tiny nested boxes must not run the stack out.
+const MAX_BOX_DEPTH: u8 = 32;
+
 fn scan_boxes(bytes: &[u8], largest: &mut Option<(u32, u32)>) {
+    scan_boxes_at(bytes, largest, 0);
+}
+
+fn scan_boxes_at(bytes: &[u8], largest: &mut Option<(u32, u32)>, depth: u8) {
+    if depth > MAX_BOX_DEPTH {
+        return;
+    }
     let mut at = 0usize;
     while at + 8 <= bytes.len() {
         let size =
@@ -434,7 +445,7 @@ fn scan_boxes(bytes: &[u8], largest: &mut Option<(u32, u32)>) {
         if let Some(skip) = skip
             && let Some(children) = body.get(skip..)
         {
-            scan_boxes(children, largest);
+            scan_boxes_at(children, largest, depth + 1);
         }
         at = end;
     }
@@ -674,5 +685,24 @@ mod tests {
         assert!(check_container_size(&container(MAX_SIDE + 1, 1)).is_err());
         assert!(check_container_size(&container(1, MAX_SIDE + 1)).is_err());
         assert!(check_container_size(&boxed(b"ftyp", b"avif")).is_err());
+    }
+
+    fn nested(mut inner: Vec<u8>, depth: usize) -> Vec<u8> {
+        for _ in 0..depth {
+            inner = boxed(b"ipco", &inner);
+        }
+        inner
+    }
+
+    #[test]
+    fn nesting_past_the_depth_cap_is_not_followed() {
+        let shallow = nested(ispe_box(64, 48), MAX_BOX_DEPTH as usize);
+        assert_eq!(ispe_dimensions(&shallow), Some((64, 48)));
+        let deep = nested(ispe_box(64, 48), MAX_BOX_DEPTH as usize + 1);
+        assert_eq!(
+            ispe_dimensions(&deep),
+            None,
+            "a pathologically nested container stops at the cap"
+        );
     }
 }

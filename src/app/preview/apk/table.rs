@@ -70,17 +70,20 @@ pub(super) fn parse(bytes: &[u8]) -> Option<Table> {
     let mut table = Table::default();
     let mut at = 12 + global.size();
     let mut seen = 0;
-    while seen < packages && at + 8 <= bytes.len() {
+    while seen < packages && at.checked_add(8).is_some_and(|next| next <= bytes.len()) {
         let kind = u16_at(bytes, at)?;
         let size = u32_at(bytes, at + 4)? as usize;
-        if size < 8 || at + size > bytes.len() {
+        let Some(end) = at.checked_add(size) else {
+            break;
+        };
+        if size < 8 || end > bytes.len() {
             break;
         }
         if kind == PACKAGE {
             package(bytes, at, size, &global, &mut table);
             seen += 1;
         }
-        at += size;
+        at = end;
     }
     Some(table)
 }
@@ -92,22 +95,32 @@ fn package(bytes: &[u8], at: usize, size: usize, global: &Pool, table: &mut Tabl
     let Some(id) = bytes.get(at + 8).copied() else {
         return;
     };
-    let end = at + size;
-    let mut child = at + header;
-    while child + 8 <= end {
+    let Some(end) = at.checked_add(size) else {
+        return;
+    };
+    if header < 8 {
+        return;
+    }
+    let Some(mut child) = at.checked_add(header) else {
+        return;
+    };
+    while child.checked_add(8).is_some_and(|next| next <= end) {
         let Some(kind) = u16_at(bytes, child) else {
             return;
         };
         let Some(chunk_size) = u32_at(bytes, child + 4).map(|size| size as usize) else {
             return;
         };
-        if chunk_size < 8 || child + chunk_size > end {
+        let Some(next) = child.checked_add(chunk_size) else {
+            return;
+        };
+        if chunk_size < 8 || next > end {
             return;
         }
         if kind == TYPE {
             type_chunk(bytes, child, id, global, table);
         }
-        child += chunk_size;
+        child = next;
     }
 }
 
@@ -130,14 +143,32 @@ fn type_chunk(bytes: &[u8], at: usize, package: u8, global: &Pool, table: &mut T
         return;
     };
     let density = if config_size >= 16 { density } else { 0 };
+    let Some(offsets_at) = at.checked_add(header) else {
+        return;
+    };
+    let Some(entries_at) = at.checked_add(start) else {
+        return;
+    };
     for entry in 0..count as usize {
-        let Some(offset) = u32_at(bytes, at + header + entry * 4) else {
+        // A resource id names its entry in 16 bits: a wider index is not an id, and wrapping
+        // it would store this value under another entry's id.
+        let Ok(index) = u16::try_from(entry) else {
+            return;
+        };
+        let Some(offset) = entry
+            .checked_mul(4)
+            .and_then(|step| offsets_at.checked_add(step))
+            .and_then(|offset_at| u32_at(bytes, offset_at))
+        else {
             return;
         };
         if offset == u32::MAX {
             continue;
         }
-        let Some((value, flags)) = value_at(bytes, at + start + offset as usize) else {
+        let Some((value, flags)) = entries_at
+            .checked_add(offset as usize)
+            .and_then(|entry_at| value_at(bytes, entry_at))
+        else {
             continue;
         };
         // A bag is a style or a widget; a compact entry packs its value into its key field.
@@ -161,7 +192,7 @@ fn type_chunk(bytes: &[u8], at: usize, package: u8, global: &Pool, table: &mut T
         };
         table
             .entries
-            .entry((package, id, entry as u16))
+            .entry((package, id, index))
             .or_default()
             .push((density, raw));
     }
@@ -171,5 +202,84 @@ fn type_chunk(bytes: &[u8], at: usize, package: u8, global: &Pool, table: &mut T
 fn value_at(bytes: &[u8], entry: usize) -> Option<(usize, u16)> {
     let size = u16_at(bytes, entry)? as usize;
     let flags = u16_at(bytes, entry + 2)?;
-    Some((entry + size, flags))
+    Some((entry.checked_add(size)?, flags))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STRING_POOL: u16 = 0x0001;
+
+    fn pool(string: &str) -> Pool {
+        let units: Vec<u16> = string.encode_utf16().collect();
+        let start = 28 + 4;
+        let len = start + 2 + units.len() * 2;
+        let mut bytes = vec![0u8; len];
+        bytes[0..2].copy_from_slice(&STRING_POOL.to_le_bytes());
+        bytes[2..4].copy_from_slice(&28u16.to_le_bytes());
+        bytes[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&(start as u32).to_le_bytes());
+        bytes[start..start + 2].copy_from_slice(&(units.len() as u16).to_le_bytes());
+        for (i, unit) in units.iter().enumerate() {
+            bytes[start + 2 + i * 2..start + 4 + i * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        Pool::parse(&bytes, 0).expect("a one-string pool")
+    }
+
+    /// A type chunk with `count` entries whose offsets all name no entry except `entry`,
+    /// which names a string value.
+    fn type_chunk_bytes(count: usize, entry: usize) -> Vec<u8> {
+        let header = 36usize;
+        let start = header + count * 4;
+        let len = start + 16;
+        let mut bytes = vec![0u8; len];
+        bytes[0..2].copy_from_slice(&TYPE.to_le_bytes());
+        bytes[2..4].copy_from_slice(&(header as u16).to_le_bytes());
+        bytes[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        bytes[8] = 1;
+        bytes[12..16].copy_from_slice(&(count as u32).to_le_bytes());
+        bytes[16..20].copy_from_slice(&(start as u32).to_le_bytes());
+        bytes[20..24].copy_from_slice(&16u32.to_le_bytes());
+        bytes[34..36].copy_from_slice(&160u16.to_le_bytes());
+        let offsets = &mut bytes[header..start];
+        for slot in offsets.as_chunks_mut::<4>().0 {
+            *slot = u32::MAX.to_le_bytes();
+        }
+        offsets[entry * 4..entry * 4 + 4].copy_from_slice(&0u32.to_le_bytes());
+        bytes[start..start + 2].copy_from_slice(&8u16.to_le_bytes());
+        bytes[start + 8..start + 10].copy_from_slice(&8u16.to_le_bytes());
+        bytes[start + 11] = 0x03;
+        bytes
+    }
+
+    #[test]
+    fn a_type_entry_resolves_its_string_value() {
+        let global = pool("res/icon.png");
+        let mut table = Table::default();
+        type_chunk(&type_chunk_bytes(1, 0), 0, 0x7f, &global, &mut table);
+        assert_eq!(
+            table.resolve(0x7f01_0000),
+            Some(Value::Path("res/icon.png".into()))
+        );
+    }
+
+    #[test]
+    fn an_entry_index_past_u16_is_not_wrapped_onto_another_id() {
+        let global = pool("res/icon.png");
+        let mut table = Table::default();
+        type_chunk(
+            &type_chunk_bytes(65537, 65536),
+            0,
+            0x7f,
+            &global,
+            &mut table,
+        );
+        assert_eq!(
+            table.resolve(0x7f01_0000),
+            None,
+            "entry 65536 must not land on entry 0"
+        );
+    }
 }

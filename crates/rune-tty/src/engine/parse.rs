@@ -122,8 +122,9 @@ pub fn scheme(theme: Theme) -> ColorScheme {
 
 /// The directory an OSC 7 report names: a `file://` URI whose path may be percent-encoded, a
 /// `kitty-shell-cwd://` one (the scheme Ghostty's integration scripts report with), or a bare
-/// path from one of the protocols that reports one. Anything that does not decode to a path is
-/// dropped, so the header keeps showing the last directory that did.
+/// path from one of the protocols that reports one. Only a URI path is percent-decoded; a bare
+/// path is kept as written, `%` included. Anything that does not decode to a path is dropped,
+/// so the header keeps showing the last directory that did.
 pub fn directory(report: &str) -> Option<PathBuf> {
     let path = match report
         .strip_prefix("file://")
@@ -131,10 +132,9 @@ pub fn directory(report: &str) -> Option<PathBuf> {
     {
         // `scheme://host/path`: the host is the local machine when it is empty, and the first
         // slash after it starts the path either way.
-        Some(rest) => &rest[rest.find('/')?..],
-        None => report,
+        Some(rest) => decode(&rest[rest.find('/')?..])?,
+        None => report.to_owned(),
     };
-    let path = decode(path);
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
@@ -148,24 +148,28 @@ pub fn trim_trailing(mut text: String) -> String {
 }
 
 /// The percent-decoded form of a URI path, which is how a directory with a space in it arrives.
-fn decode(path: &str) -> String {
+/// Both escape digits must be hexadecimal: `u8::from_str_radix` accepts a leading `+`, which would
+/// turn `%+f` into a control byte. Bytes that do not decode to UTF-8 name no path, so they are
+/// dropped rather than kept as their percent-escaped spelling.
+fn decode(path: &str) -> Option<String> {
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] == b'%'
             && at + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[at + 1..at + 3])
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
+            && bytes[at + 1].is_ascii_hexdigit()
+            && bytes[at + 2].is_ascii_hexdigit()
         {
-            out.push(byte);
+            let hex = std::str::from_utf8(&bytes[at + 1..at + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
             at += 3;
             continue;
         }
         out.push(bytes[at]);
         at += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| path.to_owned())
+    String::from_utf8(out).ok()
 }
 
 /// OSC 9;4's state, in the pane's own terms: `Remove` means there is nothing left to draw, and

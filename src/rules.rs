@@ -7,7 +7,7 @@ use std::path::Path;
 mod pattern;
 mod prop;
 
-pub(crate) use pattern::{CompiledGlob, CompiledPathGlob, normalized_path};
+pub(crate) use pattern::{CompiledGlob, CompiledPathGlob, expand_home_in, normalized_path};
 pub use pattern::{glob, path_match, quote};
 pub use prop::{Prop, PropId, Props};
 
@@ -143,8 +143,11 @@ pub struct EntryRef<'a> {
 
 impl EntryRef<'_> {
     fn extension(&self) -> &str {
+        // A leading dot names a hidden file, not an extension: `.bashrc` has none, matching
+        // `Path::extension` and the kind column. `..foo` still ends in `.foo`.
         self.name
             .rsplit_once('.')
+            .filter(|(stem, _)| !stem.is_empty())
             .map(|(_, extension)| extension)
             .unwrap_or("")
     }
@@ -382,6 +385,9 @@ pub(crate) struct EntryPlan {
     paths: HashMap<String, Vec<usize>>,
     names: HashMap<String, Vec<usize>>,
     extensions: HashMap<String, Vec<usize>>,
+    // `*.ext` name patterns are keyed apart from exact extensions: `.env` has no extension,
+    // so an `extension="env"` matcher must not see it, while `name="*.env"` matches it.
+    suffixes: HashMap<String, Vec<usize>>,
     fallback: Vec<usize>,
     has_entries: bool,
     needs_path: bool,
@@ -406,15 +412,37 @@ impl EntryPlan {
             .and_then(|key| self.paths.get(key))
             .map_or(&[][..], Vec::as_slice);
         let name_list = self.names.get(entry.name).map_or(&[][..], Vec::as_slice);
+        let extension = entry.extension();
         let extension_list = if self.extensions.is_empty() {
             &[][..]
         } else {
             self.extensions
-                .get(entry.extension())
+                .get(extension)
                 .map_or(&[][..], Vec::as_slice)
         };
-        let lists = [path_list, name_list, extension_list, &self.fallback[..]];
-        let mut at = [0usize; 4];
+        // A `*.ext` name pattern looks up the entry's extension, and also the whole name
+        // after a leading dot: the dotfile `.env` has no extension, yet `*.env` matches it.
+        let suffix_lists: [&[usize]; 2] = if self.suffixes.is_empty() {
+            [&[], &[]]
+        } else {
+            [
+                self.suffixes.get(extension).map_or(&[][..], Vec::as_slice),
+                entry
+                    .name
+                    .strip_prefix('.')
+                    .and_then(|name| self.suffixes.get(name))
+                    .map_or(&[][..], Vec::as_slice),
+            ]
+        };
+        let lists = [
+            path_list,
+            name_list,
+            extension_list,
+            suffix_lists[0],
+            suffix_lists[1],
+            &self.fallback[..],
+        ];
+        let mut at = [0usize; 6];
         let mut hidden = None;
         // Candidate lists are disjoint or may share a rule index, and every list is in rule
         // order. Repeatedly pick the smallest next index, consume it from every list, and run
@@ -448,6 +476,7 @@ enum EntryKey {
     Path(String),
     Name(String),
     Extension(String),
+    Suffix(String),
 }
 
 fn exact_name(pattern: &str) -> Option<&str> {
@@ -459,7 +488,8 @@ fn exact_extension(pattern: &str) -> Option<&str> {
 }
 
 /// The extension of a simple `*.ext` name pattern. More unusual suffix globs stay in the
-/// linear fallback rather than risking a wrong bucket.
+/// linear fallback rather than risking a wrong bucket. Its own bucket keeps the dotfile case:
+/// `*.env` matches `.env`, which `extension="env"` must not match.
 fn name_suffix_extension(pattern: &str) -> Option<&str> {
     let extension = pattern.strip_prefix("*.")?;
     if extension.is_empty()
@@ -491,7 +521,7 @@ fn matcher_key(matcher: &Matcher) -> Option<EntryKey> {
             return Some(EntryKey::Extension(key.to_owned()));
         }
         if let Some(extension) = name_suffix_extension(name) {
-            return Some(EntryKey::Extension(extension.to_owned()));
+            return Some(EntryKey::Suffix(extension.to_owned()));
         }
         return None;
     }
@@ -585,6 +615,7 @@ impl Rules {
                             EntryKey::Path(key) => plan.paths.entry(key).or_default(),
                             EntryKey::Name(key) => plan.names.entry(key).or_default(),
                             EntryKey::Extension(key) => plan.extensions.entry(key).or_default(),
+                            EntryKey::Suffix(key) => plan.suffixes.entry(key).or_default(),
                         };
                         if indices.last() != Some(&index) {
                             indices.push(index);
@@ -660,6 +691,9 @@ fn parse_rule(node: &KdlNode, kind: Kind) -> Result<Rule, String> {
                 let Some(entry) = child.get(0) else {
                     return Err(format!("`{other}` needs a value"));
                 };
+                if child.entries().len() > 1 {
+                    return Err(format!("`{other}` takes one value, not several"));
+                }
                 let value = if let Some(text) = entry.as_string() {
                     text.to_owned()
                 } else if let Some(flag) = entry.as_bool() {
@@ -678,13 +712,11 @@ fn parse_rule(node: &KdlNode, kind: Kind) -> Result<Rule, String> {
 
 fn parse_matcher(node: &KdlNode, kind: Kind) -> Result<Matcher, String> {
     let mut matcher = Matcher::default();
-    let mut positional = false;
     for entry in node.entries() {
         let Some(key) = entry.name().map(|name| name.value()) else {
-            if positional {
+            if matcher.path.is_some() {
                 return Err("a matcher takes one path, not several".to_owned());
             }
-            positional = true;
             let path = entry
                 .value()
                 .as_string()
@@ -699,7 +731,12 @@ fn parse_matcher(node: &KdlNode, kind: Kind) -> Result<Matcher, String> {
             .or_else(|| entry.value().as_integer().map(|number| number.to_string()))
             .ok_or_else(|| format!("`{key}` needs a string or a number"))?;
         match key {
-            "path" => matcher.path = Some(value),
+            "path" => {
+                if matcher.path.is_some() {
+                    return Err("a matcher takes one path, not several".to_owned());
+                }
+                matcher.path = Some(value);
+            }
             "name" => matcher.name = Some(value),
             "kind" => {
                 matcher.kind = Some(match value.as_str() {
@@ -738,4 +775,69 @@ fn parse_count(key: &str, value: &str) -> Result<usize, String> {
     value
         .parse()
         .map_err(|_| format!("`{key}` needs a whole number, not `{value}`"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_rules(text: &str) -> Rules {
+        let doc: KdlDocument = text.parse().expect("the test's KDL parses");
+        Rules::parse(&doc).expect("the test's rules parse")
+    }
+
+    fn entry<'a>(path: &'a str, name: &'a str) -> EntryRef<'a> {
+        EntryRef {
+            path,
+            name,
+            is_dir: false,
+        }
+    }
+
+    #[test]
+    fn a_dotfile_has_no_extension_for_entry_rules() {
+        let rules = parse_rules(
+            "entry-rule \"shell\" {\n    match extension=\"bashrc\"\n    hidden #true\n}\n",
+        );
+        assert_eq!(rules.hidden(&entry("/w/.bashrc", ".bashrc")), None);
+        assert_eq!(rules.hidden(&entry("/w/x.bashrc", "x.bashrc")), Some(true));
+        let plan = rules.entry_plan();
+        assert_eq!(
+            plan.hidden(&rules, &entry("/w/.bashrc", ".bashrc")),
+            None,
+            "the extension bucket agrees a dotfile has no extension"
+        );
+
+        let inherited = parse_rules(
+            "entry-rule \"conf\" {\n    match extension=\"conf\"\n    hidden #true\n}\n",
+        );
+        assert_eq!(
+            inherited.hidden(&entry("/w/.config/app.conf", "app.conf")),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_property_takes_one_value() {
+        for text in [
+            "folder-rule \"x\" {\n    match path=\"/w\"\n    layout grid list\n}\n",
+            "entry-rule \"x\" {\n    match path=\"/w\"\n    hidden #true #false\n}\n",
+        ] {
+            let doc: KdlDocument = text.parse().unwrap();
+            let error = Rules::parse(&doc).expect_err("a property takes one value");
+            assert!(error.contains("takes one value"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_matcher_takes_one_path() {
+        for text in [
+            "entry-rule \"x\" {\n    match \"/a\" path=\"/b\"\n    hidden #true\n}\n",
+            "entry-rule \"x\" {\n    match path=\"/a\" path=\"/b\"\n    hidden #true\n}\n",
+        ] {
+            let doc: KdlDocument = text.parse().unwrap();
+            let error = Rules::parse(&doc).expect_err("a matcher takes one path");
+            assert!(error.contains("one path"), "{error}");
+        }
+    }
 }

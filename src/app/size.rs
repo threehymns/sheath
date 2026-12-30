@@ -130,11 +130,16 @@ pub(super) fn folder_size(path: &Path, stop: &AtomicBool) -> (u64, usize, bool) 
             continue;
         };
         for entry in read {
+            // A folder with many entries can take a while to list; stop inside the loop too,
+            // so moving the selection away ends the walk without reading the rest of it.
+            if stop.load(Ordering::Relaxed) {
+                return (bytes, items, incomplete);
+            }
             let Ok(entry) = entry else {
                 incomplete = true;
                 continue;
             };
-            items += 1;
+            items = items.saturating_add(1);
             let Ok(file_type) = entry.file_type() else {
                 incomplete = true;
                 continue;
@@ -143,7 +148,7 @@ pub(super) fn folder_size(path: &Path, stop: &AtomicBool) -> (u64, usize, bool) 
                 stack.push(entry.path());
             } else if file_type.is_file() {
                 match entry.metadata() {
-                    Ok(meta) => bytes += meta.len(),
+                    Ok(meta) => bytes = bytes.saturating_add(meta.len()),
                     Err(_) => incomplete = true,
                 }
             }

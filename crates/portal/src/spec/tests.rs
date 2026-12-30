@@ -458,6 +458,13 @@ fn a_report_carries_the_filter_and_every_choice_it_was_left_holding() {
 }
 
 #[test]
+fn a_malformed_filter_line_does_not_erase_an_earlier_index() {
+    let parsed = report("filter 2\nfilter nope\n");
+    assert_eq!(parsed.filter, Some(2));
+    assert_eq!(report("filter nope\n").filter, None);
+}
+
+#[test]
 fn a_filter_label_with_a_colon_and_a_glob_with_a_comma_survive_the_command_line() {
     let options = Options {
         filters: vec![("Images: PNG".to_owned(), vec![(0, "a,b*.png".to_owned())])],

@@ -51,15 +51,7 @@ impl App {
 
     /// Where the window is looking, for the path bar's accessibility label.
     pub fn location_label(&self) -> String {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(archive) = &self.archive {
-            return Location::Archive {
-                file: archive.file.clone(),
-                inner: archive.inner.clone(),
-            }
-            .label();
-        }
-        self.cwd.display().to_string()
+        self.location().label()
     }
 
     /// The path bar's crumbs: the folder's parts, then the archive and its folders when one is
@@ -67,7 +59,20 @@ impl App {
     pub fn crumbs(&self) -> Vec<(String, Location)> {
         let mut out = Vec::new();
         let mut acc = PathBuf::new();
-        for part in self.cwd.components() {
+        let mut parts = self.cwd.components().peekable();
+        while let Some(part) = parts.next() {
+            // A Windows drive prefix and the root that follows it (`C:` and `\`) are one
+            // crumb: `C:` alone is drive-relative and would open a different folder.
+            if matches!(part, Component::Prefix(_))
+                && matches!(parts.peek(), Some(Component::RootDir))
+            {
+                acc.push(part.as_os_str());
+                if let Some(root) = parts.next() {
+                    acc.push(root.as_os_str());
+                }
+                out.push((acc.display().to_string(), Location::Folder(acc.clone())));
+                continue;
+            }
             acc.push(part.as_os_str());
             let name = match part {
                 Component::RootDir => std::path::MAIN_SEPARATOR.to_string(),
@@ -329,6 +334,11 @@ mod tests {
         );
 
         app.settle_scan();
+        assert_eq!(
+            app.location_label(),
+            app.cwd.display().to_string(),
+            "the accessibility label names the folder on screen"
+        );
         fs::remove_dir_all(&root).ok();
     }
 }

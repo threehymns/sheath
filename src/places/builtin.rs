@@ -196,6 +196,7 @@ fn xdg_user_dir(folder: UserFolder, home: &Path) -> Option<PathBuf> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn parse_xdg_user_dir(text: &str, key: &str, home: &Path) -> Option<PathBuf> {
+    let mut resolved = None;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -223,12 +224,15 @@ fn parse_xdg_user_dir(text: &str, key: &str, home: &Path) -> Option<PathBuf> {
         } else {
             expand_xdg_value(value, home)
         };
-        if !path.is_absolute() || path == home {
-            return None;
-        }
-        return Some(path);
+        // A later assignment overrides an earlier one, as sourcing the file would, and a
+        // folder disabled back to `$HOME` turns it off again.
+        resolved = if !path.is_absolute() || path == home {
+            None
+        } else {
+            Some(path)
+        };
     }
-    None
+    resolved
 }
 
 /// Expands `$HOME` / `${HOME}` and decodes the POSIX double-quote escapes (`\\`, `\"`, `\$`,
@@ -256,27 +260,24 @@ fn expand_xdg_value(value: &str, home: &Path) -> PathBuf {
                 None => out.push(b'\\'),
             },
             '$' => {
-                let mut lookahead = chars.clone();
-                let home_ref = if lookahead.next() == Some('H')
-                    && lookahead.next() == Some('O')
-                    && lookahead.next() == Some('M')
-                    && lookahead.next() == Some('E')
-                {
+                let mut braced = chars.clone();
+                let braced_home = braced.next() == Some('{')
+                    && ['H', 'O', 'M', 'E', '}']
+                        .iter()
+                        .all(|&expected| braced.next() == Some(expected));
+                let mut plain = chars.clone();
+                let plain_home = ['H', 'O', 'M', 'E']
+                    .iter()
+                    .all(|&expected| plain.next() == Some(expected))
+                    // `$HOMELESS` names another variable: only a whole `$HOME` (or `$HOME/...`)
+                    // expands, never a longer word that happens to start with it.
+                    && plain.next().is_none_or(|next| next == '/');
+                let home_ref = if braced_home {
+                    Some(6)
+                } else if plain_home {
                     Some(4)
                 } else {
-                    let mut lookahead = chars.clone();
-                    if lookahead.next() == Some('{') {
-                        let mut matches = true;
-                        for expected in ['H', 'O', 'M', 'E', '}'] {
-                            if lookahead.next() != Some(expected) {
-                                matches = false;
-                                break;
-                            }
-                        }
-                        matches.then_some(6)
-                    } else {
-                        None
-                    }
+                    None
                 };
                 if let Some(count) = home_ref {
                     for _ in 0..count {
@@ -347,6 +348,42 @@ mod tests {
         assert_eq!(
             parse_xdg_user_dir(text, "XDG_PICTURES_DIR", home),
             Some(PathBuf::from("/home/me/a\\b`c"))
+        );
+    }
+
+    #[test]
+    fn xdg_user_dirs_last_assignment_wins() {
+        let home = Path::new("/home/me");
+        let text = "XDG_DOWNLOAD_DIR=\"$HOME/First\"\n\
+                    XDG_DOWNLOAD_DIR=\"$HOME/Second\"\n\
+                    XDG_DESKTOP_DIR=\"$HOME/Desk\"\n\
+                    XDG_DESKTOP_DIR=\"$HOME\"\n";
+        assert_eq!(
+            parse_xdg_user_dir(text, "XDG_DOWNLOAD_DIR", home),
+            Some(PathBuf::from("/home/me/Second"))
+        );
+        assert_eq!(
+            parse_xdg_user_dir(text, "XDG_DESKTOP_DIR", home),
+            None,
+            "a later disabled assignment turns the folder off"
+        );
+    }
+
+    #[test]
+    fn xdg_user_dirs_only_expand_a_whole_home_variable() {
+        let home = Path::new("/home/me");
+        assert_eq!(
+            expand_xdg_value("$HOME/Downloads", home),
+            PathBuf::from("/home/me/Downloads")
+        );
+        assert_eq!(
+            expand_xdg_value("${HOME}/Downloads", home),
+            PathBuf::from("/home/me/Downloads")
+        );
+        assert_eq!(
+            expand_xdg_value("$HOMELESS/x", home),
+            PathBuf::from("$HOMELESS/x"),
+            "a longer variable name is not $HOME plus a suffix"
         );
     }
 

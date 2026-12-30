@@ -29,7 +29,12 @@ Bun.serve({
     port,
     async fetch(request) {
         const url = new URL(request.url);
-        let path = decodeURIComponent(url.pathname);
+        let path;
+        try {
+            path = decodeURIComponent(url.pathname);
+        } catch {
+            return new Response("Bad request", { status: 400 });
+        }
         if (path.endsWith("/")) path += "index.html";
         const target = new URL("." + path, root);
         if (!target.href.startsWith(root.href)) {
@@ -44,6 +49,8 @@ Bun.serve({
             "content-type": types[ext] ?? "application/octet-stream",
             "cache-control": "no-cache",
         };
+        // The body depends on the encoding a client accepts, so caches must key on it too.
+        if (compressible.has(ext)) headers["vary"] = "accept-encoding";
         let body = file;
         if (
             compressible.has(ext) &&

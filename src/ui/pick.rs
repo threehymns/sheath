@@ -299,7 +299,11 @@ fn menu_layer(pick: &Pick, k: &Kit, layers: &mut Vec<El>) {
 /// The values of the open combo, over a scrim: the same sheet the filter dropdown uses, since
 /// the picker has only the one list of choices to show.
 fn choice_menu_layer(pick: &Pick, index: usize, k: &Kit, layers: &mut Vec<El>) {
-    let choice = &pick.choices[index];
+    // The open index comes from picker state, so a stale index draws no sheet instead of
+    // panicking on a choice list that no longer has that entry.
+    let Some(choice) = pick.choices.get(index) else {
+        return;
+    };
     let rows = choice
         .choice
         .values

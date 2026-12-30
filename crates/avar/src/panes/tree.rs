@@ -189,6 +189,23 @@ fn first_block(node: &Node) -> Option<u64> {
     }
 }
 
+/// The blocks in layout order, left to right and top to bottom.
+pub(crate) fn leaves(node: &Node) -> Vec<u64> {
+    let mut out = Vec::new();
+    collect_leaves(node, &mut out);
+    out
+}
+
+fn collect_leaves(node: &Node, out: &mut Vec<u64>) {
+    match node {
+        Node::Block(id) => out.push(*id),
+        Node::Split { first, second, .. } => {
+            collect_leaves(first, out);
+            collect_leaves(second, out);
+        }
+    }
+}
+
 /// A split's share and its extent along the axis, which are the only two numbers a drag writes.
 pub(crate) fn split_parts(node: &mut Node, id: u64) -> Option<(&mut f32, &mut f32)> {
     match node {

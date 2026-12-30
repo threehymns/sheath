@@ -270,6 +270,11 @@ fn a_directory_report_decodes_into_the_path_it_names() {
         "the protocols that report a bare path are taken as one"
     );
     assert_eq!(
+        directory("/tmp/%FF").as_deref(),
+        Some(std::path::Path::new("/tmp/%FF")),
+        "a bare path keeps its literal percent sequences"
+    );
+    assert_eq!(
         directory("file://"),
         None,
         "a report with no path names nothing"

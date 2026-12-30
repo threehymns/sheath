@@ -17,14 +17,15 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
         .center_y()
         .child(icon(&icons::DRIVE, 14.0).color(k.c.icon_faint));
     let last = crumbs.len().saturating_sub(1);
-    let shown: Vec<usize> = if crumbs.len() <= 4 {
-        (0..crumbs.len()).collect()
+    // Four indices at most, so the common build does not allocate for a short list.
+    let shown = if crumbs.len() <= 4 {
+        [0, 1, 2, 3]
     } else {
-        vec![0, crumbs.len() - 3, crumbs.len() - 2, crumbs.len() - 1]
+        [0, crumbs.len() - 3, crumbs.len() - 2, crumbs.len() - 1]
     };
     let mut previous: Option<usize> = None;
     let mut first = true;
-    for index in shown {
+    for index in shown.into_iter().take(crumbs.len()) {
         if !first {
             bar = bar.child(icon(&icons::CHEVRON_RIGHT, 11.0).color(k.c.icon_faint));
         }
@@ -149,14 +150,45 @@ pub(super) fn path_bar(s: &App, k: &'static Kit) -> El {
 }
 
 fn shorten(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
+    // Count first: most crumb names fit, and building a `Vec<char>` for every crumb on every
+    // frame was the only allocation a short path needed.
+    let count = text.chars().count();
+    if count <= max {
         return text.to_owned();
     }
-    let keep = max.saturating_sub(1);
+    if max == 0 {
+        return String::new();
+    }
+    let keep = max - 1;
     let head = keep / 2;
     let tail = keep - head;
-    let start: String = chars[..head].iter().collect();
-    let end: String = chars[chars.len() - tail..].iter().collect();
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(count - tail).collect();
     format!("{start}…{end}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_or_unicode_name_keeps_every_character() {
+        assert_eq!(shorten("Documents", 24), "Documents");
+        assert_eq!(shorten("日本語のフォルダー", 24), "日本語のフォルダー");
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_ends_and_an_ellipsis() {
+        assert_eq!(shorten("abcdefghij", 5), "ab…ij");
+        assert_eq!(shorten("abcdefghij", 1), "…");
+        assert_eq!(shorten("abcdefghij", 0), "");
+        let shown = shorten("日本語のフォルダー名", 5);
+        assert_eq!(
+            shown.chars().count(),
+            5,
+            "the marker counts in the limit: {shown}"
+        );
+        assert!(shown.contains('…'), "the cut is marked: {shown}");
+        assert!(shown.starts_with('日') && shown.ends_with('名'), "{shown}");
+    }
 }

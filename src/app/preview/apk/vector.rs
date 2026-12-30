@@ -44,10 +44,9 @@ fn open(width: f32, height: f32) -> String {
 }
 
 fn viewport(node: &Node) -> Option<(f32, f32)> {
-    Some((
-        number(node, "viewportWidth")?,
-        number(node, "viewportHeight")?,
-    ))
+    let width = number(node, "viewportWidth")?;
+    let height = number(node, "viewportHeight")?;
+    (width > 0.0 && height > 0.0).then_some((width, height))
 }
 
 fn element(node: &Node, table: &Table, out: &mut String) {
@@ -105,7 +104,7 @@ fn path(node: &Node, table: &Table, out: &mut String) {
         return;
     };
     out.push_str(r#"<path d=""#);
-    out.push_str(data);
+    out.push_str(&escape_attr(data));
     out.push('"');
     if let Some((color, opacity)) = paint(node, table, "fillColor", "fillAlpha") {
         out.push_str(&format!(r#" fill="{color}""#));
@@ -167,11 +166,30 @@ fn text<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
 }
 
 fn number(node: &Node, name: &str) -> Option<f32> {
-    match node.attr(name)? {
-        Value::Float(number) => Some(*number),
-        Value::Int(number) => Some(*number as f32),
-        _ => None,
+    let number = match node.attr(name)? {
+        Value::Float(number) => *number,
+        Value::Int(number) => *number as f32,
+        _ => return None,
+    };
+    // A NaN or infinite number is no drawing measurement: emit no attribute rather than an
+    // SVG that no rasterizer can lay out.
+    number.is_finite().then_some(number)
+}
+
+/// The path data as an XML attribute value: the drawing's own characters stay as written, but
+/// none can close the attribute or open a tag in the SVG this writes around it.
+fn escape_attr(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '"' => escaped.push_str("&quot;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(character),
+        }
     }
+    escaped
 }
 
 fn integer(node: &Node, name: &str) -> Option<i32> {
@@ -240,5 +258,50 @@ mod tests {
             "{svg}"
         );
         assert!(svg.contains(r#"stroke-linecap="round""#), "{svg}");
+    }
+
+    #[test]
+    fn a_vector_without_a_finite_positive_viewport_is_refused() {
+        for (width, height) in [
+            (f32::NAN, 24.0),
+            (24.0, f32::INFINITY),
+            (0.0, 24.0),
+            (24.0, -1.0),
+        ] {
+            let root = Node {
+                name: "vector".into(),
+                attrs: vec![
+                    attr("viewportWidth", Value::Float(width)),
+                    attr("viewportHeight", Value::Float(height)),
+                ],
+                children: Vec::new(),
+            };
+            assert!(
+                vector(&root, &Table::empty()).is_err(),
+                "{width} x {height} is no viewport"
+            );
+        }
+    }
+
+    #[test]
+    fn path_data_cannot_close_its_svg_attribute() {
+        let root = Node {
+            name: "vector".into(),
+            attrs: vec![
+                attr("viewportWidth", Value::Float(24.0)),
+                attr("viewportHeight", Value::Float(24.0)),
+            ],
+            children: vec![Node {
+                name: "path".into(),
+                attrs: vec![attr("pathData", Value::Str("M0,0\" /><script>&".into()))],
+                children: Vec::new(),
+            }],
+        };
+        let svg = vector(&root, &Table::empty()).unwrap();
+        assert!(
+            svg.contains(r#"d="M0,0&quot; /&gt;&lt;script&gt;&amp;""#),
+            "{svg}"
+        );
+        assert!(!svg.contains("<script>"), "{svg}");
     }
 }

@@ -23,6 +23,16 @@ pub const CONFIG: &str = "config.kdl";
 
 pub const KEYBINDS: &str = "keybinds.kdl";
 
+/// An environment variable naming a folder, treating an empty value as unset the way the
+/// XDG base directory spec does: `SHEATH_CONFIG_DIR=` must not write config.kdl into the
+/// current folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn dir() -> Option<PathBuf> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -31,26 +41,22 @@ pub fn dir() -> Option<PathBuf> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some(dir) = std::env::var_os("SHEATH_CONFIG_DIR") {
-            return Some(PathBuf::from(dir));
+        if let Some(dir) = env_dir("SHEATH_CONFIG_DIR") {
+            return Some(dir);
         }
         #[cfg(target_os = "macos")]
         {
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join("Library/Application Support/Sheath"))
+            env_dir("HOME").map(|home| home.join("Library/Application Support/Sheath"))
         }
         #[cfg(target_os = "windows")]
         {
-            std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Sheath"))
+            env_dir("APPDATA").map(|dir| dir.join("Sheath"))
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
+            env_dir("XDG_CONFIG_HOME")
                 .filter(|path| path.is_absolute())
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
-                })
+                .or_else(|| env_dir("HOME").map(|home| home.join(".config")))
                 .map(|dir| dir.join("sheath"))
         }
         #[cfg(not(any(unix, target_os = "windows")))]
@@ -67,26 +73,22 @@ pub fn state_dir() -> Option<PathBuf> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some(dir) = std::env::var_os("SHEATH_STATE_DIR") {
-            return Some(PathBuf::from(dir));
+        if let Some(dir) = env_dir("SHEATH_STATE_DIR") {
+            return Some(dir);
         }
         #[cfg(target_os = "macos")]
         {
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join("Library/Application Support/Sheath/State"))
+            env_dir("HOME").map(|home| home.join("Library/Application Support/Sheath/State"))
         }
         #[cfg(target_os = "windows")]
         {
-            std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Sheath"))
+            env_dir("LOCALAPPDATA").map(|dir| dir.join("Sheath"))
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            std::env::var_os("XDG_STATE_HOME")
-                .map(PathBuf::from)
+            env_dir("XDG_STATE_HOME")
                 .filter(|path| path.is_absolute())
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-                })
+                .or_else(|| env_dir("HOME").map(|home| home.join(".local/state")))
                 .map(|dir| dir.join("sheath"))
         }
         #[cfg(not(any(unix, target_os = "windows")))]
@@ -218,15 +220,15 @@ pub struct Problem {
 fn schema(name: &str) -> &'static str {
     match name {
         CONFIG => {
-            "top-level nodes: `settings { show-hidden inspector grid zebra-stripes folders-first confirm-trash confirm-delete show-kind show-size show-modified system-icons }`,\n\
+            "top-level nodes: `settings { show-hidden inspector grid zebra-stripes folders-first confirm-trash confirm-delete show-kind show-size show-modified show-thumbnails system-icons }`,\n\
              `folder-rule \"name\" { match path=\"~/x/**\" layout grid sort name direction descending }`,\n\
              and `entry-rule \"name\" { match path=\"~/x/y\" hidden #true }`.\n\
              A rule takes `match` and `exclude` directives plus the properties its kind allows,\n\
              and every property also takes `inherit`."
         }
         KEYBINDS => {
-            "one `keybinds { <command> \"<chord>\" }` node. A chord is ctrl, alt, shift or super\n\
-             then a key name, and an empty chord clears the shortcut."
+            "one `keybinds { <command> \"<chord>\" }` node. A chord is one or more of ctrl,\n\
+             alt, shift and super then a key name, and an empty string clears the shortcut."
         }
         _ => "",
     }
@@ -755,6 +757,18 @@ impl Store {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_config_schema_lists_every_setting() {
+        let text = schema(CONFIG);
+        for setting in crate::settings::Setting::ALL {
+            assert!(
+                text.contains(&format!(" {} ", setting.name())),
+                "`{}` is missing from the config schema: {text}",
+                setting.name()
+            );
+        }
+    }
 
     #[test]
     fn diagnostics_count_kdl_byte_offsets_as_bytes() {

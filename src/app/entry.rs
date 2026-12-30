@@ -458,8 +458,8 @@ pub(super) fn preview_bytes(bytes: &[u8]) -> Preview {
     if bytes.contains(&0) {
         return Preview::Binary;
     }
-    match String::from_utf8(bytes.to_vec()) {
-        Ok(text) => Preview::Text(text),
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Preview::Text(text.to_owned()),
         Err(_) => Preview::Binary,
     }
 }

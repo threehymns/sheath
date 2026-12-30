@@ -4,7 +4,7 @@
 //! its listing arrives, a mirrored repository as its tree arrives, and Sheath's own KDL files are
 //! put in place before the window opens.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -51,6 +51,9 @@ pub(super) struct Repo {
     pub(super) failed: BTreeSet<PathBuf>,
     /// Files whose bytes the browser is fetching.
     pub(super) fetching: BTreeSet<PathBuf>,
+    /// One live request token per root, so a callback from a superseded tree fetch is ignored.
+    pub(super) tokens: BTreeMap<PathBuf, u64>,
+    pub(super) next_token: u64,
 }
 
 impl Tree {
@@ -252,39 +255,42 @@ impl Tree {
     /// Drops absent direct children (and below them) and their listings; a child now
     /// listed as a file keeps no descendants either.
     pub(super) fn prune_absent(&mut self, dir: &Path, seen: &[PathBuf]) {
+        let seen: HashSet<&Path> = seen.iter().map(PathBuf::as_path).collect();
         let absent: Vec<PathBuf> = self
             .items
             .iter()
-            .filter(|item| item.path.parent() == Some(dir) && !seen.contains(&item.path))
+            .filter(|item| item.path.parent() == Some(dir) && !seen.contains(item.path.as_path()))
             .map(|item| item.path.clone())
             .collect();
         let turned_file: Vec<PathBuf> = self
             .items
             .iter()
             .filter(|item| {
-                item.path.parent() == Some(dir) && seen.contains(&item.path) && !item.is_dir
+                item.path.parent() == Some(dir)
+                    && seen.contains(item.path.as_path())
+                    && !item.is_dir
             })
             .map(|item| item.path.clone())
             .collect();
         if absent.is_empty() && turned_file.is_empty() {
             return;
         }
-        self.items.retain(|item| {
-            !absent
-                .iter()
-                .any(|root| item.path == *root || item.path.starts_with(root))
-                && !turned_file
-                    .iter()
-                    .any(|root| item.path != *root && item.path.starts_with(root))
-        });
-        let gone = |path: &PathBuf| {
-            absent
-                .iter()
-                .chain(&turned_file)
-                .any(|root| path == root || path.starts_with(root))
+        // Both lists are direct children of `dir`, so a row is below a root when one of its
+        // strict ancestors is a root. Walking the row's few ancestors beats comparing against
+        // every removed child on a large shared folder.
+        let gone: HashSet<PathBuf> = absent.iter().chain(&turned_file).cloned().collect();
+        let absent_set: HashSet<&Path> = absent.iter().map(PathBuf::as_path).collect();
+        let below = |path: &Path| {
+            path.ancestors()
+                .skip(1)
+                .any(|ancestor| gone.contains(ancestor))
         };
-        self.listed.retain(|path| !gone(path));
-        self.pending.retain(|path, _| !gone(path));
+        self.items
+            .retain(|item| !absent_set.contains(item.path.as_path()) && !below(&item.path));
+        self.listed
+            .retain(|path| !gone.contains(path.as_path()) && !below(path));
+        self.pending
+            .retain(|path, _| !gone.contains(path.as_path()) && !below(path));
     }
 }
 

@@ -1,7 +1,7 @@
 //! Finder tests: landing a vanished build, the supplement beside an index,
 //! and the hit-row cache's lifecycle.
 
-use super::{Finder, Hit, Supplement, merge_hits};
+use super::{Finder, Hit, Supplement, hit_from_relative, merge_hits};
 use crate::app::Entry;
 use std::fs;
 use std::path::PathBuf;
@@ -37,6 +37,33 @@ fn hit(path: &str) -> Hit {
         name: path.rsplit('/').next().unwrap().to_owned(),
         relative: None,
     }
+}
+
+#[test]
+fn a_backslash_in_a_searched_name_is_a_separator_only_on_windows() {
+    let root = std::path::Path::new("/r");
+    let row = hit_from_relative(root, "dir/a\\b.txt").expect("a named file makes a row");
+    if cfg!(windows) {
+        assert_eq!(row.name, "b.txt", "Windows splits on the backslash too");
+    } else {
+        assert_eq!(
+            row.name, "a\\b.txt",
+            "on Unix the backslash is part of the name"
+        );
+        assert_eq!(row.relative.as_deref(), Some("dir"));
+    }
+    let trimmed = hit_from_relative(root, "folder/").expect("a folder drops its separator");
+    assert_eq!(trimmed.name, "folder");
+    assert_eq!(trimmed.path, root.join("folder"));
+    assert_eq!(trimmed.relative, None);
+    assert!(
+        hit_from_relative(root, "/").is_none(),
+        "the root itself is no row"
+    );
+    assert!(
+        hit_from_relative(root, "").is_none(),
+        "an empty path is no row"
+    );
 }
 
 #[test]

@@ -119,7 +119,7 @@ pub fn screen_of(t: &Terminal, scale: f32, k: &'static Kit) -> El {
                     f32::from(start) * t.cell,
                     f32::from(row) * t.line + (t.line - 1.5).max(0.0),
                 )
-                .w(f32::from(end.saturating_sub(start) + 1) * t.cell)
+                .w((u32::from(end.saturating_sub(start)) + 1) as f32 * t.cell)
                 .h(1.5)
                 .transition(Transition::none())
                 .fill(k.c.text_accent),
@@ -320,9 +320,13 @@ pub fn terminal_cell(t: &Terminal, at: (f32, f32)) -> Option<(u16, u16)> {
 /// The cell a point names, clamped to the grid's edge rather than rejected: a drag that runs off
 /// the pane still selects to the row or column under its edge.
 fn cell_of(t: &Terminal, x: f32, y: f32) -> (f32, f32) {
+    // A grid is at most `u16::MAX` cells along either axis; clamp there instead of at an
+    // arbitrary smaller cap so a pointer in the far corner of a very wide pane still names its
+    // own cell.
+    let limit = f32::from(u16::MAX);
     (
-        (x / t.cell.max(1.0)).floor().clamp(0.0, 4000.0),
-        (y / t.line.max(1.0)).floor().clamp(0.0, 4000.0),
+        (x / t.cell.max(1.0)).floor().clamp(0.0, limit),
+        (y / t.line.max(1.0)).floor().clamp(0.0, limit),
     )
 }
 
@@ -378,5 +382,28 @@ pub fn terminal_drag(t: &mut Terminal, drag: &Drag, tx: &mut Tx) {
                 t.mouse(MouseAction::Release, at, false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PAD, terminal_cell};
+    use crate::Terminal;
+    use crate::grid::Frame;
+
+    #[test]
+    fn a_pointer_past_column_4000_names_its_own_cell() {
+        let mut term = Terminal::default();
+        term.show_for_test(Frame {
+            cols: 5000,
+            rows: 10,
+            ..Frame::default()
+        });
+        let (cell, line) = (term.cell, term.line);
+        let at = (PAD + 4500.0 * cell + 1.0, 1.0);
+        assert_eq!(terminal_cell(&term, at), Some((4500, 0)));
+        let past = (PAD + 5000.0 * cell + 1.0, 1.0);
+        assert_eq!(terminal_cell(&term, past), None, "past the last column");
+        assert!(line > 0.0);
     }
 }

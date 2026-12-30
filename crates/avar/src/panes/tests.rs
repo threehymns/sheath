@@ -577,6 +577,48 @@ fn pane_chords_are_handled_locally_while_a_pane_has_the_keyboard() {
     );
 }
 
+/// A stale close — a click on a block that already closed — must not take the last shell in the
+/// tab with it.
+#[test]
+fn closing_a_stale_block_id_keeps_the_last_block() {
+    let mut p = tab();
+    let only = p.focus_id();
+    p.close(only + 99);
+    assert_eq!(p.blocks(), 1, "the stale id closed nothing");
+    assert!(!p.is_empty(), "the tab still has its shell");
+}
+
+/// The keyboard goes to the block after the closed one in the layout, which follows the tree
+/// rather than the order the blocks were opened in.
+#[test]
+fn closing_a_block_focuses_its_layout_neighbour_after_a_swap() {
+    let mut p = tab();
+    p.split(Side::Right);
+    let first = 1;
+    let right = p.focus_id();
+    p.split(Side::Down);
+    let bottom = p.focus_id();
+    p.set_rect(first, [0.0, 0.0, 100.0, 100.0]);
+    p.set_rect(right, [100.0, 0.0, 100.0, 100.0]);
+    p.set_rect(bottom, [100.0, 100.0, 100.0, 100.0]);
+    // Swap the first and last blocks by their headers, so the layout order [first, right,
+    // bottom] becomes [bottom, right, first] while the blocks stay in creation order.
+    p.drag_begin((10.0, 10.0));
+    p.drag_over((140.0, 140.0));
+    p.drag_end(false);
+    assert_eq!(
+        order(&p.root),
+        vec![bottom, right, first],
+        "the swap reordered the layout"
+    );
+    p.close(right);
+    assert_eq!(
+        p.focus_id(),
+        first,
+        "the block after the closed one in the layout takes the keyboard"
+    );
+}
+
 /// A files drop types each path quoted for a POSIX shell, joined by spaces with a trailing
 /// one: plain paths stay plain, a space or a quote single-quotes the way POSIX escapes it.
 #[test]

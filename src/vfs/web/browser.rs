@@ -191,7 +191,15 @@ pub fn list(id: u32, path: &str, cb: impl FnOnce(Listing) + 'static) {
             let name = field(&row, "name")
                 .and_then(|name| name.as_string())
                 .unwrap_or_default();
-            if name.is_empty() {
+            // A real directory entry cannot name another folder or climb out of this one; a
+            // malformed answer that does must not put a row outside the shared folder in the
+            // tree.
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\0')
+            {
                 continue;
             }
             entries.push(EntryInfo {
@@ -246,10 +254,20 @@ pub fn preview(id: u32, path: &str, max: u32, cb: impl FnOnce(Previewed) + 'stat
             cb(Previewed::Failed("that picture has no size".into()));
             return;
         }
+        let pixels = Uint8Array::new(&data).to_vec();
+        let expected = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|count| count.checked_mul(4));
+        if expected != Some(pixels.len() as u64) {
+            cb(Previewed::Failed(
+                "the browser gave the wrong number of pixels".into(),
+            ));
+            return;
+        }
         cb(Previewed::Rgba {
             width,
             height,
-            pixels: Uint8Array::new(&data).to_vec(),
+            pixels,
         });
     });
     preview_file(id, path, max, callback.unchecked_ref());
@@ -289,12 +307,25 @@ pub fn tree(repo: &str, branch: &str, cb: impl FnOnce(Result<Vec<RepoEntry>, Str
             cb(Err(error));
             return;
         }
-        let rows = Array::from(&parsed);
+        let Ok(rows) = parsed.dyn_into::<js_sys::Array>() else {
+            cb(Err("GitHub returned something that is not a tree".into()));
+            return;
+        };
         let mut entries = Vec::with_capacity(rows.length() as usize);
         for row in rows.iter() {
             let Some(path) = field(&row, "path").and_then(|path| path.as_string()) else {
                 continue;
             };
+            // A repository path is relative to the repository root: an absolute path or a
+            // `..` segment would put the row outside the mirrored folder.
+            if path.is_empty()
+                || path.contains('\0')
+                || path
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+            {
+                continue;
+            }
             entries.push(RepoEntry {
                 path,
                 dir: field(&row, "dir").is_some_and(|dir| dir.is_truthy()),

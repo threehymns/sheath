@@ -483,25 +483,40 @@ impl Index {
                 MixedItemRef::File(file) => file.relative_path(picker),
                 MixedItemRef::Dir(dir) => dir.relative_path(picker),
             };
-            // A folder comes with the separator that marks a search for folders only.
-            let relative = relative.trim_end_matches(['/', '\\']).to_owned();
-            let name = relative
-                .rsplit(['/', '\\'])
-                .next()
-                .expect("a split yields one part")
-                .to_owned();
-            let folder = Path::new(&relative)
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map(|parent| parent.to_string_lossy().into_owned());
-            hits.push(Hit {
-                path: self.root.join(&relative),
-                name,
-                relative: folder,
-            });
+            if let Some(hit) = hit_from_relative(&self.root, &relative) {
+                hits.push(hit);
+            }
         }
         (hits, truncated)
     }
+}
+
+/// The row pieces for a path below `root` that fff reported, relative to `root`: a folder
+/// comes with the separator that marks a search for folders only, so trailing ones are
+/// dropped; a backslash separates parts only on Windows, where fff may report either spelling,
+/// and on Unix it is a character a name can carry. A relative path that names the root itself
+/// yields no row.
+#[cfg(not(target_arch = "wasm32"))]
+fn hit_from_relative(root: &Path, relative: &str) -> Option<Hit> {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let relative = relative.trim_end_matches(separators);
+    if relative.is_empty() {
+        return None;
+    }
+    let name = relative
+        .rsplit(separators)
+        .next()
+        .expect("a split yields one part")
+        .to_owned();
+    let folder = Path::new(relative)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.to_string_lossy().into_owned());
+    Some(Hit {
+        path: root.join(relative),
+        name,
+        relative: folder,
+    })
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -34,9 +34,11 @@ use std::time::{Duration, SystemTime};
 /// The inspector's picture area: 420 pt square, decoded at the device scale.
 pub(crate) const PREVIEW_POINTS: f32 = 420.0;
 
-/// The preview's longest side in device pixels at `scale`, never below 1x.
+/// The preview's longest side in device pixels at `scale`, never below 1x and no larger than
+/// the decoders' side limit: a wild scale asks for nothing a decoder will refuse.
 pub(crate) fn preview_pixels(scale: f32) -> u32 {
-    (PREVIEW_POINTS * scale.max(1.0)).ceil() as u32
+    const MAX_SIDE: f32 = 8_192.0;
+    (PREVIEW_POINTS * scale.max(1.0)).ceil().min(MAX_SIDE) as u32
 }
 // Recent renders kept as decoded handles. At preview size each is a few megabytes.
 const RECENT: usize = 6;
@@ -573,6 +575,16 @@ mod tests {
         assert_eq!(preview_pixels(1.5), 630);
         assert_eq!(preview_pixels(2.0), 840);
         assert_eq!(preview_pixels(0.5), 420, "never below 1x");
+        assert_eq!(
+            preview_pixels(f32::NAN),
+            420,
+            "a broken scale falls back to 1x"
+        );
+        assert_eq!(
+            preview_pixels(f32::INFINITY),
+            8_192,
+            "a wild scale stops at the decoders' side limit"
+        );
         let path = Path::new("photo.png");
         let at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42));
         let one = Key::file(path, at, 100, preview_pixels(1.0), 1.0);

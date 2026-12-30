@@ -50,6 +50,15 @@ pub fn rgb(color: rune::Color) -> [u8; 3] {
     [color.r, color.g, color.b]
 }
 
+/// The RGBA byte length of an image `width` by `height`, or `None` when the geometry a frame
+/// asks for overflows the address space: a grid of many huge cells must leave the pane blank
+/// rather than panic an arithmetic check or wrap to a short buffer.
+fn image_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
 /// What the cached image was made in. A view build that changed nothing about the grid (a moved
 /// element, a hover underline) leaves all of this equal and reuses the pixels.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,10 +127,9 @@ impl Cache {
     /// Sizes the buffer to a whole image, zeroed. A frame that is not the same size as the last
     /// one, or is painted in another palette, is composed whole, so nothing of the old image may
     /// survive in it.
-    fn reset(&mut self, width: u32, height: u32) {
+    fn reset(&mut self, width: u32, height: u32, len: usize) {
         self.width = width;
         self.height = height;
-        let len = (width * height * 4) as usize;
         if self.rgba.len() == len {
             self.rgba.fill(0);
         } else {
@@ -152,11 +160,12 @@ impl Cache {
         let cache = self;
         let cell_px = (cell * scale).round().max(1.0) as u32;
         let line_px = (line * scale).round().max(1.0) as u32;
-        let width = u32::from(frame.cols) * cell_px;
-        let height = (u32::from(frame.rows) + 2) * line_px;
+        let width = u32::from(frame.cols).checked_mul(cell_px)?;
+        let height = (u32::from(frame.rows) + 2).checked_mul(line_px)?;
         if width == 0 || height == 0 {
             return None;
         }
+        let bytes = image_bytes(width, height)?;
         let stamp = Stamp {
             cols: frame.cols,
             rows: frame.rows,
@@ -182,11 +191,13 @@ impl Cache {
         // Only a geometry or palette change is painted whole.
         let full = !geometry_same;
         let bands_total = usize::from(frame.rows) + 2;
-        let row_bytes = width as usize * line_px as usize * 4;
+        let row_bytes = (width as usize)
+            .checked_mul(line_px as usize)?
+            .checked_mul(4)?;
         let mut bands: Vec<usize> = Vec::new();
         let mut shifted = false;
         if full {
-            cache.reset(width, height);
+            cache.reset(width, height, bytes);
             bands.extend(0..bands_total);
         } else if !settled {
             for (index, line) in frame.lines.iter().take(usize::from(frame.rows)).enumerate() {
@@ -296,7 +307,7 @@ impl Cache {
             let mut spare = cache
                 .pixels
                 .replace(width, height, std::mem::take(&mut cache.rgba));
-            spare.resize((width * height * 4) as usize, 0);
+            spare.resize(bytes, 0);
             cache.rgba = spare;
             cache.rgba_current = false;
         } else {

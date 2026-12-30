@@ -33,6 +33,8 @@ pub fn invalidate(path: &Path) {
             tree.repo.listed.remove(&dir);
             tree.repo.pending.remove(&dir);
             tree.repo.failed.remove(&dir);
+            // A refresh supersedes a tree fetch still in flight, so its answer lands nowhere.
+            tree.repo.tokens.remove(&dir);
         }
     });
 }

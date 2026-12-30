@@ -196,11 +196,13 @@ fn dib_rgba(bitmap: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     if read == 0 {
         return None;
     }
-    let width = u32::try_from(size.bmWidth).ok()?;
-    let height = u32::try_from(size.bmHeight).ok()?;
-    if width == 0 || height == 0 {
+    if size.bmWidth <= 0 || size.bmHeight == 0 {
         return None;
     }
+    // A top-down bitmap carries a negative height; its rows still need as many scan lines,
+    // and the DIB below asks for the top-down layout explicitly either way.
+    let width = size.bmWidth as u32;
+    let height = size.bmHeight.unsigned_abs();
     let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
     if dc.is_null() {
         return None;

@@ -111,7 +111,10 @@ fn dir_stats(items: &[Item]) -> HashMap<String, DirStat> {
             Some((parent, _)) => parent,
             None => "",
         };
-        stat_for(&mut stats, parent).children += 1;
+        {
+            let stat = stat_for(&mut stats, parent);
+            stat.children = stat.children.saturating_add(1);
+        }
         for ancestor in std::iter::once("").chain(
             item.inner
                 .bytes()
@@ -119,9 +122,9 @@ fn dir_stats(items: &[Item]) -> HashMap<String, DirStat> {
                 .filter_map(|(index, byte)| (byte == b'/').then_some(&item.inner[..index])),
         ) {
             let stat = stat_for(&mut stats, ancestor);
-            stat.items += 1;
+            stat.items = stat.items.saturating_add(1);
             if !item.is_dir {
-                stat.bytes += item.size;
+                stat.bytes = stat.bytes.saturating_add(item.size);
             }
         }
     }
@@ -878,13 +881,29 @@ fn extracted_dir_in(root: &Path, file: &Path) -> Result<PathBuf, String> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     file.hash(&mut hasher);
-    let name = file
+    let stem = file
         .file_stem()
         .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "archive".into());
-    let dir = root.join(format!("{:016x}-{name}", hasher.finish()));
+    let dir = root.join(format!("{:016x}-{}", hasher.finish(), cache_stem(&stem)));
     create_private_dir(&dir)?;
     Ok(dir)
+}
+
+/// The longest prefix of `stem` that fits beside the hash and a hyphen inside the usual
+/// 255-byte file-name limit, cut on a character boundary: a long archive name must not make
+/// every entry in it fail to open.
+fn cache_stem(stem: &str) -> &str {
+    const MAX_STEM_BYTES: usize = 200;
+    if stem.len() <= MAX_STEM_BYTES {
+        return stem;
+    }
+    let mut end = MAX_STEM_BYTES;
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    &stem[..end]
 }
 
 /// The per-user folder extracted archive entries are cached under.
@@ -1631,6 +1650,54 @@ mod tests {
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("sheath-{}-{name}", std::process::id()))
+    }
+
+    fn archived_item(inner: &str, size: u64) -> Item {
+        Item {
+            inner: inner.to_owned(),
+            name: inner.to_owned(),
+            is_dir: false,
+            explicit: true,
+            unsupported: false,
+            size,
+            modified: None,
+            mode: None,
+            source: inner.to_owned(),
+            symlink_target: None,
+            hardlink_target: None,
+            zip_index: None,
+        }
+    }
+
+    #[test]
+    fn stats_saturate_on_extreme_declared_sizes() {
+        let items = vec![
+            archived_item("a.bin", u64::MAX),
+            archived_item("b.bin", u64::MAX),
+        ];
+        let stats = dir_stats(&items);
+        assert_eq!(stats[""].bytes, u64::MAX);
+        assert_eq!(stats[""].items, 2);
+    }
+
+    #[test]
+    fn a_long_archive_name_still_gets_a_cache_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let file = PathBuf::from("/tmp").join(format!("{}.zip", "a".repeat(240)));
+        let dir = extracted_dir_in(root.path(), &file).expect("a long name still extracts");
+        assert!(dir.is_dir());
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.len() <= 255,
+            "the cache folder name stays within the file-name limit: {}",
+            name.len()
+        );
+        assert_eq!(cache_stem("short.zip"), "short.zip");
+        let wide = format!("a{}", "é".repeat(120));
+        let cut = cache_stem(&wide);
+        assert!(cut.len() <= 200);
+        assert!(wide.is_char_boundary(cut.len()));
+        assert_eq!(cut.len(), 199, "the cut backs off to a character boundary");
     }
 
     #[test]

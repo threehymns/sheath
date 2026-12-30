@@ -27,8 +27,12 @@ def decode_png(path: Path) -> tuple[int, int, int, bytes]:
     pos, idat = 8, bytearray()
     width = height = depth = color = interlace = 0
     while pos < len(data):
+        if pos + 8 > len(data):
+            raise SystemExit(f"{path}: truncated chunk header")
         (length,) = struct.unpack(">I", data[pos : pos + 4])
         kind = data[pos + 4 : pos + 8]
+        if pos + 12 + length > len(data):
+            raise SystemExit(f"{path}: truncated {kind.decode('latin1', 'replace')} chunk")
         chunk = data[pos + 8 : pos + 8 + length]
         pos += 12 + length
         if kind == b"IHDR":
@@ -40,7 +44,10 @@ def decode_png(path: Path) -> tuple[int, int, int, bytes]:
     if depth != 8 or interlace != 0 or color not in (2, 6):
         raise SystemExit(f"{path}: need an 8-bit, non-interlaced RGB/RGBA PNG")
     channels = 3 if color == 2 else 4
-    raw = zlib.decompress(bytes(idat))
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error as error:
+        raise SystemExit(f"{path}: corrupt image data ({error})")
     stride = width * channels
     if len(raw) != (stride + 1) * height:
         raise SystemExit(f"{path}: truncated image data")
@@ -118,9 +125,16 @@ def parse_args(argv: list[str]) -> tuple[Path, Path, Path | None, tuple[int, int
                     x, y, w, h = (int(part) for part in value.split(","))
                 except ValueError:
                     raise SystemExit("--region is X,Y,W,H")
+                if w <= 0 or h <= 0:
+                    raise SystemExit("--region needs a positive width and height")
                 region = (x, y, w, h)
             else:
-                tolerance = int(value)
+                try:
+                    tolerance = int(value)
+                except ValueError:
+                    raise SystemExit("--tolerance needs a whole number")
+                if tolerance < 0:
+                    raise SystemExit("--tolerance cannot be negative")
         elif arg == "--quiet":
             quiet = True
             i += 1

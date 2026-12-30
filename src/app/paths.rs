@@ -118,7 +118,12 @@ fn cached_home() -> Option<HomeCache> {
     let key = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
-    let mut cache = HOME_CACHE.lock().ok()?;
+    // A panic elsewhere must not leave home unprotected: take the value back from a
+    // poisoned lock as the stall log does.
+    let mut cache = match HOME_CACHE.lock() {
+        Ok(cache) => cache,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     if cache.as_ref().is_some_and(|c| c.key == key) {
         return cache.clone();
     }

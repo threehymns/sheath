@@ -380,7 +380,7 @@ fn uri_rest_to_path(rest: &[u8]) -> Option<PathBuf> {
     }
     let at = rest.iter().position(|&b| b == b'/')?;
     let host = &rest[..at];
-    if host == b"localhost" {
+    if host.eq_ignore_ascii_case(b"localhost") {
         Some(path_from_bytes(percent_decode(&rest[at..])))
     } else {
         None
@@ -525,11 +525,15 @@ fn file_uri(path: &Path) -> String {
 /// The offer a Copy or Cut writes to the system clipboard: the files as a URI list, the
 /// cut/copy markers other file managers read, and the paths as text for a terminal paste.
 fn home_text() -> Option<String> {
-    crate::app::home_dir().map(|home| {
-        home.to_string_lossy()
-            .trim_end_matches(['/', '\\'])
-            .to_owned()
-    })
+    crate::app::home_dir().as_deref().and_then(home_text_from)
+}
+
+/// Home's text without its trailing separator, or None when home is the root: an empty
+/// prefix would match every absolute path and shorten all of them to a bare `~`.
+fn home_text_from(home: &Path) -> Option<String> {
+    let text = home.to_string_lossy();
+    let trimmed = text.trim_end_matches(['/', '\\']);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn clipboard_offer(paths: &[PathBuf], cut: bool) -> ClipboardOffer {
@@ -619,7 +623,8 @@ fn push_copy_path_with_home(out: &mut String, path: &Path, home: Option<&str>) {
     let text = path.to_string_lossy();
     if let Some(home) = home
         && let Some(rest) = text.strip_prefix(home)
-        && (rest.is_empty() || rest.starts_with(['/', '\\']))
+        // Only `/` separates parts here: on Unix a backslash is part of the next name.
+        && (rest.is_empty() || rest.starts_with('/'))
     {
         out.push('~');
         out.push_str(rest);
@@ -1665,6 +1670,11 @@ mod tests {
             gnome_files(b"cut\r\nfile://remote-host/tmp/a\r\nfile://localhost/tmp/b\r\n"),
             vec![PathBuf::from("/tmp/b")]
         );
+        assert_eq!(
+            gnome_files(b"cut\r\nfile://LOCALHOST/tmp/c\r\n"),
+            vec![PathBuf::from("/tmp/c")],
+            "the local authority is matched without case"
+        );
     }
 
     #[cfg(windows)]
@@ -2143,6 +2153,29 @@ mod tests {
             std::hint::black_box(&offer);
             paths.len()
         });
+    }
+
+    #[test]
+    fn a_root_home_does_not_shorten_every_path() {
+        assert_eq!(
+            home_text_from(Path::new("/")),
+            None,
+            "a root home has no prefix to shorten with"
+        );
+        let (home, trimmed) = if cfg!(windows) {
+            (r"C:\Users\you\", r"C:\Users\you")
+        } else {
+            ("/home/you/", "/home/you")
+        };
+        assert_eq!(home_text_from(Path::new(home)).as_deref(), Some(trimmed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_after_home_is_not_a_folder_boundary() {
+        let mut text = String::new();
+        push_copy_path_with_home(&mut text, Path::new("/home/you\\other"), Some("/home/you"));
+        assert_eq!(text, "/home/you\\other");
     }
 
     #[test]

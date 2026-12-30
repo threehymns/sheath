@@ -122,6 +122,15 @@ fn pixels(cache: &mut ImageCache, id: u32, image: &Image<'_>) -> Option<Arc<Imag
     Some(pixels)
 }
 
+/// The byte length of `width * height` pixels with `channels` bytes each, or `None` when the
+/// dimensions overflow: a malformed image header must be refused, not panic a debug build or
+/// wrap to a short buffer in release.
+fn pixel_bytes(width: u32, height: u32, channels: usize) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(channels)
+}
+
 /// One image as RGBA. libghostty hands back decoded pixels for every format it accepted, PNG
 /// included, so this only widens the narrower ones.
 fn decode(image: &Image<'_>) -> Option<ImagePixels> {
@@ -132,29 +141,30 @@ fn decode(image: &Image<'_>) -> Option<ImagePixels> {
     if width == 0 || height == 0 {
         return None;
     }
-    let count = width as usize * height as usize;
+    let count = (width as usize).checked_mul(height as usize)?;
+    let rgba_len = pixel_bytes(width, height, 4)?;
     let rgba = match format {
         ImageFormat::Rgba | ImageFormat::Png => {
-            if data.len() != count * 4 {
+            if data.len() != rgba_len {
                 return None;
             }
             data.to_vec()
         }
         ImageFormat::Rgb => {
-            if data.len() != count * 3 {
+            if data.len() != pixel_bytes(width, height, 3)? {
                 return None;
             }
-            let mut rgba = Vec::with_capacity(count * 4);
+            let mut rgba = Vec::with_capacity(rgba_len);
             for pixel in data.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
             }
             rgba
         }
         ImageFormat::GrayAlpha => {
-            if data.len() != count * 2 {
+            if data.len() != pixel_bytes(width, height, 2)? {
                 return None;
             }
-            let mut rgba = Vec::with_capacity(count * 4);
+            let mut rgba = Vec::with_capacity(rgba_len);
             for pixel in data.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
             }
@@ -164,7 +174,7 @@ fn decode(image: &Image<'_>) -> Option<ImagePixels> {
             if data.len() != count {
                 return None;
             }
-            let mut rgba = Vec::with_capacity(count * 4);
+            let mut rgba = Vec::with_capacity(rgba_len);
             for &value in data {
                 rgba.extend_from_slice(&[value, value, value, 255]);
             }
@@ -191,5 +201,12 @@ mod tests {
         assert_eq!(layer_of(-1), ImageLayer::BelowText);
         assert_eq!(layer_of(0), ImageLayer::AboveText);
         assert_eq!(layer_of(9), ImageLayer::AboveText);
+    }
+
+    #[test]
+    fn pixel_counts_refuse_dimensions_that_overflow() {
+        assert_eq!(pixel_bytes(4, 5, 4), Some(80));
+        assert_eq!(pixel_bytes(u32::MAX, u32::MAX, 4), None);
+        assert_eq!(pixel_bytes(u32::MAX, u32::MAX, 3), None);
     }
 }
