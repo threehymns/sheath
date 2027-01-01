@@ -8,7 +8,7 @@ use super::inspector::selection_names;
 mod menus;
 pub(super) use menus::{drive_menu, empty_menu, header_menu, place_menu, row_menu};
 
-pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
+pub(super) fn sheet_layer(_s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
     match sheet.kind {
         SheetKind::Rename => prompt_sheet(
             sheet,
@@ -79,8 +79,8 @@ pub(super) fn sheet_layer(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>)
             "Destination folder",
             "A folder path. Use ~ for your home folder.",
         ),
-        SheetKind::Trash => trash_sheet(s, sheet, k, layers),
-        SheetKind::Delete => delete_sheet(s, sheet, k, layers),
+        SheetKind::Trash => trash_sheet(sheet, k, layers),
+        SheetKind::Delete => delete_sheet(sheet, k, layers),
         SheetKind::Navigate => prompt_sheet(
             sheet,
             k,
@@ -171,7 +171,7 @@ fn prompt_sheet(
         .build(k, layers);
 }
 
-fn trash_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
+fn trash_sheet(sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
     // A browser tab has no system Trash: trashing there removes the item for good (see
     // `trash_targets` in the app), so the sheet says so instead of promising a Trash.
     let on_web = cfg!(target_arch = "wasm32");
@@ -196,12 +196,11 @@ fn trash_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
             "Move to Trash",
         )
     };
-    confirm_sheet(s, sheet, k, layers, "trash", title, description, confirm);
+    confirm_sheet(sheet, k, layers, "trash", title, description, confirm);
 }
 
-fn delete_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
+fn delete_sheet(sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
     confirm_sheet(
-        s,
         sheet,
         k,
         layers,
@@ -220,7 +219,6 @@ fn delete_sheet(s: &App, sheet: &Sheet, k: &Kit, layers: &mut Vec<El>) {
 /// is more than one, any error the last attempt left, and Cancel beside the confirming button.
 #[allow(clippy::too_many_arguments)]
 fn confirm_sheet(
-    s: &App,
     sheet: &Sheet,
     k: &Kit,
     layers: &mut Vec<El>,
@@ -243,7 +241,7 @@ fn confirm_sheet(
                 .w_full(),
         );
     if sheet.many() {
-        body = body.child(selection_names(s, &sheet.targets, k));
+        body = body.child(selection_names(sheet, k));
     }
     if let Some(error) = &sheet.error {
         body = body.child(error_text(k, error));
