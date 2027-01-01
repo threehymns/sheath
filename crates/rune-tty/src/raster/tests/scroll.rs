@@ -234,3 +234,70 @@ fn a_scrolled_frame_with_lead_and_trail_streams_every_moved_band() {
         .expect("an image");
     assert_eq!(streamed, whole, "up one band: every moved band is streamed");
 }
+
+/// A step of several rows turns the retained ring by that many bands; the frames after it —
+/// a one-row echo staged out of the turned ring, and a placement landing on it — still
+/// stream the pixels a whole compose would paint.
+#[test]
+fn a_multi_row_step_and_the_frames_after_it_stream_the_whole_pixels() {
+    use crate::grid::{ImageLayer, ImagePixels, Placement};
+    use std::sync::Arc;
+
+    let (cols, rows) = (20u16, 6u16);
+    let mut frame = Frame {
+        cols,
+        rows,
+        generation: 1,
+        ..Frame::default()
+    };
+    for row in 0..rows {
+        frame.lines.push(text_line(&format!("row {row}"), cols));
+    }
+    let mut streamed_is_whole = |frame: &Frame| {
+        picture(frame, 8.0, 16.0, 1.0, palette()).expect("an image");
+        let (_, _, whole) = Raster::new()
+            .compose(frame, 8.0, 16.0, 1.0, palette())
+            .expect("an image");
+        assert_eq!(streamed_for_test(), whole);
+    };
+    streamed_is_whole(&frame);
+
+    // Three rows at once: the ring turns three bands and the entering bands paint.
+    for fresh in 0..3 {
+        frame.lines.remove(0);
+        frame.lines.push(text_line(&format!("new {fresh}"), cols));
+    }
+    frame.generation = frame.generation.wrapping_add(1);
+    streamed_is_whole(&frame);
+
+    // One row rewritten while the ring is turned: its band is staged back into logical
+    // order for the streamed image, and the rest keep theirs.
+    frame.lines[2] = text_line("echo", cols);
+    frame.generation = frame.generation.wrapping_add(1);
+    streamed_is_whole(&frame);
+
+    // A placement lands on the turned ring: the ring is linearized for it, and a text
+    // scroll under it diffs band by band as before.
+    let green = Arc::new(ImagePixels {
+        width: 2,
+        height: 2,
+        rgba: [0u8, 255, 0, 255].repeat(4),
+    });
+    frame.images.push(Placement {
+        image: 1,
+        data: green,
+        layer: ImageLayer::AboveText,
+        z: 0,
+        x: 0.0,
+        y: 0.0,
+        w: 40.0,
+        h: 32.0,
+        source: [0, 0, 2, 2],
+    });
+    frame.generation = frame.generation.wrapping_add(1);
+    streamed_is_whole(&frame);
+    frame.lines.remove(0);
+    frame.lines.push(text_line("under", cols));
+    frame.generation = frame.generation.wrapping_add(1);
+    streamed_is_whole(&frame);
+}

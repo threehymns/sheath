@@ -285,6 +285,37 @@ fn perf_texture_picture() {
         samples[(samples.len() as f64 * 0.95) as usize],
         f64::from(width * height * 4) / (1024.0 * 1024.0)
     );
+    // The fullscreened scroll: one row entering at the bottom, to price a stepped frame at
+    // the size where the whole image is tens of MiB. The band print is the entering row's
+    // bytes beside the whole image's, for scale.
+    let mut scrolled = Vec::new();
+    for index in 0..200 {
+        frame.lines.remove(0);
+        let text = format!("{index:>4} compiled sheath in 1.2s");
+        frame.lines.push(Line {
+            runs: vec![Run {
+                start: 0,
+                end: text.len(),
+                cols: (0, cols),
+                pen: Pen::default(),
+            }],
+            text,
+            ..Line::default()
+        });
+        frame.generation = frame.generation.wrapping_add(1);
+        let at = Instant::now();
+        black_box(picture(&frame, 7.6, 16.5, 2.0, palette()));
+        scrolled.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    scrolled.sort_by(f64::total_cmp);
+    let band = width * (height / (u32::from(rows) + 2)) * 4;
+    println!(
+        "picture {cols}x{rows} at 2x, scrolled one row: median {:.3} ms, p95 {:.3} ms ({:.1} MiB image, {:.2} MiB one band)",
+        scrolled[scrolled.len() / 2],
+        scrolled[(scrolled.len() as f64 * 0.95) as usize],
+        f64::from(width * height * 4) / (1024.0 * 1024.0),
+        f64::from(band) / (1024.0 * 1024.0)
+    );
 }
 
 /// A tiny kitty placement changing on a large, otherwise unchanged grid: a sprite move or one
