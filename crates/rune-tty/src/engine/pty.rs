@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,11 @@ pub struct Incoming {
     /// Each queued chunk and when it arrived, oldest first: the front's age is how far the
     /// screen is behind the shell.
     arrivals: Mutex<VecDeque<(usize, Instant)>>,
+    /// Total bytes ever queued and ever taken, so an input write can tell whether queued output
+    /// predates it. Both are updated under the queue lock, so a snapshot is consistent with the
+    /// queue's contents.
+    pushed: AtomicU64,
+    taken: AtomicU64,
     /// Set when the pane ends, so a reader waiting for room stops instead of waiting forever.
     closed: AtomicBool,
 }
@@ -106,20 +111,31 @@ impl Incoming {
             queue: Mutex::new(VecDeque::new()),
             room: Condvar::new(),
             arrivals: Mutex::new(VecDeque::new()),
+            pushed: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         }
     }
 
     /// Adds bytes, and remembers when they arrived so the lag can be read back.
-    fn push(&self, bytes: &[u8]) {
+    pub(super) fn push(&self, bytes: &[u8]) {
         let Ok(mut queue) = self.queue.lock() else {
             return;
         };
         queue.extend(bytes);
-        drop(queue);
+        self.pushed.fetch_add(bytes.len() as u64, Ordering::SeqCst);
         if let Ok(mut arrivals) = self.arrivals.lock() {
             arrivals.push_back((bytes.len(), Instant::now()));
         }
+    }
+
+    /// Total bytes ever queued, read under the queue lock so it cannot miss a push whose bytes
+    /// are already in the queue.
+    pub(super) fn pushed(&self) -> u64 {
+        let Ok(_queue) = self.queue.lock() else {
+            return self.pushed.load(Ordering::SeqCst);
+        };
+        self.pushed.load(Ordering::SeqCst)
     }
 
     /// Drops the arrival times of the bytes just taken, so the front is always the oldest byte
@@ -143,23 +159,27 @@ impl Incoming {
     }
 
     /// Takes up to `budget` bytes from the front, oldest first, into `out`, and wakes the reader
-    /// if there is room again. The buffer is the caller's, so a burst that parses chunk after
-    /// chunk does not allocate one per chunk.
-    pub fn take_into(&self, budget: usize, out: &mut Vec<u8>) {
+    /// if there is room again. Returns the sequence index of the first byte taken (or the next
+    /// index when the queue is empty). The buffer is the caller's, so a burst that parses chunk
+    /// after chunk does not allocate one per chunk.
+    pub fn take_into(&self, budget: usize, out: &mut Vec<u8>) -> u64 {
         out.clear();
         let Ok(mut queue) = self.queue.lock() else {
-            return;
+            return self.taken.load(Ordering::SeqCst);
         };
+        let start = self.taken.load(Ordering::SeqCst);
         if queue.is_empty() {
-            return;
+            return start;
         }
         // Draining the front leaves the rest where it is: a full queue is not copied per chunk,
         // so catching up on a burst costs the bytes parsed and not the backlog behind them.
         let take = budget.min(queue.len());
         out.extend(queue.drain(..take));
+        self.taken.fetch_add(take as u64, Ordering::SeqCst);
         drop(queue);
         self.spent(take);
         self.room.notify_all();
+        start
     }
 
     /// The same take as a fresh buffer, for a test that reads what came out.
@@ -318,15 +338,15 @@ pub fn spawn(
     dir: &Path,
     cols: u16,
     rows: u16,
-    cell: (f32, f32),
+    cell: (u32, u32),
     wake: Waker,
 ) -> Result<Session, String> {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows,
             cols,
-            pixel_width: (cols as f32 * cell.0) as u16,
-            pixel_height: (rows as f32 * cell.1) as u16,
+            pixel_width: (u32::from(cols).saturating_mul(cell.0)).min(u32::from(u16::MAX)) as u16,
+            pixel_height: (u32::from(rows).saturating_mul(cell.1)).min(u32::from(u16::MAX)) as u16,
         })
         .map_err(|err| format!("Couldn't open a terminal: {err}"))?;
     let shell = shell(
@@ -377,19 +397,27 @@ pub fn spawn(
         "TERM_PROGRAM_VERSION",
         ghostty_vt::build_info::pinned_version(),
     );
-    let child = pair
+    let mut child = pair
         .slave
         .spawn_command(command)
         .map_err(|err| format!("Couldn't start {}: {err}", shell.to_string_lossy()))?;
     drop(pair.slave);
-    let reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|err| format!("Couldn't read the terminal: {err}"))?;
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|err| format!("Couldn't write the terminal: {err}"))?;
+    let reader = match pair.master.try_clone_reader() {
+        Ok(reader) => reader,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Couldn't read the terminal: {err}"));
+        }
+    };
+    let writer = match pair.master.take_writer() {
+        Ok(writer) => writer,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Couldn't write the terminal: {err}"));
+        }
+    };
 
     let incoming = Arc::new(Incoming::new());
     let pending = Arc::new(AtomicBool::new(false));

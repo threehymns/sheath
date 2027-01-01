@@ -42,6 +42,7 @@ impl Engine {
         };
         let cell = self.metrics.cell;
         let line = self.metrics.line;
+        let scale = self.metrics.scale;
         if let Ok(mut places) = place.update(&graphics) {
             while let Some(at) = places.next() {
                 let Ok(id) = at.image_id() else { continue };
@@ -68,10 +69,10 @@ impl Engine {
                     data,
                     layer: layer_of(z),
                     z,
-                    x: info.viewport_col as f32 * cell + x as f32,
-                    y: info.viewport_row as f32 * line + y as f32,
-                    w: info.pixel_width as f32,
-                    h: info.pixel_height as f32,
+                    x: info.viewport_col as f32 * cell + x as f32 / scale,
+                    y: info.viewport_row as f32 * line + y as f32 / scale,
+                    w: info.pixel_width as f32 / scale,
+                    h: info.pixel_height as f32 / scale,
                     source: [
                         info.source_x,
                         info.source_y,

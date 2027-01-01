@@ -39,16 +39,7 @@ impl Engine {
                     .vt
                     .select_word_between(SelectWordBetweenOptions::new(end.clone(), start.clone()))
                     .ok()
-                    .flatten()
-                    .or_else(|| {
-                        self.vt
-                            .select_word_between(SelectWordBetweenOptions::new(
-                                start.clone(),
-                                end.clone(),
-                            ))
-                            .ok()
-                            .flatten()
-                    });
+                    .flatten();
                 match (anchor_word, pointer_word) {
                     (Some(anchor_word), Some(pointer_word)) => {
                         let before = (at.1, at.0) < (anchor.1, anchor.0);
@@ -110,22 +101,19 @@ impl Engine {
         let derived = match clicks {
             2 => self
                 .vt
-                .select_word(SelectWordOptions::new(at_ref))
+                .select_word(SelectWordOptions::new(at_ref.clone()))
                 .ok()
                 .flatten(),
             _ => self
                 .vt
-                .select_line(SelectLineOptions::new(at_ref))
+                .select_line(SelectLineOptions::new(at_ref.clone()))
                 .ok()
                 .flatten(),
         };
         if let Some(selection) = derived {
             return self.vt.set_selection(Some(&selection)).is_ok();
         }
-        let (Ok(start), Ok(end)) = (self.vt.grid_ref(point), self.vt.grid_ref(point)) else {
-            return false;
-        };
-        let selection = Selection::new(start, end, false);
+        let selection = Selection::new(at_ref.clone(), at_ref, false);
         self.vt.set_selection(Some(&selection)).is_ok()
     }
 
