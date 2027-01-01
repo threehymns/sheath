@@ -120,6 +120,148 @@ fn perf_texture_compose() {
     );
 }
 
+/// Dirty-rect upload bytes for a partial paint, as a proxy for what the runtime drains:
+/// `band_rects` is what `update_rects` copies out of the retained buffer, so its rect area
+/// times four is the copy (and, narrowed rects end to end, the GPU upload) source bytes.
+/// Arms: an echo at column 0 and at column 270 of a 274-column line, and every other row of
+/// a 200-row screen changed in its last column. Run with
+/// `cargo test --release -p rune-tty perf_band_rects -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual benchmark; reports measurements, not a timing threshold"]
+fn perf_band_rects() {
+    use crate::raster::compose::{band_rects, changed_columns};
+    use crate::raster::picture;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let (cell, line, scale) = (7.6f32, 16.5f32, 2.0f32);
+    let cell_px = (cell * scale).round() as u32;
+    let line_px = (line * scale).round() as u32;
+    // A row of one repeated character, with `ch` at `at` when `at` is inside it.
+    let row = |cols: u16, at: usize, ch: char| {
+        let mut text = "a".repeat(cols as usize);
+        if at < cols as usize {
+            text.replace_range(at..at + 1, &ch.to_string());
+        }
+        Line {
+            runs: vec![Run {
+                start: 0,
+                end: text.len(),
+                cols: (0, cols),
+                pen: Pen::default(),
+            }],
+            text,
+            ..Line::default()
+        }
+    };
+    // Rect count and copied bytes for the update from `olds` to `news` over `bands`.
+    let rect_stats = |olds: &[Line], news: &[Line], bands: &[usize], cols: u16, width: u32| {
+        let spans: Vec<(u32, u32)> = olds
+            .iter()
+            .zip(news)
+            .map(|(old, new)| {
+                let (c0, c1) = changed_columns(Some(old), Some(new), cols);
+                (
+                    u32::from(c0) * cell_px,
+                    ((u32::from(c1) + 1) * cell_px).min(width),
+                )
+            })
+            .collect();
+        let rects = band_rects(bands, &spans, false, width, 0, line_px);
+        let bytes: u64 = rects
+            .iter()
+            .map(|rect| u64::from(rect[2]) * u64::from(rect[3]) * 4)
+            .sum();
+        (rects.len(), bytes)
+    };
+    let median = |samples: &mut Vec<f64>| {
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    };
+
+    // Echoes at column 0 and column 270 on the fullscreened grid.
+    let (cols, rows) = (274u16, 72u16);
+    let width = u32::from(cols) * cell_px;
+    let mut frame = Frame {
+        cols,
+        rows,
+        generation: 1,
+        ..Frame::default()
+    };
+    for _ in 0..rows {
+        frame.lines.push(row(cols, cols as usize, 'a'));
+    }
+    picture(&frame, cell, line, scale, palette()).expect("an image");
+    let last = frame.lines.len() - 1;
+    for pos in [0usize, 270] {
+        let (rects, bytes) = rect_stats(
+            &[frame.lines[last].clone()],
+            &[row(cols, pos, 'b')],
+            &[last + 1],
+            cols,
+            width,
+        );
+        let mut samples = Vec::new();
+        for index in 0..100 {
+            frame.lines[last] = row(cols, pos, if index % 2 == 0 { 'b' } else { 'a' });
+            frame.generation = frame.generation.wrapping_add(1);
+            let at = Instant::now();
+            black_box(picture(&frame, cell, line, scale, palette()));
+            samples.push(at.elapsed().as_secs_f64() * 1e3);
+        }
+        println!(
+            "echo col {pos}: median {:.3} ms, rects={rects}, rect bytes={bytes} (full-width band {} bytes)",
+            median(&mut samples),
+            u64::from(width) * u64::from(line_px) * 4
+        );
+    }
+
+    // Every other row of a 200-row screen, changed in its last column only.
+    let (cols, rows) = (80u16, 200u16);
+    let width = u32::from(cols) * cell_px;
+    let band = |row: u16| row as usize + 1;
+    let bands: Vec<usize> = (0..rows).filter(|row| row % 2 == 0).map(band).collect();
+    let mut frame = Frame {
+        cols,
+        rows,
+        generation: 1,
+        ..Frame::default()
+    };
+    for _ in 0..rows {
+        frame.lines.push(row(cols, cols as usize, 'a'));
+    }
+    picture(&frame, cell, line, scale, palette()).expect("an image");
+    let evens = |lines: &[Line]| -> Vec<Line> {
+        lines
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| index % 2 == 0)
+            .map(|(_, line)| line.clone())
+            .collect()
+    };
+    let news: Vec<Line> = (0..rows)
+        .filter(|row_index| row_index % 2 == 0)
+        .map(|_| row(cols, cols as usize - 1, 'b'))
+        .collect();
+    let (rects, bytes) = rect_stats(&evens(&frame.lines), &news, &bands, cols, width);
+    let mut samples = Vec::new();
+    for index in 0..30 {
+        let ch = if index % 2 == 0 { 'b' } else { 'a' };
+        for row_index in (0..rows).filter(|row| row % 2 == 0) {
+            frame.lines[row_index as usize] = row(cols, cols as usize - 1, ch);
+        }
+        frame.generation = frame.generation.wrapping_add(1);
+        let at = Instant::now();
+        black_box(picture(&frame, cell, line, scale, palette()));
+        samples.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "alternating 200 rows: median {:.3} ms, rects={rects}, rect bytes={bytes} (full image {} bytes)",
+        median(&mut samples),
+        u64::from(width) * u64::from(rows + 2) * u64::from(line_px) * 4
+    );
+}
+
 /// Preloading one screen at forty sizes, for before/after numbers on how much of the atlas a
 /// font-size, DPR or display-scale transition leaves behind. A window drag-resize is not one:
 /// it changes only the rect, hence cols and rows, and leaves the cell size unchanged. Run with
