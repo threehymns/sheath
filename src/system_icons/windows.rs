@@ -7,11 +7,13 @@
 
 use crate::app::Entry;
 use rune::{Image, ImageCache};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::Arc;
+
+use super::IconPoll;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP,
@@ -26,11 +28,35 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICO
 pub struct SystemIcons {
     cache: Option<Arc<ImageCache>>,
     images: RefCell<HashMap<String, Option<Image>>>,
+    generation: Cell<u64>,
+    enabled: bool,
 }
 
 impl SystemIcons {
     pub fn attach(&mut self, cache: Arc<ImageCache>) {
         self.cache = Some(cache);
+    }
+
+    pub fn sync(&mut self, enabled: bool, _wake: Option<rune::Waker>) -> bool {
+        if self.enabled == enabled {
+            return false;
+        }
+        self.enabled = enabled;
+        self.invalidate();
+        true
+    }
+
+    pub fn poll(&mut self, _now: std::time::Instant) -> IconPoll {
+        IconPoll::default()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    pub fn invalidate(&self) {
+        self.images.borrow_mut().clear();
+        self.generation.set(self.generation.get().wrapping_add(1));
     }
 
     /// The shell's picture for a row, if it has one for that folder or type.
