@@ -32,16 +32,16 @@ export async function loadFiles(names) {
     let root;
     try {
         root = await opfs();
-    } catch {
-        return names.map(() => null);
+    } catch (error) {
+        return names.map(() => ({ error: String(error) }));
     }
     const out = [];
     for (const name of names) {
         try {
             const file = await (await root.getFileHandle(name)).getFile();
             out.push(await file.text());
-        } catch {
-            out.push(null);
+        } catch (error) {
+            out.push(error?.name === "NotFoundError" ? null : { error: String(error) });
         }
     }
     return out;

@@ -7,7 +7,7 @@
 use super::browser;
 use super::grant::{grant_for, push_to_grant};
 use super::read::{invalidate, read, require_listed_subtree};
-use super::state::op_done;
+use super::state::{self, op_done};
 use super::store;
 use super::{missing, normalize, with};
 use std::io;
@@ -33,10 +33,14 @@ fn invalidate_parent(path: &Path) {
 /// the browser and prunes whatever the browser does not report.
 fn unlist_parent(path: &Path) {
     if let Some(parent) = path.parent() {
+        let grant = grant_for(parent);
         with(|tree| {
             tree.listed.remove(parent);
             tree.cancel_pending(parent);
         });
+        if let Some((id, rel)) = grant {
+            state::cancel_grant_requests(id, &rel);
+        }
     }
 }
 
@@ -610,6 +614,7 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
     for removed_path in &removed {
         store::forget(removed_path);
     }
+    store::forget_failed(&path);
     with(|tree| {
         tree.items
             .retain(|item| item.path != path && !item.path.starts_with(&path));
@@ -620,6 +625,43 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlisting_a_parent_cancels_its_grant_request_and_keeps_rows() {
+        let id = 92;
+        let root = PathBuf::from("/granted/unlist-test");
+        state::add_grant(root.clone(), id);
+        let request = state::begin_grant_request(id, "");
+        with(|tree| {
+            tree.insert(root.clone(), true, Vec::new())?;
+            tree.insert(root.join("keep.txt"), false, b"x".to_vec())?;
+            tree.listed.insert(root.clone());
+            let _ = tree.begin_request(root.clone());
+            Ok(())
+        })
+        .unwrap();
+
+        unlist_parent(&root.join("new"));
+
+        assert!(
+            !state::has_grant_request(id, ""),
+            "the parent's grant request generation is cancelled"
+        );
+        assert!(!state::finish_grant_request(id, "", request));
+        with(|tree| {
+            assert!(
+                tree.find(&root.join("keep.txt")).is_some(),
+                "the tree rows stay"
+            );
+            assert!(!tree.listed.contains(&root), "the parent is unlisted");
+            assert!(
+                !tree.pending.contains_key(&root),
+                "the tree request is cancelled"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn dir_copy_plan_maps_entries_under_the_destination_parents_first() {

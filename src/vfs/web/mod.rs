@@ -3,7 +3,7 @@
 //! A tab has no files, so this tree starts with a demo home folder. Sheath's own KDL files are
 //! hydrated from OPFS before the window opens, and every write to them goes back to OPFS, so
 //! settings and remembered folders survive a reload. Folders the user shares through the File
-//! System Access API are mounted under `/granted` and browsed read-only.
+//! System Access API are mounted under `/granted` and read and written through the browser.
 //!
 //! This module is the interface: the `std::fs`-shaped calls the app makes, and the browser hooks
 //! the frame drains. The implementation is split by job — the tree itself, the browser mailbox,
