@@ -1,4 +1,6 @@
+use super::a11y::node;
 use super::helpers::*;
+use super::menu::picker;
 use crate::app::{App, Layout, Sheet, SheetKind};
 use crate::drives::{Drive, DriveKind, Drives};
 use crate::places::Places;
@@ -30,11 +32,7 @@ fn unmounted_drive(name: &str) -> Drive {
 
 /// Whether the menu item keyed `key` reads as disabled in the accessible tree.
 fn menu_item_disabled(rt: &Runtime<App>, key: &str) -> bool {
-    let tree = rt.accessibility_tree();
-    tree.nodes
-        .iter()
-        .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node.is_disabled()))
-        .unwrap_or_else(|| panic!("no menu item keyed {key:?}"))
+    node(&rt.accessibility_tree(), key).is_disabled()
 }
 
 /// A places file holding one volume place whose stored path is long gone.
@@ -471,11 +469,7 @@ fn a_pickers_drive_row_opens_no_menu() {
     let dir = fixture();
     let mut app = app(&dir);
     app.drives = Drives::fixed(vec![mounted_drive("stick", dir.path().join("alpha"))]);
-    app.pick = Some(crate::app::pick::Pick::new(
-        &crate::app::pick::parse(&["--pick".to_owned()])
-            .unwrap()
-            .unwrap(),
-    ));
+    picker(&mut app);
     let mut rt = runtime(app);
     rt.frame(0.0);
 
@@ -505,11 +499,7 @@ fn a_pickers_place_row_opens_no_menu() {
 
     let mut app = app(&dir);
     app.places = Places::at(file);
-    app.pick = Some(crate::app::pick::Pick::new(
-        &crate::app::pick::parse(&["--pick".to_owned()])
-            .unwrap()
-            .unwrap(),
-    ));
+    picker(&mut app);
     let mut rt = runtime(app);
     rt.frame(0.0);
 
