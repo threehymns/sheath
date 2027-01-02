@@ -35,13 +35,18 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    /// Opens a watcher over `targets`, waking `wake` once per quiet spell. A watcher the
-    /// platform refuses leaves the icons working; they simply stop noticing changes.
+    /// Opens a watcher over `targets`, waking `wake` once per quiet spell. The old watcher
+    /// stays open until the new one is registered, and both share one pending flag, so a
+    /// change during discovery or registration is not lost. A watcher the platform refuses
+    /// leaves the old one in place.
     pub(super) fn arm(&mut self, wake: Waker, targets: Targets) {
-        self.disarm();
         let dirs = targets.dirs();
-        let pending = Arc::new(AtomicBool::new(false));
+        let pending = self
+            .pending
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let flag = pending.clone();
+        let notify_wake = wake.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
             let Ok(event) = event else {
                 return;
@@ -50,7 +55,7 @@ impl Watch {
                 return;
             }
             if !flag.swap(true, Ordering::SeqCst) {
-                wake();
+                notify_wake();
             }
         });
         let Ok(mut watcher) = watcher else {
@@ -60,7 +65,12 @@ impl Watch {
             let _ = watcher.watch(&dir, mode);
         }
         self.watcher = Some(watcher);
-        self.pending = Some(pending);
+        self.pending = Some(pending.clone());
+        self.first = None;
+        self.due = None;
+        if pending.load(Ordering::SeqCst) {
+            wake();
+        }
     }
 
     pub(super) fn disarm(&mut self) {
@@ -233,6 +243,33 @@ mod tests {
             Some(start + CAP),
             "the stream is capped instead of postponing forever"
         );
+    }
+
+    #[test]
+    fn arming_carries_a_change_the_replaced_watcher_saw() {
+        let (mut watch, pending) = watch_with_pending();
+        pending.store(true, Ordering::SeqCst);
+        let woke = Arc::new(AtomicBool::new(false));
+        let flag = woke.clone();
+        let wake: Waker = Arc::new(move || flag.store(true, Ordering::SeqCst));
+        let dir = tempfile::tempdir().unwrap();
+        let targets = Targets {
+            config_home: None,
+            config_dirs: vec![],
+            roots: vec![],
+            theme_dirs: vec![dir.path().to_path_buf()],
+        };
+        watch.arm(wake, targets);
+        assert!(
+            woke.load(Ordering::SeqCst),
+            "the replacement wakes for the carried change"
+        );
+        let start = Instant::now();
+        let poll = watch.poll(start);
+        assert!(!poll.changed);
+        assert_eq!(poll.due, Some(start + QUIET));
+        let fired = watch.poll(start + QUIET + Duration::from_millis(1));
+        assert!(fired.changed);
     }
 
     #[test]

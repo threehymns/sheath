@@ -153,13 +153,24 @@ impl SystemIcons {
         let Some(wake) = self.wake.clone() else {
             return;
         };
-        let theme_dirs = self
+        let theme_dirs: Vec<PathBuf> = self
             .themes()
             .iter()
             .map(|theme| theme.dir.clone())
             .collect();
-        let targets = watch::Targets::new(&self.inputs, theme_dirs);
-        self.watch.arm(wake, targets);
+        let targets = watch::Targets::new(&self.inputs, theme_dirs.clone());
+        self.watch.arm(wake.clone(), targets);
+        // The chain may have changed while the old watcher was being replaced; the old
+        // watcher stayed open and shares the pending flag, and a fresh read now catches a
+        // change that landed before the new configuration watches were registered.
+        let fresh = discover(&self.inputs);
+        let fresh_dirs: Vec<PathBuf> = fresh.iter().map(|theme| theme.dir.clone()).collect();
+        if fresh_dirs != theme_dirs {
+            *self.themes.borrow_mut() = fresh;
+            self.scanned.set(true);
+            let targets = watch::Targets::new(&self.inputs, fresh_dirs);
+            self.watch.arm(wake, targets);
+        }
     }
 
     #[cfg(test)]
