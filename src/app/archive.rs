@@ -784,7 +784,7 @@ impl App {
             let _ = fs::remove_file(&temp);
             return Err(format!("Couldn’t write “{}”: {error}", target.display()));
         }
-        super::paths::open_external(&target)
+        self.open_external(&target)
     }
 
     /// A folder's size inside the archive, read from the entries already in memory.

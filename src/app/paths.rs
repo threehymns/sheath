@@ -1,8 +1,9 @@
+use super::App;
+#[cfg(target_os = "windows")]
+use super::Location;
 use crate::vfs;
-#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
-use rune_tty::spawn_detached as spawn_reaped;
 use std::path::{Path, PathBuf};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), unix))]
 use std::process::Command;
 
 pub(super) fn start_location() -> Option<(PathBuf, Option<String>)> {
@@ -183,13 +184,71 @@ pub fn root_dir() -> PathBuf {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(super) fn open_external(_path: &Path) -> Result<(), String> {
-    Err("A browser tab can’t open files from the demo folder.".into())
+/// Failures from shell opens that ran off the UI thread, delivered on the next poll.
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+pub(super) struct ExternalOpen {
+    errors: std::sync::Arc<std::sync::Mutex<Vec<(Location, String)>>>,
+    wake: Option<rune::Waker>,
 }
 
-/// Starts the launcher with a bounded wait (still running then: reaped detached; exited
-/// badly: an error). Stdio is nulled, as the detached spawner's is.
+#[cfg(target_os = "windows")]
+impl ExternalOpen {
+    pub(super) fn set_waker(&mut self, wake: rune::Waker) {
+        self.wake = Some(wake);
+    }
+
+    pub(super) fn take_error(&self, at: &Location) -> Option<String> {
+        let mut errors = self.errors.lock().ok()?;
+        errors
+            .drain(..)
+            .filter(|(location, _)| location == at)
+            .last()
+            .map(|(_, error)| error)
+    }
+}
+
+impl App {
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn open_external(&mut self, _path: &Path) -> Result<(), String> {
+        Err("A browser tab can’t open files from the demo folder.".into())
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), unix))]
+    pub(super) fn open_external(&mut self, path: &Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        let mut command = Command::new("open");
+        #[cfg(not(target_os = "macos"))]
+        let mut command = Command::new("xdg-open");
+        command.arg(path);
+        let label = path.display().to_string();
+        spawn_bounded(command, &label, std::time::Duration::from_millis(750))
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn open_external(&mut self, path: &Path) -> Result<(), String> {
+        let label = path.display().to_string();
+        let path = path.to_path_buf();
+        let location = self.location();
+        let errors = self.external_open.errors.clone();
+        let wake = self.external_open.wake.clone();
+        std::thread::Builder::new()
+            .name("sheath-open".to_owned())
+            .spawn(move || {
+                if let Err(error) = shell_open(&path) {
+                    if let Ok(mut errors) = errors.lock() {
+                        errors.push((location, error));
+                    }
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                }
+            })
+            .map(|_| ())
+            .map_err(|err| format!("Couldn’t open {label}: {err}"))
+    }
+}
+
 #[cfg(all(not(target_arch = "wasm32"), unix))]
 fn spawn_bounded(
     mut command: Command,
@@ -224,25 +283,34 @@ fn spawn_bounded(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn open_external(path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let mut command = Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", ""]);
-        c
+#[cfg(target_os = "windows")]
+fn shell_open(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |text: &std::ffi::OsStr| -> Vec<u16> {
+        text.encode_wide().chain(std::iter::once(0)).collect()
     };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = Command::new("xdg-open");
-    command.arg(path);
-    let label = path.display().to_string();
-    #[cfg(unix)]
-    let launched = spawn_bounded(command, &label, std::time::Duration::from_millis(750));
-    #[cfg(not(unix))]
-    let launched = spawn_reaped(command, &label);
-    launched
+    let file = wide(path.as_os_str());
+    // A null verb uses the file type's registered default. ShellExecuteW takes the path as a
+    // wide string, so cmd.exe never parses it: `&`, `%` and the rest of cmd's metacharacters
+    // stay part of the name.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("Couldn’t open {}: error {code}", path.display()))
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +330,11 @@ mod tests {
             super::start_arg(&words(&["--", "-notes"])),
             Some("-notes"),
             "after `--` a dash-led word is the folder it names"
+        );
+        assert_eq!(
+            super::start_arg(&words(&["--", "--snap"])),
+            Some("--snap"),
+            "after `--` a Rune-flag-looking word is the folder it names"
         );
         assert_eq!(
             super::start_arg(&words(&["--snap", "x.png", "--", "/tmp"])),

@@ -112,7 +112,7 @@ impl App {
 
     pub fn open_config_in_editor(&mut self) {
         if let Some(path) = self.store.path(crate::config::CONFIG)
-            && let Err(err) = super::paths::open_external(&path)
+            && let Err(err) = self.open_external(&path)
         {
             self.error = Some(err);
         }

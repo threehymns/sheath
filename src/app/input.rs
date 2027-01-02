@@ -52,27 +52,8 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     // The terminal's search field takes the keys it needs while it has them: Escape closes it,
     // Return walks the matches, and everything else is text for the field, not the shell.
     let terminal_search = s.term.searching() && s.term.search_field_focused();
-    if terminal_search {
-        match event.key {
-            Key::Escape => {
-                s.term.close_search();
-                s.terminal_frame(tx);
-                return true;
-            }
-            Key::Enter => {
-                if event.mods.shift {
-                    s.term.search_prev();
-                } else {
-                    s.term.search_next();
-                }
-                s.terminal_frame(tx);
-                return true;
-            }
-            _ => {}
-        }
-        if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt {
-            return false;
-        }
+    if terminal_search && !event.mods.cmd && !event.mods.ctrl && !event.mods.alt {
+        return false;
     }
     // A shell with the keyboard keeps every key, Ctrl-C and Escape included. Only the pane's own
     // chords and the commands that leave the pane reach the app while it has focus.
@@ -231,4 +212,30 @@ pub fn list_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+    use rune::{Key, KeyEvent, Mods};
+
+    #[test]
+    fn the_search_field_keeps_its_escape_and_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::open_with(dir.path().to_path_buf(), Settings::default());
+        app.term.open_search();
+        let mut tx = Tx::default();
+        for key in [Key::Escape, Key::Enter] {
+            let event = KeyEvent {
+                key: key.clone(),
+                mods: Mods::default(),
+            };
+            assert!(
+                !on_key(&mut app, &event, &mut tx),
+                "the focused search field handles {key:?}, not the app"
+            );
+            assert!(app.term.searching(), "the search stays open");
+        }
+    }
 }
