@@ -9,8 +9,8 @@
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rune::Waker;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long the inputs must stay quiet before the theme is rebuilt.
@@ -36,17 +36,30 @@ pub(super) struct Watch {
 
 impl Watch {
     /// Opens a watcher over `targets`, waking `wake` once per quiet spell. The old watcher
-    /// stays open until the new one is registered, and both share one pending flag, so a
-    /// change during discovery or registration is not lost. A watcher the platform refuses
-    /// leaves the old one in place.
+    /// stays open until the new one is installed and both share one pending flag, so a change
+    /// during discovery or registration is not lost. A watcher the platform refuses leaves
+    /// the old one in place.
+    #[cfg(test)]
     pub(super) fn arm(&mut self, wake: Waker, targets: Targets) {
-        let dirs = targets.dirs();
         let pending = self
             .pending
             .clone()
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let flag = pending.clone();
-        let notify_wake = wake.clone();
+        let watcher = Self::open(wake.clone(), targets, pending.clone());
+        let pending_set = self.install(watcher, pending);
+        if pending_set {
+            wake();
+        }
+    }
+
+    /// Creates a watcher over the targets as they are now, using `pending` as the shared flag.
+    pub(super) fn open(
+        wake: Waker,
+        targets: Targets,
+        pending: Arc<AtomicBool>,
+    ) -> Option<RecommendedWatcher> {
+        let dirs = targets.dirs();
+        let flag = pending;
         let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
             let Ok(event) = event else {
                 return;
@@ -55,22 +68,41 @@ impl Watch {
                 return;
             }
             if !flag.swap(true, Ordering::SeqCst) {
-                notify_wake();
+                wake();
             }
         });
         let Ok(mut watcher) = watcher else {
-            return;
+            return None;
         };
         for (dir, mode) in dirs {
             let _ = watcher.watch(&dir, mode);
         }
-        self.watcher = Some(watcher);
-        self.pending = Some(pending.clone());
-        self.first = None;
-        self.due = None;
-        if pending.load(Ordering::SeqCst) {
-            wake();
+        Some(watcher)
+    }
+
+    /// The flag shared by the current watcher and any replacement.
+    pub(super) fn pending_flag(&mut self) -> Arc<AtomicBool> {
+        self.pending.clone().unwrap_or_else(|| {
+            let pending = Arc::new(AtomicBool::new(false));
+            self.pending = Some(pending.clone());
+            pending
+        })
+    }
+
+    /// Installs a watcher opened by `open`. A failed open keeps the old watcher; either way
+    /// the shared pending flag is returned so the caller can wake for a carried change.
+    pub(super) fn install(
+        &mut self,
+        watcher: Option<RecommendedWatcher>,
+        pending: Arc<AtomicBool>,
+    ) -> bool {
+        if let Some(watcher) = watcher {
+            self.watcher = Some(watcher);
+            self.pending = Some(pending.clone());
+            self.first = None;
+            self.due = None;
         }
+        pending.load(Ordering::SeqCst)
     }
 
     pub(super) fn disarm(&mut self) {
@@ -105,11 +137,12 @@ impl Watch {
 }
 
 /// The directories the active resolution reads, and which of their events can change it.
+#[derive(Clone)]
 pub(super) struct Targets {
     config_home: Option<PathBuf>,
     config_dirs: Vec<PathBuf>,
     roots: Vec<PathBuf>,
-    theme_dirs: Vec<PathBuf>,
+    theme_dirs: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl Targets {
@@ -123,8 +156,15 @@ impl Targets {
             config_home: inputs.config_home.clone(),
             config_dirs,
             roots: inputs.roots.clone(),
-            theme_dirs,
+            theme_dirs: Arc::new(Mutex::new(filter_theme_dirs(&inputs.roots, theme_dirs))),
         }
+    }
+
+    /// Replaces the watched theme directories, returning only those inside the icon roots.
+    pub(super) fn set_theme_dirs(&self, dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+        let dirs = filter_theme_dirs(&self.roots, dirs);
+        *self.theme_dirs.lock().unwrap_or_else(|e| e.into_inner()) = dirs.clone();
+        dirs
     }
 
     fn dirs(&self) -> Vec<(PathBuf, RecursiveMode)> {
@@ -143,7 +183,12 @@ impl Targets {
         for root in &self.roots {
             add(root, RecursiveMode::NonRecursive);
         }
-        for dir in &self.theme_dirs {
+        let theme_dirs = self
+            .theme_dirs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for dir in &theme_dirs {
             add(dir, RecursiveMode::Recursive);
         }
         dirs
@@ -180,10 +225,34 @@ impl Targets {
         {
             return true;
         }
-        self.theme_dirs
+        let theme_dirs = self.theme_dirs.lock().unwrap_or_else(|e| e.into_inner());
+        theme_dirs
             .iter()
             .any(|dir| path == dir || path.starts_with(dir))
     }
+}
+
+/// Only icon roots and the legacy pixmaps folder may be watched recursively; a theme folder
+/// that resolves outside them (through `..`, an absolute name, or a symlink) is not followed.
+fn filter_theme_dirs(roots: &[PathBuf], dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    dirs.into_iter()
+        .filter(|dir| permitted(dir, roots))
+        .collect()
+}
+
+fn permitted(dir: &Path, roots: &[PathBuf]) -> bool {
+    if dir == Path::new("/usr/share/pixmaps") {
+        return true;
+    }
+    if !roots.iter().any(|root| dir.starts_with(root)) {
+        return false;
+    }
+    let Ok(canon) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    roots
+        .iter()
+        .any(|root| std::fs::canonicalize(root).is_ok_and(|root| canon.starts_with(root)))
 }
 
 #[cfg(test)]
@@ -201,6 +270,15 @@ mod tests {
             },
             pending,
         )
+    }
+
+    fn targets(theme_dirs: Vec<PathBuf>) -> Targets {
+        Targets {
+            config_home: None,
+            config_dirs: vec![],
+            roots: vec![],
+            theme_dirs: Arc::new(Mutex::new(theme_dirs)),
+        }
     }
 
     #[test]
@@ -253,13 +331,7 @@ mod tests {
         let flag = woke.clone();
         let wake: Waker = Arc::new(move || flag.store(true, Ordering::SeqCst));
         let dir = tempfile::tempdir().unwrap();
-        let targets = Targets {
-            config_home: None,
-            config_dirs: vec![],
-            roots: vec![],
-            theme_dirs: vec![dir.path().to_path_buf()],
-        };
-        watch.arm(wake, targets);
+        watch.arm(wake, targets(vec![dir.path().to_path_buf()]));
         assert!(
             woke.load(Ordering::SeqCst),
             "the replacement wakes for the carried change"
@@ -278,7 +350,7 @@ mod tests {
             config_home: Some(PathBuf::from("/c")),
             config_dirs: vec![PathBuf::from("/c/gtk-4.0")],
             roots: vec![PathBuf::from("/icons")],
-            theme_dirs: vec![PathBuf::from("/icons/Test")],
+            theme_dirs: Arc::new(Mutex::new(vec![PathBuf::from("/icons/Test")])),
         };
         assert!(targets.reaches(Path::new("/c/kdeglobals")));
         assert!(targets.reaches(Path::new("/c/gtk-4.0")));
@@ -287,5 +359,35 @@ mod tests {
         assert!(targets.reaches(Path::new("/icons/Test/scalable/apps/folder.svg")));
         assert!(!targets.reaches(Path::new("/c/other-app/prefs.ini")));
         assert!(!targets.reaches(Path::new("/icons/Other/folder.svg")));
+    }
+
+    #[test]
+    fn watcher_scope_stays_inside_the_icon_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let icons = dir.path().join("icons");
+        let theme = icons.join("Test");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inputs = super::super::Inputs {
+            config_home: None,
+            roots: vec![icons.clone()],
+        };
+        let targets = Targets::new(&inputs, vec![theme.clone(), outside.clone()]);
+        let dirs = targets.dirs();
+        assert!(
+            dirs.iter()
+                .any(|(dir, mode)| dir == &theme && matches!(mode, RecursiveMode::Recursive))
+        );
+        assert!(!dirs.iter().any(|(dir, _)| dir == &outside));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = icons.join("Link");
+            symlink(&outside, &link).unwrap();
+            let targets = Targets::new(&inputs, vec![link.clone()]);
+            assert!(!targets.dirs().iter().any(|(dir, _)| dir == &link));
+        }
     }
 }

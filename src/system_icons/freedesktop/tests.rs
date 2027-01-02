@@ -43,6 +43,28 @@ fn icons_with(inputs: Inputs) -> SystemIcons {
     icons
 }
 
+fn settle_arm(icons: &mut SystemIcons) {
+    for _ in 0..200 {
+        icons.poll(Instant::now());
+        if icons.arming.borrow().is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the watcher did not arm");
+}
+
+fn wait_icon(icons: &mut SystemIcons, name: &'static str) -> Option<Image> {
+    for _ in 0..200 {
+        if let Some(image) = icons.image_for(name) {
+            return Some(image);
+        }
+        icons.poll(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    icons.image_for(name)
+}
+
 fn wait_due(icons: &mut SystemIcons) -> Instant {
     let start = Instant::now();
     for _ in 0..200 {
@@ -147,13 +169,15 @@ fn syncing_the_setting_advances_the_generation_and_clears_pictures() {
     let before = icons.generation();
     assert!(icons.sync(true, Some(wake())));
     assert!(!icons.sync(true, Some(wake())));
-    assert_eq!(icons.generation(), before + 1);
-    let image = icons.image_for("folder").expect("the icon");
+    settle_arm(&mut icons);
+    assert!(icons.generation() > before);
+    let image = wait_icon(&mut icons, "folder").expect("the icon");
     image.wait().unwrap();
     assert!(!icons.images.borrow().is_empty());
+    let armed = icons.generation();
 
     assert!(icons.sync(false, None));
-    assert_eq!(icons.generation(), before + 2);
+    assert!(icons.generation() > armed);
     assert!(
         icons.images.borrow().is_empty(),
         "disabling releases the pictures"
@@ -168,8 +192,9 @@ fn an_edited_icon_reloads_after_the_watcher_quiet_spell() {
     std::fs::write(&icon, RED).unwrap();
     let mut icons = icons_with(inputs);
     icons.sync(true, Some(wake()));
+    settle_arm(&mut icons);
 
-    let first = icons.image_for("folder").expect("the first picture");
+    let first = wait_icon(&mut icons, "folder").expect("the first picture");
     let first_id = first.id();
     first.wait().unwrap();
     std::thread::sleep(Duration::from_millis(50));
@@ -181,7 +206,8 @@ fn an_edited_icon_reloads_after_the_watcher_quiet_spell() {
     let due = wait_due(&mut icons);
     let poll = icons.poll(due + Duration::from_millis(1));
     assert!(poll.changed, "the edited icon reloads the theme");
-    let second = icons.image_for("folder").expect("the reloaded picture");
+    settle_arm(&mut icons);
+    let second = wait_icon(&mut icons, "folder").expect("the reloaded picture");
     assert_ne!(first_id, second.id());
     assert_eq!(second.wait().unwrap(), [64, 64]);
 }
@@ -193,6 +219,7 @@ fn a_new_icon_appears_when_the_theme_folder_changes() {
     let icon = icon_path(&inputs);
     let mut icons = icons_with(inputs);
     icons.sync(true, Some(wake()));
+    settle_arm(&mut icons);
 
     assert!(
         icons.image_for("folder").is_none(),
@@ -202,7 +229,8 @@ fn a_new_icon_appears_when_the_theme_folder_changes() {
     let due = wait_due(&mut icons);
     let poll = icons.poll(due + Duration::from_millis(1));
     assert!(poll.changed);
-    let image = icons.image_for("folder").expect("the added picture");
+    settle_arm(&mut icons);
+    let image = wait_icon(&mut icons, "folder").expect("the added picture");
     assert_eq!(image.wait().unwrap(), [64, 64]);
 }
 
@@ -217,10 +245,9 @@ fn a_theme_switch_watches_the_new_chain() {
     std::fs::write(roots[0].join("Other/scalable/apps/folder.svg"), BLUE).unwrap();
     let mut icons = icons_with(inputs);
     icons.sync(true, Some(wake()));
+    settle_arm(&mut icons);
 
-    let first = icons
-        .image_for("folder")
-        .expect("the first theme's picture");
+    let first = wait_icon(&mut icons, "folder").expect("the first theme's picture");
     let first_id = first.id();
     std::fs::write(
         config.join("gtk-4.0/settings.ini"),
@@ -230,9 +257,8 @@ fn a_theme_switch_watches_the_new_chain() {
     let due = wait_due(&mut icons);
     let poll = icons.poll(due + Duration::from_millis(1));
     assert!(poll.changed);
-    let second = icons
-        .image_for("folder")
-        .expect("the second theme's picture");
+    settle_arm(&mut icons);
+    let second = wait_icon(&mut icons, "folder").expect("the second theme's picture");
     assert_ne!(first_id, second.id());
     assert!(
         icons
@@ -240,4 +266,85 @@ fn a_theme_switch_watches_the_new_chain() {
             .unwrap()
             .starts_with(roots[0].join("Other"))
     );
+}
+
+#[test]
+fn two_icons_land_without_discarding_the_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = temp_inputs(&dir);
+    let icon = icon_path(&inputs);
+    let second = inputs.roots[0].join("Test/scalable/apps/text-x-generic.svg");
+    std::fs::write(&icon, RED).unwrap();
+    std::fs::write(&second, BLUE).unwrap();
+    let mut icons = icons_with(inputs);
+    icons.sync(true, Some(wake()));
+    settle_arm(&mut icons);
+
+    let before = icons.generation();
+    assert!(icons.image_for("folder").is_none());
+    assert!(icons.image_for("text-x-generic").is_none());
+    for _ in 0..200 {
+        icons.poll(Instant::now());
+        if icons.image_for("folder").is_some() && icons.image_for("text-x-generic").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(icons.image_for("folder").is_some());
+    assert!(icons.image_for("text-x-generic").is_some());
+    assert!(
+        icons.generation() > before,
+        "a landed icon advances the row generation"
+    );
+}
+
+#[test]
+fn theme_names_cannot_escape_the_icon_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(outside.join("scalable/apps")).unwrap();
+    std::fs::write(outside.join("scalable/apps/folder.svg"), RED).unwrap();
+    let config = dir.path().join("config");
+    let icons = dir.path().join("icons");
+    std::fs::create_dir_all(config.join("gtk-4.0")).unwrap();
+    std::fs::create_dir_all(icons.join("hicolor")).unwrap();
+    let inputs = Inputs {
+        config_home: Some(config.clone()),
+        roots: vec![icons.clone()],
+    };
+    std::fs::write(
+        config.join("gtk-4.0/settings.ini"),
+        format!(
+            "gtk-icon-theme-name={}
+",
+            outside.display()
+        ),
+    )
+    .unwrap();
+    let themes = discover(&inputs);
+    assert!(
+        themes
+            .iter()
+            .all(|theme| theme.dir.starts_with(&icons)
+                || theme.dir == Path::new("/usr/share/pixmaps"))
+    );
+    assert!(!themes.iter().any(|theme| theme.dir == outside));
+
+    let evil = icons.join("Evil");
+    std::fs::create_dir_all(evil.join("scalable/apps")).unwrap();
+    std::fs::write(
+        evil.join("index.theme"),
+        "Inherits=../outside
+",
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("gtk-4.0/settings.ini"),
+        "gtk-icon-theme-name=Evil
+",
+    )
+    .unwrap();
+    let themes = discover(&inputs);
+    assert!(themes.iter().any(|theme| theme.dir == evil));
+    assert!(!themes.iter().any(|theme| theme.dir == outside));
 }

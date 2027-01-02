@@ -9,6 +9,7 @@
 //! every frame. A watcher on the theme's inputs clears all of that when the desktop's theme,
 //! an icon file or a theme folder changes, and the next frame draws the new picture.
 
+mod load;
 mod watch;
 
 use crate::app::Entry;
@@ -34,6 +35,9 @@ pub struct SystemIcons {
     themes: RefCell<Vec<Theme>>,
     scanned: Cell<bool>,
     images: RefCell<HashMap<&'static str, Option<Image>>>,
+    pending: RefCell<HashMap<&'static str, load::IconLoading>>,
+    arming: RefCell<Option<load::Arming>>,
+    epoch: Cell<u64>,
     generation: Cell<u64>,
     enabled: bool,
     wake: Option<Waker>,
@@ -48,6 +52,9 @@ impl Default for SystemIcons {
             themes: RefCell::new(Vec::new()),
             scanned: Cell::new(false),
             images: RefCell::new(HashMap::new()),
+            pending: RefCell::new(HashMap::new()),
+            arming: RefCell::new(None),
+            epoch: Cell::new(0),
             generation: Cell::new(0),
             enabled: false,
             wake: None,
@@ -81,22 +88,22 @@ impl SystemIcons {
         true
     }
 
-    /// Turns the watcher's changes into a theme rebuild, or reports when the next rebuild is
-    /// due so the poll can schedule it.
+    /// Lands background icon and watcher work, turns the watcher's changes into a theme
+    /// rebuild, or reports when the next rebuild is due so the poll can schedule it.
     pub fn poll(&mut self, now: Instant) -> IconPoll {
+        let mut changed = self.land_icons();
         let poll = self.watch.poll(now);
         if poll.changed && self.enabled {
             self.invalidate();
             self.arm();
-            return IconPoll {
-                changed: true,
-                due: None,
-            };
+            changed = true;
         }
-        IconPoll {
-            changed: false,
-            due: poll.due,
+        let mut due = if poll.changed { None } else { poll.due };
+        if self.land_arming() {
+            changed = true;
+            due = None;
         }
+        IconPoll { changed, due }
     }
 
     /// The generation a row's memo includes: every invalidation advances it so rows and tiles
@@ -109,8 +116,11 @@ impl SystemIcons {
     /// generation. The next lookup discovers and indexes the theme afresh.
     pub fn invalidate(&self) {
         self.images.borrow_mut().clear();
+        self.pending.borrow_mut().clear();
+        self.arming.borrow_mut().take();
         *self.themes.borrow_mut() = Vec::new();
         self.scanned.set(false);
+        self.epoch.set(self.epoch.get().wrapping_add(1));
         self.generation.set(self.generation.get().wrapping_add(1));
     }
 
@@ -129,10 +139,19 @@ impl SystemIcons {
         if let Some(kept) = self.images.borrow().get(name) {
             return kept.clone();
         }
-        let image = self.resolve(name).and_then(|path| {
-            let bytes = std::fs::read(&path).ok()?;
-            Some(cache.load_scaled(bytes, ICON_PIXELS, 1.0))
-        });
+        if self.arming.borrow().is_some() {
+            return None;
+        }
+        let Some(path) = self.resolve(name) else {
+            self.images.borrow_mut().insert(name, None);
+            return None;
+        };
+        if self.wake.is_some() {
+            self.request_icon(name, path, cache.clone());
+            return None;
+        }
+        let image =
+            load::read_bounded(&path).map(|bytes| cache.load_scaled(bytes, ICON_PIXELS, 1.0));
         self.images.borrow_mut().insert(name, image.clone());
         image
     }
@@ -149,30 +168,6 @@ impl SystemIcons {
         self.themes.borrow()
     }
 
-    fn arm(&mut self) {
-        let Some(wake) = self.wake.clone() else {
-            return;
-        };
-        let theme_dirs: Vec<PathBuf> = self
-            .themes()
-            .iter()
-            .map(|theme| theme.dir.clone())
-            .collect();
-        let targets = watch::Targets::new(&self.inputs, theme_dirs.clone());
-        self.watch.arm(wake.clone(), targets);
-        // The chain may have changed while the old watcher was being replaced; the old
-        // watcher stayed open and shares the pending flag, and a fresh read now catches a
-        // change that landed before the new configuration watches were registered.
-        let fresh = discover(&self.inputs);
-        let fresh_dirs: Vec<PathBuf> = fresh.iter().map(|theme| theme.dir.clone()).collect();
-        if fresh_dirs != theme_dirs {
-            *self.themes.borrow_mut() = fresh;
-            self.scanned.set(true);
-            let targets = watch::Targets::new(&self.inputs, fresh_dirs);
-            self.watch.arm(wake, targets);
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn test_theme(&mut self, dir: PathBuf) {
         self.themes.replace(vec![Theme::at(dir)]);
@@ -182,6 +177,7 @@ impl SystemIcons {
 
 /// The paths the resolution reads from the desktop, kept together so tests can point at a
 /// temporary theme instead of the process environment.
+#[derive(Clone)]
 struct Inputs {
     config_home: Option<PathBuf>,
     roots: Vec<PathBuf>,
@@ -268,10 +264,15 @@ fn discover(inputs: &Inputs) -> Vec<Theme> {
     themes
 }
 
-/// The current theme's name, then every theme it inherits, then `hicolor`.
+/// The current theme's name, then every theme it inherits, then `hicolor`. Theme names are
+/// single folder names; a configured or inherited value with a path in it is ignored.
 fn chain(inputs: &Inputs) -> Vec<String> {
     let mut names = Vec::new();
-    let mut queue = VecDeque::from([theme_name(inputs)]);
+    let mut queue = VecDeque::new();
+    let selected = theme_name(inputs);
+    if valid_theme_name(&selected) {
+        queue.push_back(selected);
+    }
     while let Some(name) = queue.pop_front() {
         if names.contains(&name) {
             continue;
@@ -283,6 +284,15 @@ fn chain(inputs: &Inputs) -> Vec<String> {
         names.push("hicolor".to_owned());
     }
     names
+}
+
+fn valid_theme_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
 }
 
 fn theme_name(inputs: &Inputs) -> String {
@@ -330,7 +340,7 @@ fn inherits(name: &str, roots: &[PathBuf]) -> Vec<String> {
             .unwrap_or_default()
             .split(',')
             .map(|parent| parent.trim().to_owned())
-            .filter(|parent| !parent.is_empty())
+            .filter(|parent| valid_theme_name(parent))
             .collect();
     }
     Vec::new()
