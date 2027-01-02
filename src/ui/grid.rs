@@ -216,6 +216,7 @@ fn grid_tile(s: &App, index: usize, column: usize, k: &'static Kit, now: DateTim
             && (entry.is_image || entry.is_apk)
             && s.has_thumbnail(entry),
         icons: s.config.system_icons,
+        icon_generation: s.system_icon_generation(),
         selected: s.is_selected(&entry.id),
         focused: s.listing.focused() == Some(entry.id.as_str()),
         drop: s.drop_row() == Some(index) || s.ext_drop_row.as_deref() == Some(entry.id.as_str()),
@@ -247,6 +248,7 @@ struct TileVersion<'a> {
     is_symlink: bool,
     thumb: bool,
     icons: bool,
+    icon_generation: u64,
     selected: bool,
     focused: bool,
     drop: bool,

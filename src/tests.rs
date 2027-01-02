@@ -43,6 +43,7 @@ mod settings_search_ui;
 mod sheets;
 mod shortcuts;
 mod sidebar;
+mod system_icons;
 mod terminal;
 mod thumbs;
 mod watch;

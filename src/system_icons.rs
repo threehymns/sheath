@@ -31,3 +31,11 @@ pub use windows::SystemIcons;
 mod web;
 #[cfg(target_arch = "wasm32")]
 pub use web::SystemIcons;
+
+/// What the desktop icon watcher's poll found: a change to rebuild the theme for, or the time
+/// its next rebuild is due.
+#[derive(Default)]
+pub struct IconPoll {
+    pub changed: bool,
+    pub due: Option<std::time::Instant>,
+}

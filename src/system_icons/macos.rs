@@ -12,11 +12,13 @@ use image::ImageFormat;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::NSString;
 use rune::{Image, ImageCache};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
+
+use super::IconPoll;
 
 /// The size an icon is shrunk to: the inspector's 52 points at a little over one device pixel
 /// each, which the list and the grid scale down from.
@@ -37,11 +39,36 @@ pub struct SystemIcons {
     cache: Option<Arc<ImageCache>>,
     images: RefCell<HashMap<IconKey, Option<Image>>>,
     order: RefCell<VecDeque<IconKey>>,
+    generation: Cell<u64>,
+    enabled: bool,
 }
 
 impl SystemIcons {
     pub fn attach(&mut self, cache: Arc<ImageCache>) {
         self.cache = Some(cache);
+    }
+
+    pub fn sync(&mut self, enabled: bool, _wake: Option<rune::Waker>) -> bool {
+        if self.enabled == enabled {
+            return false;
+        }
+        self.enabled = enabled;
+        self.invalidate();
+        true
+    }
+
+    pub fn poll(&mut self, _now: std::time::Instant) -> IconPoll {
+        IconPoll::default()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    pub fn invalidate(&self) {
+        self.images.borrow_mut().clear();
+        self.order.borrow_mut().clear();
+        self.generation.set(self.generation.get().wrapping_add(1));
     }
 
     /// The workspace's picture for a row, if it has one for that folder or type.

@@ -464,7 +464,7 @@ fn the_entry_plan_agrees_with_the_linear_loop_on_random_rules() {
     for _ in 0..80 {
         let mut rules = Vec::new();
         for _ in 0..40 {
-            let kind = if rng.next() % 9 == 0 {
+            let kind = if rng.next().is_multiple_of(9) {
                 Kind::Folder
             } else {
                 Kind::Entry
@@ -487,7 +487,7 @@ fn the_entry_plan_agrees_with_the_linear_loop_on_random_rules() {
                 6 => matches.push(matcher(
                     None,
                     None,
-                    Some(if rng.next() % 2 == 0 {
+                    Some(if rng.next().is_multiple_of(2) {
                         EntryKind::File
                     } else {
                         EntryKind::Folder
@@ -500,7 +500,7 @@ fn the_entry_plan_agrees_with_the_linear_loop_on_random_rules() {
                 }
                 _ => {}
             }
-            if rng.next() % 4 == 0 {
+            if rng.next().is_multiple_of(4) {
                 excludes.push(path_matcher(rng.pick(&paths)));
             }
             let hidden = match rng.next() % 5 {
